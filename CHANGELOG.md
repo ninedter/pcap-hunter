@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **LLM subscription authentication.** OpenAI and Anthropic gain an **Authentication** choice: *API key* (default) or *Subscription*, which writes the report through the analyst's own signed-in `codex` or `claude` CLI. In Docker, run `make subscription-bridge` on the host; the helper listens on `127.0.0.1:8765`, requires a bearer token and rejects browser requests. pcap-hunter never reads or stores subscription credentials.
 - **Connection-level beacon detection.** Beaconing is now also scored across the separate connections one host makes to the same destination and port, so a beacon that reconnects for every check-in is found. Rows carry `aggregation` (`flow` or `connection`) and `connections`.
 - Zeek `files.log`, `notice.log`, `weird.log` and `x509.log` are collected when Zeek produces them.
 - Analyses report partial coverage instead of hiding it: new warnings `pyshark_timeout`, `pyshark_lines_skipped`, `zeek_rows_capped` and `zeek_bad_lines`, per-log Zeek row accounting, and OSINT `limits` / `provider_health` / `warnings`.

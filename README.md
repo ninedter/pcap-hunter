@@ -162,6 +162,7 @@ secrets stay write-only and are encrypted at rest.
   - **LM Studio** (local) — privacy-first, air-gapped friendly; reports are generated section-by-section to fit small context windows.
   - **OpenAI** (cloud) — single-shot report with the entire evidence corpus in one full-context call.
   - **Anthropic** (cloud) — Claude via the official `anthropic` SDK (`claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5`), single-shot with streaming.
+  - OpenAI and Anthropic can authenticate with an **API key** (default) or your own **Subscription** (signed-in `codex` / `claude` CLI); see [LLM subscription mode](#llm-subscription-mode).
 - **Configurable Context Budget** — select a 10K–1M-token model window with a conservative 50% input ceiling, or explicitly enable unlimited mode to send all sanitized evidence at once.
 - **Evidence-Grounded Reporting** — SOC-ready reports with severity-calibrated assessments, false-positive awareness, confidence qualifiers, a Risk Matrix rendered as a real Markdown table, and an IOC Summary table.
 - **LLM-Optional Evidence View** — parsed packet, flow, IOC, correlation, stage, and warning evidence remains visible when generation is skipped or the provider is unavailable.
@@ -386,6 +387,8 @@ Compose notes:
   derived from the hostname) can be migrated on first start.
 - LM Studio running on the host is reachable from the container —
   `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
+- Subscription mode reaches a helper on the host at `http://host.docker.internal:8765`;
+  start it with `make subscription-bridge`. See [LLM subscription mode](#llm-subscription-mode).
 - A second compose service (`pcap-hunter-api`) serves the Integrations API on
   port 8000 from the same image.
 
@@ -526,6 +529,49 @@ Use **Settings → Data & retention** to independently manage PCAP data, OSINT c
 - Environment-variable overrides: `OTX_KEY`, `VT_KEY`, `SHODAN_KEY`, etc.
 - LLM defaults: LM Studio at `http://localhost:1234/v1`
 - YARA rules: leave the directory blank to use `data/yara_rules/` when present
+
+### LLM subscription mode
+
+OpenAI and Anthropic can write the report through your own subscription instead of an API key.
+Install and sign in to `codex` (ChatGPT subscription) or `claude` (Claude Code, Claude subscription)
+on the host yourself. In **Settings → LLM & reports**, choose OpenAI or Anthropic, set
+**Authentication** to **Subscription**, optionally set a model (blank uses the CLI's default;
+Anthropic suggests `opus`, `sonnet`, `fable`), then press **Check subscription**.
+
+pcap-hunter never reads, stores or logs subscription credentials.
+
+- **Docker:** run `make subscription-bridge` on the host. It starts a small helper at `127.0.0.1:8765`
+  that runs the CLI for the container. The container reaches it at `http://host.docker.internal:8765`
+  (the compose default).
+- **Native install:** no helper is needed; the CLI runs locally.
+- **Linux Docker:** `host.docker.internal` reaches the helper only if it listens on the Docker bridge
+  address: `make subscription-bridge ARGS="--host 172.17.0.1"`. This binds the helper to the Docker bridge
+  address instead of loopback; the bearer token is still required.
+
+Security model:
+
+- Every CLI run is text-only: Claude Code runs with `--tools ""`; Codex runs with `--sandbox read-only`
+  and its shell tool disabled.
+- Each run starts in an empty temporary directory, and API-key variables (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`) are stripped, so the run uses the subscription.
+- The helper requires a bearer token stored in `data/.subscription-bridge-token` (created automatically,
+  mode `0600`). It rejects any request carrying an `Origin` header, so a web page in your browser cannot
+  call it.
+
+Environment variables:
+
+- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL` — compose default `http://host.docker.internal:8765`; blank or
+  unset runs the CLI locally with no helper.
+- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN` and `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE` — token overrides.
+- `PCAP_HUNTER_CLAUDE_BIN` and `PCAP_HUNTER_CODEX_BIN` — CLI path overrides.
+
+Check each provider's terms before use:
+
+- Anthropic does not allow third-party apps to offer Claude.ai login, but allows you to use the unmodified
+  Claude Code with your own subscription ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+- OpenAI recommends API keys for automation ([Codex authentication](https://developers.openai.com/codex/auth)).
+- Gemini is intentionally not supported: Google's Gemini CLI terms forbid third-party use of its login
+  ([terms](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md)).
 
 ### Key Thresholds
 

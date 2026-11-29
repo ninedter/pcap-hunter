@@ -454,7 +454,7 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 OpenAI 與 Anthropic 也可以不使用 API 金鑰，改以您自己的訂閱產生報告。請先在主機上自行安裝並登入 `codex`（ChatGPT 訂閱）或 `claude`（Claude Code，Claude 訂閱）。在 **Settings → LLM & reports** 中選擇 OpenAI 或 Anthropic，將 **Authentication** 設為 **Subscription**，可選填模型（留空則使用 CLI 預設值；Anthropic 建議 `opus`、`sonnet`、`fable`），然後按下 **Check subscription**。
 
-pcap-hunter 不會讀取、儲存或記錄任何訂閱憑證。
+pcap-hunter 不會讀取、儲存或轉送任何訂閱憑證。
 
 - **Docker：** 在主機上執行 `make subscription-bridge`。它會在 `127.0.0.1:8765` 啟動一個小型輔助程式，代替容器執行 CLI；容器預設透過 `http://host.docker.internal:8765` 連線。
 - **獨立安裝：** 不需要輔助程式，CLI 直接在本機執行。
@@ -474,7 +474,7 @@ pcap-hunter 不會讀取、儲存或記錄任何訂閱憑證。
 
 使用前請留意各供應商的條款：
 
-- Anthropic 不允許第三方應用程式提供 Claude.ai 登入，但允許個人搭配自己的訂閱使用未經修改的 Claude Code（[legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)）。
+- Anthropic 不允許第三方應用程式提供 Claude.ai 登入，但並不禁止個人以自己的訂閱登入未經修改的 Claude Code（[legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)）。
 - OpenAI 建議自動化作業使用 API 金鑰（[Codex 驗證](https://developers.openai.com/codex/auth)）。
 - 本專案刻意不支援 Gemini：Google 的 Gemini CLI 條款禁止第三方使用其登入（[條款](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md)）。
 

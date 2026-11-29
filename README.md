@@ -538,7 +538,7 @@ on the host yourself. In **Settings → LLM & reports**, choose OpenAI or Anthro
 **Authentication** to **Subscription**, optionally set a model (blank uses the CLI's default;
 Anthropic suggests `opus`, `sonnet`, `fable`), then press **Check subscription**.
 
-pcap-hunter never reads, stores or logs subscription credentials.
+pcap-hunter never reads, stores or forwards subscription credentials.
 
 - **Docker:** run `make subscription-bridge` on the host. It starts a small helper at `127.0.0.1:8765`
   that runs the CLI for the container. The container reaches it at `http://host.docker.internal:8765`
@@ -567,8 +567,8 @@ Environment variables:
 
 Check each provider's terms before use:
 
-- Anthropic does not allow third-party apps to offer Claude.ai login, but allows you to use the unmodified
-  Claude Code with your own subscription ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+- Anthropic does not allow third-party apps to offer Claude.ai login, but does not prevent you from signing in to the
+  unmodified Claude Code with your own subscription ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - OpenAI recommends API keys for automation ([Codex authentication](https://developers.openai.com/codex/auth)).
 - Gemini is intentionally not supported: Google's Gemini CLI terms forbid third-party use of its login
   ([terms](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md)).

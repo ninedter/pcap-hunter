@@ -1,4 +1,4 @@
-.PHONY: install install-system install-python check-deps doctor test test-pdf verify lint format run clean fix-permissions help run-api run-api-dev smoke-api docker-build docker-up docker-down docker-verify web-build run-web lock lock-check
+.PHONY: install install-system install-python check-deps doctor test test-pdf verify lint format run clean fix-permissions help run-api run-api-dev smoke-api docker-build docker-up docker-down docker-verify web-build run-web lock lock-check subscription-bridge
 
 # Prefer the Python interpreter that streamlit is installed under. Falls back
 # to whatever python3 is on $PATH. This matters on macOS where framework
@@ -154,6 +154,11 @@ docker-down:
 
 # Build-backed verification gate: format check + lint + full test suite,
 # executed inside the runtime image (same env the app ships in).
+ARGS ?=
+
+subscription-bridge:
+	PYTHONPATH=. python3 -m app.llm.subscription_bridge $(ARGS)
+
 docker-verify:
 	docker build --target test -t pcap-hunter:test .
 	docker run --rm pcap-hunter:test
@@ -196,6 +201,7 @@ help:
 	@echo "  make docker-up        Build + start the v3 workbench container on :8501 (supported path)"
 	@echo "  make docker-down      Stop compose services"
 	@echo "  make docker-verify    Format + lint + full tests inside the image"
+	@echo "  make subscription-bridge  Run the host helper that lets Docker use your signed-in Claude Code / Codex subscription"
 	@echo "  make run-api          Start the integrations API on :8000"
 	@echo "  make run-api-dev      Run API with --reload + debug logging"
 	@echo "  make smoke-api        End-to-end smoke test against local API"

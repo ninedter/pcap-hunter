@@ -1,0 +1,154 @@
+"""Tests for the host-side subscription bridge (stdlib HTTP server)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import stat
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from app.llm import subscription_bridge, subscription_cli
+from app.llm.subscription_cli import BRIDGE_MAX_BODY_BYTES, SubscriptionCliError
+
+TOKEN = "t0k"
+
+
+@pytest.fixture
+def server():
+    srv = subscription_bridge.make_server("127.0.0.1", 0, TOKEN)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def _call(base, path, *, method="GET", body=None, headers=None, token=TOKEN):
+    hdrs = dict(headers or {})
+    if token is not None:
+        hdrs["Authorization"] = f"Bearer {token}"
+    data = body if isinstance(body, bytes) else (json.dumps(body).encode() if body is not None else None)
+    if data is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(base + path, data=data, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+_STATUS = {"cli": "claude", "installed": True, "version": "1", "logged_in": True, "subscription": "max", "detail": ""}
+
+
+def test_requires_bearer_token(server):
+    with patch.object(subscription_cli, "cli_status", return_value=_STATUS):
+        assert _call(server, "/v1/status?cli=claude", token=None)[0] == 401
+        status, body = _call(server, "/v1/status?cli=claude", token="wrong")
+        assert status == 401 and body["error"] == "bridge_unauthorized"
+        status, body = _call(server, "/v1/status?cli=claude")
+        assert status == 200 and body == _STATUS
+
+
+def test_rejects_browser_origin(server):
+    with patch.object(subscription_cli, "run_subscription_cli") as run:
+        status, body = _call(
+            server,
+            "/v1/generate",
+            method="POST",
+            body={"cli": "claude", "model": "", "system_prompt": "s", "prompt": "p"},
+            headers={"Origin": "http://evil.example"},
+        )
+    assert status == 403 and body["error"] == "origin_forbidden"
+    run.assert_not_called()
+
+
+def test_generate_returns_text(server):
+    payload = {"cli": "codex", "model": "gpt-5", "system_prompt": "sys", "prompt": "hello"}
+    with patch.object(subscription_cli, "run_subscription_cli", return_value="## Executive Summary") as run:
+        status, body = _call(server, "/v1/generate", method="POST", body=payload)
+    assert status == 200 and body == {"text": "## Executive Summary"}
+    args, kwargs = run.call_args
+    assert args == ("codex",)
+    assert kwargs["model"] == "gpt-5" and kwargs["system_prompt"] == "sys" and kwargs["prompt"] == "hello"
+
+
+def test_generate_maps_cli_errors(server):
+    err = SubscriptionCliError("not_logged_in", "Run claude")
+    with patch.object(subscription_cli, "run_subscription_cli", side_effect=err):
+        status, body = _call(
+            server,
+            "/v1/generate",
+            method="POST",
+            body={"cli": "claude", "model": "", "system_prompt": "", "prompt": "p"},
+        )
+    assert status == 502 and body == {"error": "not_logged_in", "message": "Run claude"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"cli": "gemini", "model": "", "system_prompt": "", "prompt": "p"},
+        {"cli": "claude", "model": "--yolo", "system_prompt": "", "prompt": "p"},
+        {"cli": "claude", "model": "", "system_prompt": 5, "prompt": "p"},
+        [1, 2],
+        b"not json",
+    ],
+)
+def test_generate_rejects_bad_requests(server, body):
+    with patch.object(subscription_cli, "run_subscription_cli") as run:
+        status, resp = _call(server, "/v1/generate", method="POST", body=body)
+    assert status == 400 and resp["error"] == "invalid_request"
+    run.assert_not_called()
+
+
+def test_generate_rejects_oversized_body(server):
+    with patch.object(subscription_cli, "run_subscription_cli") as run:
+        status, resp = _call(
+            server,
+            "/v1/generate",
+            method="POST",
+            body=b"{}",
+            headers={"Content-Length": str(BRIDGE_MAX_BODY_BYTES + 1)},
+        )
+    assert status == 413 and resp["error"] == "invalid_request"
+    run.assert_not_called()
+
+
+def test_unknown_path_is_404(server):
+    assert _call(server, "/nope")[0] == 404
+
+
+def test_status_unknown_cli_is_400(server):
+    assert _call(server, "/v1/status?cli=gemini")[0] == 400
+
+
+def test_ensure_token_creates_private_file(tmp_path: Path):
+    path = tmp_path / "sub" / ".token"
+    token = subscription_bridge.ensure_token(path)
+    assert len(token) >= 40
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert subscription_bridge.ensure_token(path) == token
+
+
+def test_bridge_imports_stdlib_only():
+    tree = ast.parse(Path(subscription_bridge.__file__).read_text())
+    allowed = set(sys.stdlib_module_names) | {"__future__"}
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module]
+        for name in names:
+            assert name.split(".")[0] in allowed or name == "app.llm.subscription_cli" or name == "app.llm", name

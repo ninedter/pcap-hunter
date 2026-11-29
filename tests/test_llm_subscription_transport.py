@@ -1,0 +1,219 @@
+"""Tests for the subscription transport (app/llm/subscription.py): local CLI vs host bridge."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from app.llm import subscription
+from app.llm import subscription_cli as cli_mod
+from app.llm.subscription_cli import SubscriptionCliError
+
+BRIDGE = "http://host.docker.internal:8765"
+DOWN_MESSAGE = "The subscription helper is not running. On the host, run: make subscription-bridge"
+UNAUTHORIZED_MESSAGE = "The subscription helper rejected pcap-hunter's token. Restart the helper, then retry."
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for name in (subscription.BRIDGE_URL_ENV, subscription.BRIDGE_TOKEN_ENV, subscription.BRIDGE_TOKEN_FILE_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _bridge_env(monkeypatch, url=BRIDGE + "/", token="tok"):
+    monkeypatch.setenv(subscription.BRIDGE_URL_ENV, url)
+    monkeypatch.setenv(subscription.BRIDGE_TOKEN_ENV, token)
+
+
+def _mock_client(handler):
+    """Patch the module's httpx.Client so it uses a MockTransport, recording constructor kwargs."""
+    real_client = httpx.Client
+    seen: dict = {}
+
+    def factory(**kwargs):
+        seen.update(kwargs)
+        return real_client(
+            transport=httpx.MockTransport(handler), **{k: v for k, v in kwargs.items() if k != "transport"}
+        )
+
+    return patch.object(subscription.httpx, "Client", factory), seen
+
+
+def test_local_mode_calls_cli_directly():
+    with patch.object(cli_mod, "run_subscription_cli", return_value="## report") as run:
+        out = subscription.generate("claude", system_prompt="sys", prompt="usr", model="opus")
+
+    assert out == "## report"
+    run.assert_called_once_with("claude", system_prompt="sys", prompt="usr", model="opus")
+
+
+def test_bridge_mode_posts_contract(monkeypatch):
+    _bridge_env(monkeypatch)
+    requests: list[httpx.Request] = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"text": "## from bridge"})
+
+    ctx, seen = _mock_client(handler)
+    with ctx, patch.object(cli_mod, "run_subscription_cli") as local:
+        out = subscription.generate("codex", system_prompt="sys", prompt="usr", model="gpt-5")
+
+    assert out == "## from bridge"
+    local.assert_not_called()
+    (request,) = requests
+    assert request.method == "POST"
+    assert str(request.url) == BRIDGE + "/v1/generate"
+    assert request.headers["Authorization"] == "Bearer tok"
+    assert json.loads(request.content) == {"cli": "codex", "model": "gpt-5", "system_prompt": "sys", "prompt": "usr"}
+    assert seen["trust_env"] is False and seen["follow_redirects"] is False
+    assert seen["timeout"] == cli_mod.SUBSCRIPTION_TIMEOUT_SECONDS + 30
+
+
+def test_bridge_down_says_start_helper(monkeypatch):
+    _bridge_env(monkeypatch)
+
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    ctx, _ = _mock_client(handler)
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+
+    assert info.value.kind == "bridge_unavailable"
+    assert info.value.message == DOWN_MESSAGE
+    assert "make subscription-bridge" in info.value.message
+
+
+def test_bridge_401_is_unauthorized(monkeypatch):
+    _bridge_env(monkeypatch)
+    ctx, _ = _mock_client(lambda request: httpx.Response(401, json={"error": "unauthorized", "message": "nope"}))
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+
+    assert info.value.kind == "bridge_unauthorized"
+    assert info.value.message == UNAUTHORIZED_MESSAGE
+
+
+def test_bridge_error_body_is_propagated(monkeypatch):
+    _bridge_env(monkeypatch)
+    ctx, _ = _mock_client(lambda request: httpx.Response(502, json={"error": "not_logged_in", "message": "x"}))
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+
+    assert (info.value.kind, info.value.message) == ("not_logged_in", "x")
+
+
+def test_bridge_garbage_response_becomes_cli_error(monkeypatch):
+    _bridge_env(monkeypatch)
+    ctx, _ = _mock_client(lambda request: httpx.Response(200, text="<html>not json</html>"))
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+
+    assert info.value.kind == "failed"
+
+
+def test_status_bridge_mode_uses_get_with_bearer(monkeypatch):
+    _bridge_env(monkeypatch)
+    requests: list[httpx.Request] = []
+    payload = {
+        "cli": "claude",
+        "installed": True,
+        "version": "2.1.0",
+        "logged_in": True,
+        "subscription": True,
+        "detail": "ok",
+    }
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=payload)
+
+    ctx, _ = _mock_client(handler)
+    with ctx:
+        status = subscription.status("claude")
+
+    (request,) = requests
+    assert request.method == "GET"
+    assert request.url.path == "/v1/status" and request.url.params["cli"] == "claude"
+    assert request.headers["Authorization"] == "Bearer tok"
+    assert status == {**payload, "transport": "bridge"}
+
+
+def test_status_never_raises_when_bridge_down(monkeypatch):
+    _bridge_env(monkeypatch)
+
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    ctx, _ = _mock_client(handler)
+    with ctx:
+        status = subscription.status("codex")
+
+    assert status["installed"] is False and status["logged_in"] is False and status["subscription"] is False
+    assert status["version"] is None
+    assert status["transport"] == "bridge"
+    assert status["detail"] == DOWN_MESSAGE
+
+
+def test_status_401_reports_token_rejected(monkeypatch):
+    _bridge_env(monkeypatch)
+    ctx, _ = _mock_client(lambda request: httpx.Response(401, json={"error": "unauthorized", "message": "no"}))
+    with ctx:
+        status = subscription.status("claude")
+
+    assert status["detail"] == UNAUTHORIZED_MESSAGE and status["installed"] is False
+
+
+def test_status_local_mode_adds_transport():
+    payload = {
+        "cli": "claude",
+        "installed": True,
+        "version": "1",
+        "logged_in": True,
+        "subscription": False,
+        "detail": "d",
+    }
+    with patch.object(cli_mod, "cli_status", return_value=dict(payload)):
+        assert subscription.status("claude") == {**payload, "transport": "local"}
+
+
+def test_status_local_mode_never_raises():
+    with patch.object(cli_mod, "cli_status", side_effect=RuntimeError("boom")):
+        status = subscription.status("claude")
+
+    assert status["installed"] is False and status["transport"] == "local"
+
+
+def test_token_from_file(monkeypatch, tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_text("file-token\n", encoding="utf-8")
+    monkeypatch.setenv(subscription.BRIDGE_TOKEN_FILE_ENV, str(token_file))
+
+    assert subscription.bridge_token() == "file-token"
+
+
+def test_token_env_wins_over_file(monkeypatch, tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_text("file-token", encoding="utf-8")
+    monkeypatch.setenv(subscription.BRIDGE_TOKEN_FILE_ENV, str(token_file))
+    monkeypatch.setenv(subscription.BRIDGE_TOKEN_ENV, " env-token ")
+
+    assert subscription.bridge_token() == "env-token"
+
+
+def test_token_unreadable_file_is_blank(monkeypatch, tmp_path):
+    monkeypatch.setenv(subscription.BRIDGE_TOKEN_FILE_ENV, str(tmp_path / "missing"))
+
+    assert subscription.bridge_token() == ""
+
+
+def test_bridge_url_strips_and_validates(monkeypatch):
+    assert subscription.bridge_url() == ""
+    monkeypatch.setenv(subscription.BRIDGE_URL_ENV, "  http://h:8765/  ")
+    assert subscription.bridge_url() == "http://h:8765"
+    monkeypatch.setenv(subscription.BRIDGE_URL_ENV, "file:///etc/passwd")
+    assert subscription.bridge_url() == ""

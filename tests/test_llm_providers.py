@@ -461,5 +461,104 @@ class TestProbeProvider(unittest.TestCase):
         self.assertIn("Authentication failed", msg)
 
 
+class TestSubscriptionMode(unittest.TestCase):
+    """auth_mode="subscription" routes through the signed-in CLI, never an API key."""
+
+    def _run(self, provider, **kwargs):
+        with patch("app.llm.subscription.generate", **kwargs) as gen:
+            out = P.synthesize_report(
+                provider,
+                base_url="",
+                api_key="",
+                model="opus",
+                context=_min_context(),
+                language="US English",
+                auth_mode=P.AUTH_SUBSCRIPTION,
+            )
+        return out, gen
+
+    def test_auth_mode_constants(self):
+        self.assertEqual(P.AUTH_MODES, ("api_key", "subscription"))
+
+    def test_subscription_mode_routes_anthropic_to_claude_cli(self):
+        out, gen = self._run(
+            P.PROVIDER_ANTHROPIC, return_value="# Network Threat Hunting Report\n\n## Executive Summary\n\nBody."
+        )
+        gen.assert_called_once()
+        self.assertEqual(gen.call_args.args, ("claude",))
+        kwargs = gen.call_args.kwargs
+        self.assertEqual(kwargs["model"], "opus")
+        self.assertTrue(kwargs["system_prompt"].startswith(P.SINGLE_SHOT_SYSTEM[:40]))
+        self.assertIn("=== SECTIONS TO PRODUCE", kwargs["prompt"])
+        self.assertIn("## Executive Summary", out)
+        self.assertNotIn("Network Threat Hunting Report", out)  # post-processed like the API paths
+
+    def test_subscription_mode_routes_openai_to_codex_cli(self):
+        _, gen = self._run(P.PROVIDER_OPENAI, return_value="## Executive Summary\n\nBody.")
+        self.assertEqual(gen.call_args.args, ("codex",))
+
+    def test_subscription_mode_never_builds_an_sdk_client(self):
+        _fake_anthropic.Anthropic.reset_mock()
+        self._run(P.PROVIDER_ANTHROPIC, return_value="## Executive Summary\n\nBody.")
+        _fake_anthropic.Anthropic.assert_not_called()
+
+    def test_subscription_failure_is_graceful(self):
+        from app.llm.subscription_cli import SubscriptionCliError
+
+        err = SubscriptionCliError("bridge_unavailable", "not running. run: make subscription-bridge")
+        out, _ = self._run(P.PROVIDER_ANTHROPIC, side_effect=err)
+        self.assertTrue(out.startswith("_Claude Code subscription report failed:"))
+        self.assertIn("make subscription-bridge", out)
+
+    def test_unexpected_failure_is_graceful_and_generic(self):
+        out, _ = self._run(P.PROVIDER_OPENAI, side_effect=RuntimeError("secret detail"))
+        self.assertEqual(out, "_Codex subscription report failed._")
+
+    def test_lmstudio_ignores_subscription_mode(self):
+        with patch.object(P._client, "generate_report", return_value="## chunked") as gen:
+            out = P.synthesize_report(
+                P.PROVIDER_LMSTUDIO,
+                base_url="http://localhost:1234",
+                api_key="lm",
+                model="local",
+                context=_min_context(),
+                auth_mode=P.AUTH_SUBSCRIPTION,
+            )
+        gen.assert_called_once()
+        self.assertEqual(out, "## chunked")
+
+    def test_api_key_mode_unchanged(self):
+        with (
+            patch.object(P, "_synthesize_anthropic", return_value="## api") as api,
+            patch("app.llm.subscription.generate") as gen,
+        ):
+            out = P.synthesize_report(
+                P.PROVIDER_ANTHROPIC,
+                base_url="",
+                api_key="ak",
+                model="claude-opus-4-8",
+                context=_min_context(),
+            )
+        api.assert_called_once()
+        gen.assert_not_called()
+        self.assertEqual(out, "## api")
+
+    def test_probe_subscription_mode(self):
+        ready = {"installed": True, "logged_in": True, "subscription": True, "detail": "Signed in."}
+        with patch("app.llm.subscription.status", return_value=ready) as st:
+            ok, msg = P.probe_provider(
+                P.PROVIDER_ANTHROPIC, base_url="", api_key="", model="", auth_mode=P.AUTH_SUBSCRIPTION
+            )
+        st.assert_called_once_with("claude")
+        self.assertTrue(ok)
+        self.assertEqual(msg, "Signed in.")
+
+        api_key_login = {**ready, "subscription": False, "detail": "API key login."}
+        with patch("app.llm.subscription.status", return_value=api_key_login):
+            ok, msg = P.probe_provider(P.PROVIDER_OPENAI, base_url="", api_key="", model="", auth_mode="subscription")
+        self.assertFalse(ok)
+        self.assertEqual(msg, "API key login.")
+
+
 if __name__ == "__main__":
     unittest.main()

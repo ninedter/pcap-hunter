@@ -23,7 +23,9 @@ from typing import Any
 
 from app import config as C
 from app.llm import client as _client
+from app.llm import subscription
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
+from app.llm.subscription_cli import CLI_FOR_PROVIDER, CLI_LABELS, SubscriptionCliError
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,12 @@ PROVIDER_OPENAI = "openai"
 PROVIDER_ANTHROPIC = "anthropic"
 
 PROVIDERS = (PROVIDER_LMSTUDIO, PROVIDER_OPENAI, PROVIDER_ANTHROPIC)
+
+# Auth modes for the cloud providers. "subscription" uses the analyst's signed-in
+# Codex / Claude Code CLI instead of an API key.
+AUTH_API_KEY = "api_key"
+AUTH_SUBSCRIPTION = "subscription"
+AUTH_MODES = (AUTH_API_KEY, AUTH_SUBSCRIPTION)
 
 # Human-facing labels (spinner text, UI radio captions, error messages).
 PROVIDER_LABELS = {
@@ -515,6 +523,53 @@ def _synthesize_anthropic(
 
 
 # ---------------------------------------------------------------------------
+# Subscription backend (signed-in Codex / Claude Code CLI, text-only)
+# ---------------------------------------------------------------------------
+
+
+def _synthesize_subscription(
+    *,
+    provider: str,
+    model: str,
+    context: dict,
+    language: str,
+    context_window_tokens: int,
+    unlimited_context: bool = False,
+) -> str:
+    """One full-context report through the analyst's signed-in CLI. Never raises."""
+    cli = CLI_FOR_PROVIDER[provider]
+    label = CLI_LABELS[cli]
+    try:
+        user = build_single_shot_prompt(
+            context,
+            language,
+            context_window_tokens,
+            unlimited_context=unlimited_context,
+        )
+        fitted = fit_prompt(
+            SINGLE_SHOT_SYSTEM,
+            user,
+            context_window_tokens,
+            unlimited_context=unlimited_context,
+        )
+        if fitted.truncated:
+            logger.info(
+                "%s prompt fitted to %s/%s estimated input tokens",
+                label,
+                fitted.estimated_tokens,
+                fitted.max_input_tokens,
+            )
+        text = subscription.generate(cli, system_prompt=fitted.system, prompt=fitted.user, model=model)
+        return _postprocess_single_shot(text)
+    except SubscriptionCliError as exc:
+        logger.error("%s subscription report failed: %s", label, exc.kind)
+        return f"_{label} subscription report failed: {exc.message}_"
+    except Exception:  # never crash the pipeline on an unexpected failure
+        logger.exception("%s subscription report failed", label)
+        return f"_{label} subscription report failed._"
+
+
+# ---------------------------------------------------------------------------
 # Public dispatch
 # ---------------------------------------------------------------------------
 
@@ -529,6 +584,7 @@ def synthesize_report(
     language: str = "US English",
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
     unlimited_context: bool = False,
+    auth_mode: str = AUTH_API_KEY,
 ) -> str:
     """Generate a threat report using the selected provider.
 
@@ -541,11 +597,22 @@ def synthesize_report(
         language: Report language (e.g. "US English", "Tradition Chinese (zh-tw)").
         context_window_tokens: Model context window; no more than 50% is used for input.
         unlimited_context: Send all available evidence in one request without applying window caps.
+        auth_mode: ``"api_key"`` (default) or ``"subscription"`` (OpenAI/Anthropic only: the
+            signed-in Codex / Claude Code CLI writes the report; ``api_key`` and ``base_url`` are unused).
 
     Returns:
         Markdown report text. Backend errors are returned as a graceful ``_…_``
         string rather than raised, so the pipeline never aborts on an LLM failure.
     """
+    if provider in CLI_FOR_PROVIDER and auth_mode == AUTH_SUBSCRIPTION:
+        return _synthesize_subscription(
+            provider=provider,
+            model=model,
+            context=context,
+            language=language,
+            context_window_tokens=context_window_tokens,
+            unlimited_context=unlimited_context,
+        )
     if provider == PROVIDER_OPENAI:
         return _synthesize_openai(
             base_url=base_url,
@@ -624,12 +691,17 @@ def probe_provider(
     base_url: str,
     api_key: str,
     model: str,
+    auth_mode: str = AUTH_API_KEY,
 ) -> tuple[bool, str]:
     """Connection-test the active provider.
 
     Returns ``(ok, message)``. OpenAI and LM Studio reuse the existing OpenAI-SDK
-    ``test_connection``; Anthropic uses a tiny official-SDK ping.
+    ``test_connection``; Anthropic uses a tiny official-SDK ping. In subscription
+    mode the CLI's install/login status is checked instead (no tokens are spent).
     """
+    if provider in CLI_FOR_PROVIDER and auth_mode == AUTH_SUBSCRIPTION:
+        info = subscription.status(CLI_FOR_PROVIDER[provider])
+        return bool(info["installed"] and info["logged_in"] and info["subscription"]), str(info["detail"])
     if provider == PROVIDER_ANTHROPIC:
         return _probe_anthropic(api_key=api_key, model=model)
 
@@ -659,6 +731,9 @@ __all__ = [
     "PROVIDER_ANTHROPIC",
     "PROVIDERS",
     "PROVIDER_LABELS",
+    "AUTH_API_KEY",
+    "AUTH_SUBSCRIPTION",
+    "AUTH_MODES",
     "ANTHROPIC_MODELS",
     "provider_label",
     "synthesize_report",

@@ -2276,3 +2276,4 @@ button.table-row:hover { background: #f8fafc; }
 @media (max-width: 600px) { .evidence-record { grid-template-columns: minmax(0, 1fr); } .evidence-query { align-items: stretch; flex-direction: column; } }
 .provider-config-list small.field-feedback,
 .binary-row small.field-feedback { font-size: 11px; }
+.provider-choice.auth-choice { grid-template-columns: repeat(2, 1fr); }

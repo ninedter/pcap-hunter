@@ -218,10 +218,47 @@ export function shouldSyncSettingsDraft(dirty) {
   return !dirty;
 }
 
-export function getLlmConnectionSignature(config = {}) {
+export function getLlmAuthMode(config = {}, provider = config.cfg_llm_provider || "lmstudio") {
+  if (provider !== "openai" && provider !== "anthropic") return "api_key";
+  return config[`cfg_${provider}_auth_mode`] === "subscription" ? "subscription" : "api_key";
+}
+
+export function getLlmFieldKeys(config = {}) {
   const provider = config.cfg_llm_provider || "lmstudio";
-  const endpointKey = provider === "openai" ? "cfg_openai_base_url" : "cfg_llm_endpoint";
-  return `${provider}\u0000${String(config[endpointKey] || "").trim()}`;
+  const authMode = getLlmAuthMode(config, provider);
+  if (authMode === "subscription") {
+    return {
+      provider,
+      authMode,
+      usesSubscription: true,
+      endpointKey: null,
+      modelKey: `cfg_${provider}_subscription_model`,
+      secretKey: null,
+    };
+  }
+  return {
+    provider,
+    authMode,
+    usesSubscription: false,
+    endpointKey: provider === "openai" ? "cfg_openai_base_url" : "cfg_llm_endpoint",
+    modelKey: provider === "openai" ? "cfg_openai_model" : provider === "anthropic" ? "cfg_anthropic_model" : "cfg_llm_model",
+    secretKey: provider === "openai" ? "cfg_openai_cloud_key" : provider === "anthropic" ? "cfg_anthropic_key" : "cfg_openai_key",
+  };
+}
+
+export function getLlmConnectionSignature(config = {}) {
+  const { provider, authMode, endpointKey } = getLlmFieldKeys(config);
+  const endpoint = endpointKey ? String(config[endpointKey] || "").trim() : "";
+  return `${provider}\u0000${endpoint}\u0000${authMode}`;
+}
+
+export function describeSubscriptionStatus(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { tone: "error", text: "Could not check the subscription. Try again." };
+  }
+  const message = String(payload.message || "");
+  if (payload.ready) return { tone: "ok", text: payload.version ? `${message} (${payload.version})` : message };
+  return { tone: payload.installed ? "warn" : "error", text: message };
 }
 
 export function shouldResetLlmDiscoveryForConfigSync(previousSignature, nextSignature) {
@@ -396,6 +433,16 @@ export function useWorkbench() {
     return normalizeDiscoveredLlmModels(payload);
   }, []);
 
+  const checkLlmSubscription = useCallback(async (provider) => {
+    return responseJson(
+      await fetch("/api/ui/llm/subscription-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider }),
+      }),
+    );
+  }, []);
+
   const getGeoItems = useCallback(async (resource, params = {}) => {
     const query = new URLSearchParams(params);
     const suffix = query.size ? `?${query.toString()}` : "";
@@ -476,6 +523,7 @@ export function useWorkbench() {
     submitPaths,
     saveSettings,
     discoverLlmModels,
+    checkLlmSubscription,
     getGeoItems,
     resolveGeoLocation,
     lookupWhois,

@@ -95,6 +95,25 @@ def test_generate_maps_cli_errors(server):
     assert status == 502 and body == {"error": "not_logged_in", "message": "Run claude"}
 
 
+def test_generate_busy_queue_times_out_with_503(server):
+    body = {"cli": "claude", "model": "", "system_prompt": "", "prompt": "p"}
+    assert subscription_bridge._GENERATE_LOCK.acquire(blocking=False)
+    try:
+        with (
+            patch.object(subscription_cli, "BRIDGE_QUEUE_TIMEOUT_SECONDS", 0.05),
+            patch.object(subscription_cli, "run_subscription_cli") as run,
+        ):
+            status, resp = _call(server, "/v1/generate", method="POST", body=body)
+    finally:
+        subscription_bridge._GENERATE_LOCK.release()
+    assert status == 503
+    assert resp == {
+        "error": "timeout",
+        "message": "The subscription helper is busy with another report. Try again when it finishes.",
+    }
+    run.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "body",
     [

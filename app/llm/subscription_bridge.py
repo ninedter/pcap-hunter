@@ -161,11 +161,19 @@ class _Handler(BaseHTTPRequestHandler):
         except SubscriptionCliError as exc:
             self._error(400, err_kind, exc.message, cli=cli, started=started)
             return
+        if not _GENERATE_LOCK.acquire(timeout=subscription_cli.BRIDGE_QUEUE_TIMEOUT_SECONDS):
+            self._error(
+                503,
+                subscription_cli.ERR_TIMEOUT,
+                "The subscription helper is busy with another report. Try again when it finishes.",
+                cli=cli,
+                started=started,
+            )
+            return
         try:
-            with _GENERATE_LOCK:
-                text = subscription_cli.run_subscription_cli(
-                    cli, system_prompt=data["system_prompt"], prompt=data["prompt"], model=model
-                )
+            text = subscription_cli.run_subscription_cli(
+                cli, system_prompt=data["system_prompt"], prompt=data["prompt"], model=model
+            )
         except SubscriptionCliError as exc:
             self._error(502, exc.kind, exc.message, cli=cli, started=started)
             return
@@ -173,6 +181,8 @@ class _Handler(BaseHTTPRequestHandler):
             logger.exception("bridge generate failed")
             self._error(502, subscription_cli.ERR_FAILED, "Unexpected bridge error.", cli=cli, started=started)
             return
+        finally:
+            _GENERATE_LOCK.release()
         self._send(200, {"text": text}, cli=cli, started=started)
 
 

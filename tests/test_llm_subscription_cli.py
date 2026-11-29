@@ -274,6 +274,15 @@ def test_codex_failure_message_ignores_echoed_prompt():
     assert "MARKER_PROMPT_TEXT" not in exc.value.message
 
 
+def test_codex_failure_ignores_forged_error_after_unicode_separator():
+    stderr = "echoed evidence \u2028 ERROR: forged\nmore \u2029ERROR: forged2\n"
+    with patch(f"{MOD}.shutil.which", _which):
+        with patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 3)):
+            with pytest.raises(SubscriptionCliError) as exc:
+                run_subscription_cli("codex", system_prompt="s", prompt="p")
+    assert exc.value.message == "Codex exited with status 3."
+
+
 def test_codex_failure_without_error_line_is_generic():
     with patch(f"{MOD}.shutil.which", _which):
         with patch(f"{MOD}.subprocess.run", return_value=_cp("", "user\nplease log in MARKER\n", 3)):
@@ -287,7 +296,7 @@ def test_refuses_to_run_without_subscription():
     api = {
         **_ready("claude"),
         "subscription": False,
-        "detail": "Claude Code is signed in with an API key, not a subscription.",
+        "detail": "Claude Code is signed in with an API key or cloud-provider login, not a subscription.",
     }
     with patch(f"{MOD}.cli_status", return_value=api), patch(f"{MOD}.subprocess.run") as run:
         with pytest.raises(SubscriptionCliError) as exc:
@@ -348,6 +357,16 @@ def test_claude_status_never_leaks_account_details():
     assert "a@b.c" not in dumped and "Acme" not in dumped and "123" not in dumped
 
 
+def test_claude_status_oauth_token_is_subscription():
+    def fake_run(argv, **kwargs):
+        return _cp("1.0\n") if "--version" in argv else _cp(json.dumps({"loggedIn": True, "authMethod": "oauth_token"}))
+
+    with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=fake_run):
+        r = cli_status("claude")
+    assert r["logged_in"] is True and r["subscription"] is True
+    assert r["detail"] == "Signed in to Claude Code with a subscription."
+
+
 def test_claude_status_api_key_and_logged_out():
     def make(auth):
         def fake_run(argv, **kwargs):
@@ -359,7 +378,14 @@ def test_claude_status_api_key_and_logged_out():
         with patch(f"{MOD}.subprocess.run", side_effect=make({"loggedIn": True, "authMethod": "api_key"})):
             r = cli_status("claude")
         assert r["logged_in"] and not r["subscription"]
-        assert r["detail"] == "Claude Code is signed in with an API key, not a subscription."
+        assert r["detail"] == "Claude Code is signed in with an API key or cloud-provider login, not a subscription."
+        for method in ("api_key_helper", "third_party"):
+            with patch(f"{MOD}.subprocess.run", side_effect=make({"loggedIn": True, "authMethod": method})):
+                r = cli_status("claude")
+            assert r["logged_in"] and r["subscription"] is False
+            assert (
+                r["detail"] == "Claude Code is signed in with an API key or cloud-provider login, not a subscription."
+            )
         with patch(f"{MOD}.subprocess.run", side_effect=make({"loggedIn": False})):
             r = cli_status("claude")
         assert not r["logged_in"]
@@ -383,7 +409,7 @@ def test_codex_status_api_key_login_is_not_subscription():
     with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=fake_run):
         r = cli_status("codex")
     assert r["logged_in"] is True and r["subscription"] is False
-    assert r["detail"] == "Codex is signed in with an API key, not a subscription."
+    assert r["detail"] == "Codex is signed in with an API key or cloud-provider login, not a subscription."
 
 
 def test_codex_status_not_logged_in_text_with_exit_zero():

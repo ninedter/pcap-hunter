@@ -23,7 +23,14 @@ BRIDGE_URL_ENV = "PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL"
 BRIDGE_TOKEN_ENV = "PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN"
 BRIDGE_TOKEN_FILE_ENV = "PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE"
 
-BRIDGE_DOWN_MESSAGE = "The subscription helper is not running. On the host, run: make subscription-bridge"
+BRIDGE_DOWN_MESSAGE = (
+    "The subscription helper is not running. On the host, run: make subscription-bridge "
+    '(on Linux Docker, add ARGS="--host 172.17.0.1").'
+)
+BRIDGE_TOKEN_UNREADABLE_MESSAGE = (
+    "pcap-hunter could not read the subscription helper's token. Set PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN, "
+    "or point PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE at the helper's token file."
+)
 BRIDGE_UNAUTHORIZED_MESSAGE = "The subscription helper rejected pcap-hunter's token. Restart the helper, then retry."
 
 
@@ -84,9 +91,13 @@ def _error_from_response(response: httpx.Response) -> SubscriptionCliError:
 
 def _bridge_request(method: str, url: str, *, timeout: httpx.Timeout, **kwargs: Any) -> httpx.Response:
     """Send one bridge request; connection failures become ``bridge_unavailable``."""
+    if not bridge_token():
+        raise SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAUTHORIZED, BRIDGE_TOKEN_UNREADABLE_MESSAGE)
     try:
         with _client(timeout) as client:
             return client.request(method, url, headers=_headers(), **kwargs)
+    except httpx.ConnectTimeout as exc:
+        raise SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAVAILABLE, BRIDGE_DOWN_MESSAGE) from exc
     except httpx.TimeoutException as exc:
         raise SubscriptionCliError(subscription_cli.ERR_TIMEOUT, "The subscription helper timed out.") from exc
     except httpx.TransportError as exc:
@@ -104,7 +115,14 @@ def generate(cli: str, *, system_prompt: str, prompt: str, model: str = "") -> s
         return subscription_cli.run_subscription_cli(cli, system_prompt=system_prompt, prompt=prompt, model=model)
 
     payload = {"cli": cli, "model": model, "system_prompt": system_prompt, "prompt": prompt}
-    timeout = httpx.Timeout(subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS + 30, connect=_CONNECT_TIMEOUT_SECONDS)
+    # Worst case: wait out the bridge queue, run the pre-run status checks, then the report itself.
+    read_budget = (
+        subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS
+        + 2 * subscription_cli.STATUS_TIMEOUT_SECONDS
+        + subscription_cli.BRIDGE_QUEUE_TIMEOUT_SECONDS
+        + 30
+    )
+    timeout = httpx.Timeout(read_budget, connect=_CONNECT_TIMEOUT_SECONDS)
     response = _bridge_request("POST", f"{base}/v1/generate", timeout=timeout, json=payload)
     if response.status_code != 200:
         raise _error_from_response(response)

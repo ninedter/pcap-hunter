@@ -36,6 +36,10 @@ CLI_FOR_PROVIDER = {"anthropic": CLI_CLAUDE, "openai": CLI_CODEX}
 # Human-facing labels.
 CLI_LABELS = {CLI_CLAUDE: "Claude Code", CLI_CODEX: "Codex"}
 
+# `claude auth status` authMethod values that mean a subscription login
+# ("oauth_token" = `claude setup-token` / CLAUDE_CODE_OAUTH_TOKEN).
+_CLAUDE_SUBSCRIPTION_AUTH_METHODS = frozenset({"claude.ai", "oauth_token"})
+
 # Model aliases Claude Code resolves to the latest model of each family.
 # A blank model means "the CLI's own default".
 CLAUDE_MODEL_ALIASES = ("opus", "sonnet", "fable")
@@ -46,6 +50,7 @@ CODEX_BIN_ENV = "PCAP_HUNTER_CODEX_BIN"
 
 SUBSCRIPTION_TIMEOUT_SECONDS = 900.0  # one full single-shot report
 STATUS_TIMEOUT_SECONDS = 20.0  # version + login checks
+BRIDGE_QUEUE_TIMEOUT_SECONDS = 600.0  # longest a bridge request waits behind another report
 
 # Host-side bridge (Docker containers cannot reach the host's signed-in CLIs).
 BRIDGE_HOST_DEFAULT = "127.0.0.1"
@@ -277,7 +282,8 @@ def run_subscription_cli(
 def _codex_failure(proc: subprocess.CompletedProcess) -> SubscriptionCliError:
     """Codex echoes the whole prompt to stderr, so only its own ``ERROR:`` lines may reach the message."""
     errors: list[str] = []
-    for line in (proc.stderr or "").splitlines():
+    # split("\n") only: str.splitlines() also breaks on U+2028/U+2029, which echoed evidence could use to forge a line
+    for line in (proc.stderr or "").split("\n"):
         line = line.strip()
         for prefix in ("ERROR:", "Error:"):
             if line.startswith(prefix):
@@ -352,7 +358,9 @@ def cli_status(cli: str, *, timeout: float = STATUS_TIMEOUT_SECONDS) -> dict:
                 data = None
             if isinstance(data, dict):
                 status["logged_in"] = data.get("loggedIn") is True
-                status["subscription"] = status["logged_in"] and data.get("authMethod") == "claude.ai"
+                status["subscription"] = (
+                    status["logged_in"] and data.get("authMethod") in _CLAUDE_SUBSCRIPTION_AUTH_METHODS
+                )
         else:
             proc = _run_quiet([binary, "login", "status"], workdir, timeout)
             if proc is not None and proc.returncode == 0:
@@ -362,7 +370,7 @@ def cli_status(cli: str, *, timeout: float = STATUS_TIMEOUT_SECONDS) -> dict:
     if status["subscription"]:
         status["detail"] = f"Signed in to {label} with a subscription."
     elif status["logged_in"]:
-        status["detail"] = f"{label} is signed in with an API key, not a subscription."
+        status["detail"] = f"{label} is signed in with an API key or cloud-provider login, not a subscription."
     else:
         status["detail"] = f"{label} is not signed in. Run `{cli}` once on this computer and log in."
     return status

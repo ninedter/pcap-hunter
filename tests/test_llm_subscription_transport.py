@@ -13,7 +13,14 @@ from app.llm import subscription_cli as cli_mod
 from app.llm.subscription_cli import SubscriptionCliError
 
 BRIDGE = "http://host.docker.internal:8765"
-DOWN_MESSAGE = "The subscription helper is not running. On the host, run: make subscription-bridge"
+DOWN_MESSAGE = (
+    "The subscription helper is not running. On the host, run: make subscription-bridge "
+    '(on Linux Docker, add ARGS="--host 172.17.0.1").'
+)
+TOKEN_MESSAGE = (
+    "pcap-hunter could not read the subscription helper's token. Set PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN, "
+    "or point PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE at the helper's token file."
+)
 UNAUTHORIZED_MESSAGE = "The subscription helper rejected pcap-hunter's token. Restart the helper, then retry."
 
 
@@ -71,7 +78,13 @@ def test_bridge_mode_posts_contract(monkeypatch):
     assert json.loads(request.content) == {"cli": "codex", "model": "gpt-5", "system_prompt": "sys", "prompt": "usr"}
     assert seen["trust_env"] is False and seen["follow_redirects"] is False
     assert seen["timeout"].connect == 5.0
-    assert seen["timeout"].read == cli_mod.SUBSCRIPTION_TIMEOUT_SECONDS + 30 == 930.0
+    assert seen["timeout"].read == 1570.0
+    assert seen["timeout"].read == (
+        cli_mod.SUBSCRIPTION_TIMEOUT_SECONDS
+        + 2 * cli_mod.STATUS_TIMEOUT_SECONDS
+        + cli_mod.BRIDGE_QUEUE_TIMEOUT_SECONDS
+        + 30
+    )
 
 
 def test_bridge_down_says_start_helper(monkeypatch):
@@ -87,6 +100,49 @@ def test_bridge_down_says_start_helper(monkeypatch):
     assert info.value.kind == "bridge_unavailable"
     assert info.value.message == DOWN_MESSAGE
     assert "make subscription-bridge" in info.value.message
+
+
+def test_bridge_connect_timeout_is_unavailable(monkeypatch):
+    _bridge_env(monkeypatch)
+
+    def handler(request):
+        raise httpx.ConnectTimeout("dropped", request=request)
+
+    ctx, _ = _mock_client(handler)
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+
+    assert info.value.kind == "bridge_unavailable"
+    assert info.value.message == DOWN_MESSAGE
+
+
+def test_bridge_503_busy_maps_to_timeout(monkeypatch):
+    _bridge_env(monkeypatch)
+    busy = "The subscription helper is busy with another report. Try again when it finishes."
+    ctx, _ = _mock_client(lambda request: httpx.Response(503, json={"error": "timeout", "message": busy}))
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+
+    assert (info.value.kind, info.value.message) == ("timeout", busy)
+
+
+def test_blank_token_does_not_send_request(monkeypatch, tmp_path):
+    monkeypatch.setenv(subscription.BRIDGE_URL_ENV, BRIDGE)
+    monkeypatch.setenv(subscription.BRIDGE_TOKEN_FILE_ENV, str(tmp_path / "missing"))
+    calls: list[httpx.Request] = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"text": "x"})
+
+    ctx, _ = _mock_client(handler)
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+    assert info.value.kind == "bridge_unauthorized" and info.value.message == TOKEN_MESSAGE
+    with ctx:
+        status = subscription.status("claude")
+    assert status["detail"] == TOKEN_MESSAGE and status["transport"] == "bridge"
+    assert calls == []
 
 
 def test_bridge_401_is_unauthorized(monkeypatch):

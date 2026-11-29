@@ -392,3 +392,140 @@ def test_environment_key_alone_is_not_sent_after_the_base_url_moves(client, mana
     )
 
     assert queue_mod._load_llm_settings()[2] == ""
+
+
+# ── subscription auth mode ───────────────────────────────────────────────────
+
+STATUS_KEYS = {
+    "provider",
+    "cli",
+    "cli_label",
+    "installed",
+    "logged_in",
+    "subscription",
+    "version",
+    "transport",
+    "ready",
+    "message",
+    "models",
+}
+
+
+def _status(**overrides):
+    base = {
+        "cli": "claude",
+        "installed": True,
+        "version": "2.1.0",
+        "logged_in": True,
+        "subscription": True,
+        "detail": "Signed in with a subscription.",
+        "transport": "local",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_subscription_settings_save(client, manager):
+    response = client.put(
+        "/api/ui/settings",
+        json={
+            "cfg_openai_auth_mode": "subscription",
+            "cfg_anthropic_auth_mode": "api_key",
+            "cfg_anthropic_subscription_model": "opus",
+            "cfg_openai_subscription_model": "",
+        },
+    )
+
+    assert response.status_code == 200
+    saved = manager.load()
+    assert saved["cfg_openai_auth_mode"] == "subscription"
+    assert saved["cfg_anthropic_auth_mode"] == "api_key"
+    assert saved["cfg_anthropic_subscription_model"] == "opus"
+
+
+@pytest.mark.parametrize("key", ["cfg_openai_auth_mode", "cfg_anthropic_auth_mode"])
+def test_unknown_auth_mode_is_rejected(client, manager, key):
+    response = client.put("/api/ui/settings", json={key: "oauth"})
+
+    assert response.status_code == 422
+    assert [error["field"] for error in response.json()["errors"]] == [key]
+    assert "one of: api_key, subscription" in response.json()["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("key", ["cfg_openai_subscription_model", "cfg_anthropic_subscription_model"])
+def test_flag_shaped_subscription_model_is_rejected(client, manager, key):
+    before = manager.load()
+
+    response = client.put("/api/ui/settings", json={key: "--yolo"})
+
+    assert response.status_code == 422
+    assert [error["field"] for error in response.json()["errors"]] == [key]
+    assert manager.load() == before
+
+
+def test_status_route_returns_exactly_the_public_keys(client, monkeypatch):
+    monkeypatch.setattr("app.llm.subscription.status", lambda cli: _status(cli=cli))
+
+    anthropic = client.post("/api/ui/llm/subscription-status", json={"provider": "anthropic"})
+    openai = client.post("/api/ui/llm/subscription-status", json={"provider": "openai"})
+
+    assert anthropic.status_code == openai.status_code == 200
+    assert set(anthropic.json()) == STATUS_KEYS == set(openai.json())
+    assert anthropic.json()["models"] == ["opus", "sonnet", "fable"]
+    assert openai.json()["models"] == []
+    assert (anthropic.json()["cli"], anthropic.json()["cli_label"]) == ("claude", "Claude Code")
+    assert (openai.json()["cli"], openai.json()["cli_label"]) == ("codex", "Codex")
+    assert anthropic.json()["ready"] is True
+    assert anthropic.json()["message"] == "Signed in with a subscription."
+
+
+def test_status_route_ready_requires_all_three_flags(client, monkeypatch):
+    monkeypatch.setattr("app.llm.subscription.status", lambda cli: _status(subscription=False))
+
+    body = client.post("/api/ui/llm/subscription-status", json={"provider": "openai"}).json()
+
+    assert body["ready"] is False
+
+
+def test_status_route_never_leaks_extra_fields(client, monkeypatch):
+    monkeypatch.setattr(
+        "app.llm.subscription.status", lambda cli: _status(email="analyst@example.com", org="Acme", token="t")
+    )
+
+    response = client.post("/api/ui/llm/subscription-status", json={"provider": "anthropic"})
+
+    assert set(response.json()) == STATUS_KEYS
+    assert "analyst@example.com" not in response.text and "Acme" not in response.text
+
+
+@pytest.mark.parametrize("payload", [{"provider": "lmstudio"}, {"provider": "evil"}, {"provider": 3}, {}])
+def test_status_route_rejects_unsupported_provider(client, payload):
+    response = client.post("/api/ui/llm/subscription-status", json=payload)
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "unsupported_llm_provider"
+
+
+def test_status_route_rejects_non_object_body(client):
+    response = client.post("/api/ui/llm/subscription-status", json=[1])
+
+    assert response.status_code == 422
+
+
+def test_worker_loads_subscription_settings_without_a_key(client, manager, monkeypatch):
+    from app.api import queue as queue_mod
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    _seed(
+        manager,
+        cfg_llm_provider="anthropic",
+        cfg_anthropic_auth_mode="subscription",
+        cfg_anthropic_subscription_model="sonnet",
+        cfg_anthropic_key="sk-ant-stored",
+    )
+
+    provider, base_url, api_key, model, _, _, _, auth_mode = queue_mod._load_llm_settings()
+
+    assert (provider, base_url, api_key, model, auth_mode) == ("anthropic", "", "", "sonnet", "subscription")

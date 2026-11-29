@@ -397,8 +397,13 @@ def _withheld_env_key_warning(provider: str, base_url: str, api_key: str) -> str
     return resolve_llm_api_key(provider, base_url, None)[1]
 
 
-def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool]:
-    """Load the active provider settings without putting credentials in a job row."""
+def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool, str]:
+    """Load the active provider settings without putting credentials in a job row.
+
+    Returns ``(provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode)``.
+    In subscription mode ``base_url`` and ``api_key`` are blank (the signed-in CLI is used) and ``model`` is
+    the optional CLI model, where blank means the CLI default.
+    """
     from app.llm import providers as llm_providers
 
     saved: dict = {}
@@ -413,7 +418,18 @@ def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool]:
     if provider not in llm_providers.PROVIDERS:
         provider = C.LLM_PROVIDER_DEFAULT
 
-    if provider == llm_providers.PROVIDER_OPENAI:
+    auth_mode = llm_providers.AUTH_API_KEY
+    withheld = None
+    if provider in (llm_providers.PROVIDER_OPENAI, llm_providers.PROVIDER_ANTHROPIC):
+        configured_mode = saved.get(f"cfg_{provider}_auth_mode")
+        if configured_mode in llm_providers.AUTH_MODES:
+            auth_mode = configured_mode
+
+    if auth_mode == llm_providers.AUTH_SUBSCRIPTION:
+        base_url = ""
+        api_key = ""
+        model = saved.get(f"cfg_{provider}_subscription_model") or ""
+    elif provider == llm_providers.PROVIDER_OPENAI:
         base_url = saved.get("cfg_openai_base_url") or os.getenv("OPENAI_BASE_URL", "")
         api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_openai_cloud_key"))
         model = saved.get("cfg_openai_model") or os.getenv("OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT)
@@ -444,7 +460,7 @@ def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool]:
         if isinstance(unlimited_value, bool)
         else str(unlimited_value).strip().lower() in {"1", "true", "yes", "on"}
     )
-    return provider, base_url, api_key, model, language, context_window, unlimited_context
+    return provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode
 
 
 def _run_llm_stage(
@@ -464,19 +480,21 @@ def _run_llm_stage(
     from app.llm import providers as llm_providers
 
     _update_manual_stage(repo, job_id, "LLM report", message="Generating the saved threat narrative")
-    provider, base_url, api_key, model, language, context_window, unlimited_context = _load_llm_settings()
-    withheld = _withheld_env_key_warning(provider, base_url, api_key)
-    if withheld and withheld not in result.warnings:
-        logger.warning("Job %s: %s", job_id, withheld)
-        result.warnings.append(withheld)
-    if provider in (llm_providers.PROVIDER_OPENAI, llm_providers.PROVIDER_ANTHROPIC) and not api_key:
-        result.warnings.append(WARNING_LLM_NOT_CONFIGURED)
-        _update_manual_stage(repo, job_id, "LLM report", completed=True)
-        return
-    if not model or (provider == llm_providers.PROVIDER_LMSTUDIO and not base_url):
-        result.warnings.append(WARNING_LLM_NOT_CONFIGURED)
-        _update_manual_stage(repo, job_id, "LLM report", completed=True)
-        return
+    provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode = _load_llm_settings()
+    if auth_mode != llm_providers.AUTH_SUBSCRIPTION:
+        # Subscription mode uses the signed-in CLI: no key to withhold, no key or model to require.
+        withheld = _withheld_env_key_warning(provider, base_url, api_key)
+        if withheld and withheld not in result.warnings:
+            logger.warning("Job %s: %s", job_id, withheld)
+            result.warnings.append(withheld)
+        if provider in (llm_providers.PROVIDER_OPENAI, llm_providers.PROVIDER_ANTHROPIC) and not api_key:
+            result.warnings.append(WARNING_LLM_NOT_CONFIGURED)
+            _update_manual_stage(repo, job_id, "LLM report", completed=True)
+            return
+        if not model or (provider == llm_providers.PROVIDER_LMSTUDIO and not base_url):
+            result.warnings.append(WARNING_LLM_NOT_CONFIGURED)
+            _update_manual_stage(repo, job_id, "LLM report", completed=True)
+            return
 
     # Build the same deterministic post-analysis evidence used by the foreground
     # Streamlit path. Without these rows, background reports received no
@@ -593,6 +611,7 @@ def _run_llm_stage(
             language=language,
             context_window_tokens=context_window,
             unlimited_context=unlimited_context,
+            auth_mode=auth_mode,
         )
         if result.summary_narrative:
             result.stages_run.append("llm")

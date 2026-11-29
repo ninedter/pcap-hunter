@@ -113,7 +113,7 @@ def test_report_only_llm_job_invalidates_the_cached_pdf(client, tmp_path, monkey
     assert pdf.stat().st_mtime >= analysis.sort_timestamp, "fresh by the analyzed_at rule alone"
 
     monkeypatch.setattr(
-        queue_mod, "_load_llm_settings", lambda: ("lmstudio", "http://x/v1", "", "m", "en", 32000, False)
+        queue_mod, "_load_llm_settings", lambda: ("lmstudio", "http://x/v1", "", "m", "en", 32000, False, "api_key")
     )
     monkeypatch.setattr(llm_providers, "synthesize_report", lambda *a, **kw: "new narrative")
     options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True}

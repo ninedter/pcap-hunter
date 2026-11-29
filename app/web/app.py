@@ -42,6 +42,15 @@ from app.api.queue import (
 from app.api.routers.cases import build_case_report_response
 from app.api.validation import is_valid_pcap_magic
 from app.database.models import Case, CaseStatus, Severity
+from app.llm import subscription
+from app.llm.providers import AUTH_MODES
+from app.llm.subscription_cli import (
+    CLAUDE_MODEL_ALIASES,
+    CLI_FOR_PROVIDER,
+    CLI_LABELS,
+    SubscriptionCliError,
+    validate_model,
+)
 from app.utils.config_manager import SENSITIVE_KEYS, get_config_manager
 from app.utils.geo_data import get_cities, get_continents, get_countries, get_location_details
 from app.utils.network_utils import _validate_domain, get_whois_info, is_public_ipv4
@@ -63,6 +72,10 @@ CONFIG_KEYS = {
     "cfg_openai_model",
     "cfg_openai_base_url",
     "cfg_anthropic_model",
+    "cfg_openai_auth_mode",
+    "cfg_anthropic_auth_mode",
+    "cfg_openai_subscription_model",
+    "cfg_anthropic_subscription_model",
     "cfg_pyshark_limit",
     "cfg_osint_top_ips",
     "cfg_osint_cache_enabled",
@@ -84,6 +97,8 @@ _LLM_PROVIDER_LABELS = {
     "anthropic": "Anthropic",
 }
 _LLM_MODEL_LIMIT = 100
+_AUTH_MODE_SETTINGS = {"cfg_openai_auth_mode", "cfg_anthropic_auth_mode"}
+_SUBSCRIPTION_MODEL_SETTINGS = {"cfg_openai_subscription_model", "cfg_anthropic_subscription_model"}
 
 
 def _draft_value(payload: dict[str, Any], key: str, saved_value: Any) -> str:
@@ -233,6 +248,13 @@ def _coerce_setting(key: str, value: Any) -> Any:
         raise _SettingError("must not contain control characters")
     if key == "cfg_llm_provider" and value not in _LLM_PROVIDERS:
         raise _SettingError("must be one of: " + ", ".join(sorted(_LLM_PROVIDERS)))
+    if key in _AUTH_MODE_SETTINGS and value not in AUTH_MODES:
+        raise _SettingError("must be one of: " + ", ".join(AUTH_MODES))
+    if key in _SUBSCRIPTION_MODEL_SETTINGS:
+        try:
+            return validate_model(value)
+        except SubscriptionCliError as exc:
+            raise _SettingError(exc.message) from exc
     if key in _BASE_URL_SECRETS:
         value = value.strip()
         if value:
@@ -685,6 +707,42 @@ def create_app() -> FastAPI:
                 "Enter the key for the new host and save again."
             )
         return JSONResponse(body)
+
+    @app.post("/api/ui/llm/subscription-status")
+    async def llm_subscription_status(request: Request) -> JSONResponse:
+        """Report whether the provider's signed-in CLI is ready (booleans, version and a short message only)."""
+        try:
+            payload = await request.json()
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="llm_model_request_required") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="llm_model_request_required")
+        provider = payload.get("provider")
+        if not isinstance(provider, str) or provider not in CLI_FOR_PROVIDER:
+            raise HTTPException(status_code=422, detail="unsupported_llm_provider")
+
+        cli = CLI_FOR_PROVIDER[provider]
+        info = await run_in_threadpool(subscription.status, cli)
+        installed = bool(info.get("installed"))
+        logged_in = bool(info.get("logged_in"))
+        has_subscription = bool(info.get("subscription"))
+        version = info.get("version")
+        # Explicit allowlist: nothing else from the CLI/bridge payload (e.g. an account email) is returned.
+        return JSONResponse(
+            {
+                "provider": provider,
+                "cli": cli,
+                "cli_label": CLI_LABELS[cli],
+                "installed": installed,
+                "logged_in": logged_in,
+                "subscription": has_subscription,
+                "version": version if isinstance(version, str) else None,
+                "transport": "bridge" if info.get("transport") == "bridge" else "local",
+                "ready": installed and logged_in and has_subscription,
+                "message": str(info.get("detail") or "")[:500],
+                "models": list(CLAUDE_MODEL_ALIASES) if provider == "anthropic" else [],
+            }
+        )
 
     @app.post("/api/ui/llm/models")
     async def discover_llm_models(request: Request) -> JSONResponse:

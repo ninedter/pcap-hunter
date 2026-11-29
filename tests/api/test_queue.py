@@ -323,7 +323,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     monkeypatch.setattr(
         queue_mod,
         "_load_llm_settings",
-        lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False),
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False, "api_key"),
     )
     captured_llm_context = {}
 
@@ -366,7 +366,7 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     monkeypatch.setattr(
         queue_mod,
         "_load_llm_settings",
-        lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False),
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False, "api_key"),
     )
     monkeypatch.setattr(provider_mod, "synthesize_report", lambda *args, **kwargs: "# Updated report")
 
@@ -689,3 +689,60 @@ def test_complete_job_sets_done_and_reconciles_progress(tmp_path):
     assert json.loads(j.result_json) == {"ok": True}
     assert j.progress_stage == "Complete"
     assert j.progress_done == j.progress_total == 10
+
+
+def _run_llm_worker(tmp_path, monkeypatch, settings):
+    """Run a worker job with the LLM stage enabled; return (warnings, synthesize kwargs, calls)."""
+    import app.llm.providers as provider_mod
+    import app.pipeline.runner as runner_mod
+    from app.pipeline.runner import PipelineResult
+
+    def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
+        return PipelineResult(
+            case_id=case_id,
+            packet_count=1,
+            features={"flows": [], "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []}},
+        )
+
+    calls: list[dict] = []
+
+    def fake_synthesize_report(*args, **kwargs):
+        calls.append({"args": args, **kwargs})
+        return "# Subscription report"
+
+    monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(queue_mod, "_load_llm_settings", lambda: settings)
+    monkeypatch.setattr(provider_mod, "synthesize_report", fake_synthesize_report)
+
+    fake_pcap = tmp_path / "fake.pcap"
+    fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    repo.create_case(Case(id="cafe0008", title="t", status=CaseStatus.IN_PROGRESS, severity=Severity.LOW))
+    job_id = repo.create_job(Job(case_id="cafe0008", pcap_path=str(fake_pcap), options_json="{}"))
+
+    _worker_run(job_id, db, str(fake_pcap), {"osint_enabled": False, "llm_enabled": True, "do_yara": False})
+
+    result = json.loads(repo.get_job(job_id).result_json)
+    return result, calls
+
+
+def test_subscription_mode_runs_without_api_key_or_model(tmp_path, monkeypatch):
+    settings = ("anthropic", "", "", "", "US English", 32_000, False, "subscription")
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, settings)
+
+    assert result["summary_narrative"] == "# Subscription report"
+    assert "llm_not_configured" not in result["warnings"]
+    (call,) = calls
+    assert call["args"] == ("anthropic",)
+    assert (call["auth_mode"], call["api_key"], call["model"]) == ("subscription", "", "")
+
+
+def test_api_key_mode_without_key_still_records_not_configured(tmp_path, monkeypatch):
+    settings = ("openai", "", "", "gpt-4o", "US English", 32_000, False, "api_key")
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, settings)
+
+    assert calls == []
+    assert "llm_not_configured" in result["warnings"]

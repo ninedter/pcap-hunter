@@ -44,6 +44,10 @@ DEFAULT_CONFIG = {
     "cfg_openai_model": "gpt-4o",
     "cfg_openai_base_url": "",
     "cfg_anthropic_model": "claude-opus-4-8",
+    "cfg_openai_auth_mode": "api_key",  # "api_key" | "subscription" (signed-in Codex CLI)
+    "cfg_anthropic_auth_mode": "api_key",  # "api_key" | "subscription" (signed-in Claude Code CLI)
+    "cfg_openai_subscription_model": "",  # blank = the CLI's default model
+    "cfg_anthropic_subscription_model": "",
     "cfg_pyshark_limit": 200000,
     "cfg_osint_top_ips": 50,
     "cfg_osint_cache_enabled": False,  # Enable/disable OSINT response caching

@@ -538,7 +538,11 @@ on the host yourself. In **Settings → LLM & reports**, choose OpenAI or Anthro
 **Authentication** to **Subscription**, optionally set a model (blank uses the CLI's default;
 Anthropic suggests `opus`, `sonnet`, `fable`), then press **Check subscription**.
 
-pcap-hunter never reads, stores or forwards subscription credentials.
+pcap-hunter never reads or stores subscription credentials; the CLI uses its own login (an exported
+`CLAUDE_CODE_OAUTH_TOKEN` is passed to the CLI untouched). A CLI signed in with an API key or a
+Console / cloud-provider login is refused, so subscription mode never bills an API account. On a
+headless host, run `claude setup-token` and export the `CLAUDE_CODE_OAUTH_TOKEN` it sets in the shell
+that starts the helper.
 
 - **Docker:** run `make subscription-bridge` on the host. It starts a small helper at `127.0.0.1:8765`
   that runs the CLI for the container. The container reaches it at `http://host.docker.internal:8765`
@@ -547,11 +551,14 @@ pcap-hunter never reads, stores or forwards subscription credentials.
 - **Linux Docker:** `host.docker.internal` reaches the helper only if it listens on the Docker bridge
   address: `make subscription-bridge ARGS="--host 172.17.0.1"`. This binds the helper to the Docker bridge
   address instead of loopback; the bearer token is still required.
+- **Moved data directory:** if `PCAP_HUNTER_DATA_BIND` moves the data directory, start the helper with
+  `make subscription-bridge ARGS="--token-file <data dir>/.subscription-bridge-token"`.
 
 Security model:
 
-- Every CLI run is text-only: Claude Code runs with `--tools ""`; Codex runs with `--sandbox read-only`
-  and its shell tool disabled.
+- Every CLI run is locked down. Claude Code runs with all tools off (`--tools ""`). Codex runs with its
+  shell, apply-patch writes, web search and apps / plugins / MCP configuration off, a read-only sandbox
+  and no network.
 - Each run starts in an empty temporary directory, and API-key variables (`ANTHROPIC_API_KEY`,
   `OPENAI_API_KEY`) are stripped, so the run uses the subscription.
 - The helper requires a bearer token stored in `data/.subscription-bridge-token` (created automatically,

@@ -132,7 +132,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
   - **LM Studio**（本地）— 隱私優先、適合實體隔離環境；報告採逐節產生以配合較小的上下文視窗。
   - **OpenAI**（雲端）— 單次完整上下文呼叫，一次送入全部證據語料產生報告。
   - **Anthropic**（雲端）— 透過官方 `anthropic` SDK 使用 Claude（`claude-opus-4-8`、`claude-sonnet-4-6`、`claude-haiku-4-5`），單次呼叫並支援串流。
-  - OpenAI 與 Anthropic 可選擇以 **API 金鑰**（預設）或您自己的 **訂閱**（已登入的 `codex` / `claude` CLI）進行驗證；請見 [LLM 訂閱模式](#llm-訂閱模式)。
+  - OpenAI 與 Anthropic 可選擇以 **API 金鑰**（預設）或你自己的 **訂閱**（已登入的 `codex` / `claude` CLI）進行驗證；請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - **可設定的上下文預算** — 可選擇 10K–1M token 的模型視窗並採保守的 50% 輸入上限，或明確啟用無限制模式，一次送出所有已清理證據。
 - **以證據為本的報告** — SOC 就緒的報告，包含嚴重程度校準評估、誤報意識、信心度修飾語、以真正 Markdown 表格呈現的風險矩陣，以及 IOC 摘要表。
 - **LLM 選用的證據檢視** — 即使略過或無法使用模型，解析封包、流量、IOC、關聯、階段與警告證據仍然可見。
@@ -452,17 +452,18 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 ### LLM 訂閱模式
 
-OpenAI 與 Anthropic 也可以不使用 API 金鑰，改以您自己的訂閱產生報告。請先在主機上自行安裝並登入 `codex`（ChatGPT 訂閱）或 `claude`（Claude Code，Claude 訂閱）。在 **Settings → LLM & reports** 中選擇 OpenAI 或 Anthropic，將 **Authentication** 設為 **Subscription**，可選填模型（留空則使用 CLI 預設值；Anthropic 建議 `opus`、`sonnet`、`fable`），然後按下 **Check subscription**。
+OpenAI 與 Anthropic 也可以不使用 API 金鑰，改以你自己的訂閱產生報告。請先在主機上自行安裝並登入 `codex`（ChatGPT 訂閱）或 `claude`（Claude Code，Claude 訂閱）。在 **Settings → LLM & reports** 中選擇 OpenAI 或 Anthropic，將 **Authentication** 設為 **Subscription**，可選填模型（留空則使用 CLI 預設值；Anthropic 建議 `opus`、`sonnet`、`fable`），然後按下 **Check subscription**。
 
-pcap-hunter 不會讀取、儲存或轉送任何訂閱憑證。
+pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀態（已匯出的 `CLAUDE_CODE_OAUTH_TOKEN` 會原封不動地傳給 CLI）。以 API 金鑰或 Console／雲端供應商登入的 CLI 會被拒絕，因此訂閱模式絕不會向 API 帳戶計費。在無頭（headless）主機上，請執行 `claude setup-token`，並在啟動輔助程式的 shell 中匯出它所設定的 `CLAUDE_CODE_OAUTH_TOKEN`。
 
 - **Docker：** 在主機上執行 `make subscription-bridge`。它會在 `127.0.0.1:8765` 啟動一個小型輔助程式，代替容器執行 CLI；容器預設透過 `http://host.docker.internal:8765` 連線。
 - **獨立安裝：** 不需要輔助程式，CLI 直接在本機執行。
 - **Linux 的 Docker：** 只有當輔助程式監聽 Docker 橋接網路位址時，`host.docker.internal` 才連得到它：`make subscription-bridge ARGS="--host 172.17.0.1"`。這會將輔助程式綁定到 Docker 橋接網路位址，而非 loopback；仍需要 Bearer token。
+- **資料目錄已搬移：** 若 `PCAP_HUNTER_DATA_BIND` 移動了資料目錄，請以 `make subscription-bridge ARGS="--token-file <資料目錄>/.subscription-bridge-token"` 啟動輔助程式。
 
 安全模型：
 
-- 每次執行都只處理文字。Claude Code 以 `--tools ""` 執行；Codex 以 `--sandbox read-only` 執行，並停用 shell 工具。
+- 每次執行都受到嚴格限制。Claude Code 以 `--tools ""` 關閉所有工具；Codex 則關閉 shell、apply-patch 寫入、網路搜尋與應用程式／外掛／MCP 設定，使用唯讀沙箱且不開放網路。
 - 每次執行都在空的暫存目錄中進行，並移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等 API 金鑰環境變數，確保使用的是訂閱。
 - 輔助程式需要 Bearer token，存放於 `data/.subscription-bridge-token`（自動建立，權限為 `0600`）。任何帶有 `Origin` 標頭的請求都會被拒絕，因此瀏覽器中的網頁無法呼叫它。
 
@@ -474,7 +475,7 @@ pcap-hunter 不會讀取、儲存或轉送任何訂閱憑證。
 
 使用前請留意各供應商的條款：
 
-- Anthropic 不允許第三方應用程式提供 Claude.ai 登入，但並不禁止個人以自己的訂閱登入未經修改的 Claude Code（[legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)）。
+- Anthropic 不允許第三方應用程式提供 Claude.ai 登入，但並不禁止個人以自己的訂閱登入未經修改的 Claude Code（[法律與合規](https://code.claude.com/docs/en/legal-and-compliance)）。
 - OpenAI 建議自動化作業使用 API 金鑰（[Codex 驗證](https://developers.openai.com/codex/auth)）。
 - 本專案刻意不支援 Gemini：Google 的 Gemini CLI 條款禁止第三方使用其登入（[條款](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md)）。
 
@@ -532,7 +533,7 @@ CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原
 | `make docker-verify` | 在映像檔內執行格式 + lint + 完整測試 |
 | `make run-api` / `make run-api-dev` | 啟動整合 API 於 :8000（dev 模式加上 --reload） |
 | `make smoke-api` | 對本地 API 執行端對端冒煙測試 |
-| `make subscription-bridge` | 執行主機端輔助程式，讓 Docker 工作台可使用您已登入的 Claude Code / Codex 訂閱 |
+| `make subscription-bridge` | 執行主機端輔助程式，讓 Docker 工作台可使用你已登入的 Claude Code / Codex 訂閱 |
 | `make lock` | 以 `uv` 重新編譯三個含雜湊的鎖定檔 |
 | `make lock-check` | 在暫存副本中重新編譯，只要有差異就失敗 |
 | `make fix-permissions` | 授予 macOS BPF 擷取權限 |

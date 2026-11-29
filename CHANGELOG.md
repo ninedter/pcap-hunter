@@ -70,6 +70,7 @@ All notable changes to this project will be documented in this file.
 - The agent broker selects jobs by the parsed `_agent_id` option, so a workbench upload whose filename merely contains that text is never handed to the agent parser.
 - Unhandled workbench errors return a JSON 500 that still carries the security headers; LLM base URLs given as bare integer, hex or IPv4-mapped IPv6 hosts are rejected.
 - A parser container that fails after it has started is failed once instead of being retried.
+- The Docker image fetches Wireshark 4.6.9 from wireshark.org's all-versions archive; the previous download URL now returns 404.
 
 ### Removed
 

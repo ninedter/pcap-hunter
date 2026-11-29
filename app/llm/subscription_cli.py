@@ -221,8 +221,14 @@ def run_subscription_cli(
     if cli not in CLI_PROVIDERS:
         raise SubscriptionCliError(ERR_INVALID_REQUEST, f"Unknown CLI: {cli!r}")
     model = validate_model(model)
-    binary = resolve_binary(cli)
     label = CLI_LABELS[cli]
+    # Subscription billing is enforced: refuse API-key / Console logins so a run never bills an API account.
+    status = cli_status(cli)
+    if not status["installed"]:
+        raise SubscriptionCliError(ERR_NOT_INSTALLED, status["detail"])
+    if not status["logged_in"] or not status["subscription"]:
+        raise SubscriptionCliError(ERR_NOT_LOGGED_IN, status["detail"])
+    binary = resolve_binary(cli)
     if not binary:
         raise SubscriptionCliError(ERR_NOT_INSTALLED, f"{label} CLI was not found on this computer.")
 
@@ -251,6 +257,10 @@ def run_subscription_cli(
             raise SubscriptionCliError(ERR_TIMEOUT, f"{label} did not finish within {int(timeout)} seconds.") from exc
         except (FileNotFoundError, PermissionError) as exc:
             raise SubscriptionCliError(ERR_NOT_INSTALLED, f"{label} CLI could not be started.") from exc
+        except OSError as exc:
+            raise SubscriptionCliError(
+                ERR_FAILED, f"Could not start {label}: {exc.strerror or exc.__class__.__name__}"
+            ) from exc
 
         if cli == CLI_CLAUDE:
             return _claude_result(proc)
@@ -261,7 +271,25 @@ def run_subscription_cli(
             pass
         if text:
             return text
-        raise _failure(proc.stderr or proc.stdout)
+        raise _codex_failure(proc)
+
+
+def _codex_failure(proc: subprocess.CompletedProcess) -> SubscriptionCliError:
+    """Codex echoes the whole prompt to stderr, so only its own ``ERROR:`` lines may reach the message."""
+    errors: list[str] = []
+    for line in (proc.stderr or "").splitlines():
+        line = line.strip()
+        for prefix in ("ERROR:", "Error:"):
+            if line.startswith(prefix):
+                msg = line[len(prefix) :].strip()
+                if msg and (not errors or errors[-1] != msg):
+                    errors.append(msg)
+                break
+    if not errors:
+        return SubscriptionCliError(ERR_FAILED, f"Codex exited with status {proc.returncode}.")
+    message = errors[-1][-300:]
+    kind = ERR_NOT_LOGGED_IN if any(m in message.lower() for m in _LOGIN_MARKERS) else ERR_FAILED
+    return SubscriptionCliError(kind, message)
 
 
 def _claude_result(proc: subprocess.CompletedProcess) -> str:

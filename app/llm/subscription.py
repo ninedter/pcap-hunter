@@ -51,12 +51,15 @@ def bridge_token() -> str:
         return ""
 
 
-def _client() -> httpx.Client:
+_CONNECT_TIMEOUT_SECONDS = 5.0  # a dropped-packet bridge address must fail fast, not after the read budget
+
+
+def _client(timeout: httpx.Timeout) -> httpx.Client:
     # No proxy env, no redirects: the bearer token must only ever reach the configured bridge.
     return httpx.Client(
         trust_env=False,
         follow_redirects=False,
-        timeout=subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS + 30,
+        timeout=timeout,
     )
 
 
@@ -79,10 +82,10 @@ def _error_from_response(response: httpx.Response) -> SubscriptionCliError:
     )
 
 
-def _bridge_request(method: str, url: str, **kwargs: Any) -> httpx.Response:
+def _bridge_request(method: str, url: str, *, timeout: httpx.Timeout, **kwargs: Any) -> httpx.Response:
     """Send one bridge request; connection failures become ``bridge_unavailable``."""
     try:
-        with _client() as client:
+        with _client(timeout) as client:
             return client.request(method, url, headers=_headers(), **kwargs)
     except httpx.TimeoutException as exc:
         raise SubscriptionCliError(subscription_cli.ERR_TIMEOUT, "The subscription helper timed out.") from exc
@@ -101,7 +104,8 @@ def generate(cli: str, *, system_prompt: str, prompt: str, model: str = "") -> s
         return subscription_cli.run_subscription_cli(cli, system_prompt=system_prompt, prompt=prompt, model=model)
 
     payload = {"cli": cli, "model": model, "system_prompt": system_prompt, "prompt": prompt}
-    response = _bridge_request("POST", f"{base}/v1/generate", json=payload)
+    timeout = httpx.Timeout(subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS + 30, connect=_CONNECT_TIMEOUT_SECONDS)
+    response = _bridge_request("POST", f"{base}/v1/generate", timeout=timeout, json=payload)
     if response.status_code != 200:
         raise _error_from_response(response)
     try:
@@ -136,7 +140,8 @@ def status(cli: str) -> dict:
             return _unavailable_status(cli, "Could not check the local CLI.", "local")
 
     try:
-        response = _bridge_request("GET", f"{base}/v1/status", params={"cli": cli})
+        timeout = httpx.Timeout(subscription_cli.STATUS_TIMEOUT_SECONDS + 10, connect=_CONNECT_TIMEOUT_SECONDS)
+        response = _bridge_request("GET", f"{base}/v1/status", timeout=timeout, params={"cli": cli})
         if response.status_code != 200:
             raise _error_from_response(response)
         body = response.json()

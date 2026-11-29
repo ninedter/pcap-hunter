@@ -70,7 +70,8 @@ def test_bridge_mode_posts_contract(monkeypatch):
     assert request.headers["Authorization"] == "Bearer tok"
     assert json.loads(request.content) == {"cli": "codex", "model": "gpt-5", "system_prompt": "sys", "prompt": "usr"}
     assert seen["trust_env"] is False and seen["follow_redirects"] is False
-    assert seen["timeout"] == cli_mod.SUBSCRIPTION_TIMEOUT_SECONDS + 30
+    assert seen["timeout"].connect == 5.0
+    assert seen["timeout"].read == cli_mod.SUBSCRIPTION_TIMEOUT_SECONDS + 30 == 930.0
 
 
 def test_bridge_down_says_start_helper(monkeypatch):
@@ -132,7 +133,7 @@ def test_status_bridge_mode_uses_get_with_bearer(monkeypatch):
         requests.append(request)
         return httpx.Response(200, json=payload)
 
-    ctx, _ = _mock_client(handler)
+    ctx, seen = _mock_client(handler)
     with ctx:
         status = subscription.status("claude")
 
@@ -140,6 +141,8 @@ def test_status_bridge_mode_uses_get_with_bearer(monkeypatch):
     assert request.method == "GET"
     assert request.url.path == "/v1/status" and request.url.params["cli"] == "claude"
     assert request.headers["Authorization"] == "Bearer tok"
+    assert seen["timeout"].connect == 5.0
+    assert seen["timeout"].read == cli_mod.STATUS_TIMEOUT_SECONDS + 10 == 30.0
     assert status == {**payload, "transport": "bridge"}
 
 

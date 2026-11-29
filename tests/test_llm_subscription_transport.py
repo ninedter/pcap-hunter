@@ -12,7 +12,7 @@ from app.llm import subscription
 from app.llm import subscription_cli as cli_mod
 from app.llm.subscription_cli import SubscriptionCliError
 
-BRIDGE = "http://host.docker.internal:8765"
+BRIDGE = "http://host.docker.internal:28765"
 DOWN_MESSAGE = (
     "The subscription helper is not running. On the host, run: make subscription-bridge "
     '(on Linux Docker, add ARGS="--host 172.17.0.1").'
@@ -35,15 +35,21 @@ def _bridge_env(monkeypatch, url=BRIDGE + "/", token="tok"):
     monkeypatch.setenv(subscription.BRIDGE_TOKEN_ENV, token)
 
 
-def _mock_client(handler):
+def _mock_client(handler, *, bridge_header=True):
     """Patch the module's httpx.Client so it uses a MockTransport, recording constructor kwargs."""
     real_client = httpx.Client
     seen: dict = {}
 
+    def with_header(request):
+        response = handler(request)
+        if bridge_header:
+            response.headers[cli_mod.BRIDGE_IDENTITY_HEADER] = "1"
+        return response
+
     def factory(**kwargs):
         seen.update(kwargs)
         return real_client(
-            transport=httpx.MockTransport(handler), **{k: v for k, v in kwargs.items() if k != "transport"}
+            transport=httpx.MockTransport(with_header), **{k: v for k, v in kwargs.items() if k != "transport"}
         )
 
     return patch.object(subscription.httpx, "Client", factory), seen
@@ -100,6 +106,24 @@ def test_bridge_down_says_start_helper(monkeypatch):
     assert info.value.kind == "bridge_unavailable"
     assert info.value.message == DOWN_MESSAGE
     assert "make subscription-bridge" in info.value.message
+
+
+FOREIGN_MESSAGE = (
+    "Something else is answering at the subscription helper address, not the pcap-hunter helper. "
+    'Start the helper on a free port (make subscription-bridge ARGS="--port <free port>") '
+    "and set PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL to match."
+)
+
+
+def test_response_without_identity_header_is_foreign_listener(monkeypatch):
+    _bridge_env(monkeypatch)
+    ctx, _ = _mock_client(lambda request: httpx.Response(200, json={"text": "x"}), bridge_header=False)
+    with ctx, pytest.raises(SubscriptionCliError) as info:
+        subscription.generate("claude", system_prompt="s", prompt="p")
+    assert info.value.kind == "bridge_unavailable" and info.value.message == FOREIGN_MESSAGE
+    with ctx:
+        status = subscription.status("claude")
+    assert status["detail"] == FOREIGN_MESSAGE and status["transport"] == "bridge"
 
 
 def test_bridge_connect_timeout_is_unavailable(monkeypatch):
@@ -272,7 +296,7 @@ def test_token_unreadable_file_is_blank(monkeypatch, tmp_path):
 
 def test_bridge_url_strips_and_validates(monkeypatch):
     assert subscription.bridge_url() == ""
-    monkeypatch.setenv(subscription.BRIDGE_URL_ENV, "  http://h:8765/  ")
-    assert subscription.bridge_url() == "http://h:8765"
+    monkeypatch.setenv(subscription.BRIDGE_URL_ENV, "  http://h:28765/  ")
+    assert subscription.bridge_url() == "http://h:28765"
     monkeypatch.setenv(subscription.BRIDGE_URL_ENV, "file:///etc/passwd")
     assert subscription.bridge_url() == ""

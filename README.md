@@ -387,7 +387,7 @@ Compose notes:
   derived from the hostname) can be migrated on first start.
 - LM Studio running on the host is reachable from the container —
   `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
-- Subscription mode reaches a helper on the host at `http://host.docker.internal:8765`;
+- Subscription mode reaches a helper on the host at `http://host.docker.internal:28765`;
   start it with `make subscription-bridge`. See [LLM subscription mode](#llm-subscription-mode).
 - A second compose service (`pcap-hunter-api`) serves the Integrations API on
   port 8000 from the same image.
@@ -544,8 +544,8 @@ Console / cloud-provider login is refused, so subscription mode never bills an A
 headless host, run `claude setup-token` and export the `CLAUDE_CODE_OAUTH_TOKEN` it sets in the shell
 that starts the helper.
 
-- **Docker:** run `make subscription-bridge` on the host. It starts a small helper at `127.0.0.1:8765`
-  that runs the CLI for the container. The container reaches it at `http://host.docker.internal:8765`
+- **Docker:** run `make subscription-bridge` on the host. It starts a small helper at `127.0.0.1:28765`
+  that runs the CLI for the container. The container reaches it at `http://host.docker.internal:28765`
   (the compose default).
 - **Native install:** no helper is needed; the CLI runs locally.
 - **Linux Docker:** `host.docker.internal` reaches the helper only if it listens on the Docker bridge
@@ -567,7 +567,7 @@ Security model:
 
 Environment variables:
 
-- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL` — compose default `http://host.docker.internal:8765`; blank or
+- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL` — compose default `http://host.docker.internal:28765`; blank or
   unset runs the CLI locally with no helper.
 - `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN` and `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE` — token overrides.
 - `PCAP_HUNTER_CLAUDE_BIN` and `PCAP_HUNTER_CODEX_BIN` — CLI path overrides.

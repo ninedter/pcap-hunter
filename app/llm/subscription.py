@@ -27,6 +27,11 @@ BRIDGE_DOWN_MESSAGE = (
     "The subscription helper is not running. On the host, run: make subscription-bridge "
     '(on Linux Docker, add ARGS="--host 172.17.0.1").'
 )
+BRIDGE_FOREIGN_MESSAGE = (
+    "Something else is answering at the subscription helper address, not the pcap-hunter helper. "
+    'Start the helper on a free port (make subscription-bridge ARGS="--port <free port>") '
+    "and set PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL to match."
+)
 BRIDGE_TOKEN_UNREADABLE_MESSAGE = (
     "pcap-hunter could not read the subscription helper's token. Set PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN, "
     "or point PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE at the helper's token file."
@@ -95,13 +100,16 @@ def _bridge_request(method: str, url: str, *, timeout: httpx.Timeout, **kwargs: 
         raise SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAUTHORIZED, BRIDGE_TOKEN_UNREADABLE_MESSAGE)
     try:
         with _client(timeout) as client:
-            return client.request(method, url, headers=_headers(), **kwargs)
+            response = client.request(method, url, headers=_headers(), **kwargs)
     except httpx.ConnectTimeout as exc:
         raise SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAVAILABLE, BRIDGE_DOWN_MESSAGE) from exc
     except httpx.TimeoutException as exc:
         raise SubscriptionCliError(subscription_cli.ERR_TIMEOUT, "The subscription helper timed out.") from exc
     except httpx.TransportError as exc:
         raise SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAVAILABLE, BRIDGE_DOWN_MESSAGE) from exc
+    if response.headers.get(subscription_cli.BRIDGE_IDENTITY_HEADER) != "1":
+        raise SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAVAILABLE, BRIDGE_FOREIGN_MESSAGE)
+    return response
 
 
 def generate(cli: str, *, system_prompt: str, prompt: str, model: str = "") -> str:

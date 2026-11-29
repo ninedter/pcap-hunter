@@ -73,6 +73,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        self.send_header(subscription_cli.BRIDGE_IDENTITY_HEADER, "1")
         self.end_headers()
         self.wfile.write(body)
         self.close_connection = True
@@ -204,7 +205,16 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     token_path = pathlib.Path(args.token_file)
     token = ensure_token(token_path)
-    server = make_server(args.host, args.port, token)
+    try:
+        server = make_server(args.host, args.port, token)
+    except OSError as exc:
+        reason = exc.strerror or exc.__class__.__name__
+        print(
+            f"Could not listen on {args.host}:{args.port} ({reason}). Another program may be using that port: "
+            'start the helper with ARGS="--port <free port>" and set PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL to match.',
+            file=sys.stderr,
+        )
+        return 1
     print(f"Subscription bridge listening on http://{args.host}:{server.server_address[1]}")
     print(f"Token file: {token_path} (the workbench reads it from data/)")
     try:

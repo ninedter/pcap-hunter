@@ -54,9 +54,11 @@ BRIDGE_QUEUE_TIMEOUT_SECONDS = 600.0  # longest a bridge request waits behind an
 
 # Host-side bridge (Docker containers cannot reach the host's signed-in CLIs).
 BRIDGE_HOST_DEFAULT = "127.0.0.1"
-BRIDGE_PORT_DEFAULT = 8765
+BRIDGE_PORT_DEFAULT = 28765
 # Relative to the repo root on the host == /app/data/... inside the container (data/ bind mount).
 BRIDGE_TOKEN_FILE_DEFAULT = "data/.subscription-bridge-token"
+# Every bridge response carries this header so the app can tell the helper from a foreign listener.
+BRIDGE_IDENTITY_HEADER = "X-PCAP-Hunter-Bridge"
 BRIDGE_MAX_BODY_BYTES = 16 * 1024 * 1024
 
 # Error kinds carried by SubscriptionCliError.kind.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import socket
 import stat
 import sys
 import threading
@@ -93,6 +94,48 @@ def test_generate_maps_cli_errors(server):
             body={"cli": "claude", "model": "", "system_prompt": "", "prompt": "p"},
         )
     assert status == 502 and body == {"error": "not_logged_in", "message": "Run claude"}
+
+
+def test_every_response_carries_the_identity_header(server):
+    def headers_of(path, *, token=TOKEN, method="GET", body=None, extra=None):
+        hdrs = dict(extra or {})
+        if token is not None:
+            hdrs["Authorization"] = f"Bearer {token}"
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(server + path, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.headers
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers
+
+    with patch.object(subscription_cli, "cli_status", return_value=_STATUS):
+        cases = [
+            (200, headers_of("/v1/status?cli=claude")),
+            (401, headers_of("/v1/status?cli=claude", token="wrong")),
+            (403, headers_of("/v1/status?cli=claude", extra={"Origin": "http://evil.example"})),
+            (404, headers_of("/v1/nope")),
+        ]
+    for expected, (status, headers) in cases:
+        assert status == expected
+        assert headers.get("X-PCAP-Hunter-Bridge") == "1"
+
+
+def test_main_returns_1_when_port_is_taken(tmp_path, capsys):
+    with socket.socket() as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen()
+        port = blocker.getsockname()[1]
+        rc = subscription_bridge.main(["--port", str(port), "--token-file", str(tmp_path / "tok")])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert err.startswith(f"Could not listen on 127.0.0.1:{port} (")
+    assert 'ARGS="--port <free port>"' in err and "PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL" in err
+    assert "Traceback" not in err and err.count("\n") == 1
+
+
+def test_default_port_is_28765():
+    assert subscription_cli.BRIDGE_PORT_DEFAULT == 28765
 
 
 def test_generate_busy_queue_times_out_with_503(server):

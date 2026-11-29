@@ -336,7 +336,7 @@ Compose 注意事項：
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以存放在同一個 volume 的隨機金鑰檔加密。compose 檔仍固定 `hostname:`，只是為了讓舊版寫入的設定（其金鑰由主機名稱衍生）能在首次啟動時完成轉換。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
-- 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:8765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
+- 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
 
 ### 方案 B — 獨立安裝（舊版 Streamlit 介面）
@@ -456,7 +456,7 @@ OpenAI 與 Anthropic 也可以不使用 API 金鑰，改以你自己的訂閱產
 
 pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀態（已匯出的 `CLAUDE_CODE_OAUTH_TOKEN` 會原封不動地傳給 CLI）。以 API 金鑰或 Console／雲端供應商登入的 CLI 會被拒絕，因此訂閱模式絕不會向 API 帳戶計費。在無頭（headless）主機上，請執行 `claude setup-token`，並在啟動輔助程式的 shell 中匯出它所設定的 `CLAUDE_CODE_OAUTH_TOKEN`。
 
-- **Docker：** 在主機上執行 `make subscription-bridge`。它會在 `127.0.0.1:8765` 啟動一個小型輔助程式，代替容器執行 CLI；容器預設透過 `http://host.docker.internal:8765` 連線。
+- **Docker：** 在主機上執行 `make subscription-bridge`。它會在 `127.0.0.1:28765` 啟動一個小型輔助程式，代替容器執行 CLI；容器預設透過 `http://host.docker.internal:28765` 連線。
 - **獨立安裝：** 不需要輔助程式，CLI 直接在本機執行。
 - **Linux 的 Docker：** 只有當輔助程式監聽 Docker 橋接網路位址時，`host.docker.internal` 才連得到它：`make subscription-bridge ARGS="--host 172.17.0.1"`。這會將輔助程式綁定到 Docker 橋接網路位址，而非 loopback；仍需要 Bearer token。
 - **資料目錄已搬移：** 若 `PCAP_HUNTER_DATA_BIND` 移動了資料目錄，請以 `make subscription-bridge ARGS="--token-file <資料目錄>/.subscription-bridge-token"` 啟動輔助程式。
@@ -469,7 +469,7 @@ pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀�
 
 環境變數：
 
-- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL`：Compose 預設為 `http://host.docker.internal:8765`；留空或未設定時，則在本機直接執行 CLI，不需要輔助程式。
+- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL`：Compose 預設為 `http://host.docker.internal:28765`；留空或未設定時，則在本機直接執行 CLI，不需要輔助程式。
 - `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN` 與 `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE`：覆寫 token。
 - `PCAP_HUNTER_CLAUDE_BIN` 與 `PCAP_HUNTER_CODEX_BIN`：覆寫 CLI 路徑。
 

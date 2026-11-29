@@ -94,8 +94,25 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def do_GET(self) -> None:  # noqa: N802
+    def _guarded(self, handler) -> None:
+        """Run a handler; any unexpected failure still yields a JSON 500 and the request log line."""
         started = time.monotonic()
+        try:
+            handler(started)
+        except Exception:  # never drop the connection; log without payload
+            logger.exception("bridge request failed")
+            try:
+                self._error(500, subscription_cli.ERR_FAILED, "Unexpected bridge error.", started=started)
+            except Exception:
+                self.close_connection = True
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._guarded(self._get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._guarded(self._post)
+
+    def _get(self, started: float) -> None:
         if not self._check_access():
             return
         parts = urlsplit(self.path)
@@ -108,8 +125,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(200, subscription_cli.cli_status(cli), cli=cli, started=started)
 
-    def do_POST(self) -> None:  # noqa: N802
-        started = time.monotonic()
+    def _post(self, started: float) -> None:
         if not self._check_access():
             return
         if urlsplit(self.path).path != "/v1/generate":
@@ -117,13 +133,17 @@ class _Handler(BaseHTTPRequestHandler):
             return
         err_kind = subscription_cli.ERR_INVALID_REQUEST
         length_raw = self.headers.get("Content-Length")
-        if length_raw is None or not length_raw.isdigit() or int(length_raw) > subscription_cli.BRIDGE_MAX_BODY_BYTES:
+        if (
+            length_raw is None
+            or not (length_raw.isascii() and length_raw.isdigit())
+            or int(length_raw) > subscription_cli.BRIDGE_MAX_BODY_BYTES
+        ):
             self._error(413, err_kind, "Missing or oversized request body.", started=started)
             return
         raw = self.rfile.read(int(length_raw))
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             self._error(400, err_kind, "Body must be JSON.", started=started)
             return
         if not isinstance(data, dict):

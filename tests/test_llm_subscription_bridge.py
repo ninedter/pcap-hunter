@@ -152,3 +152,23 @@ def test_bridge_imports_stdlib_only():
             names = [node.module]
         for name in names:
             assert name.split(".")[0] in allowed or name == "app.llm.subscription_cli" or name == "app.llm", name
+
+
+def test_unexpected_status_failure_returns_json_500(server):
+    with patch.object(subscription_cli, "cli_status", side_effect=RuntimeError("boom")):
+        status, body = _call(server, "/v1/status?cli=claude")
+    assert status == 500 and body["error"] == "failed"
+
+
+def test_unicode_digit_content_length_is_413(server):
+    with patch.object(subscription_cli, "run_subscription_cli") as run:
+        status, body = _call(server, "/v1/generate", method="POST", body=b"{}", headers={"Content-Length": "²"})
+    assert status == 413 and body["error"] == "invalid_request"
+    run.assert_not_called()
+
+
+def test_deeply_nested_json_is_400(server):
+    with patch.object(subscription_cli, "run_subscription_cli") as run:
+        status, body = _call(server, "/v1/generate", method="POST", body=b"[" * 200_000)
+    assert status == 400 and body["error"] == "invalid_request"
+    run.assert_not_called()

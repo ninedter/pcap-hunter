@@ -2,6 +2,8 @@
 // report evidence coverage. Everything here is derived from the bootstrap
 // payload so the UI never asserts a result the analysis did not produce.
 
+import { getLlmFieldKeys } from "./llmSettings.js";
+
 const RISK_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3 };
 const BEACON_ELEVATED_THRESHOLD = 3;
 
@@ -195,9 +197,13 @@ export function describeRunSetup(config = {}, { includeLlm = true, totalStages =
   rows.push({ label: "Output", value: "Autosave to case" });
 
   const provider = String(config.cfg_llm_provider || "");
-  const model = provider === "openai" ? config.cfg_openai_model : provider === "anthropic" ? config.cfg_anthropic_model : config.cfg_llm_model;
-  const llmHint = provider
-    ? [LLM_PROVIDER_LABELS[provider] || provider, model, config.cfg_llm_language].filter(Boolean).join(" · ")
-    : "Uses the provider saved in Settings";
+  const { modelKey, usesSubscription } = getLlmFieldKeys(config);
+  const model = config[modelKey];
+  const providerLabel = LLM_PROVIDER_LABELS[provider] || provider;
+  const llmHint = !provider
+    ? "Uses the provider saved in Settings"
+    : usesSubscription
+      ? [providerLabel, "subscription", model || "CLI default", config.cfg_llm_language].filter(Boolean).join(" · ")
+      : [providerLabel, model, config.cfg_llm_language].filter(Boolean).join(" · ");
   return { rows, llmHint };
 }

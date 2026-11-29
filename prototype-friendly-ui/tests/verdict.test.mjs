@@ -116,6 +116,10 @@ test("run setup is bound to saved configuration and omits unknown values", () =>
     { label: "Output", value: "Autosave to case" },
   ]);
   assert.equal(saved.llmHint, "Anthropic · model-x · Japanese");
+  const subscription = describeRunSetup({ cfg_llm_provider: "anthropic", cfg_anthropic_auth_mode: "subscription", cfg_anthropic_model: "api-model", cfg_llm_language: "Japanese" });
+  assert.equal(subscription.llmHint, "Anthropic · subscription · CLI default · Japanese");
+  const subscriptionModel = describeRunSetup({ cfg_llm_provider: "openai", cfg_openai_auth_mode: "subscription", cfg_openai_subscription_model: "gpt-x", cfg_llm_language: "US English" });
+  assert.equal(subscriptionModel.llmHint, "OpenAI · subscription · gpt-x · US English");
   assert.equal(describeRunSetup({ cfg_pyshark_limit: 0, cfg_osint_top_ips: 25 }).rows[0].value, "Deep inspection · no packet limit");
   assert.equal(describeRunSetup({ cfg_osint_top_ips: 25 }).rows[1].value, "Top 25 public IPs");
 });

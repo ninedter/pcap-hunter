@@ -109,3 +109,10 @@ test("every secret the server can clear has a label in the LLM section", () => {
     assert.equal(SETTINGS_FIELDS[key].section, "llm");
   }
 });
+
+test("subscription authentication and model fields have labels in the LLM section", () => {
+  assert.deepEqual(SETTINGS_FIELDS.cfg_anthropic_auth_mode, { label: "Anthropic authentication", section: "llm" });
+  assert.deepEqual(SETTINGS_FIELDS.cfg_openai_auth_mode, { label: "OpenAI authentication", section: "llm" });
+  assert.deepEqual(SETTINGS_FIELDS.cfg_openai_subscription_model, { label: "OpenAI subscription model", section: "llm" });
+  assert.deepEqual(SETTINGS_FIELDS.cfg_anthropic_subscription_model, { label: "Anthropic subscription model", section: "llm" });
+});

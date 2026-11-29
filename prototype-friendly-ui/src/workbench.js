@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "./privacy.js";
 import { collectEvidencePages } from "./evidenceExport.js";
+import { getLlmAuthMode, getLlmFieldKeys } from "./llmSettings.js";
 import { parseSettingsSaveResult } from "./settingsFeedback.js";
+
+export { getLlmAuthMode, getLlmFieldKeys };
 
 const emptyDashboard = {
   risk: "N/A",
@@ -216,34 +219,6 @@ export function getLlmModelPickerState({ models = [], selectedModel = "", custom
 
 export function shouldSyncSettingsDraft(dirty) {
   return !dirty;
-}
-
-export function getLlmAuthMode(config = {}, provider = config.cfg_llm_provider || "lmstudio") {
-  if (provider !== "openai" && provider !== "anthropic") return "api_key";
-  return config[`cfg_${provider}_auth_mode`] === "subscription" ? "subscription" : "api_key";
-}
-
-export function getLlmFieldKeys(config = {}) {
-  const provider = config.cfg_llm_provider || "lmstudio";
-  const authMode = getLlmAuthMode(config, provider);
-  if (authMode === "subscription") {
-    return {
-      provider,
-      authMode,
-      usesSubscription: true,
-      endpointKey: null,
-      modelKey: `cfg_${provider}_subscription_model`,
-      secretKey: null,
-    };
-  }
-  return {
-    provider,
-    authMode,
-    usesSubscription: false,
-    endpointKey: provider === "openai" ? "cfg_openai_base_url" : "cfg_llm_endpoint",
-    modelKey: provider === "openai" ? "cfg_openai_model" : provider === "anthropic" ? "cfg_anthropic_model" : "cfg_llm_model",
-    secretKey: provider === "openai" ? "cfg_openai_cloud_key" : provider === "anthropic" ? "cfg_anthropic_key" : "cfg_openai_key",
-  };
 }
 
 export function getLlmConnectionSignature(config = {}) {

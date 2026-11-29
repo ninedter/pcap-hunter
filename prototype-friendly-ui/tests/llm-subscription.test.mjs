@@ -67,8 +67,8 @@ test("subscription status is described by readiness", () => {
     text: "Ready",
   });
   assert.deepEqual(
-    describeSubscriptionStatus({ installed: true, ready: false, logged_in: true, subscription: false, message: "Signed in with an API key, not a subscription" }),
-    { tone: "warn", text: "Signed in with an API key, not a subscription" },
+    describeSubscriptionStatus({ installed: true, ready: false, logged_in: true, subscription: false, message: "Claude Code is signed in with an API key or cloud-provider login, not a subscription." }),
+    { tone: "warn", text: "Claude Code is signed in with an API key or cloud-provider login, not a subscription." },
   );
   assert.deepEqual(describeSubscriptionStatus({ installed: false, ready: false, message: "Claude Code CLI not found" }), {
     tone: "error",

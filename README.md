@@ -649,6 +649,7 @@ boundary are in [the agent guide](docs/AGENT_USAGE.md). Agent submissions use a 
 | `make docker-verify` | Format + lint + full tests inside the image |
 | `make run-api` / `make run-api-dev` | Start the Integrations API on :8000 (dev adds --reload) |
 | `make smoke-api` | End-to-end smoke test against the local API |
+| `make subscription-bridge` | Run the host helper that lets the Docker workbench use your signed-in Claude Code / Codex subscription |
 | `make lock` | Recompile the three hash-pinned lock files with `uv` |
 | `make lock-check` | Recompile into a scratch copy and fail on any difference |
 | `make fix-permissions` | Grant macOS BPF capture permissions |

@@ -532,6 +532,7 @@ CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原
 | `make docker-verify` | 在映像檔內執行格式 + lint + 完整測試 |
 | `make run-api` / `make run-api-dev` | 啟動整合 API 於 :8000（dev 模式加上 --reload） |
 | `make smoke-api` | 對本地 API 執行端對端冒煙測試 |
+| `make subscription-bridge` | 執行主機端輔助程式，讓 Docker 工作台可使用您已登入的 Claude Code / Codex 訂閱 |
 | `make lock` | 以 `uv` 重新編譯三個含雜湊的鎖定檔 |
 | `make lock-check` | 在暫存副本中重新編譯，只要有差異就失敗 |
 | `make fix-permissions` | 授予 macOS BPF 擷取權限 |

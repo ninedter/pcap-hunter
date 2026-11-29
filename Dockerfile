@@ -32,7 +32,7 @@ RUN --mount=type=cache,id=pcap-zeek-9.0.1-${TARGETARCH},target=/tmp/zeek-build,s
  && cmake --install /tmp/zeek-build
 
 FROM native-base AS wireshark-builder
-RUN curl -fsSL https://www.wireshark.org/download/src/wireshark-4.6.9.tar.xz -o /tmp/wireshark.tar.xz \
+RUN curl -fsSL https://www.wireshark.org/download/src/all-versions/wireshark-4.6.9.tar.xz -o /tmp/wireshark.tar.xz \
  && echo 'd062d416a1ab3a49975aafe3a671c882dde0562ccd71b078808ceb59d465fc0f  /tmp/wireshark.tar.xz' | sha256sum -c - \
  && tar -xJf /tmp/wireshark.tar.xz -C /tmp \
  && cmake -S /tmp/wireshark-4.6.9 -B /tmp/wireshark-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/wireshark -DCMAKE_INSTALL_LIBDIR=lib \

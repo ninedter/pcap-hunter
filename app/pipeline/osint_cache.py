@@ -11,6 +11,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Generator
 
+from app.contracts.blobs import decode_blob, encode_blob
+from app.database.connection import connect_sqlite
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,13 +96,7 @@ class OSINTCache:
         """
         # Get or create thread-local connection
         if not hasattr(self._local, "conn") or self._local.conn is None:
-            self._local.conn = sqlite3.connect(
-                str(self.db_path),
-                timeout=30.0,
-                check_same_thread=False,
-            )
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA busy_timeout=30000")
+            self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
 
         try:
             yield self._local.conn
@@ -197,7 +194,7 @@ class OSINTCache:
 
             if row:
                 try:
-                    return json.loads(row[0])
+                    return decode_blob("osint_cache", row[0])
                 except json.JSONDecodeError:
                     return None
 
@@ -224,7 +221,7 @@ class OSINTCache:
                 INSERT OR REPLACE INTO osint_cache (indicator, provider, data, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (indicator.lower(), provider.lower(), json.dumps(data), time.time()),
+                (indicator.lower(), provider.lower(), encode_blob("osint_cache", data).decode("utf-8"), time.time()),
             )
             if commit:
                 conn.commit()
@@ -246,7 +243,10 @@ class OSINTCache:
                 INSERT OR REPLACE INTO osint_cache (indicator, provider, data, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                [(indicator.lower(), provider.lower(), json.dumps(data), now) for indicator, provider, data in entries],
+                [
+                    (indicator.lower(), provider.lower(), encode_blob("osint_cache", data).decode("utf-8"), now)
+                    for indicator, provider, data in entries
+                ],
             )
             conn.commit()
 

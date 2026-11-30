@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Generator
 
+from app.database.connection import connect_sqlite
+
 logger = logging.getLogger(__name__)
 
 # Default TTL — PTR records change less often than threat intel
@@ -72,13 +74,7 @@ class RDNSCache:
     @contextmanager
     def _get_conn(self) -> Generator[sqlite3.Connection, None, None]:
         if not hasattr(self._local, "conn") or self._local.conn is None:
-            self._local.conn = sqlite3.connect(
-                str(self.db_path),
-                timeout=30.0,
-                check_same_thread=False,
-            )
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA busy_timeout=30000")
+            self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
         try:
             yield self._local.conn
         except sqlite3.Error as e:

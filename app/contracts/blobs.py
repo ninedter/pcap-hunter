@@ -33,6 +33,7 @@ BlobKind: TypeAlias = Literal[
     "agent_retry",
     "osint_cache",
     "saved_config",
+    "flow_lineage",
 ]
 
 _VERSION = 1
@@ -78,6 +79,7 @@ _DICT = frozenset(
         "agent_retry",
         "osint_cache",
         "saved_config",
+        "flow_lineage",
     }
 )
 _CREDENTIAL_QUERY_RE = re.compile(
@@ -207,10 +209,46 @@ def _check_nesting(raw: bytes) -> None:
             depth -= 1
 
 
+def _upgrade_flow_lineage(version: int, payload: JsonValue) -> JsonValue:
+    """Current flow-lineage shape. Version 0 is a snapshot that predates the sidecar."""
+    empty: dict[str, JsonValue] = {
+        "transport": None,
+        "uid": None,
+        "frames": [],
+        "frame_min": None,
+        "frame_max": None,
+        "frames_sampled": False,
+        "frames_cap": None,
+    }
+    if version == 0 or not isinstance(payload, dict):
+        return empty
+    cleaned = _clean(payload)
+    if not isinstance(cleaned, dict):
+        return empty
+    transport = cleaned.get("transport")
+    frames = cleaned.get("frames")
+    kept = [frame for frame in frames if type(frame) is int and frame > 0] if isinstance(frames, list) else []
+    frame_min = cleaned.get("frame_min")
+    frame_max = cleaned.get("frame_max")
+    frames_cap = cleaned.get("frames_cap")
+    uid = cleaned.get("uid")
+    return {
+        "transport": transport if transport in {"tcp", "udp"} else None,
+        "uid": uid if isinstance(uid, str) and uid else None,
+        "frames": kept,
+        "frame_min": frame_min if type(frame_min) is int and frame_min > 0 else None,
+        "frame_max": frame_max if type(frame_max) is int and frame_max > 0 else None,
+        "frames_sampled": cleaned.get("frames_sampled") is True,
+        "frames_cap": frames_cap if type(frames_cap) is int and frames_cap > 0 else None,
+    }
+
+
 def upgrade_blob(kind: BlobKind, version: int, payload: JsonValue) -> JsonValue:
     """Validate a version-zero or current payload without modifying saved bytes."""
     if version not in (0, _VERSION):
         raise UnsupportedBlobVersion(f"Unsupported {kind} blob version {version}")
+    if kind == "flow_lineage":
+        return _upgrade_flow_lineage(version, payload)
     cleaned = _clean(payload)
     return _check_shape(kind, cleaned)
 

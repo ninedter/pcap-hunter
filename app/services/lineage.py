@@ -139,6 +139,95 @@ class LineageFilterResponse(BaseModel):
     zeek_cut: str | None = None
 
 
+def flow_lineage_payload(flow: dict[str, Any]) -> dict[str, Any]:
+    """Lineage for one flow. The frame list is a sample when it is narrower than the extent."""
+    frames: list[int] = []
+    for item in flow.get("frames") or []:
+        if type(item) is int and 1 <= item <= _MAX_FRAME and item not in frames:
+            frames.append(item)
+    cap = C.MAX_FLOW_SAMPLES if C.MAX_FLOW_SAMPLES > 0 else None
+    stored = frames if cap is None else frames[:cap]
+    frame_min = flow.get("frame_min")
+    frame_max = flow.get("frame_max")
+    minimum = frame_min if type(frame_min) is int and frame_min > 0 else None
+    maximum = frame_max if type(frame_max) is int and frame_max > 0 else None
+    extent = maximum - minimum + 1 if minimum is not None and maximum is not None and maximum >= minimum else None
+    sampled = bool(extent is not None and extent > len(stored)) or (cap is not None and len(frames) > cap)
+    transport = _transport(flow.get("transport")) or None
+    return {
+        "transport": transport,
+        "uid": clean_uid(flow.get("uid")),
+        "frames": stored,
+        "frame_min": minimum,
+        "frame_max": maximum,
+        "frames_sampled": sampled,
+        "frames_cap": cap,
+    }
+
+
+def read_flow_lineage(value: Any) -> dict[str, Any]:
+    """Upgrade a stored sidecar. A missing document is the pre-sidecar snapshot."""
+    import json
+
+    from app.contracts.blobs import decode_blob, upgrade_blob
+
+    if isinstance(value, dict) and value.get("kind") == "flow_lineage" and "data" in value:
+        data = decode_blob("flow_lineage", json.dumps(value))
+    else:
+        data = upgrade_blob("flow_lineage", 0, {})
+    if not isinstance(data, dict):
+        data = {}
+    return {"schema_version": 1, **data}
+
+
+def saved_flow_queries(record: dict[str, Any], sidecar: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Build the sample query and, when the frame list is incomplete, the full-flow query.
+
+    Transport comes from the sidecar. The flow's own ``proto`` is the highest
+    layer, so an HTTP or TLS row does not supply port predicates by itself.
+    """
+    if not isinstance(record, dict):
+        return None
+    side = sidecar if isinstance(sidecar, dict) else {}
+    transport = side.get("transport") if side.get("transport") in {"tcp", "udp"} else None
+    proto_text = str(record.get("proto") or "").strip().lower()
+    proto = transport or (proto_text if proto_text in {"tcp", "udp"} else None)
+    src = _host(record.get("src"))
+    dst = _host(record.get("dst"))
+    sport = _port_text(record.get("sport"))
+    dport = _port_text(record.get("dport"))
+    t0 = _float_or_none(record.get("first_ts"))
+    t1 = _float_or_none(record.get("last_ts"))
+    frames = [frame for frame in side.get("frames") or [] if type(frame) is int and frame > 0]
+    uid = clean_uid(side.get("uid"))
+    query: dict[str, Any] = {}
+    if src:
+        query["src"] = src
+    if dst:
+        query["dst"] = dst
+    if proto and (sport is not None or dport is not None):
+        query["proto"] = proto
+        if sport is not None:
+            query["sport"] = int(sport)
+        if dport is not None:
+            query["dport"] = int(dport)
+    if t0 is not None:
+        query["t0"] = t0
+    if t1 is not None:
+        query["t1"] = t1
+    if uid:
+        query["uid"] = uid
+        query["log"] = "conn.log"
+    sampled = side.get("frames_sampled") is True
+    endpoint = dict(query)
+    if frames:
+        query["frames"] = frames
+    if not query:
+        return None
+    full_flow = endpoint or None if sampled and frames else None
+    return {"query": query, "full_flow": full_flow, "frames_sampled": bool(sampled and frames)}
+
+
 def clean_uid(value: Any) -> str | None:
     """Return a Zeek uid, or None when the value is missing or not a token."""
     if value is None or isinstance(value, bool) or isinstance(value, float):

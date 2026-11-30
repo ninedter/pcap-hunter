@@ -594,6 +594,31 @@ class FlowRecord(UiModel):
     last_ts: float | None
 
 
+class FlowLineage(UiModel):
+    """Packet lineage for one saved flow. It is not part of ``FlowRecord``.
+
+    ``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the
+    maximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``
+    stays the highest layer.
+    """
+
+    schema_version: Literal[1] = 1
+    transport: Literal["tcp", "udp"] | None = None
+    uid: str | None = None
+    frames: list[int] = Field(default_factory=list)
+    frame_min: int | None = None
+    frame_max: int | None = None
+    frames_sampled: bool = False
+    frames_cap: int | None = None
+
+    @field_validator("frames")
+    @classmethod
+    def _frames(cls, value: list[int]) -> list[int]:
+        if any(type(frame) is not int or frame < 1 for frame in value):
+            raise ValueError("invalid frame list")
+        return value
+
+
 class UiEvidencePage(UiModel):
     schema_version: Literal["1"]
     analysis_id: str
@@ -605,6 +630,7 @@ class UiEvidencePage(UiModel):
     coverage: EvidenceCoverage
     warnings: list[str]
     untrusted_data: Literal[True]
+    flow_lineage: dict[str, FlowLineage] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _count_matches_items(self) -> UiEvidencePage:

@@ -140,7 +140,10 @@ class EvidenceStore:
                                 "severity": "observed",
                             }
                         )
-        flows = [safe_data({key: flow.get(key) for key in _FLOW_FIELDS}) for flow in features.get("flows") or []]
+        source_flows = [flow if isinstance(flow, dict) else {} for flow in features.get("flows") or []]
+        # Snapshot identity uses this allowlist only. Uid, frames, and transport
+        # ride in a separate lineage document so existing snapshot ids stay stable.
+        flows = [safe_data({key: flow.get(key) for key in _FLOW_FIELDS}) for flow in source_flows]
         stages = list(artifacts.get("pipeline_stages") or [])
         warnings = list(artifacts.get("pipeline_warnings") or [])
         if chunked_detectors:
@@ -194,6 +197,14 @@ class EvidenceStore:
                         "investigate_url": "/investigate?"
                         + urlencode({"analysis_id": analysis.id, "evidence_id": record_id, "snapshot_id": snapshot_id}),
                     }
+                    if kind == "flows":
+                        from app.contracts.blobs import encode_blob
+
+                        from app.services.lineage import flow_lineage_payload
+
+                        row["lineage"] = json.loads(
+                            encode_blob("flow_lineage", flow_lineage_payload(source_flows[position]))
+                        )
                     conn.execute(
                         "INSERT INTO evidence_records VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (

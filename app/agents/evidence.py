@@ -131,13 +131,21 @@ class EvidenceService:
         where = " AND ".join(clauses)
         total, rows = self._page(where, params, limit, offset, order_by_severity=order_by_severity)
         items, size = [], 0
+        flow_lineage = {}
         for row in rows:
             size += len(row[0].encode())
             if size > _MAX_RESPONSE_BYTES:
                 if not items:
                     raise HTTPException(413, "evidence_record_exceeds_response_limit")
                 break
-            items.append(json.loads(row[0]))
+            item = json.loads(row[0])
+            if kind == "flows":
+                from app.services.lineage import read_flow_lineage
+
+                stored = item.pop("lineage", None)
+                if isinstance(item.get("id"), str):
+                    flow_lineage[item["id"]] = read_flow_lineage(stored)
+            items.append(item)
         next_cursor = None
         if offset + len(items) < total:
             encoded = base64.urlsafe_b64encode(
@@ -156,6 +164,7 @@ class EvidenceService:
             "returned_count": len(items),
             "total_matching": total,
             "next_cursor": next_cursor,
+            "flow_lineage": flow_lineage,
             "coverage": manifest["coverage"],
             "warnings": manifest["warnings"],
             "untrusted_data": True,
@@ -195,4 +204,7 @@ class EvidenceService:
             raise HTTPException(404, "evidence_not_found")
         if len(row[0].encode()) > _MAX_RESPONSE_BYTES:
             raise HTTPException(413, "evidence_record_exceeds_response_limit")
-        return json.loads(row[0])
+        payload = json.loads(row[0])
+        if isinstance(payload, dict):
+            payload.pop("lineage", None)
+        return payload

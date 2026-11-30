@@ -11,14 +11,22 @@ Uses Streamlit's AppTest harness; ``fetch_models`` is patched so no network
 calls are made.
 """
 
+import sys
 from unittest.mock import patch
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from app.llm import providers as llm_providers
 
 FAKE_OPENAI_MODELS = ["gpt-4.1", "gpt-4.1-mini", "o4-mini"]
 FAKE_LM_MODELS = ["qwen2.5-7b-instruct", "llama-3.1-8b-instruct"]
+
+
+@pytest.fixture(autouse=True)
+def restore_main_module(monkeypatch):
+    """Undo AppTest's synthetic __main__ before later tests spawn child processes."""
+    monkeypatch.setitem(sys.modules, "__main__", sys.modules["__main__"])
 
 
 def _llm_integration_app():

@@ -82,7 +82,7 @@ class TestDefaultWorkerCount:
     """Container-aware default worker sizing from cgroup v2 CPU + memory limits (B8)."""
 
     def test_docker_compose_limit_2cpu_4g_yields_1_worker(self, tmp_path, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         (tmp_path / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
         (tmp_path / "memory.max").write_text(f"{4 * 1024**3}\n", encoding="utf-8")
@@ -92,7 +92,7 @@ class TestDefaultWorkerCount:
 
     def test_memory_limit_caps_workers_below_cpu_quota(self, tmp_path, monkeypatch):
         from app import config as C
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         assert C.WORKER_MEMORY_BUDGET_BYTES == int(1.5 * 1024**3)
         (tmp_path / "cpu.max").write_text("800000 100000\n", encoding="utf-8")  # 8 CPUs -> 4 by CPU
@@ -102,7 +102,7 @@ class TestDefaultWorkerCount:
         assert settings_mod.default_worker_count(cgroup_dir=tmp_path) == 2
 
     def test_tight_memory_limit_clamps_to_minimum_one(self, tmp_path, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         (tmp_path / "cpu.max").write_text("800000 100000\n", encoding="utf-8")
         (tmp_path / "memory.max").write_text(f"{512 * 1024**2}\n", encoding="utf-8")  # 512 MiB
@@ -111,7 +111,7 @@ class TestDefaultWorkerCount:
         assert settings_mod.default_worker_count(cgroup_dir=tmp_path) == 1
 
     def test_unlimited_cgroup_max_falls_back_to_host_cpus(self, tmp_path, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         (tmp_path / "cpu.max").write_text("max 100000\n", encoding="utf-8")
         (tmp_path / "memory.max").write_text("max\n", encoding="utf-8")
@@ -120,7 +120,7 @@ class TestDefaultWorkerCount:
         assert settings_mod.default_worker_count(cgroup_dir=tmp_path) == 6
 
     def test_unlimited_cpu_with_numeric_memory_still_applies_memory_cap(self, tmp_path, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         (tmp_path / "cpu.max").write_text("max 100000\n", encoding="utf-8")
         (tmp_path / "memory.max").write_text(f"{4 * 1024**3}\n", encoding="utf-8")
@@ -129,13 +129,13 @@ class TestDefaultWorkerCount:
         assert settings_mod.default_worker_count(cgroup_dir=tmp_path) == 2
 
     def test_missing_cgroup_dir_falls_back_to_host_cpus(self, tmp_path, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         monkeypatch.setattr(settings_mod, "_available_host_cpus", lambda: 8)
         assert settings_mod.default_worker_count(cgroup_dir=tmp_path / "nonexistent") == 4
 
     def test_fractional_cpu_quota_and_malformed_files_handled_safely(self, tmp_path, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         monkeypatch.setattr(settings_mod, "_available_host_cpus", lambda: 8)
         (tmp_path / "cpu.max").write_text("50000 100000\n", encoding="utf-8")  # 0.5 CPU
@@ -146,14 +146,14 @@ class TestDefaultWorkerCount:
         assert settings_mod.default_worker_count(cgroup_dir=tmp_path) == 4
 
     def test_explicit_api_workers_env_var_wins(self, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         monkeypatch.setattr(settings_mod, "default_worker_count", lambda: 1)
         monkeypatch.setenv("PCAP_HUNTER_API_WORKERS", "5")
         assert APISettings.from_env().workers == 5
 
     def test_api_settings_uses_default_worker_count_when_env_unset(self, monkeypatch):
-        from app.api import settings as settings_mod
+        from app.services import job_capacity as settings_mod
 
         monkeypatch.delenv("PCAP_HUNTER_API_WORKERS", raising=False)
         monkeypatch.setattr(settings_mod, "default_worker_count", lambda: 3)

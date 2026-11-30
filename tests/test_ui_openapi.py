@@ -545,3 +545,14 @@ def test_evidence_validation_does_not_log_rejected_record_values(monkeypatch, tm
     assert response.status_code == 500
     assert response.json() == {"detail": "internal_server_error"}
     assert "secret" not in caplog.text
+
+
+def test_bootstrap_supports_gzip_without_changing_payload(monkeypatch, tmp_path):
+    client, _, _ = _client(monkeypatch, tmp_path)
+    plain = client.get("/api/ui/bootstrap", headers={"Accept-Encoding": "identity"})
+    compressed = client.get("/api/ui/bootstrap", headers={"Accept-Encoding": "gzip"})
+    assert plain.status_code == compressed.status_code == 200
+    assert "content-encoding" not in plain.headers
+    assert compressed.headers["content-encoding"] == "gzip"
+    assert compressed.json() == plain.json()
+    assert int(compressed.headers["content-length"]) < int(plain.headers["content-length"])

@@ -1,0 +1,254 @@
+"""Submit durable jobs and execute them from a single service per deployment."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import threading
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from app.database.job_store import LEASE_PREFIX, JobCapacityError, JobLease
+from app.database.models import JobKind, JobStatus
+from app.database.repository import CaseRepository
+from app.services.job_capacity import configured_worker_count
+from app.services.job_worker import (
+    ERROR_INPUT_MISSING,
+    JOB_SWEEP_INTERVAL_SECONDS,
+    JobSubmission,
+    QueueFullError,
+    _job_input_available,
+    _job_options,
+    _mp_context,
+    _worker_run,
+    build_queued_job,
+    recover_stale_running_jobs,
+)
+from app.services.job_worker import (
+    cancel_queued_job as cancel_queued_job,
+)
+from app.services.paths import DataPaths
+
+logger = logging.getLogger(__name__)
+MIN_POLL_SECONDS = 0.10
+MAX_POLL_SECONDS = 2.0
+JobExecution = Callable[[str, str, str, dict, str | None, JobLease], None]
+
+
+def jobs_mode() -> str:
+    """Select the embedded service for one server or an external shared service."""
+    mode = os.environ.get("PCAP_HUNTER_JOBS_MODE", "in-process")
+    if mode not in {"in-process", "external"}:
+        raise ValueError("PCAP_HUNTER_JOBS_MODE must be in-process or external")
+    return mode
+
+
+class DurableJobQueue:
+    """Request-side admission. SQLite retains accepted work across server restarts."""
+
+    def __init__(self, repo: CaseRepository, queue_depth: int) -> None:
+        self._repo = repo
+        self._queue_depth = queue_depth
+
+    def enqueue(self, submission: JobSubmission) -> str:
+        message = "Waiting for the jobs service to claim this job"
+        job = build_queued_job(submission, progress_message=message)
+        job.progress_stage = "Waiting for jobs service"
+        try:
+            return self._repo.create_job(job, queue_depth=self._queue_depth)
+        except JobCapacityError as exc:
+            raise QueueFullError(str(exc)) from exc
+
+    def dispatch(self, job_id: str) -> None:
+        """Publish an agent job to its existing offline spool."""
+        job = self._repo.get_job(job_id)
+        if job and job.status == JobStatus.QUEUED and job.kind == JobKind.AGENT_ANALYSIS:
+            if not _job_options(job).get("_agent_id"):
+                self._repo.fail_job_if_active(job.id, "job_kind_mismatch", "Agent job has no agent principal.")
+                return
+            from app.agents.spool import dispatch
+
+            dispatch(job)
+
+
+def claim_job(repo: CaseRepository, job_id: str, *, expected_owner: str | None) -> JobLease | None:
+    """Acquire an execution lease. A new token fences off any prior attempt."""
+    lease = JobLease(job_id=job_id, token=LEASE_PREFIX + uuid.uuid4().hex)
+    return lease if repo.claim_job_lease(lease, expected_owner=expected_owner) else None
+
+
+def _init_worker() -> None:
+    # The server handles Ctrl-C and drains; workers finish their in-flight work.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+class JobsService:
+    """Own the process pool and submit at most one claimed job per worker slot."""
+
+    def __init__(self, repo: CaseRepository, max_workers: int) -> None:
+        self._repo = repo
+        self._max_workers = max_workers
+        self._executor: ProcessPoolExecutor | None = None
+        self._active: dict[Future, JobLease] = {}
+        self._next_sweep = 0.0
+        self._closed = False
+
+    def __enter__(self) -> JobsService:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.shutdown()
+
+    def _reap(self) -> None:
+        broken = False
+        for future, lease in list(self._active.items()):
+            if not future.done():
+                continue
+            error = future.exception()
+            if error is not None:
+                broken |= isinstance(error, BrokenProcessPool)
+                logger.error("Worker exited while executing job %s: %s", lease.job_id, error)
+                self._fail(lease, "worker_crashed", "The worker exited before finishing this job. Resubmit to retry.")
+            else:
+                self._fail(lease, "worker_incomplete", "The worker returned without recording a job outcome.")
+            del self._active[future]
+        if broken and self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def _fail(self, lease: JobLease, code: str, detail: str) -> None:
+        self._repo.fail_job_if_active(
+            lease.job_id, code, detail, from_status=JobStatus.RUNNING, owner_token=lease.token
+        )
+
+    def run_once(self, *, execute: JobExecution = _worker_run) -> bool:
+        """Claim available work and submit the job body through the execution seam."""
+        if self._closed:
+            raise RuntimeError("Jobs service has already shut down")
+        self._reap()
+        slots = self._max_workers - len(self._active)
+        if not slots:
+            return False
+
+        submitted = False
+        for job in self._repo.list_dispatchable_jobs(slots):
+            lease = claim_job(self._repo, job.id, expected_owner=job.owner_token)
+            if lease is None:
+                continue
+            options = _job_options(job)
+            if job.kind != JobKind.UNKNOWN and not _job_input_available(self._repo, job, options):
+                self._fail(lease, ERROR_INPUT_MISSING, "The capture or analysis input is missing. Resubmit to retry.")
+                continue
+            try:
+                if self._executor is None:
+                    self._executor = ProcessPoolExecutor(
+                        max_workers=self._max_workers, mp_context=_mp_context(), initializer=_init_worker
+                    )
+                future = self._executor.submit(
+                    execute, job.id, str(self._repo._db_path), job.pcap_path, options, None, lease
+                )
+            except BrokenProcessPool:
+                self._fail(lease, "worker_crashed", "The worker pool exited during dispatch. Resubmit to retry.")
+                self._executor.shutdown(wait=True)
+                self._executor = None
+                break
+            except Exception:
+                self._fail(lease, "worker_start_failed", "The job could not start. Resubmit to retry.")
+                raise
+            self._active[future] = lease
+            submitted = True
+        return submitted
+
+    def serve(self, stop: threading.Event) -> None:
+        """Poll with bounded idle backoff, stopping intake before draining the pool."""
+        interval = MIN_POLL_SECONDS
+        with self:
+            while not stop.is_set():
+                worked = self.run_once()
+                if time.monotonic() >= self._next_sweep:
+                    # Legacy in-flight rows already persisted by an older server.
+                    recover_stale_running_jobs(self._repo, confirm_stale=True)
+                    self._next_sweep = time.monotonic() + JOB_SWEEP_INTERVAL_SECONDS
+                interval = MIN_POLL_SECONDS if worked or self._active else min(interval * 2, MAX_POLL_SECONDS)
+                stop.wait(interval)
+
+    def shutdown(self) -> None:
+        """Stop claiming jobs and wait for workers and their subprocesses to finish."""
+        self._closed = True
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        self._reap()
+
+
+# Multiple lifespan users in the same server process share one service per database.
+_embedded_lock = threading.Lock()
+_embedded: dict[Path, tuple[threading.Thread, threading.Event, int]] = {}
+
+
+def _start_embedded(repo: CaseRepository, max_workers: int) -> Path:
+    db_path = repo._db_path.resolve()
+    with _embedded_lock:
+        if db_path in _embedded:
+            thread, stop, users = _embedded[db_path]
+        else:
+            stop = threading.Event()
+            service = JobsService(repo, max_workers)
+            thread = threading.Thread(target=service.serve, args=(stop,), name="jobs-service")
+            thread.start()
+            users = 0
+        _embedded[db_path] = thread, stop, users + 1
+    return db_path
+
+
+def _stop_embedded(db_path: Path) -> None:
+    with _embedded_lock:
+        thread, stop, users = _embedded[db_path]
+        if users > 1:
+            _embedded[db_path] = thread, stop, users - 1
+        else:
+            stop.set()
+            thread.join()
+            del _embedded[db_path]
+
+
+@asynccontextmanager
+async def jobs_lifespan(repo: CaseRepository, max_workers: int) -> AsyncIterator[None]:
+    """Lease the embedded service for a server lifespan when configured."""
+    if jobs_mode() == "external":
+        yield
+        return
+    db_path = _start_embedded(repo, max_workers)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(_stop_embedded, db_path)
+
+
+def main() -> None:
+    """Run the external service against the shared case database."""
+    from app.utils.logger import get_logger
+
+    get_logger("app")
+    paths = DataPaths.resolve()
+    paths.assert_safe_database_locations()
+    service = JobsService(CaseRepository(str(paths.cases_db)), configured_worker_count())
+    stop = threading.Event()
+
+    def request_stop(signum, frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    service.serve(stop)
+
+
+if __name__ == "__main__":
+    main()

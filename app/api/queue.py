@@ -1,29 +1,10 @@
-"""Job queue interface and in-process implementation."""
+"""Compatibility import for callers of the former API-owned job worker."""
 
-from __future__ import annotations
-
-import asyncio
-import json
-import logging
-import multiprocessing
-import os
-import socket
 import sys
-import threading
-import time
-import uuid
-from abc import ABC, abstractmethod
-from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
-from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
-import pandas as pd
+from app.services import job_worker
 
+<<<<<<< HEAD
 from app import config as C
 from app.database.models import Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
@@ -1731,3 +1712,7 @@ def cancel_queued_job(repo: CaseRepository, job_id: str) -> bool:
     against the worker's RUNNING flip — missing or non-queued jobs return False.
     """
     return repo.cancel_job_if_queued(job_id)
+=======
+# Keep the old import path and its patch targets on the same module object.
+sys.modules[__name__] = job_worker
+>>>>>>> claude/review-roadmap

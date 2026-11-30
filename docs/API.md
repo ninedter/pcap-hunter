@@ -2256,7 +2256,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_DATA_DIR` | `data` | Canonical writable data root (`DataPaths.resolve()`); explicit per-path overrides below still apply |
 | `PCAP_HUNTER_API_DB_PATH` | (unset — two files) | When unset, cases live in `<data>/cases.db` and API keys in `<data>/api_keys.db`. When set, **both** repositories use this single SQLite file |
-| `PCAP_HUNTER_API_UPLOADS_DIR` | `data/api_uploads` | Where submitted PCAPs are stored |
+| `PCAP_HUNTER_API_UPLOADS_DIR` | `data/api_uploads` | Where submitted PCAPs are stored. See the [Compose upload directory example](../README.md#customize-the-compose-upload-directory) for a shared path |
 | `PCAP_HUNTER_API_ARTIFACTS_DIR` | `data/carved` | Carved-artifact root swept by GC |
 | `PCAP_HUNTER_API_REPORTS_DIR` | `data/reports` | Cache directory for on-demand PDF reports (legacy alias: `PCAP_HUNTER_REPORTS_DIR`) |
 

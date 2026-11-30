@@ -397,7 +397,8 @@ Compose notes:
 - The workbench (`POST /api/ui/uploads`) and Integrations API capture upload
   (`POST /api/v1/pcaps`) stream multipart request chunks **directly** into
   destination files under `./data/api_uploads` by default (`/app/data/api_uploads`
-  in Compose). Set `PCAP_HUNTER_API_UPLOADS_DIR` to override the destination.
+  in Compose). To override the destination, follow the
+  [Compose upload directory example](#customize-the-compose-upload-directory).
   These routes need free space at the destination (`./data` or
   `PCAP_HUNTER_DATA_BIND` with the default upload directory). Case-scoped
   agent submissions (`POST /api/v1/agent/captures`) first parse the multipart
@@ -427,18 +428,51 @@ Compose notes:
   start after upgrading, the application copies an existing key from the home
   volume, verifies it can decrypt saved credentials, then removes the old copy.
   The pinned `hostname:` still supports migration of older machine-derived
-  ciphertext. Before backing up or restoring, suspend submissions, stop the UI
-  and API, and let `pcap-hunter-jobs` drain and stop. Stop any other writers,
-  including the agent launcher, and wait for any active agent job containers
-  to finish. Keep the two named volumes together with the database and captures
-  on the data bind (`./data` by default). Restore all of them before restarting
-  services so saved credentials can be decrypted with their matching key.
+  ciphertext. Before backing up or restoring, suspend submissions. Keep
+  `pcap-hunter-api` and `pcap-hunter-agent-worker` running until all queued and
+  running agent jobs reach `done`, `failed`, or `cancelled`. The API broker
+  saves successful results to SQLite. Check job status through
+  `GET /api/v1/agent/jobs/{job_id}` with an agent key that has `jobs:read` for
+  the case. Then stop the UI, API, agent launcher, and any other writers. Let
+  `pcap-hunter-jobs` drain and stop. Keep the two named volumes together with
+  the database and captures on the data bind (`./data` by default). Restore
+  all of them before restarting services.
 - LM Studio running on the host is reachable from the container —
   `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
 - Subscription mode reaches a helper on the host at `http://host.docker.internal:28765`;
   start it with `make subscription-bridge`. See [LLM subscription mode](#llm-subscription-mode).
 - A second compose service (`pcap-hunter-api`) serves the Integrations API on
   port 8000 from the same image.
+
+#### Customize the Compose upload directory
+
+Use a Compose override to give the UI and API the same absolute container
+path. A shell export or `.env` entry by itself leaves the stock Compose
+services on the default. The API uses this directory for cleanup, and the
+jobs service reads the absolute path saved with each job.
+
+Save this as `compose.uploads.yml` beside `docker-compose.yml`. The example
+reuses the `/app/data` bind mount shared by the UI, API, and jobs service.
+
+```yaml
+services:
+  pcap-hunter-ui:
+    environment:
+      PCAP_HUNTER_API_UPLOADS_DIR: /app/data/custom_uploads
+  pcap-hunter-api:
+    environment:
+      PCAP_HUNTER_API_UPLOADS_DIR: /app/data/custom_uploads
+```
+
+```bash
+docker compose -f docker-compose.yml -f compose.uploads.yml up -d
+```
+
+Use both files for subsequent Compose commands. If you choose a path outside
+`/app/data`, add a shared mount at that same container path on
+`pcap-hunter-ui`, `pcap-hunter-api`, and `pcap-hunter-jobs`. Give UID 1000
+write access to the upload directory and keep enough free space for captures.
+Include any separate upload mount in the data backup.
 
 ### Option B — Standalone install (host development & optional legacy Streamlit UI)
 

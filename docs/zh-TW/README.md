@@ -281,7 +281,7 @@ app/
 │   └── yara_scan.py # YARA 規則掃描（具時間預算上限）
 ├── reports/         # PDF 報告產生（WeasyPrint + SVG 圖表、charts.py 與 colors.py）
 ├── security/        # 網路對外連線政策、解析器環境與 rlimit 隔離、OPSEC 強化與資料清理
-├── services/        # 應用程式服務（jobs.py 共用佇列與工作程序集區、分析、設定、路徑）
+├── services/        # 應用程式服務（jobs.py 共用工作佇列與處理程序集區、分析、設定、路徑）
 ├── threat_intel/    # MITRE ATT&CK 對應
 ├── web/             # 正式 FastAPI UI 服務、選用啟動 token、React 靜態檔案
 ├── ui/              # 選用舊版 Streamlit 介面（`pip install -e '.[legacy]'`）
@@ -335,12 +335,34 @@ Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入。若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。
-- 工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）會將 multipart 上傳請求區塊**直接**串流寫入 預設目錄 `./data/api_uploads`（Compose 容器內為 `/app/data/api_uploads`）。可設定 `PCAP_HUNTER_API_UPLOADS_DIR` 指定其他目錄，並確認上傳目的地有足夠的可用空間。限案件範圍的代理程式擷取提交端點（`POST /api/v1/agent/captures`）先由 Starlette 解析 multipart 請求。較小的檔案暫存在記憶體，較大的檔案寫到 `TMPDIR`（Compose 容器內為 `/app/upload-tmp`）。複製到上傳目錄時，檔案大小上限為 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 與 100 MiB 中較小的值，先前的暫存檔仍可能超過此上限。請在 `pcap-hunter-upload-tmp` 為代理程式上傳與工具預留暫存空間。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
+- 工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）會將 multipart 上傳請求區塊**直接**串流寫入預設目錄 `./data/api_uploads`（Compose 容器內為 `/app/data/api_uploads`）。若要改用其他目錄，請參考[自訂 Compose 上傳目錄的範例](#自訂-compose-上傳目錄)。限案件範圍的代理程式擷取提交端點（`POST /api/v1/agent/captures`）先由 Starlette 解析 multipart 請求。較小的檔案暫存在記憶體，較大的檔案寫到 `TMPDIR`（Compose 容器內為 `/app/upload-tmp`）。複製到上傳目錄時，檔案大小上限為 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 與 100 MiB 中較小的值，先前的暫存檔仍可能超過此上限。請在 `pcap-hunter-upload-tmp` 為代理程式上傳與工具預留暫存空間。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
 - Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，但此旗標**只**停用整合 API 每小時清理對**已儲存案件**的自動過期刪除，**不會**保留磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3/JA3S 紀錄、關聯結果、時間軸與 IOC）保存在 SQLite 中，重新開啟分析或重新整理報告時不需依賴原始 Zeek log；而超過 7 天的原始 Zeek 執行目錄仍會在每次啟用 Zeek 的分析時清除，超過 30 天的提取檔執行目錄也會在下次酬載提取及 API 清理時清除。分析管道只會清理執行目錄。API 每小時清理也會移除提取目錄下已逾期的舊版獨立檔案。被清除的提取檔路徑將無法再存取。另請注意，每小時清理排程**僅**由 `pcap-hunter-api` 執行——若僅啟動 UI（不含 API），舊上傳檔、快取 PDF 與已完成工作不會有每小時自動清理。
-- 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份或還原前，請先暫停提交，停止 UI 與 API，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。其他仍會寫入資料的程序（包括代理程式啟動器）也要停止，並等候仍在執行的代理工作容器結束。請一併備份兩個具名 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
+- 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態。API 中介服務會將成功的結果儲存至 SQLite。可使用對該案件具備 `jobs:read` 權限的代理程式金鑰，透過 `GET /api/v1/agent/jobs/{job_id}` 查詢狀態。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併備份兩個具名 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
+
+#### 自訂 Compose 上傳目錄
+
+請使用 Compose 覆寫檔，為 UI 和 API 設定相同的容器絕對路徑。只在 shell 匯出變數或寫入 `.env` 時，原始 Compose 設定仍會使用預設目錄。API 會清理此目錄中的逾期檔案，工作服務則會依每筆工作紀錄中的絕對路徑讀取擷取檔。
+
+將以下內容儲存為 `compose.uploads.yml`，放在 `docker-compose.yml` 旁。此範例使用 UI、API 和工作服務共用的 `/app/data` 綁定掛載。
+
+```yaml
+services:
+  pcap-hunter-ui:
+    environment:
+      PCAP_HUNTER_API_UPLOADS_DIR: /app/data/custom_uploads
+  pcap-hunter-api:
+    environment:
+      PCAP_HUNTER_API_UPLOADS_DIR: /app/data/custom_uploads
+```
+
+```bash
+docker compose -f docker-compose.yml -f compose.uploads.yml up -d
+```
+
+後續執行 Compose 指令時，請一併指定這兩個檔案。若選擇 `/app/data` 以外的目錄，請在 `pcap-hunter-ui`、`pcap-hunter-api` 和 `pcap-hunter-jobs` 掛載相同的資料目錄，並使用相同的容器路徑。請授予 UID 1000 上傳目錄的寫入權限，為擷取檔預留足夠空間，並在備份資料時納入另外掛載的上傳目錄。
 
 ### 方案 B — 獨立安裝（主機開發與選用舊版 Streamlit 介面）
 
@@ -418,7 +440,7 @@ make docker-up   # 以 Docker 執行 v3 工作台（支援的方式）→ http:/
 
 在瀏覽器中開啟 `http://localhost:8501`。Docker 是執行本文件所述 v3 工作台的支援方式。
 
-在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選密鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器（請勿使用 `docker compose restart`，它會保留舊的環境變數）。啟動日誌會印出 `http://localhost:8501/?token=...` 啟動網址（使用 `PCAP_HUNTER_UI_TOKEN` 時開啟 `/?token=<自選密鑰>`）；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui/*` 請求皆須附帶該 Cookie。交換 Cookie 並**不會**消耗該 token——只要該密鑰仍有效，啟動網址皆可**重複使用**，請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重啟或重建 `pcap-hunter-ui` 都會輪替新的隨機啟動 token；使用 `PCAP_HUNTER_UI_TOKEN` 時則維持固定，直到修改環境變數並以 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，工作階段 Cookie 密鑰都會在每次 UI 重啟時輪替）。本機回環 Docker 快速開始預設不啟用。
+在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選金鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器（請勿使用 `docker compose restart`，它會保留舊的環境變數）。啟動日誌會印出 `http://localhost:8501/?token=...` 啟動網址（使用 `PCAP_HUNTER_UI_TOKEN` 時開啟 `/?token=<自選金鑰>`）；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui/*` 請求皆須附帶該 Cookie。交換 Cookie 並**不會**消耗該 token——只要該金鑰仍有效，啟動網址皆可**重複使用**，請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重啟或重建 `pcap-hunter-ui` 都會輪替新的隨機啟動 token；使用 `PCAP_HUNTER_UI_TOKEN` 時則維持固定，直到修改環境變數並以 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，工作階段 Cookie 金鑰都會在每次 UI 重啟時輪替）。本機回環 Docker 快速開始預設不啟用。
 
 以下兩種主機端做法與它**並不等同**：
 

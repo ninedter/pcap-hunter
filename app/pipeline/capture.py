@@ -2,12 +2,45 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import time
 
 from app.security.parser_exec import parser_command
 from app.utils.common import find_bin
 from app.utils.logger import log_runtime_error
+
+_LAUNCH_TIMEOUT_SECONDS = 10
+
+
+def _launch_capture(cmd: list[str]) -> tuple[subprocess.Popen, bool]:
+    options = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,  # Keep tshark and its children in a separate process group.
+    }
+    if os.name != "posix":
+        argv, env = parser_command(cmd)
+        return subprocess.Popen(argv, env=env, **options), False
+
+    status, launcher_status = socket.socketpair()
+    with status:
+        with launcher_status:
+            status_fd = launcher_status.fileno()
+            argv, env = parser_command(cmd, exec_status_fd=status_fd)
+            proc = subprocess.Popen(argv, env=env, pass_fds=(status_fd,), **options)
+        # The launcher writes a byte on exec failure or closes its end on exec.
+        status.settimeout(_LAUNCH_TIMEOUT_SECONDS)
+        try:
+            return proc, bool(status.recv(1))
+        except OSError as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise RuntimeError(f"Could not verify Tshark launch: {exc}") from exc
 
 
 class LiveCapture:
@@ -55,22 +88,18 @@ class LiveCapture:
         ]
 
         try:
-            argv, env = parser_command(cmd)
-            self.process = subprocess.Popen(
-                argv,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,  # Create a new process group to kill it safely
-            )
-            self.start_time = time.time()
-
-            # Wait a moment to see if it crashes immediately (e.g. permissions)
-            time.sleep(0.5)
-            if self.process.poll() is not None:
-                _, stderr = self.process.communicate()
-                raise RuntimeError(f"Tshark exited immediately: {stderr.strip()}")
+            process, exec_failed = _launch_capture(cmd)
+            if not exec_failed:
+                start_time = time.time()
+                # Check for immediate capture errors (e.g. interface permissions) after exec.
+                try:
+                    process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    self.process = process
+                    self.start_time = start_time
+                    return
+            _, stderr = process.communicate()
+            raise RuntimeError(f"Tshark exited immediately: {stderr.strip()}")
 
         except Exception as e:
             log_runtime_error(f"Failed to start tshark: {e}")

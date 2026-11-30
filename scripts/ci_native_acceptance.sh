@@ -67,11 +67,21 @@ list_native_sources() {
     awk -v start="$start" -v end="$end" '
         function flush() {
             if (buf == "") return
-            if (buf ~ /^(COPY|ADD)[[:space:]]/ && buf !~ /^(COPY|ADD)[[:space:]]+--from=/) {
-                n = split(buf, tokens, /[[:space:]]+/)
-                for (i = 2; i < n; i++) {
-                    if (tokens[i] ~ /^--/) continue
-                    print tokens[i]
+            if (toupper(buf) ~ /^(COPY|ADD)[[:space:]]/) {
+                args = buf
+                sub(/^[^[:space:]]+[[:space:]]+/, "", args)
+                from_stage = 0
+                while (args ~ /^--[^[:space:]]+[[:space:]]+/) {
+                    if (args ~ /^--from=/) from_stage = 1
+                    sub(/^--[^[:space:]]+[[:space:]]+/, "", args)
+                }
+                if (args ~ /^\[/) {
+                    buf = ""
+                    exit 64
+                }
+                if (!from_stage) {
+                    n = split(args, tokens, /[[:space:]]+/)
+                    for (i = 1; i < n; i++) print tokens[i]
                 }
             }
             rest = buf
@@ -88,6 +98,7 @@ list_native_sources() {
             if (NR < start) next
             if (end > 0 && NR >= end) next
             line = $0
+            sub(/^[[:space:]]+/, "", line)
             sub(/[[:space:]]+$/, "", line)
             if (buf != "") {
                 buf = buf " " line
@@ -101,11 +112,14 @@ list_native_sources() {
             flush()
         }
         END { flush() }
-    ' "$dockerfile" > "$out"
-    status=$?
-    if [ "$status" -ne 0 ]; then
+    ' "$dockerfile" > "$out" || {
+        status=$?
+        if [ "$status" -eq 64 ]; then
+            printf 'ci_native_acceptance.sh: JSON-form COPY/ADD is unsupported in native cache inputs: %s\n' \
+                "$dockerfile" >&2
+        fi
         exit "$status"
-    fi
+    }
 }
 
 append_hashed_file() {
@@ -342,6 +356,7 @@ cmd_native_cache_keys() {
         # Fail closed if Dockerfile stage markers changed: hash the Dockerfile,
         # the toolchain snapshot, and every file under docker/ so a patch or
         # build script cannot keep serving a stale native binary.
+        list_native_sources "$dockerfile" 1 0 /dev/null
         zeek_manifest=$(mktemp) || exit 1
         append_tree_manifest "$context/docker" "$context" "$zeek_manifest"
         zeek_stage=$(mktemp) || exit 1
@@ -407,12 +422,17 @@ cmd_run_test_image() {
 cmd_test_web_builder() {
     require_env PLATFORM
     docker buildx build --load --platform "$PLATFORM" --target web-builder -t pcap-hunter:web-test .
+    # The Node runner tests load the Playwright config and use a writable e2e
+    # tree for generated results. Copy it into the disposable container.
     docker run --rm \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/tests:/web/tests:ro" \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/scripts:/web/scripts:ro" \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/worker:/web/worker:ro" \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/.openai:/web/.openai:ro" \
-        --entrypoint sh pcap-hunter:web-test -c 'npm run build && npm run test:ui && npm audit --omit=dev'
+        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/e2e:/tmp/workbench-e2e:ro" \
+        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/playwright.config.mjs:/web/playwright.config.mjs:ro" \
+        --entrypoint sh pcap-hunter:web-test -c \
+        'mkdir -p e2e && cp -R /tmp/workbench-e2e/. e2e/ && npm run build && npm run test:ui && npm audit --omit=dev'
 }
 
 cmd_build_runtime_candidate() {

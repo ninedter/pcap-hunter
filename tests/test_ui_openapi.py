@@ -396,7 +396,8 @@ def test_settings_validation_errors_follow_the_declared_schema(monkeypatch, tmp_
 
 
 def test_oversized_whois_projection_returns_an_intentional_error(monkeypatch, tmp_path):
-    client, _, _ = _client(monkeypatch, tmp_path)
+    client, _, manager = _client(monkeypatch, tmp_path)
+    manager.set("cfg_egress_policy", "intel-only")
     monkeypatch.setattr(web_app, "get_whois_info", lambda target: {"raw": "x" * (4 * 1024 * 1024)})
 
     response = client.get("/api/ui/whois", params={"target": "example.com"})
@@ -459,7 +460,7 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
     assert len(submissions) == 2
     assert all("_llm_provider" in submission.options for submission in submissions)
     assert UiSettingsSaved.model_validate(
-        client.put("/api/ui/settings", json={"cfg_llm_language": "US English"}).json()
+        client.put("/api/ui/settings", json={"cfg_llm_language": "US English", "cfg_egress_policy": "full"}).json()
     )
     assert UiModelsResponse.model_validate(client.post("/api/ui/llm/models", json={"provider": "lmstudio"}).json())
     assert UiSubscriptionStatus.model_validate(

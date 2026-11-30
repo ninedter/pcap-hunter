@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 
 from app import config as C
 from app.security.parser_exec import parser_command
@@ -8,7 +9,9 @@ from app.utils.common import find_bin
 from app.utils.logger import log_runtime_error
 
 
-def count_packets_fast(pcap_path: str) -> int | None:
+def count_packets_fast(pcap_path: str, *, on_incomplete_timeout: Callable[[], None] | None = None) -> int | None:
+    """Count packets with fallback, optionally reporting a timeout without a complete count."""
+    timed_out = False
     # Try capinfos first (fastest)
     capinfos = find_bin("capinfos")
     if capinfos:
@@ -30,6 +33,7 @@ def count_packets_fast(pcap_path: str) -> int | None:
         except subprocess.CalledProcessError as e:
             log_runtime_error(f"Capinfos failed: {e.stderr}")
         except Exception as e:
+            timed_out = isinstance(e, subprocess.TimeoutExpired)
             log_runtime_error(f"Unexpected error during capinfos count: {e}")
 
     # Fallback to tshark
@@ -52,6 +56,9 @@ def count_packets_fast(pcap_path: str) -> int | None:
         except subprocess.CalledProcessError as e:
             log_runtime_error(f"Tshark count failed: {e.stderr}")
         except Exception as e:
+            timed_out |= isinstance(e, subprocess.TimeoutExpired)
             log_runtime_error(f"Unexpected error during tshark count: {e}")
 
+    if timed_out and on_incomplete_timeout is not None:
+        on_incomplete_timeout()
     return None

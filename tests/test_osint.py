@@ -399,6 +399,17 @@ class TestProbeProviders:
             probe_providers(ALL_KEYS, timeout=5.0)
         assert all(call.kwargs.get("timeout") == 5.0 for call in get.call_args_list)
 
+    def test_probe_disables_redirects_on_requests_with_provider_credentials(self):
+        redirect = _mock_response(302, None)
+        get = MagicMock(return_value=redirect)
+        with _patched_session(get):
+            results = probe_providers({"VT_KEY": "dummy-provider-key"})
+
+        get.assert_called_once()
+        assert get.call_args.kwargs["headers"]["x-apikey"] == "dummy-provider-key"
+        assert get.call_args.kwargs["allow_redirects"] is False
+        assert next(row for row in results if row["provider"] == "VirusTotal")["status"] == PROBE_RESULT_UNREACHABLE
+
     def test_probe_network_error_redacts_query_and_header_secrets(self):
         secret = "shodan-secret-value"
         pool = HTTPSConnectionPool(host="api.shodan.io", port=443)

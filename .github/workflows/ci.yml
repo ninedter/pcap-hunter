@@ -157,11 +157,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require fast gate checks
+        shell: bash
         env:
           QUICK_RESULT: ${{ needs.quick.result }}
           PYTHON_FAST_RESULT: ${{ needs.python-fast.result }}
         run: |
-          test "$QUICK_RESULT" = success
+          test "$QUICK_RESULT" = success &&
           test "$PYTHON_FAST_RESULT" = success
 
   # ==========================================================================

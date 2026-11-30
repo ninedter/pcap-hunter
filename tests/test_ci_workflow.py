@@ -366,6 +366,64 @@ def _run_cache_keys(
         return parsed
 
 
+def test_native_web_builder_supplies_the_playwright_runner_inputs() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        docker = Path(tmp) / "docker"
+        docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+        docker.chmod(0o755)
+        completed = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "test-web-builder"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                "PLATFORM": "linux/amd64",
+                "GITHUB_WORKSPACE": str(REPO_ROOT),
+            },
+        )
+    args = completed.stdout.splitlines()
+    frontend = REPO_ROOT / "prototype-friendly-ui"
+    assert f"{frontend}/e2e:/tmp/workbench-e2e:ro" in args
+    assert f"{frontend}/playwright.config.mjs:/web/playwright.config.mjs:ro" in args
+    assert "cp -R /tmp/workbench-e2e/. e2e/" in args[-1].split(" && ")
+    assert "npm run test:ui" in args[-1].split(" && ")
+
+
+def test_native_cache_keys_reject_json_form_copy_before_publishing() -> None:
+    original = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    source = "docker/verify_wolfi_toolchain.sh"
+    destination = "/tmp/verify_wolfi_toolchain.sh"
+    with tempfile.TemporaryDirectory() as tmp:
+        dockerfile = Path(tmp) / "Dockerfile"
+        output = Path(tmp) / "github-output"
+        for prefix in ("COPY", "copy --chmod=755"):
+            mutated = original.replace(f"COPY {source} {destination}", f'{prefix} ["{source}", "{destination}"]', 1)
+            assert mutated != original
+            dockerfile.write_text(mutated, encoding="utf-8")
+            completed = subprocess.run(
+                ["sh", str(ACCEPTANCE_SCRIPT), "native-cache-keys"],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "ARCH": "amd64",
+                    "ZEEK_BUILD_JOBS": "4",
+                    "WOLFI_TOOLCHAIN_ID": _TOOLCHAIN_A,
+                    "DOCKERFILE_PATH": str(dockerfile),
+                    "NATIVE_COMPONENTS_PATH": str(REPO_ROOT / "docker/native-components.json"),
+                    "NATIVE_CONTEXT": str(REPO_ROOT),
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            assert completed.returncode != 0
+            assert "JSON-form COPY/ADD is unsupported" in completed.stderr
+            assert completed.stdout == ""
+            assert not output.exists()
+
+
 def test_native_cache_key_invalidates_on_any_binary_input_change() -> None:
     dockerfile_src = REPO_ROOT / "Dockerfile"
     components_src = REPO_ROOT / "docker/native-components.json"
@@ -599,11 +657,13 @@ def _assert_required_gate(workflow: dict) -> None:
 
     (gate,) = test_job["steps"]
     _assert_normal_step(gate)
+    assert gate.get("shell") == "bash", "gate must use GitHub Actions' fail-fast Bash shell"
     env = gate.get("env", {})
     assert len(env) == len(FAST_REQUIRED_JOBS)
     assert set(env.values()) == {f"${{{{ needs.{job}.result }}}}" for job in FAST_REQUIRED_JOBS}
     checks = {f'test "${name}" = success' for name in env}
-    assert set(_executable_lines(gate.get("run", ""))) == checks, "gate must require success from each fast job"
+    commands = " ".join(_executable_lines(gate.get("run", ""))).split(" && ")
+    assert len(commands) == len(checks) and set(commands) == checks, "gate must require success from each fast job"
 
 
 def _logical_dockerfile_lines(text: str) -> list[str]:
@@ -917,6 +977,9 @@ def test_gate_checker_rejects_cycles_masked_jobs_and_partial_success_checks() ->
     def mask_fast_failure(mutated: dict) -> None:
         mutated["jobs"]["python-fast"]["continue-on-error"] = "${{ true }}"
 
+    def disable_shell_fail_fast(mutated: dict) -> None:
+        mutated["jobs"]["test"]["steps"][0]["shell"] = "bash {0}"
+
     rejected(depend_on_platform)
     rejected(cycle_through_test)
     rejected(disable_corpus)
@@ -924,6 +987,7 @@ def test_gate_checker_rejects_cycles_masked_jobs_and_partial_success_checks() ->
     rejected(drop_python_comparison)
     rejected(skip_gate_step)
     rejected(mask_fast_failure)
+    rejected(disable_shell_fail_fast)
 
 
 def test_acceptance_steps_are_executable_commands_in_order() -> None:
@@ -1014,6 +1078,8 @@ if __name__ == "__main__":
         test_python_fast_job_covers_contracts_and_fast_python_subset,
         test_slow_path_preserves_native_matrix_corpus_and_benchmark,
         test_ci_and_release_share_native_acceptance_script_without_inline_duplication,
+        test_native_web_builder_supplies_the_playwright_runner_inputs,
+        test_native_cache_keys_reject_json_form_copy_before_publishing,
         test_native_cache_key_invalidates_on_any_binary_input_change,
         test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle,
         test_dockerfile_native_package_installs_are_bound_to_the_toolchain_snapshot,

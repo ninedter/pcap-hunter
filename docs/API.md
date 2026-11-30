@@ -1509,7 +1509,10 @@ All settings are read from environment variables at startup. Defaults are suitab
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_PCAP_TTL_DAYS` | `7` | Days to keep uploaded PCAPs |
-| `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` | `30` | Days to keep carved artifacts — applies to both loose files and per-run output directories under the artifacts root, and to cached PDF reports (regenerated on demand). See [Garbage Collection](#garbage-collection) for the interaction with the runner's own 7-day run-dir pruning |
+| `PCAP_HUNTER_CASE_TTL_DAYS` | `0` | Days to keep saved cases; `0` keeps them indefinitely. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` also disables case expiry |
+| `PCAP_HUNTER_CAPTURE_TTL_DAYS` | `7` | Days to keep uploaded PCAPs; falls back to `PCAP_HUNTER_API_PCAP_TTL_DAYS` when unset |
+| `PCAP_HUNTER_CARVED_TTL_DAYS` | `30` | Days to keep carved files and per-run directories in both API GC and runner pruning; falls back to `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` when unset. `0` keeps them indefinitely |
+| `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` | `30` | Legacy carved TTL fallback and cached PDF TTL (reports regenerate on demand) |
 | `PCAP_HUNTER_API_JOB_TTL_DAYS` | `30` | Days to keep finished job records (afterwards `GET /jobs/{id}` returns 404) |
 
 ### Storage
@@ -1652,14 +1655,13 @@ Agent-submitted jobs are owned by the offline launcher and are not touched by th
 
 An hourly background task (`_gc_loop`) automatically cleans up:
 
-- Uploaded PCAPs older than `pcap_ttl_days` (default 7)
-- Carved artifacts older than `artifact_ttl_days` (default 30) — each pipeline
+- Uploaded PCAPs older than the capture TTL (default 7), except those needed by queued or running jobs
+- Saved cases older than the case TTL (default: keep indefinitely), excluding recent analyses, report rewrites, notes, and active jobs
+- Carved artifacts older than the carved TTL (default 30) — each pipeline
   run writes into its own subdirectory (`data/carved/<run_id>/`), and GC removes
   both expired loose files and expired run directories (symlinks are never
-  followed). Independently of GC, the pipeline runner also prunes run
-  directories older than 7 days (`RUN_DIR_RETENTION_SECONDS`) at the start of
-  each new run, so artifacts are effectively retained for 7 days regardless of
-  the API TTL.
+  followed). The pipeline runner uses the same TTL to prune run directories
+  before the next carve run. A zero TTL disables both cleanup paths.
 - Cached PDF reports older than `artifact_ttl_days` — safe to reap because the report endpoint regenerates on demand
 - Finished job records older than `job_ttl_days` (default 30)
 - **Rows orphaned by deleted cases** — analyses (plus their IOCs and notes), case-level notes, tag links, and jobs whose case no longer exists are reconciled out of the database on every sweep (`orphaned_rows_deleted` counter in the GC log line). This heals historical deletes that removed only the case row and would otherwise leave stale indicators serving in the IOC feed forever.

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from urllib.parse import urlsplit
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response
 
 logger = logging.getLogger(__name__)
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_SESSION_COOKIE = "pcap_hunter_ui_session"
 
 # Content-Security-Policy for the built React workbench and its UI API.
 #
@@ -85,14 +87,25 @@ def _origin(value: str) -> tuple[str, str, int] | None:
 
 
 class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
-    """Reject rebinding hosts, cross-origin API calls, and simple form writes.
+    """Reject rebinding hosts, unauthenticated API calls, and form writes.
 
-    This process deliberately trusts local clients. Agents and remote clients
-    must use the authenticated integrations API rather than this browser API.
+    Token authentication is optional for shared local hosts. Agents and remote
+    clients should use the authenticated integrations API.
     """
 
+    def __init__(self, app, *, launch_token: str | None = None):
+        super().__init__(app)
+        self._launch_token = launch_token
+        self._session_token = secrets.token_urlsafe(32) if launch_token else None
+
     async def dispatch(self, request: Request, call_next):
-        api = request.url.path.startswith("/api/ui/")
+        path = request.scope["path"]
+        api = path == "/api/ui" or path.startswith("/api/ui/")
+        token_values = request.query_params.getlist("token") if self._launch_token else []
+        if token_values:
+            # Uvicorn's access logger reads scope.query_string when it starts
+            # the response. Remove the credential before any response or log.
+            request.scope["query_string"] = b""
 
         def reject(detail: str, status_code: int) -> Response:
             return _harden(JSONResponse({"detail": detail}, status_code=status_code), api=api)
@@ -101,11 +114,36 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
         if target is None or target[1] not in _LOCAL_HOSTS:
             return reject("local_workbench_host_required", 400)
 
+        if self._launch_token and path == "/" and token_values:
+            if (
+                request.method != "GET"
+                or len(token_values) != 1
+                or not secrets.compare_digest(token_values[0].encode(), self._launch_token.encode())
+            ):
+                response = JSONResponse({"detail": "invalid_ui_token"}, status_code=403)
+            else:
+                response = RedirectResponse("/", status_code=303)
+                response.set_cookie(
+                    _SESSION_COOKIE,
+                    self._session_token,
+                    httponly=True,
+                    samesite="strict",
+                    path="/",
+                    secure=request.scope["scheme"] == "https",
+                )
+            _harden(response, api=True)
+            response.headers["Referrer-Policy"] = "no-referrer"
+            return response
+
         if api:
             origin = request.headers.get("origin")
             fetch_site = request.headers.get("sec-fetch-site")
             if (origin is not None and _origin(origin) != target) or fetch_site in {"cross-site", "same-site"}:
                 return reject("same_origin_required", 403)
+            if self._launch_token and not secrets.compare_digest(
+                request.cookies.get(_SESSION_COOKIE, "").encode(), self._session_token.encode()
+            ):
+                return reject("ui_auth_required", 401)
             if request.method not in _SAFE_METHODS and request.url.path != "/api/ui/uploads":
                 content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type != "application/json":

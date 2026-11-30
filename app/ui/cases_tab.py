@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -92,15 +94,15 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
     st.session_state["beacon_df"] = pd.DataFrame.from_records(beacon_records)
     st.session_state["ja3_df"] = pd.DataFrame()
     st.session_state["ja3_analysis"] = {}
+    st.session_state["ja3_coverage"] = "unavailable"
     st.session_state["zeek_tables"] = {
         name: pd.DataFrame.from_records(records)
         for name, records in (session_artifacts.get("zeek_tables") or {}).items()
         if isinstance(records, list)
     }
     st.session_state["carved"] = list(session_artifacts.get("carved") or [])
-    # None (not []) so empty-state rendering says "not available — re-run", rather
-    # than a false "ran clean" for results that simply weren't persisted.
-    st.session_state["correlations"] = analysis.correlations or None
+    # None means historical coverage is unknown; [] means the detector ran clean.
+    st.session_state["correlations"] = analysis.correlations
     st.session_state["attack_timeline"] = analysis.attack_timeline or []
     st.session_state["flow_asymmetry"] = None
     st.session_state["port_anomalies"] = None
@@ -181,7 +183,7 @@ def _batch_saved_timeline(analyses: list[Analysis]) -> list[dict]:
 
 
 def _current_session_artifacts() -> dict:
-    """Capture the bounded evidence needed to reopen the current UI result."""
+    """Capture durable evidence needed to reopen the current UI result."""
     zeek_tables = {}
     for name, table in (st.session_state.get("zeek_tables") or {}).items():
         if isinstance(table, pd.DataFrame):
@@ -192,46 +194,33 @@ def _current_session_artifacts() -> dict:
         if isinstance(beacon_df, pd.DataFrame)
         else []
     )
+    ja3_df = st.session_state.get("ja3_df")
+    ja3_records = (
+        json.loads(ja3_df.to_json(orient="records", date_format="iso")) if isinstance(ja3_df, pd.DataFrame) else []
+    )
     return {
         "zeek_tables": zeek_tables,
         "zeek_log_paths": dict(st.session_state.get("zeek_log_paths") or {}),
         "carved": list(st.session_state.get("carved") or []),
         "beacon_records": beacon_records,
+        "ja3_records": ja3_records,
+        "ja3_analysis": dict(st.session_state.get("ja3_analysis") or {}),
+        "ja3_coverage": st.session_state.get("ja3_coverage") or "unavailable",
         "pipeline_warnings": list(st.session_state.get("pipeline_warnings") or []),
         "pipeline_stages": list(st.session_state.get("pipeline_stages") or []),
         "rdns_map": dict(st.session_state.get("rdns_map") or {}),
     }
 
 
-def _current_saved_findings() -> dict:
-    """Capture the live correlation verdicts and a durable attack timeline."""
-    from app.analysis.narrator import build_saved_findings
-
-    beacon_df = st.session_state.get("beacon_df")
-    beacon_records = (
-        json.loads(beacon_df.to_json(orient="records", date_format="iso"))
-        if isinstance(beacon_df, pd.DataFrame)
-        else []
-    )
-    correlations, attack_timeline = build_saved_findings(
-        features=st.session_state.get("features") or {},
-        osint=st.session_state.get("osint") or {},
-        beacon_records=beacon_records,
-        dns_analysis=st.session_state.get("dns_analysis"),
-        tls_analysis=st.session_state.get("tls_analysis"),
-        yara_results=st.session_state.get("yara_results"),
-    )
-    live = st.session_state.get("correlations")
-    if isinstance(live, list):
-        correlations = [item.to_dict() if hasattr(item, "to_dict") else item for item in live]
-    return {"correlations": correlations, "attack_timeline": attack_timeline}
-
-
 def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
     """Rebuild inexpensive cross-links after durable evidence is restored."""
     features = st.session_state.get("features") or {}
     saved_correlations = [item for analysis in analyses for item in analysis.correlations or []]
-    st.session_state["correlations"] = saved_correlations or None
+    st.session_state["correlations"] = (
+        saved_correlations
+        if all(analysis.correlations is not None for analysis in analyses)
+        else saved_correlations or None
+    )
     st.session_state["flow_asymmetry"] = None
     st.session_state["port_anomalies"] = None
     try:
@@ -244,7 +233,7 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
             st.session_state["port_anomalies"] = detect_port_anomalies(flows)
         rebuilt = []
         for analysis in analyses:
-            if analysis.correlations:
+            if analysis.correlations is not None:
                 continue
             analysis_features = analysis.features or {}
             analysis_flows = analysis_features.get("flows") or []
@@ -265,31 +254,67 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
                     asymmetry_results=asymmetry,
                 )
             )
-        if any(not analysis.correlations for analysis in analyses):
+        if any(analysis.correlations is None for analysis in analyses):
             st.session_state["correlations"] = saved_correlations + rebuilt
     except Exception as exc:
         logger.warning("Could not rebuild restored correlations: %s", exc)
 
-    log_paths = [
-        dict((analysis.session_artifacts or {}).get("zeek_log_paths") or {})
-        for analysis in analyses
-        if (analysis.session_artifacts or {}).get("zeek_log_paths")
+    from app.pipeline.ja3 import analyze_ja3_results
+
+    artifacts = [analysis.session_artifacts or {} for analysis in analyses]
+    coverage = [item.get("ja3_coverage", "unavailable") for item in artifacts]
+    frames = [
+        pd.DataFrame.from_records(item["ja3_records"])
+        for item in artifacts
+        if isinstance(item.get("ja3_records"), list) and item["ja3_records"]
     ]
-    try:
-        if len(log_paths) > 1:
-            from app.pipeline.ja3 import extract_ja3_from_multiple_runs
+    ja3_df = pd.concat(frames, ignore_index=True).drop_duplicates().reset_index(drop=True) if frames else pd.DataFrame()
+    if len(analyses) == 1:
+        ja3_analysis = artifacts[0].get("ja3_analysis") or {}
+    elif all(value == "complete" for value in coverage):
+        ja3_analysis = analyze_ja3_results(ja3_df)
+    else:
+        ja3_analysis = {}
+    st.session_state["ja3_df"] = ja3_df
+    st.session_state["ja3_analysis"] = ja3_analysis
+    st.session_state["ja3_coverage"] = (
+        "complete"
+        if all(value == "complete" for value in coverage)
+        else "not_run"
+        if all(value == "not_run" for value in coverage)
+        else "unavailable"
+    )
 
-            ja3_df, ja3_analysis = extract_ja3_from_multiple_runs(log_paths)
-        elif log_paths:
-            from app.pipeline.zeek import extract_ja3_from_zeek_tables
 
-            ja3_df, ja3_analysis = extract_ja3_from_zeek_tables(log_paths[0])
-        else:
-            ja3_df, ja3_analysis = pd.DataFrame(), {}
-        st.session_state["ja3_df"] = ja3_df
-        st.session_state["ja3_analysis"] = ja3_analysis
-    except Exception as exc:
-        logger.warning("Could not rebuild restored JA3 state: %s", exc)
+def backfill_saved_ja3(repo: CaseRepository, analysis_id: str) -> bool:
+    """Explicitly save JA3 evidence from a historical analysis's retained log.
+
+    Args:
+        repo: Case repository holding the historical analysis.
+        analysis_id: Analysis selected by an analyst.
+
+    Returns:
+        Whether complete derived rows were saved. Case opening never calls this.
+    """
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    analysis = repo.get_analysis(analysis_id)
+    if analysis is None:
+        return False
+    artifacts = dict(analysis.session_artifacts or {})
+    if "ja3_coverage" in artifacts:
+        return False
+    evidence = derive_ja3_evidence(artifacts.get("zeek_log_paths") or {})
+    if evidence.coverage != "complete":
+        return False
+    artifacts.update(
+        ja3_records=evidence.records,
+        ja3_analysis=evidence.summary,
+        ja3_coverage=evidence.coverage,
+    )
+    analysis.session_artifacts = artifacts
+    repo.save_analysis(analysis)
+    return True
 
 
 def restore_analyses_to_session(analyses: list[Analysis]) -> None:
@@ -637,6 +662,16 @@ def _render_case_analyses(case: Case, repo: CaseRepository):
             with col2:
                 st.markdown(f"**Flows:** {len(analysis.features.get('flows', []))}")
 
+            artifacts = analysis.session_artifacts or {}
+            if "ja3_coverage" not in artifacts and (artifacts.get("zeek_log_paths") or {}).get("ssl.log"):
+                st.caption("Historical JA3 evidence is unavailable until it is backfilled from the retained Zeek log.")
+                if st.button("Backfill JA3 from retained log", key=f"ja3_backfill_{analysis.id}"):
+                    if backfill_saved_ja3(repo, analysis.id):
+                        st.success("JA3 evidence saved. This analysis can now be reopened without the Zeek log.")
+                        st.rerun()
+                    else:
+                        st.warning("The Zeek ssl.log is no longer available; JA3 evidence remains unavailable.")
+
             if st.session_state.get("restored_analysis_id") == analysis.id:
                 st.caption("Loaded — the Dashboard and Results tabs show this analysis.")
             elif st.button("Load into Dashboard", key=f"restore_{analysis.id}"):
@@ -857,10 +892,6 @@ def _quick_save_analysis():
         return
 
     repo = _get_repo()
-    attack_mapping = st.session_state.get("attack_mapping")
-    if hasattr(attack_mapping, "to_dict"):
-        attack_mapping = attack_mapping.to_dict()
-
     # Create case
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
     case = Case(
@@ -869,26 +900,7 @@ def _quick_save_analysis():
     )
     case_id = repo.create_case(case)
 
-    # Create analysis
-    analysis = Analysis(
-        case_id=case_id,
-        pcap_path=st.session_state.get("__pcap_path", ""),
-        packet_count=st.session_state.get("__total_pkts", 0),
-        features=features,
-        osint=st.session_state.get("osint") or {},
-        report=st.session_state.get("report") or "",
-        yara_results=st.session_state.get("yara_results"),
-        dns_analysis=st.session_state.get("dns_analysis"),
-        tls_analysis=st.session_state.get("tls_analysis"),
-        attack_mapping=attack_mapping,
-        capture_metrics=st.session_state.get("capture_metrics"),
-        session_artifacts=_current_session_artifacts(),
-        **_current_saved_findings(),
-    )
-
-    # Extract IOCs
-    analysis.iocs = repo.extract_iocs(analysis)
-    repo.save_analysis(analysis)
+    analysis = _save_current_analysis(case_id, repo)
     # the live session already holds this analysis — block the auto-restore from wiping non-persisted results
     st.session_state["restored_analysis_id"] = analysis.id
 
@@ -906,30 +918,50 @@ def _add_current_analysis_to_case(case: Case):
         return
 
     repo = _get_repo()
-    attack_mapping = st.session_state.get("attack_mapping")
-    if hasattr(attack_mapping, "to_dict"):
-        attack_mapping = attack_mapping.to_dict()
-
-    analysis = Analysis(
-        case_id=case.id,
-        pcap_path=st.session_state.get("__pcap_path", ""),
-        packet_count=st.session_state.get("__total_pkts", 0),
-        features=features,
-        osint=st.session_state.get("osint") or {},
-        report=st.session_state.get("report") or "",
-        yara_results=st.session_state.get("yara_results"),
-        dns_analysis=st.session_state.get("dns_analysis"),
-        tls_analysis=st.session_state.get("tls_analysis"),
-        attack_mapping=attack_mapping,
-        capture_metrics=st.session_state.get("capture_metrics"),
-        session_artifacts=_current_session_artifacts(),
-        **_current_saved_findings(),
-    )
-
-    analysis.iocs = repo.extract_iocs(analysis)
-    repo.save_analysis(analysis)
+    analysis = _save_current_analysis(case.id, repo)
     # the live session already holds this analysis — block the auto-restore from wiping non-persisted results
     st.session_state["restored_analysis_id"] = analysis.id
 
     st.success(f"Added analysis to case {case.id}")
     st.rerun()
+
+
+def _save_current_analysis(case_id: str, repo: CaseRepository) -> Analysis:
+    """Normalize the live legacy session and use the shared finalization path."""
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.services.analysis import finalize_analysis
+
+    artifacts = _current_session_artifacts()
+    pcap_path = str(st.session_state.get("__pcap_path") or "")
+    capture = Path(pcap_path) if pcap_path else None
+    pcap_hash = ""
+    if capture is not None and capture.is_file():
+        with capture.open("rb") as stream:
+            pcap_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    source = FinalizationInput(
+        case_id=case_id,
+        pcap_path=pcap_path,
+        pcap_hash=pcap_hash,
+        packet_count=int(st.session_state.get("__total_pkts") or 0),
+        features=st.session_state.get("features") or {},
+        osint=st.session_state.get("osint") or {},
+        yara_results=st.session_state.get("yara_results"),
+        dns_analysis=st.session_state.get("dns_analysis"),
+        tls_analysis=st.session_state.get("tls_analysis"),
+        beacon_records=artifacts["beacon_records"],
+        zeek_tables=artifacts["zeek_tables"],
+        zeek_log_paths=artifacts["zeek_log_paths"],
+        ja3=Ja3Evidence(
+            records=artifacts["ja3_records"],
+            summary=artifacts["ja3_analysis"],
+            coverage=artifacts["ja3_coverage"],
+        ),
+        carved_items=artifacts["carved"],
+        stages_run=artifacts["pipeline_stages"],
+        warnings=artifacts["pipeline_warnings"],
+        duration_seconds=artifacts.get("duration_seconds"),
+        report=st.session_state.get("report") or "",
+        provenance=None,
+        rdns_map=artifacts["rdns_map"],
+    )
+    return finalize_analysis(source, repo=repo)

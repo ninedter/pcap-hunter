@@ -5,7 +5,7 @@ import json
 import time
 
 from app.agents.spool import atomic_json, collect, dispatch
-from app.database.models import Case, Job, JobStatus
+from app.database.models import Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 
 
@@ -21,6 +21,7 @@ def setup_job(tmp_path, monkeypatch):
         case_id="0123456789ab",
         pcap_path=str(source),
         options_json=json.dumps({"_agent_id": "a_test", "osint_enabled": False, "llm_enabled": False}),
+        kind=JobKind.AGENT_ANALYSIS,
     )
     repo.create_job(job)
     dispatch(job)

@@ -125,8 +125,8 @@ score, enrichment state, and WHOIS access.
 
 Flow, DNS, TLS, JA3/JA3S, Zeek, carved payload metadata, and YARA datasets remain
 available with exact timestamps, capture lineage, protocol details, packet counts,
-and byte counts. With saved-case preservation enabled, raw Zeek logs remain for JA3
-reconstruction while per-run carved files become eligible for pruning after 30 days.
+and byte counts. Saved JA3 evidence remains available after expired per-run Zeek
+directories are pruned. Per-run carved files become eligible for pruning after 30 days.
 
 ![Raw data workspace in PCAP Hunter v3](docs/images/workbench-v3/08-raw-data.png)
 
@@ -201,7 +201,7 @@ secrets stay write-only and are encrypted at rest.
 ### Concurrent Pipeline Execution
 - **TShark field parsing + Zeek in parallel** — the two heaviest stages run concurrently via ThreadPoolExecutor.
 - **Four-way analysis fan-out** — after the parse join, DNS, TLS, beaconing, and HTTP carving all run concurrently.
-- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other. Expired carved run dirs are pruned on the next carve run; Zeek run dirs are pruned on the next Zeek run only when saved-case preservation is off.
+- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other. Expired carved run dirs are pruned on the next carve run; expired Zeek run dirs are pruned on the next Zeek run.
 - **Bounded subprocesses** — every external tool call (zeek, tshark counting/carving/TLS extraction) runs under an explicit timeout.
 - **Tshark `-c` optimization** — packet limit enforced at the tshark level for zero-waste I/O.
 
@@ -358,8 +358,8 @@ Stages 2–3 (TShark field parsing, Zeek) run in parallel; after that parse join
 (DNS, TLS, beaconing, carving) run concurrently. Zeek and carve write into
 per-run output directories (`data/zeek|carved/<case>_<uuid8>/`) so concurrent
 runs never clobber each other. Carved directories older than 30 days are pruned
-when carving next runs. Zeek directories follow the same rule only when
-`PCAP_HUNTER_PRESERVE_SAVED_DATA` is not set to `1`.
+when carving next runs. Zeek directories older than 7 days are pruned when
+Zeek next runs, including when saved-case preservation is enabled.
 
 ---
 
@@ -391,14 +391,14 @@ Compose notes:
   workbench accepts up to 2 GiB per file by default, 5 GiB per batch, and 50 files.
 - Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable the API's automatic
   cleanup of saved cases. Raw captures and carved files retain their separate
-  expiry windows. This setting also preserves per-run Zeek logs
-  because reopened analyses and refreshed reports still read `ssl.log` for JA3.
+  expiry windows. Saved JA3 evidence supports reopened analyses and refreshed
+  reports after the raw Zeek logs expire.
   Raw carved files can contain malware and accumulate in `./data/carved` until
   the next carve run prunes directories older than 30 days, even with this flag
-  enabled. Without the flag, old Zeek run directories are pruned on the next
-  Zeek run too. Legacy loose files are outside run-directory pruning. Saved
+  enabled. Old Zeek run directories are pruned on the next Zeek run, including
+  with the flag. Legacy loose files are outside run-directory pruning. Saved
   analysis metadata remains in SQLite, but paths to removed carved files no
-  longer resolve. Zeek pruning will return once Phase 2 persists derived JA3.
+  longer resolve.
 - API keys saved in the UI persist in the `pcap-hunter-home` volume, encrypted
   with a random key in the separate `pcap-hunter-config-keys` volume. On first
   start after upgrading, the application copies an existing key from the home
@@ -655,7 +655,7 @@ Check each provider's terms before use:
 | TShark field-parse limit | 200,000 packets | Deep-parse cap |
 | Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
 | Carved run-dir retention | 30 days | Expired `data/carved/` run dirs are pruned on the next carve run; `PCAP_HUNTER_CARVED_TTL_DAYS` overrides legacy `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` (`0` keeps them) |
-| Zeek run-dir retention | 7 days | Expired `data/zeek/` run dirs are pruned on the next Zeek run only without saved-case preservation |
+| Zeek run-dir retention | 7 days | Expired `data/zeek/` run dirs are pruned on the next Zeek run, including with saved-case preservation |
 | Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
 
 ---

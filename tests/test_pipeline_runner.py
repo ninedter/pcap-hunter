@@ -577,19 +577,18 @@ def test_prune_stale_run_dirs_removes_only_old_dirs(tmp_path):
     assert loose_file.exists(), "loose files must not be touched"
 
 
-def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(monkeypatch, tmp_path):
-    """A persisted analysis still needs its ssl.log for legacy restore and report refresh."""
+def test_saved_ja3_evidence_survives_later_run_while_stale_artifacts_are_pruned(monkeypatch, tmp_path):
+    """Persisted JA3 rows survive pruning of their source log and carved payload."""
     import hashlib
     import os
     import struct
     import time
-    from pathlib import Path
 
     from app.database.models import Analysis, Case
     from app.database.repository import CaseRepository
+    from app.pipeline.ja3 import derive_ja3_evidence
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import run_pipeline
-    from app.pipeline.zeek import extract_ja3_from_zeek_tables
 
     _stub_stage_dirs(monkeypatch, tmp_path)
     monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
@@ -607,6 +606,7 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
     )
     payload = carved_dir / "payload.bin"
     payload.write_bytes(b"MZ")
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl_log)})
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case_id = repo.create_case(Case(title="Saved JA3 evidence"))
     analysis_id = repo.save_analysis(
@@ -616,6 +616,9 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
             features={"flows": [], "artifacts": {"ips": []}},
             session_artifacts={
                 "zeek_log_paths": {"ssl.log": str(ssl_log)},
+                "ja3_records": ja3.records,
+                "ja3_analysis": ja3.summary,
+                "ja3_coverage": ja3.coverage,
                 "carved": [
                     {
                         "path": str(payload),
@@ -640,13 +643,11 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
 
     saved = repo.get_analysis(analysis_id)
     assert saved is not None
-    saved_ssl_log = Path(saved.session_artifacts["zeek_log_paths"]["ssl.log"])
-    assert saved_ssl_log.exists()
+    assert not ssl_log.exists()
     assert not carved_dir.exists()
-    ja3_rows, ja3_summary = extract_ja3_from_zeek_tables(saved.session_artifacts["zeek_log_paths"])
-    assert ja3_rows["ja3"].tolist() == ["6734f37431670b3ab4292b8f60f29984"]
-    assert ja3_rows["ja3s"].tolist() == ["3f4e5d6c7b8a9012a3b4c5d6e7f8091a"]
-    assert ja3_summary["malware_detected"] is True
+    assert saved.session_artifacts["ja3_records"][0]["ja3"] == "6734f37431670b3ab4292b8f60f29984"
+    assert saved.session_artifacts["ja3_records"][0]["ja3s"] == "3f4e5d6c7b8a9012a3b4c5d6e7f8091a"
+    assert saved.session_artifacts["ja3_analysis"]["malware_detected"] is True
 
 
 def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):

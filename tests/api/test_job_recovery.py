@@ -31,7 +31,7 @@ from app.api.queue import (
     redispatch_orphaned_queued_jobs,
     set_process_role,
 )
-from app.database.models import Analysis, Case, Job, JobStatus
+from app.database.models import Analysis, Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 
 
@@ -62,10 +62,17 @@ def _dead_pid() -> int:
     return child.pid
 
 
-def _job(repo: CaseRepository, *, pcap: str, owner: str | None, options: dict | None = None) -> str:
+def _job(
+    repo: CaseRepository,
+    *,
+    pcap: str,
+    owner: str | None,
+    options: dict | None = None,
+    kind: JobKind = JobKind.ANALYSIS,
+) -> str:
     case_id = repo.create_case(Case(title="T"))
     return repo.create_job(
-        Job(case_id=case_id, pcap_path=pcap, options_json=json.dumps(options or {}), owner_token=owner)
+        Job(case_id=case_id, pcap_path=pcap, options_json=json.dumps(options or {}), owner_token=owner, kind=kind)
     )
 
 
@@ -216,8 +223,14 @@ def test_legacy_running_row_without_owner_uses_heartbeat_only(repo):
 
 
 def test_agent_jobs_are_never_touched(repo, tmp_path):
-    running = _job(repo, pcap="/tmp/a.pcap", owner=None, options={"_agent_id": "agent-1"})
-    queued = _job(repo, pcap=str(tmp_path / "gone.pcap"), owner=None, options={"_agent_id": "agent-1"})
+    running = _job(repo, pcap="/tmp/a.pcap", owner=None, options={"_agent_id": "agent-1"}, kind=JobKind.AGENT_ANALYSIS)
+    queued = _job(
+        repo,
+        pcap=str(tmp_path / "gone.pcap"),
+        owner=None,
+        options={"_agent_id": "agent-1"},
+        kind=JobKind.AGENT_ANALYSIS,
+    )
     assert repo.start_job_if_queued(running)
     _set_heartbeat(repo, running, age_seconds=600)
     queue = _RecordingQueue()
@@ -335,6 +348,7 @@ def test_report_only_job_is_redispatched_when_its_analysis_exists(repo):
             pcap_path=analysis_id,  # not a file: report jobs read the saved analysis
             options_json=json.dumps({"_job_type": "llm_report", "_analysis_id": analysis_id}),
             owner_token=owner,
+            kind=JobKind.LLM_REPORT,
         )
     )
     lost = repo.create_job(
@@ -343,6 +357,7 @@ def test_report_only_job_is_redispatched_when_its_analysis_exists(repo):
             pcap_path="missing",
             options_json=json.dumps({"_job_type": "llm_report", "_analysis_id": "nope"}),
             owner_token=owner,
+            kind=JobKind.LLM_REPORT,
         )
     )
     queue = _RecordingQueue()
@@ -632,7 +647,7 @@ def test_pool_rebuild_redispatches_this_process_own_queued_jobs(repo, tmp_path, 
     waiting_b = _job(repo, pcap=str(present), owner=mine)
     lost_input = _job(repo, pcap=str(tmp_path / "deleted.pcap"), owner=mine)
     other_service = _job(repo, pcap=str(present), owner=_token("api", os.getpid()))
-    agent = _job(repo, pcap=str(present), owner=mine, options={"_agent_id": "a_test"})
+    agent = _job(repo, pcap=str(present), owner=mine, options={"_agent_id": "a_test"}, kind=JobKind.AGENT_ANALYSIS)
     running = _job(repo, pcap=str(present), owner=mine)
     assert repo.start_job_if_queued(running, owner_token=mine)
     trigger = _job(repo, pcap=str(present), owner=mine)

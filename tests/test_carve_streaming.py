@@ -821,6 +821,36 @@ class TestRunnerTimeoutWarnings:
         cert_line = f"1|10.0.0.1|93.184.216.34|443|{der.hex()}|runner-timeout.example\n"
         carve_line = "1700000000.0\t4\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t198.51.100.7\t\t\n"
 
+        def _fused_line(values: dict[str, str]) -> str:
+            from app.pipeline.tshark_fused import FUSED_FIELDS
+
+            parts = []
+            for field in FUSED_FIELDS:
+                raw = values.get(field, "")
+                parts.append(f'"{raw}"' if raw else "")
+            return "|".join(parts) + "\n"
+
+        fused_output = _fused_line(
+            {
+                "frame.number": "1",
+                "ip.src": "10.0.0.1",
+                "ip.dst": "93.184.216.34",
+                "tcp.dstport": "443",
+                "tls.handshake.certificate": der.hex(),
+                "tls.handshake.extensions_server_name": "runner-timeout.example",
+            }
+        ) + _fused_line(
+            {
+                "frame.time_epoch": "1700000000.0",
+                "tcp.stream": "4",
+                "http.content_type": "text/plain",
+                "http.content_length": "5",
+                "http.file_data": "68656c6c6f",
+                "ip.src": "10.0.0.5",
+                "ip.dst": "198.51.100.7",
+            }
+        )
+
         class _TimeoutPopen(FakePopen):
             def __init__(self, output):
                 super().__init__([])
@@ -829,7 +859,12 @@ class TestRunnerTimeoutWarnings:
             def wait(self, timeout=None):
                 raise subprocess.TimeoutExpired(cmd=["tshark"], timeout=300, output=self._output)
 
+        popen_calls: list[list[str]] = []
+
         def fake_popen(cmd, **kwargs):
+            popen_calls.append(list(cmd))
+            if "tls.handshake.certificate" in cmd and "http.file_data" in cmd:
+                return _TimeoutPopen(fused_output)
             if "tls.handshake.certificate" in cmd:
                 return _TimeoutPopen(cert_line)
             return _TimeoutPopen(carve_line)
@@ -858,6 +893,7 @@ class TestRunnerTimeoutWarnings:
                 progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
             )
 
+        assert len(popen_calls) == 1
         assert WARNING_TLS_CERTS_TIMEOUT in result.warnings
         assert WARNING_CARVE_TIMEOUT in result.warnings
         assert "tls_certs" in result.stages_run

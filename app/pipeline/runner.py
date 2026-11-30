@@ -24,6 +24,7 @@ failures (corrupt PCAP, disk full) raise ``RuntimeError``.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
 import pathlib
@@ -48,7 +49,13 @@ from app.pipeline.http_analysis import analyze_http
 from app.pipeline.pcap_count import count_packets_fast
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
-from app.pipeline.tls_certs import analyze_certificates
+from app.pipeline.tls_certs import analyze_certificates, deep_certificate_extraction_reason
+from app.pipeline.tshark_fused import (
+    FusedSession,
+    activate_fused_session,
+    current_fused_session,
+    reset_fused_session,
+)
 from app.pipeline.zeek import (
     ATTR_BAD_LINES,
     ATTR_TOTAL_ROWS,
@@ -550,8 +557,14 @@ def run_pipeline(
             h.done("HTTP carving skipped: job deadline reached.")
             return
         try:
-            carve_warnings: list[str] = []
-            carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
+            session = current_fused_session()
+            # The fused read records truncation and deadline warnings on the session.
+            # Standalone carving appends to the list this call passes in.
+            carve_warnings = session.warnings if session is not None else []
+            if session is not None and session.carve_phase is not None:
+                carve_phase = session.carve_phase
+            else:
+                carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
             carve_options = {"deadline": options.deadline} if options.deadline is not None else {}
             carved_out = carve_http_payloads(
                 pcap_path, str(carve_run_dir), phase=carve_phase, warnings=carve_warnings, **carve_options
@@ -579,13 +592,36 @@ def run_pipeline(
             h.done("HTTP carving failed.")
 
     jobs = []
+    tls_phase = None
+    carve_phase = None
     if options.do_zeek and zeek_tables:
         jobs.append((_run_dns, progress.start_phase("DNS Analysis")))
-        jobs.append((_run_tls, progress.start_phase("TLS Certificate Analysis")))
+        tls_phase = progress.start_phase("TLS Certificate Analysis")
+        jobs.append((_run_tls, tls_phase))
     if features.get("flows"):
         jobs.append((_run_beacon, progress.start_phase("Beaconing ranking")))
     if options.do_carve:
-        jobs.append((_run_carve, progress.start_phase("HTTP carving (tshark)")))
+        carve_phase = progress.start_phase("HTTP carving (tshark)")
+        jobs.append((_run_carve, carve_phase))
+
+    # One capture read when both stages would otherwise start tshark. Zeek-covered
+    # TLS and an already-expired deadline leave the standalone paths in place.
+    fused_token = None
+    deadline_open = options.deadline is None or not options.deadline.expired()
+    if tls_phase is not None and carve_phase is not None and deadline_open:
+        if deep_certificate_extraction_reason(zeek_full) is not None:
+            wrapped_carve = (
+                DeadlinePhaseHandle(carve_phase, options.deadline) if options.deadline is not None else carve_phase
+            )
+            fused_token = activate_fused_session(
+                FusedSession(
+                    str(pcap_path),
+                    str(carve_run_dir),
+                    deadline=options.deadline,
+                    tls_phase=tls_phase,
+                    carve_phase=wrapped_carve,
+                )
+            )
 
     # Detector outputs are plain dicts. The frames themselves must not be named
     # here: the coverage test weakrefs the full tables and expects them gone
@@ -597,27 +633,33 @@ def run_pipeline(
     notice_err: Exception | None = None
     files_err: Exception | None = None
     http_exfil_rows: list = []
-    if jobs:
-        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
-            futures = [pool.submit(fn, h) for fn, h in jobs]
-            try:
-                for fut in as_completed(futures):
-                    fut.result()
-            finally:
-                # Copy what the detectors need, then drop the full tables before
-                # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
-                http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
-                http_out, http_err = _run_detector(
-                    zeek_full.get("http.log") if zeek_full else None, lambda frame: analyze_http(frame, profile=profile)
-                )
-                notice_out, notice_err = _run_detector(
-                    zeek_full.get("notice.log") if zeek_full else None, analyze_notices
-                )
-                files_out, files_err = _run_detector(
-                    zeek_full.get("files.log") if zeek_full else None, extract_file_hashes
-                )
-                zeek_full = {}
-        _emit_heartbeat()
+    try:
+        if jobs:
+            with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
+                # ThreadPoolExecutor does not copy contextvars. Both stages must see the session.
+                futures = [pool.submit(contextvars.copy_context().run, fn, h) for fn, h in jobs]
+                try:
+                    for fut in as_completed(futures):
+                        fut.result()
+                finally:
+                    # Copy what the detectors need, then drop the full tables before
+                    # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
+                    http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
+                    http_out, http_err = _run_detector(
+                        zeek_full.get("http.log") if zeek_full else None,
+                        lambda frame: analyze_http(frame, profile=profile),
+                    )
+                    notice_out, notice_err = _run_detector(
+                        zeek_full.get("notice.log") if zeek_full else None, analyze_notices
+                    )
+                    files_out, files_err = _run_detector(
+                        zeek_full.get("files.log") if zeek_full else None, extract_file_hashes
+                    )
+                    zeek_full = {}
+            _emit_heartbeat()
+    finally:
+        if fused_token is not None:
+            reset_fused_session(fused_token)
     zeek_full = {}
 
     # Assemble results in canonical order so stages_run/warnings stay deterministic.

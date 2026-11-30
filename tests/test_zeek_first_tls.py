@@ -1,0 +1,133 @@
+"""Zeek-first TLS: deep tshark extraction runs only for a named missing field."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+
+from app.pipeline.tls_certs import (
+    ZEEK_TLS_REQUIRED_FIELDS,
+    analyze_certificates,
+    deep_certificate_extraction_reason,
+)
+
+
+def _covered_tables(fingerprint: str = "ab" * 32) -> dict[str, pd.DataFrame]:
+    """ssl.log and x509.log that carry every field the TLS stage scores from."""
+    ssl = pd.DataFrame(
+        [
+            {
+                "frame.time_epoch": "1700000000.0",
+                "fingerprint_sha256": fingerprint,
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "203.0.113.9",
+                "id.resp_p": 443,
+                "server_name": "evil.example",
+                "uid": "Czeek1",
+            }
+        ]
+    )
+    x509 = pd.DataFrame(
+        [
+            {
+                "fingerprint": fingerprint,
+                "certificate.subject": "CN=evil.example,O=Evil",
+                "certificate.issuer": "CN=evil.example,O=Evil",
+                "certificate.not_valid_before": "1600000000",
+                "certificate.not_valid_after": "1800000000",
+                "certificate.key_type": "rsa",
+                "certificate.key_length": 512,
+                "certificate.sig_alg": "sha1WithRSAEncryption",
+                "host_cert": True,
+            }
+        ]
+    )
+    return {"ssl.log": ssl, "x509.log": x509}
+
+
+def _stock_ssl() -> pd.DataFrame:
+    """A Zeek 9 ssl.log row: connection time and SHA-1 chain, no frame time."""
+    return pd.DataFrame(
+        [
+            {
+                "ts": "1700000000.0",
+                "uid": "Cstock",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "203.0.113.9",
+                "id.resp_p": 443,
+                "server_name": "bench.example",
+                "cert_chain_fps": "0123456789abcdef" * 4,
+            }
+        ]
+    )
+
+
+def test_required_fields_are_an_explicit_table():
+    assert "frame.time_epoch" in ZEEK_TLS_REQUIRED_FIELDS["ssl.log"]
+    assert "fingerprint_sha256" in ZEEK_TLS_REQUIRED_FIELDS["ssl.log"]
+    assert "fingerprint" in ZEEK_TLS_REQUIRED_FIELDS["x509.log"]
+    assert "certificate.key_length" in ZEEK_TLS_REQUIRED_FIELDS["x509.log"]
+
+
+def test_stock_zeek_logs_name_the_missing_frame_time():
+    tables = {"ssl.log": _stock_ssl(), "x509.log": pd.DataFrame([{"fingerprint": "ab" * 32}])}
+    assert deep_certificate_extraction_reason(tables) == "missing-field:ssl.log:frame.time_epoch"
+
+
+def test_missing_x509_log_is_its_own_reason():
+    """A complete ssl.log still names the absent x509.log, not an ssl column."""
+    tables = _covered_tables()
+    del tables["x509.log"]
+    assert deep_certificate_extraction_reason(tables) == "missing-log:x509.log"
+
+
+def test_absent_tables_need_deep_extraction():
+    assert deep_certificate_extraction_reason(None) == "zeek-tables-absent"
+    assert deep_certificate_extraction_reason({}) == "missing-log:ssl.log"
+
+
+def test_sha1_fingerprint_is_not_treated_as_sha256():
+    tables = _covered_tables(fingerprint="ab" * 20)
+    assert deep_certificate_extraction_reason(tables) == "fingerprint-not-sha256"
+
+
+def test_covered_zeek_logs_skip_tshark_and_keep_the_alert_record():
+    tables = _covered_tables()
+    assert deep_certificate_extraction_reason(tables) is None
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("deep tshark extraction ran despite covered Zeek logs")
+
+    with patch("app.pipeline.tls_certs.extract_certificates_tshark", side_effect=_boom):
+        result = analyze_certificates(
+            pcap_path="capture.pcap",
+            zeek_tables=tables,
+            reference_time=datetime.fromtimestamp(1700000000, tz=timezone.utc),
+        )
+
+    assert result["alerts"]["self_signed_count"] == 1
+    assert result["alerts"]["high_risk_count"] == 1
+    assert result["certificate_alerts"][0]["type"] == "self_signed"
+    assert result["certificate_alerts"][0]["dst_ip"] == "203.0.113.9"
+    assert result["certificate_alerts"][0]["dst_port"] == 443
+    assert result["certificate_alerts"][0]["server_name"] == "evil.example"
+    assert result["certificate_alerts"][0]["fingerprint_sha256"] == "ab" * 32
+    assert result["certificate_alerts"][0]["source"] == "tshark"
+    assert result["timed_out"] is False
+
+
+def test_stock_logs_still_call_tshark():
+    tables = {"ssl.log": _stock_ssl(), "x509.log": pd.DataFrame([{"fingerprint": "cd" * 32, "host_cert": True}])}
+    with patch("app.pipeline.tls_certs.extract_certificates_tshark", return_value=[]) as extract:
+        analyze_certificates(pcap_path="capture.pcap", zeek_tables=tables)
+    extract.assert_called_once()
+
+
+@pytest.mark.parametrize("drop", ["frame.time_epoch", "fingerprint_sha256"])
+def test_each_missing_ssl_column_is_named(drop: str):
+    tables = _covered_tables()
+    tables["ssl.log"] = tables["ssl.log"].drop(columns=[drop])
+    assert deep_certificate_extraction_reason(tables) == f"missing-field:ssl.log:{drop}"

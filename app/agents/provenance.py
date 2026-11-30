@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,9 @@ from pathlib import Path
 from app.agents.registry import digest
 from app.security.egress import EgressPolicy, new_egress_receipt
 from app.security.parser_exec import parser_command
+from app.services.paths import DataPaths
+from app.services.settings import RunSettings, run_profile
+from app.utils.config_manager import get_config_manager
 
 RECEIPT_OPTIONS = frozenset(
     {
@@ -54,23 +58,26 @@ def capture_provenance(job, options):
     selected = selected_options(options)
     rule_hashes = []
     if options.get("do_yara", True):
-        from app import config as C
-        from app.utils.config_manager import get_config_manager
-
         try:
-            configured = get_config_manager().load().get("cfg_yara_rules_dir")
+            configured = get_config_manager().load_saved().get("cfg_yara_rules_dir")
         except (OSError, ValueError):
             configured = None
         directories = (
             [Path(configured)]
             if configured
-            else [Path(__file__).resolve().parents[1] / "data" / "yara", C.DATA_DIR / "yara_rules"]
+            else [Path(__file__).resolve().parents[1] / "data" / "yara", DataPaths.resolve().yara_rules]
         )
         for directory in directories:
             if directory.is_dir():
                 for rule in sorted(directory.rglob("*")):
                     if not rule.is_symlink() and rule.suffix.lower() in {".yar", ".yara"} and rule.is_file():
                         rule_hashes.append(hashlib.sha256(rule.read_bytes()).hexdigest())
+    try:
+        saved_settings = get_config_manager().load_saved()
+    except (OSError, ValueError):
+        saved_settings = {}
+    effective = RunSettings.resolve(explicit=options, saved=saved_settings, environ=os.environ)
+    rules_sha256 = digest(rule_hashes) if rule_hashes else None
     return {
         "schema_version": "1",
         "run_id": job.id,
@@ -82,6 +89,7 @@ def capture_provenance(job, options):
             or (EgressPolicy.INTEL_ONLY if options.get("osint_enabled") is True else "offline")
         ),
         "tool_versions": versions,
-        "rules_sha256": digest(rule_hashes) if rule_hashes else None,
+        "rules_sha256": rules_sha256,
         "rules_coverage": "hashed" if rule_hashes else "none_or_unavailable",
+        "run_profile": run_profile(effective, tool_versions=versions, rules_sha256=rules_sha256),
     }

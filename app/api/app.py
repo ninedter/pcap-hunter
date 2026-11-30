@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import pathlib
 import re
 import secrets
 import time
@@ -28,6 +27,7 @@ from app.api.deps import get_key_repo, get_settings, get_usage_tracker
 from app.api.queue import job_sweep_loop, recover_jobs_at_boot
 from app.api.routers import admin, cases, health, iocs, jobs, pcaps
 from app.api.settings import FULL_SCOPE_RECOVERY_HINT, NoKeysConfiguredError
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -84,16 +84,16 @@ async def _gc_loop() -> None:
     from app.api.gc import gc_sweep
 
     settings = get_settings()
-    uploads = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", "data/api_uploads"))
-    artifacts = pathlib.Path(os.environ.get("PCAP_HUNTER_API_ARTIFACTS_DIR", "data/carved"))
-    reports = pathlib.Path(
-        os.environ.get("PCAP_HUNTER_API_REPORTS_DIR") or os.environ.get("PCAP_HUNTER_REPORTS_DIR", "data/reports")
-    )
+    paths = DataPaths.resolve()
 
     while True:
         try:
             gc_sweep(
-                repo=get_repo(), settings=settings, uploads_dir=uploads, artifacts_dir=artifacts, reports_dir=reports
+                repo=get_repo(),
+                settings=settings,
+                uploads_dir=paths.uploads,
+                artifacts_dir=paths.carved,
+                reports_dir=paths.reports,
             )
         except Exception:
             logger.exception("gc_sweep failed")

@@ -13,6 +13,7 @@ from app import config as C
 from app.api.feed import parse_feed_timestamp
 from app.api.settings import APISettings
 from app.database.repository import CaseRepository
+from app.services.paths import DataPaths
 from app.utils.retention import carved_ttl_days
 
 logger = logging.getLogger(__name__)
@@ -27,9 +28,7 @@ def gc_sweep(
 ) -> dict[str, int]:
     """Run one GC pass. Returns counters for telemetry."""
     if reports_dir is None:
-        reports_dir = pathlib.Path(
-            os.environ.get("PCAP_HUNTER_API_REPORTS_DIR") or os.environ.get("PCAP_HUNTER_REPORTS_DIR", "data/reports")
-        )
+        reports_dir = DataPaths.resolve().reports
     case_ttl = _retention_days("PCAP_HUNTER_CASE_TTL_DAYS", C.CASE_TTL_DAYS_DEFAULT)
     capture_ttl = _retention_days(
         "PCAP_HUNTER_CAPTURE_TTL_DAYS", getattr(settings, "pcap_ttl_days", C.CAPTURE_TTL_DAYS_DEFAULT)

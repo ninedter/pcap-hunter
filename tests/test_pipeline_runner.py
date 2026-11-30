@@ -354,15 +354,13 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     """
     import pandas as pd
 
-    import app.config as config
     import app.pipeline.runner as R
 
     zeek_base = tmp_path / "zeek"
     carve_base = tmp_path / "carved"
     zeek_base.mkdir(parents=True, exist_ok=True)
     carve_base.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(config, "ZEEK_DIR", zeek_base)
-    monkeypatch.setattr(config, "CARVE_DIR", carve_base)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path))
 
     captured = {"zeek_dirs": [], "carve_dirs": []}
 
@@ -381,6 +379,57 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
     monkeypatch.setattr(R, "carve_http_payloads", _fake_carve)
     return captured
+
+
+def test_run_pipeline_uses_custom_data_root_without_reimport(monkeypatch, tmp_path):
+    """A worker can receive its data root after the runner module was imported."""
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "custom"))
+    seen = []
+    monkeypatch.setattr(
+        "app.pipeline.runner.run_zeek", lambda _pcap, directory, phase=None: seen.append(directory) or {}
+    )
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        PipelineOptions(do_pyshark=False, do_carve=False, pre_count=False),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert len(seen) == 1
+    from pathlib import Path
+
+    assert Path(seen[0]).parent == (tmp_path / "custom" / "zeek").resolve()
+
+
+def test_run_pipeline_honors_legacy_directory_monkeypatches(monkeypatch, tmp_path):
+    """Stage calls must use patched compatibility aliases, not real data paths."""
+    from pathlib import Path
+
+    from app import config as C
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    captured = _stub_stage_dirs(monkeypatch, tmp_path / "configured")
+    patched_zeek = tmp_path / "patched-zeek"
+    patched_carved = tmp_path / "patched-carved"
+    monkeypatch.setattr(C, "ZEEK_DIR", patched_zeek)
+    monkeypatch.setattr(C, "CARVE_DIR", patched_carved)
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        _zeek_carve_only_options(),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert Path(captured["zeek_dirs"][0]).parent == patched_zeek
+    assert Path(captured["carve_dirs"][0]).parent == patched_carved
 
 
 def _zeek_carve_only_options():

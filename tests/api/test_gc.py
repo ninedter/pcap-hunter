@@ -608,6 +608,39 @@ def test_api_gc_loop_still_sweeps_raw_files_when_cases_are_preserved(tmp_path, m
     assert not old_capture.exists()
 
 
+def test_api_gc_loop_uses_custom_data_root_from_another_working_directory(tmp_path, monkeypatch):
+    from app.api import deps
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    data_root = tmp_path / "custom-data"
+    uploads = data_root / "api_uploads"
+    uploads.mkdir(parents=True)
+    old_capture = uploads / "expired.pcap"
+    old_capture.write_bytes(b"pcap")
+    old_time = (datetime.now() - timedelta(days=10)).timestamp()
+    os.utime(old_capture, (old_time, old_time))
+    working_dir = tmp_path / "operator"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(data_root))
+    monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", "1")
+    monkeypatch.delenv("PCAP_HUNTER_API_UPLOADS_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_API_ARTIFACTS_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_API_REPORTS_DIR", raising=False)
+    monkeypatch.setattr(deps, "get_repo", lambda: repo)
+    monkeypatch.setattr(api_app, "get_settings", lambda: _settings(tmp_path))
+
+    async def stop_after_sweep(_seconds):
+        raise RuntimeError("stop_gc_test")
+
+    monkeypatch.setattr(api_app.asyncio, "sleep", stop_after_sweep)
+    with pytest.raises(RuntimeError, match="stop_gc_test"):
+        asyncio.run(api_app._gc_loop())
+
+    assert not old_capture.exists()
+
+
 def test_negative_legacy_capture_ttl_preserves_files(tmp_path, monkeypatch):
     monkeypatch.delenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", raising=False)
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))

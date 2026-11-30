@@ -15,7 +15,10 @@ from app.api.models import JobLinks, PcapSubmissionForm, PcapSubmissionResponse
 from app.api.queue import JobSubmission, QueueFullError
 from app.api.upload_stream import stream_capture_multipart
 from app.database.models import Case, CaseStatus, Severity
-from app.security.egress import EgressKind, EgressPolicy, allows
+from app.security.egress import EgressPolicy
+from app.services.paths import DataPaths
+from app.services.settings import RunSettings, effective_option_snapshot
+from app.utils.config_manager import get_config_manager
 
 router = APIRouter(prefix="/api/v1/pcaps", tags=["ingress"])
 _UPLOAD_REQUEST_BODY = {
@@ -39,13 +42,13 @@ _UPLOAD_REQUEST_BODY = {
     },
 }
 
-UPLOADS_DIR_DEFAULT = pathlib.Path("data/api_uploads")
+UPLOADS_DIR_DEFAULT = DataPaths.resolve(environ={}).uploads
 logger = logging.getLogger(__name__)
 
 
 def _uploads_dir() -> pathlib.Path:
     """Upload root also used by the agent submission route."""
-    path = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", str(UPLOADS_DIR_DEFAULT)))
+    path = DataPaths.resolve().uploads
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -72,7 +75,9 @@ async def submit_pcap(
     settings=Depends(get_settings),
 ) -> PcapSubmissionResponse:
     case_id = uuid.uuid4().hex[:8]
-    out_path = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", str(UPLOADS_DIR_DEFAULT))) / f"{case_id}.pcap"
+    # The streaming parser creates this directory only after its request-size
+    # preflight passes. Agent submission still uses _uploads_dir() to create it.
+    out_path = DataPaths.resolve().uploads / f"{case_id}.pcap"
     try:
         captures, fields = await stream_capture_multipart(
             request,
@@ -102,18 +107,33 @@ async def submit_pcap(
     except ValidationError as exc:
         out_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
-    # Legacy osint_enabled=true opts into intelligence egress when no policy is
-    # supplied. An explicit policy is always the upper bound.
-    policy = (
+    # API ingress defaults offline. The legacy osint_enabled=true field opts
+    # into intelligence-only egress unless a policy was explicitly supplied.
+    selected_policy = (
         form.egress_policy
         if "egress_policy" in form.model_fields_set
         else EgressPolicy.INTEL_ONLY
         if form.osint_enabled
         else EgressPolicy.OFFLINE
     )
-    effective_osint = ("osint_enabled" not in form.model_fields_set or form.osint_enabled) and allows(
-        policy, EgressKind.OSINT
-    )
+    # The Integrations API has no LLM opt-in field. Preserve its existing
+    # detector-only contract even if saved workbench settings enable LLMs.
+    explicit: dict[str, object] = {"egress_policy": selected_policy.value, "llm_enabled": False}
+    if "osint_enabled" in form.model_fields_set:
+        explicit["osint_enabled"] = form.osint_enabled
+    if form.pyshark_packet_limit is not None:
+        explicit["pyshark_packet_limit"] = form.pyshark_packet_limit
+    try:
+        saved = get_config_manager().load_saved()
+    except (OSError, ValueError):
+        logger.warning("Saved run settings unavailable; using environment and submission values")
+        saved = {}
+    try:
+        run_settings = RunSettings.resolve(explicit=explicit, saved=saved, environ=os.environ)
+    except ValueError as exc:
+        out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     case = Case(
         id=case_id,
         title=form.name or captures[0].filename or f"api-{case_id}",
@@ -121,16 +141,7 @@ async def submit_pcap(
         severity=Severity.from_str(form.severity_hint or "medium"),
         tags=form.parsed_tags(),
     )
-    options = {
-        "osint_enabled": effective_osint,
-        "egress_policy": policy.value,
-        "do_yara": True,
-        "do_carve": True,
-        "do_pyshark": True,
-        "do_zeek": True,
-        "pre_count": True,
-        "pyshark_packet_limit": form.pyshark_packet_limit,
-    }
+    options = effective_option_snapshot(run_settings)
     case_created = False
     try:
         repo.create_case(case)

@@ -138,3 +138,92 @@ def test_build_openapi_schema_does_not_create_data_files(monkeypatch, tmp_path):
 
     assert schema["info"]["title"] == "PCAP Hunter Integrations API"
     assert not (tmp_path / "fresh-data").exists()
+
+
+def _collect_dependency_names(dependant) -> set[str]:
+    names: set[str] = set()
+    for dep in dependant.dependencies:
+        call = getattr(dep, "call", None)
+        if call is not None:
+            names.add(getattr(call, "__name__", ""))
+        names.update(_collect_dependency_names(dep))
+    return names
+
+
+def _expected_auth_label(dep_names: set[str]) -> str:
+    if "actor" in dep_names:
+        return "case-scoped agent (`pha_`)"
+    if "require_full_scope" in dep_names:
+        return "`full`"
+    if "require_feed_scope" in dep_names or "require_feed_or_full_scope" in dep_names:
+        return "`feed` or `full`"
+    return "none"
+
+
+def _iter_api_routes(routes):
+    from fastapi.routing import APIRoute
+
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield route
+        elif hasattr(route, "effective_route_contexts"):
+            for ctx in route.effective_route_contexts():
+                candidate = getattr(ctx, "effective_route", None) or getattr(ctx, "original_route", None)
+                if isinstance(candidate, APIRoute):
+                    yield candidate
+
+
+def test_documented_auth_mapping_matches_actual_router_dependencies():
+    from unittest.mock import patch
+
+    from app.api import app as api_app
+
+    with (
+        patch.object(api_app, "get_settings", exporter._export_settings),
+        patch.object(api_app, "get_key_repo", exporter._DummyKeyRepo),
+    ):
+        app = api_app.create_app()
+
+    actual_auth: dict[tuple[str, str], str] = {}
+    non_agent_prefix_actor_paths: set[str] = set()
+    for route in _iter_api_routes(app.routes):
+        if not route.include_in_schema:
+            continue
+        dep_names = _collect_dependency_names(route.dependant)
+        label = _expected_auth_label(dep_names)
+        for method in route.methods:
+            if method.lower() in {"get", "post", "put", "patch", "delete"}:
+                actual_auth[(method.upper(), route.path)] = label
+                if label == "case-scoped agent (`pha_`)" and not route.path.startswith("/api/v1/agent/"):
+                    non_agent_prefix_actor_paths.add(route.path)
+
+    doc_text = exporter.API_DOC.read_text(encoding="utf-8")
+    prose_before_generated, _, generated_section = doc_text.partition(exporter.BEGIN_MARKER)
+
+    # Parse the generated OpenAPI Route Index table rows
+    documented_auth: dict[tuple[str, str], str] = {}
+    for line in generated_section.splitlines():
+        if not line.startswith("| ") or line.startswith("| Group |") or line.startswith("|---"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) == 6 and cells[1].startswith("`") and cells[2].startswith("`"):
+            method = cells[1].strip("`")
+            path = cells[2].strip("`")
+            documented_auth[(method, path)] = cells[3]
+
+    assert len(actual_auth) >= 35
+    assert documented_auth == actual_auth
+    # Every agent-authenticated route outside /api/v1/agent/* must be called out in the prose contract
+    assert non_agent_prefix_actor_paths == {
+        "/api/v1/cases/{case_id}/analyses",
+        "/api/v1/analyses/{analysis_id}/manifest",
+        "/api/v1/analyses/{analysis_id}/evidence",
+        "/api/v1/analyses/{analysis_id}/flows",
+        "/api/v1/analyses/{analysis_id}/evidence/{evidence_id}",
+        "/api/v1/analyses/{analysis_id}/indicator",
+    }
+    for path in non_agent_prefix_actor_paths:
+        assert path in prose_before_generated, f"Missing agent-auth route {path} in docs/API.md prose"
+    assert "case_not_found" in prose_before_generated
+    assert "json_request_too_large" in prose_before_generated
+    assert "agent_audit_unavailable" in prose_before_generated

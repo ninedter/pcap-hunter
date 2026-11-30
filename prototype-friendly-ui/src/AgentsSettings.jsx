@@ -1,3 +1,8 @@
+// @ts-check
+/** @typedef {import("./generated/ui-api").components} UiComponents */
+/** @typedef {import("./generated/ui-api").operations} UiOperations */
+/** @typedef {UiOperations["agents_api_ui_agents_get"]["responses"][200]["content"]["application/json"]} UiAgentList */
+/** @typedef {UiOperations["new_agent_api_ui_agents_post"]["responses"][201]["content"]["application/json"]} UiAgentCreated */
 import { useEffect, useState } from "react";
 import { isPrivacyMode } from "./privacy.js";
 
@@ -17,7 +22,7 @@ async function api(path, options) {
   return value;
 }
 export default function AgentsSettings({ cases }) {
-  const [items, setItems] = useState([]);
+  const [items, setItems] = useState(/** @type {UiComponents["schemas"]["UiAgentGrant"][]} */ ([]));
   const [name, setName] = useState("Threat hunting agent");
   const [grants, setGrants] = useState([]);
   const [permissions, setPermissions] = useState(readPermissions);
@@ -26,13 +31,13 @@ export default function AgentsSettings({ cases }) {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const privateView = isPrivacyMode(window.location.search);
-  const refresh = async () => setItems((await api("")).items);
+  const refresh = async () => setItems((/** @type {UiAgentList} */ (await api(""))).items);
   useEffect(() => { refresh().catch((e) => setError(e.message)); }, []);
   const toggle = (value, values, setValues) => setValues(values.includes(value) ? values.filter((item) => item !== value) : [...values, value]);
   const create = async (event) => {
     event.preventDefault(); setBusy(true); setError(""); setKey(""); setCopied(false);
     try {
-      const result = await api("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, permissions, case_ids: grants }) });
+      const result = /** @type {UiAgentCreated} */ (await api("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, permissions, case_ids: grants }) }));
       setKey(result.key); await refresh();
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   };

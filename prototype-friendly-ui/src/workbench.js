@@ -1,3 +1,7 @@
+// @ts-check
+/** @typedef {import("./generated/ui-api").components} UiComponents */
+/** @typedef {import("./generated/ui-api").operations} UiOperations */
+/** @typedef {UiOperations["bootstrap_api_ui_bootstrap_get"]["responses"][200]["content"]["application/json"]} UiBootstrap */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "./privacy.js";
@@ -99,7 +103,7 @@ async function responseJson(response) {
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = typeof payload.detail === "string" ? payload.detail : "The workbench could not complete that request.";
-    const error = new Error(message);
+    const error = /** @type {Error & {status?: number, payload?: unknown}} */ (new Error(message));
     // Callers that can show structured feedback (settings validation) read these.
     error.status = response.status;
     error.payload = payload;
@@ -117,6 +121,7 @@ export function buildLlmModelDiscoveryRequest({ provider, baseUrl, apiKey }) {
   return payload;
 }
 
+/** @param {UiComponents["schemas"]["UiModelsResponse"]} payload */
 export function normalizeDiscoveredLlmModels(payload) {
   const models = Array.isArray(payload?.models) ? payload.models : [];
   return [...new Set(models.map((model) => String(model || "").trim()).filter(Boolean))];
@@ -256,7 +261,7 @@ export function shouldResetLlmDiscoveryForConfigSync(previousSignature, nextSign
 export function useWorkbench() {
   const privacyMode = isPrivacyMode(typeof window === "undefined" ? "" : window.location.search);
   const [state, setState] = useState(emptyState);
-  const resourceScope = useRef({});
+  const resourceScope = useRef(/** @type {Partial<UiBootstrap>} */ ({}));
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
@@ -275,7 +280,7 @@ export function useWorkbench() {
     try {
       const selected = new URLSearchParams(window.location.search).get("analysis_id");
       const url = selected ? `/api/ui/bootstrap?analysis_id=${encodeURIComponent(selected)}` : "/api/ui/bootstrap";
-      const payload = await responseJson(await fetch(url, { cache: "no-store" }));
+      const payload = /** @type {UiBootstrap} */ (await responseJson(await fetch(url, { cache: "no-store" })));
       if (!gate.isCurrent(generation)) return null;
       resourceScope.current = payload;
       const visiblePayload = privacyMode ? sanitizeWorkbenchPayload(payload) : payload;
@@ -329,7 +334,7 @@ export function useWorkbench() {
         needsBootstrap = !idle;
         return;
       }
-      const payload = await responseJson(response);
+      const payload = /** @type {UiComponents["schemas"]["UiJobsResponse"]} */ (await responseJson(response));
       // Discard when a newer job poll or any bootstrap request started meanwhile.
       if (!jobsGate.current.isCurrent(generation) || gate.current() !== bootstrapGeneration) return;
       const nextJobs = Array.isArray(payload.jobs) ? payload.jobs : [];
@@ -376,22 +381,22 @@ export function useWorkbench() {
     if (!files.length) throw new Error("Add at least one PCAP or PCAPNG file first.");
     const body = new FormData();
     files.forEach((file) => body.append("files", file));
-    const payload = await responseJson(
+    const payload = /** @type {UiComponents["schemas"]["UiSubmitResponse"]} */ (await responseJson(
       await fetch(`/api/ui/uploads?include_llm=${includeLlm ? "true" : "false"}&egress_policy=${normalizeEgressPolicy(egressPolicy)}`, { method: "POST", body }),
-    );
+    ));
     await refresh();
     return payload;
   }, [refresh]);
 
   const submitPaths = useCallback(async (paths, includeLlm, egressPolicy = "offline") => {
     if (!paths.length) throw new Error("Add at least one allowed capture path first.");
-    const payload = await responseJson(
+    const payload = /** @type {UiComponents["schemas"]["UiSubmitResponse"]} */ (await responseJson(
       await fetch("/api/ui/paths", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paths, include_llm: includeLlm, egress_policy: normalizeEgressPolicy(egressPolicy) }),
       }),
-    );
+    ));
     await refresh();
     return payload;
   }, [refresh]);
@@ -399,74 +404,80 @@ export function useWorkbench() {
   // Resolves to { notice, clearedKeys }. A 422 rejects with an error carrying
   // `payload.errors`; see mapSettingsErrors in settingsFeedback.js.
   const saveSettings = useCallback(async (settings) => {
-    const payload = await responseJson(
+    const payload = /** @type {UiComponents["schemas"]["UiSettingsSaved"]} */ (await responseJson(
       await fetch("/api/ui/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(buildSettingsSavePayload(settings)),
       }),
-    );
+    ));
     await refresh();
     return parseSettingsSaveResult(payload);
   }, [refresh]);
 
   const discoverLlmModels = useCallback(async ({ provider, baseUrl, apiKey }) => {
-    const payload = await responseJson(
+    const payload = /** @type {UiComponents["schemas"]["UiModelsResponse"]} */ (await responseJson(
       await fetch("/api/ui/llm/models", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(buildLlmModelDiscoveryRequest({ provider, baseUrl, apiKey })),
       }),
-    );
+    ));
     return normalizeDiscoveredLlmModels(payload);
   }, []);
 
   const checkLlmSubscription = useCallback(async (provider) => {
-    return responseJson(
+    return /** @type {Promise<UiComponents["schemas"]["UiSubscriptionStatus"]>} */ (responseJson(
       await fetch("/api/ui/llm/subscription-status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider }),
       }),
-    );
+    ));
   }, []);
 
   const getGeoItems = useCallback(async (resource, params = {}) => {
     const query = new URLSearchParams(params);
     const suffix = query.size ? `?${query.toString()}` : "";
-    const payload = await responseJson(await fetch(`/api/ui/geo/${resource}${suffix}`, { cache: "no-store" }));
+    const payload = /** @type {UiComponents["schemas"]["UiItemsResponse"]} */ (
+      await responseJson(await fetch(`/api/ui/geo/${resource}${suffix}`, { cache: "no-store" }))
+    );
     return payload.items || [];
   }, []);
 
   const resolveGeoLocation = useCallback(async (country, city) => {
     const query = new URLSearchParams({ country, city });
-    return responseJson(await fetch(`/api/ui/geo/location?${query.toString()}`, { cache: "no-store" }));
+    return /** @type {Promise<UiComponents["schemas"]["UiGeoLocation"]>} */ (
+      responseJson(await fetch(`/api/ui/geo/location?${query.toString()}`, { cache: "no-store" }))
+    );
   }, []);
 
   const lookupWhois = useCallback(async (target) => {
     const query = new URLSearchParams({ target });
-    return responseJson(await fetch(`/api/ui/whois?${query.toString()}`, { cache: "no-store" }));
+    return /** @type {Promise<UiComponents["schemas"]["UiWhoisResponse"]>} */ (
+      responseJson(await fetch(`/api/ui/whois?${query.toString()}`, { cache: "no-store" }))
+    );
   }, []);
 
   const addNote = useCallback(async (caseId, content) => {
-    await responseJson(
+    await /** @type {Promise<UiComponents["schemas"]["UiNoteCreated"]>} */ (responseJson(
       await fetch(`/api/ui/cases/${caseId}/notes`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content }),
       }),
-    );
+    ));
     await refresh();
   }, [refresh]);
 
   const createCase = useCallback(async (title = "Untitled investigation") => {
-    const payload = await responseJson(
+    const payload = /** @type {UiComponents["schemas"]["UiIdResponse"]} */ (await responseJson(
       await fetch("/api/ui/cases", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title, severity: "low" }),
       }),
-    );
+    ));
     await refresh();
     return payload;
   }, [refresh]);
@@ -478,7 +489,9 @@ export function useWorkbench() {
       const params = new URLSearchParams({ kind, limit: "200" });
       if (cursor) params.set("cursor", cursor);
       if (snapshot) params.set("snapshot_id", snapshot);
-      return responseJson(await fetch(`/api/ui/analyses/${encodeURIComponent(id)}/evidence?${params}`, { cache: "no-store" }));
+      return /** @type {Promise<UiComponents["schemas"]["UiEvidencePage"]>} */ (
+        responseJson(await fetch(`/api/ui/analyses/${encodeURIComponent(id)}/evidence?${params}`, { cache: "no-store" }))
+      );
     }, { snapshotId });
     const evidence = await collect("evidence");
     const flows = await collect("flows", evidence.snapshot_id);

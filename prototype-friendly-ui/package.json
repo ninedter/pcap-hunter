@@ -7,6 +7,9 @@
     "dev": "vite",
     "build": "vite build && node scripts/prepare-sites-build.mjs",
     "build:web": "vite build",
+    "generate:ui-api": "openapi-typescript ../docs/api/ui-openapi.json -o src/generated/ui-api.d.ts",
+    "check:ui-api": "openapi-typescript ../docs/api/ui-openapi.json -o src/generated/ui-api.d.ts --check",
+    "typecheck:ui": "npm run check:ui-api && tsc -p tsconfig.contract.json",
     "preview": "vite preview",
     "test:ui": "node --test tests/*.test.mjs",
     "test:sites": "node --test tests/sites-worker.test.mjs"
@@ -25,5 +28,11 @@
   },
   "overrides": {
     "postcss": "8.5.23"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.3",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
   }
 }

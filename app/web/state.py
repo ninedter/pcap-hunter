@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app import __version__
+from app.contracts.ui import PUBLIC_CONFIG_KEYS
 from app.database.models import Analysis, AnalysisSummary, Case
 from app.database.repository import CaseRepository
 from app.pipeline.geoip import GeoIP
@@ -821,6 +822,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
             "top_domains": [],
             "map_flows": [],
             "evidence": [],
+            "evidence_total": 0,
             "packet_sizes": [],
             "inter_arrivals": [],
             "heatmap": [],
@@ -955,11 +957,7 @@ def public_config() -> dict[str, Any]:
     """
     manager = get_config_manager()
     config = manager.load()
-    result = {
-        key: value
-        for key, value in config.items()
-        if key not in SENSITIVE_KEYS and key not in {"cfg_zeek_bin", "cfg_tshark_bin"}
-    }
+    result = {key: value for key, value in config.items() if key in PUBLIC_CONFIG_KEYS and key not in SENSITIVE_KEYS}
     result["configured_providers"] = {key: bool(config.get(key)) for key in SENSITIVE_KEYS}
     prior_egress_keys = SENSITIVE_KEYS - {"cfg_openai_key"}  # the legacy key may serve local LM Studio
     provider = config.get("cfg_llm_provider")

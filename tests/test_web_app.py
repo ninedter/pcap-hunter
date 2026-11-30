@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+from fastapi import HTTPException
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
@@ -11,6 +13,38 @@ def _client(monkeypatch, tmp_path) -> TestClient:
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     monkeypatch.setattr(web_app, "get_repo", lambda: repo)
     return TestClient(web_app.create_app(), base_url="http://localhost")
+
+
+def test_web_uploads_follow_the_current_data_root_and_explicit_override(monkeypatch, tmp_path):
+    root = tmp_path / "new-data"
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.delenv("PCAP_HUNTER_API_UPLOADS_DIR", raising=False)
+
+    assert web_app._uploads_dir() == (root / "api_uploads").resolve()
+
+    override = tmp_path / "override-uploads"
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(override))
+    assert web_app._uploads_dir() == override.resolve()
+
+
+def test_capture_path_uses_current_data_root_and_rejects_stale_or_symlinked_roots(monkeypatch, tmp_path):
+    old_root = tmp_path / "old-data"
+    new_root = tmp_path / "new-data"
+    old_root.mkdir()
+    new_root.mkdir()
+    old_capture = old_root / "old.pcap"
+    new_capture = new_root / "new.pcap"
+    old_capture.write_bytes(b"pcap")
+    new_capture.write_bytes(b"pcap")
+    (new_root / "escape.pcap").symlink_to(old_capture)
+    monkeypatch.setattr(web_app.C, "ALLOWED_PCAP_DIRS", [old_root, tmp_path / "pcaps", tmp_path / "mount"])
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(new_root))
+
+    assert web_app._allowed_capture_path(str(new_capture)) == new_capture.resolve()
+    for rejected in (old_capture, new_root / "escape.pcap"):
+        with pytest.raises(HTTPException) as exc:
+            web_app._allowed_capture_path(str(rejected))
+        assert exc.value.status_code == 403
 
 
 def test_geo_picker_resolves_taipei_coordinates(monkeypatch, tmp_path):

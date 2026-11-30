@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 from collections.abc import Callable
 
-LATEST_CASES_VERSION = 4
+LATEST_CASES_VERSION = 5
 LATEST_KEYS_VERSION = 1
 
 
@@ -224,6 +224,8 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
             "agent_cancelled_job_no_analysis",
             "finding_suppressions",
             "finding_suppression_audit",
+            "finding_suppressions_no_update",
+            "finding_suppressions_no_delete",
         }
         <= names
     ):
@@ -368,6 +370,34 @@ def _finding_schema(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _immutable_suppression_schema(conn: sqlite3.Connection) -> None:
+    """Preserve the rule target with the audit entry and protect both rows."""
+    fields = ("scope", "analysis_id", "finding_id", "detector", "entity_type", "entity_value", "expires_at")
+    _columns(conn, "finding_suppression_audit", dict.fromkeys(fields, "TEXT"))
+    # Older audit rows recorded no target. Keep them intact and append a
+    # migration snapshot of each surviving rule, without claiming its original target.
+    columns = ",".join(fields)
+    conn.execute(
+        "INSERT INTO finding_suppression_audit (suppression_id,action,actor,reason,at," + columns + ") "
+        "SELECT id,'legacy_rule_snapshot',actor,reason,datetime('now')," + columns + " FROM finding_suppressions"
+    )
+    for operation in ("UPDATE", "DELETE"):
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS finding_suppressions_no_{operation.lower()} "
+            f"BEFORE {operation} ON finding_suppressions "
+            "BEGIN SELECT RAISE(ABORT,'suppression_is_append_only'); END"
+        )
+    for table, error in (
+        ("finding_suppressions", "suppression_is_append_only"),
+        ("finding_suppression_audit", "audit_is_append_only"),
+    ):
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS {table}_no_replace BEFORE INSERT ON {table} "
+            f"WHEN EXISTS (SELECT 1 FROM {table} WHERE id=NEW.id) "
+            f"BEGIN SELECT RAISE(ABORT,'{error}'); END"
+        )
+
+
 def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], None] | None = None) -> int:
     """Upgrade case storage after preserving the legacy redaction migration."""
     if _cases_current(conn):
@@ -386,7 +416,12 @@ def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], No
                 raise
         else:
             redact_legacy()
-    for target, step in ((2, _phase2_cases), (3, _evidence_schema), (4, _finding_schema)):
+    for target, step in (
+        (2, _phase2_cases),
+        (3, _evidence_schema),
+        (4, _finding_schema),
+        (5, _immutable_suppression_schema),
+    ):
         if _version(conn) >= target:
             continue
         try:
@@ -477,6 +512,8 @@ def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[],
             _evidence_schema(conn)
         if _version(conn) < 4:
             _finding_schema(conn)
+        if _version(conn) < 5:
+            _immutable_suppression_schema(conn)
         conn.execute(f"PRAGMA user_version={LATEST_CASES_VERSION}")
         conn.commit()
     except Exception:

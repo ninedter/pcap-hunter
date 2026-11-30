@@ -855,6 +855,7 @@ def _run_llm_stage(
     from app.analysis.correlation import correlate_indicators
     from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
     from app.analysis.visibility import build_capture_metrics
+    from app.detectors.profiles import load_detection_profile
     from app.threat_intel.attack_mapping import ATTACKMapper
 
     flows = result.features.get("flows") or []
@@ -862,10 +863,11 @@ def _run_llm_stage(
     port_anomalies = []
     try:
         if flows:
+            profile = load_detection_profile(str(opts.get("detection_profile") or "default"))
             flow_asymmetry = detect_flow_asymmetry(
-                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables)
+                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables), profile=profile
             )
-            port_anomalies = detect_port_anomalies(flows)
+            port_anomalies = detect_port_anomalies(flows, profile=profile)
     except Exception:
         logger.exception("Job %s: flow post-analysis for LLM context failed", job_id)
 
@@ -1160,7 +1162,13 @@ def _run_llm_report_job(
         _skip_expired_stage(repo, job.id, "LLM report")
     else:
         cited_report = _run_llm_stage(
-            result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results, saved_ja3
+            result,
+            {**options_dict, "detection_profile": artifacts.get("detection_profile") or "default"},
+            job.id,
+            repo,
+            analysis.osint or {},
+            analysis.yara_results,
+            saved_ja3,
         )
     report_egress = (result.capture_metrics or {}).get("egress")
     if report_egress:

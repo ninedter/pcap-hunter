@@ -425,12 +425,12 @@ cmd_test_web_builder() {
     # The Node runner tests load the Playwright config and use a writable e2e
     # tree for generated results. Copy it into the disposable container.
     docker run --rm \
-        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/tests:/web/tests:ro" \
-        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/scripts:/web/scripts:ro" \
-        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/worker:/web/worker:ro" \
-        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/.openai:/web/.openai:ro" \
-        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/e2e:/tmp/workbench-e2e:ro" \
-        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/playwright.config.mjs:/web/playwright.config.mjs:ro" \
+        -v "$GITHUB_WORKSPACE/web/tests:/web/tests:ro" \
+        -v "$GITHUB_WORKSPACE/web/scripts:/web/scripts:ro" \
+        -v "$GITHUB_WORKSPACE/web/worker:/web/worker:ro" \
+        -v "$GITHUB_WORKSPACE/web/.openai:/web/.openai:ro" \
+        -v "$GITHUB_WORKSPACE/web/e2e:/tmp/workbench-e2e:ro" \
+        -v "$GITHUB_WORKSPACE/web/playwright.config.mjs:/web/playwright.config.mjs:ro" \
         --entrypoint sh pcap-hunter:web-test -c \
         'mkdir -p e2e && cp -R /tmp/workbench-e2e/. e2e/ && npm run build && npm run test:ui && npm audit --omit=dev'
 }

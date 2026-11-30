@@ -209,14 +209,16 @@ def test_isolated_copy_does_not_use_or_replace_worktree_data(tmp_path: Path, mon
     profile = repo / "config" / "detection-profiles"
     profile.mkdir(parents=True)
     (profile / "default.yaml").write_text("name: default\n", encoding="utf-8")
-    dist = repo / "prototype-friendly-ui" / "dist" / "client"
+    bundle_path = Path("web/dist/client/index.html")
+    dist = repo / bundle_path.parent
     dist.mkdir(parents=True)
     (dist / "index.html").write_text("<html>bundle</html>", encoding="utf-8")
     runtime = tmp_path / "runtime"
     runtime.mkdir()
 
-    serve.install_isolated_app(repo, runtime, dist / "index.html")
+    serve.install_isolated_app(repo, runtime)
 
+    assert serve._DIST_INDEX == _REPO / bundle_path
     assert (runtime / "app" / "web" / "static" / "index.html").read_text(encoding="utf-8") == "<html>bundle</html>"
     assert not (runtime / "app" / "web" / "static" / "old.js").exists()
     assert (runtime / "config" / "detection-profiles" / "default.yaml").read_text(encoding="utf-8") == "name: default\n"

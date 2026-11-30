@@ -441,91 +441,107 @@ def lineage_from_display_tables(zeek_tables: dict[str, Any]) -> dict[str, list[d
     return lineage
 
 
-def _epoch_from_observed(value: Any) -> float | None:
-    number = _float_or_none(value)
-    if number is not None:
-        return number
-    if not isinstance(value, str) or not value:
+_SSL_MATCH_SECONDS = 1.0
+
+
+def evidence_for_zeek_ssl(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Evidence for the Zeek ssl.log row that emitted an alert. No guessed uid."""
+    if not isinstance(entry, dict):
         return None
-    from datetime import datetime
-
-    try:
-        return datetime.fromisoformat(value).timestamp()
-    except ValueError:
+    uid = clean_uid(entry.get("uid"))
+    ts = _float_or_none(entry.get("ts"))
+    if uid is None and ts is None:
         return None
+    return EvidenceRef(
+        source="zeek.ssl",
+        uid=uid,
+        frames=[],
+        t0=ts,
+        t1=ts,
+        src=_normal_host(entry.get("src")),
+        dst=_normal_host(entry.get("dst")),
+    ).to_dict()
 
 
-def attach_tls_lineage(result: dict[str, Any]) -> None:
-    """Attach evidence to certificate alerts that have a Zeek uid or a frame."""
-    alerts = result.get("certificate_alerts")
-    if not isinstance(alerts, list):
-        return
-    certificates = result.get("certificates") if isinstance(result.get("certificates"), list) else []
-    summary = result.get("zeek_ssl_summary") if isinstance(result.get("zeek_ssl_summary"), dict) else {}
-    entries = summary.get("entries") if isinstance(summary.get("entries"), list) else []
-    for alert in alerts:
-        if not isinstance(alert, dict) or alert.get("evidence"):
+def evidence_for_certificate_server(
+    observations: list[Any],
+    entries: list[Any],
+) -> dict[str, Any] | None:
+    """Evidence for one server's own certificate observations.
+
+    A Zeek uid is included only when exactly one ssl.log row at that server and
+    port overlaps an observation. Several rows omit the uid. The frames are the
+    observations', never another server's.
+    """
+    frames: list[int] = []
+    epochs: list[float] = []
+    client = None
+    dst = None
+    port = None
+    for observation in observations:
+        if not isinstance(observation, dict):
             continue
-        dst = _host(alert.get("dst_ip"))
-        uid, src, t0, frame = _tls_lineage_fields(dst, alert.get("dst_port"), entries, certificates)
-        if not uid and frame is None:
-            continue
-        alert["evidence"] = [
-            EvidenceRef(
-                source="zeek.ssl" if uid else "tshark.tls",
-                uid=uid,
-                frames=[frame] if frame is not None else [],
-                t0=t0,
-                t1=t0,
-                src=src,
-                dst=dst,
-            ).to_dict()
-        ]
+        if dst is None:
+            dst = _normal_host(observation.get("server_ip"))
+        if port is None:
+            port = observation.get("port")
+        number = observation.get("frame_number")
+        if type(number) is int and 1 <= number <= _MAX_FRAME and number not in frames:
+            frames.append(number)
+        epoch = _float_or_none(observation.get("epoch"))
+        if epoch is not None:
+            epochs.append(epoch)
+        if client is None:
+            client = _normal_host(observation.get("client_ip"))
+    uid, zeek_src = _unique_ssl_uid(dst, port, epochs, entries)
+    if uid is None and not frames:
+        return None
+    t0 = min(epochs) if epochs else None
+    t1 = max(epochs) if epochs else None
+    return EvidenceRef(
+        source="zeek.ssl" if uid else "tshark.tls",
+        uid=uid,
+        frames=frames,
+        t0=t0,
+        t1=t1,
+        src=zeek_src or client,
+        dst=dst,
+    ).to_dict()
 
 
-def _ports_match(left: Any, right: Any) -> bool:
-    if left in (None, "", 0, "0") or right in (None, "", 0, "0"):
-        return True
-    left_text = _port_text(left)
-    right_text = _port_text(right)
-    return left_text is not None and left_text == right_text
-
-
-def _tls_lineage_fields(
+def _unique_ssl_uid(
     dst: str | None,
     port: Any,
+    epochs: list[float],
     entries: list[Any],
-    certificates: list[Any],
-) -> tuple[str | None, str | None, float | None, int | None]:
-    uid = None
-    src = None
-    t0 = None
+) -> tuple[str | None, str | None]:
+    """Return the only ssl.log uid at this server, or none when attribution is ambiguous."""
+    port_text = _port_text(port)
+    if not dst or port_text is None:
+        return None, None
+    matched: list[dict[str, Any]] = []
     for entry in entries:
-        if not isinstance(entry, dict) or _host(entry.get("dst")) != dst or not _ports_match(entry.get("port"), port):
+        if not isinstance(entry, dict) or _normal_host(entry.get("dst")) != dst:
             continue
+        if _port_text(entry.get("port")) != port_text:
+            continue
+        if epochs:
+            ts = _float_or_none(entry.get("ts"))
+            if ts is None or not any(abs(ts - epoch) <= _SSL_MATCH_SECONDS for epoch in epochs):
+                continue
+        matched.append(entry)
+    uids: list[str] = []
+    src = None
+    for entry in matched:
         uid = clean_uid(entry.get("uid"))
-        if not uid:
+        if not uid or uid in uids:
             continue
-        src = _host(entry.get("src"))
-        t0 = _float_or_none(entry.get("ts"))
-        break
-    frame = None
-    for cert in certificates:
-        if not isinstance(cert, dict):
-            continue
-        cert_dst = _host(cert.get("dst_ip"))
-        server_ips = cert.get("server_ips") if isinstance(cert.get("server_ips"), list) else []
-        if dst and cert_dst != dst and dst not in server_ips:
-            continue
-        number = cert.get("frame_number")
-        if type(number) is int and number > 0:
-            frame = number
-            if t0 is None:
-                t0 = _epoch_from_observed(cert.get("observed_at"))
-            if src is None:
-                src = _host(cert.get("client_ip"))
-            break
-    return uid, src, t0, frame
+        uids.append(uid)
+        if src is None:
+            src = _normal_host(entry.get("src"))
+    if len(uids) == 1:
+        return uids[0], src
+    return None, None
 
 
 def _ip_clause(role: str, value: str) -> str:

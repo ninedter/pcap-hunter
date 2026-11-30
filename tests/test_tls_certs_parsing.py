@@ -335,6 +335,13 @@ class TestCertificateAlerts:
         assert cert_row["server_ips"] == ["203.0.113.10", "203.0.113.11"]
         assert cert_row["client_ip"] == CLIENT_IP
         assert cert_row["validity_reference"] == "capture"
+        observed = {item["server_ip"]: item["frame_number"] for item in cert_row["server_observations"]}
+        assert observed == {"203.0.113.10": 81, "203.0.113.11": 90}
+        assert cert_row["server_observations_truncated"] is False
+        by_server = {alert["dst_ip"]: alert for alert in alerts if alert["type"] == "self_signed"}
+        assert by_server["203.0.113.10"]["evidence"][0]["frames"] == [81]
+        assert by_server["203.0.113.11"]["evidence"][0]["frames"] == [90]
+        assert by_server["203.0.113.11"]["evidence"][0]["source"] == "tshark.tls"
 
     def test_server_name_is_borrowed_from_zeek_ssl_log(self, tmp_path):
         leaf = make_der_cert("*.example.net", issuer_name="Example Trust R3")
@@ -382,6 +389,90 @@ class TestCertificateAlerts:
                 "source": "zeek",
             }
         ]
+
+    def test_expired_session_does_not_inherit_an_earlier_certificate(self, tmp_path):
+        """A later expired cert on the same service keeps its own frame and session."""
+        valid = make_der_cert("portal.example.net", issuer_name="Example Trust R3")
+        expired = make_der_cert(
+            "old.example.net",
+            issuer_name="Example Trust R3",
+            not_before=CAPTURE_TIME - timedelta(days=400),
+            not_after=CAPTURE_TIME - timedelta(days=35),
+        )
+        later = CAPTURE_EPOCH + 30
+        lines = [
+            tshark_line([valid], frame=10, epoch=CAPTURE_EPOCH),
+            tshark_line([expired], frame=40, epoch=later),
+        ]
+        ssl_log = pd.DataFrame(
+            [
+                {
+                    "ts": CAPTURE_EPOCH,
+                    "uid": "Cvalid1",
+                    "id.orig_h": CLIENT_IP,
+                    "id.resp_h": SERVER_IP,
+                    "id.resp_p": 443,
+                    "server_name": "portal.example.net",
+                    "subject": "CN=portal.example.net",
+                    "issuer": "CN=Example Trust R3",
+                    "validation_status": "ok",
+                },
+                {
+                    "ts": later,
+                    "uid": "Cexpired",
+                    "id.orig_h": CLIENT_IP,
+                    "id.resp_h": SERVER_IP,
+                    "id.resp_p": 443,
+                    "server_name": "old.example.net",
+                    "subject": "CN=old.example.net",
+                    "issuer": "CN=Example Trust R3",
+                    "validation_status": "certificate expired",
+                },
+                {
+                    "ts": later + 0.2,
+                    "uid": "Cother",
+                    "id.orig_h": CLIENT_IP,
+                    "id.resp_h": SERVER_IP,
+                    "id.resp_p": 443,
+                    "server_name": "old.example.net",
+                    "subject": "CN=old.example.net",
+                    "issuer": "CN=Example Trust R3",
+                    "validation_status": "ok",
+                },
+            ]
+        )
+        result = run_analysis(lines, tmp_path, zeek_tables={"ssl.log": ssl_log})
+        expired_alerts = [alert for alert in result["certificate_alerts"] if alert["type"] == "expired"]
+        assert len(expired_alerts) == 1
+        evidence = expired_alerts[0]["evidence"][0]
+        assert evidence["frames"] == [40]
+        assert evidence["uid"] is None
+        assert evidence["source"] == "tshark.tls"
+        assert "Cvalid1" not in {evidence["uid"]}
+
+        alone = ssl_log.drop(index=2)
+        unique = run_analysis(lines, tmp_path, zeek_tables={"ssl.log": alone})
+        unique_evidence = next(alert for alert in unique["certificate_alerts"] if alert["type"] == "expired")
+        assert unique_evidence["evidence"][0]["uid"] == "Cexpired"
+        assert unique_evidence["evidence"][0]["frames"] == [40]
+        assert unique_evidence["evidence"][0]["source"] == "zeek.ssl"
+        assert unique["zeek_ssl_summary"]["entries"][1]["ts"] == later
+
+    def test_observation_cap_is_explicit(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tls_mod, "MAX_CERT_OBSERVATIONS", 1)
+        leaf = make_der_cert("c2.example.net")
+        lines = [
+            tshark_line([leaf], src="203.0.113.10", frame=81),
+            tshark_line([leaf], src="203.0.113.11", frame=90),
+        ]
+        result = run_analysis(lines, tmp_path)
+        cert_row = result["certificates"][0]
+        assert cert_row["server_observations_cap"] == 1
+        assert cert_row["server_observations_truncated"] is True
+        assert [item["frame_number"] for item in cert_row["server_observations"]] == [81]
+        by_server = {alert["dst_ip"]: alert for alert in result["certificate_alerts"]}
+        assert by_server["203.0.113.10"]["evidence"][0]["frames"] == [81]
+        assert "evidence" not in by_server["203.0.113.11"]
 
     def test_helper_handles_every_saved_shape(self):
         assert certificate_alerts_from_analysis(None) == []

@@ -49,6 +49,9 @@ HIGH_RISK_SCORE_THRESHOLD = 0.5
 LONG_VALIDITY_DAYS = 3650  # 10 years
 EXPIRY_WARNING_DAYS = 30
 MAX_SERVER_IPS_PER_CERT = 20
+# Observations kept per fingerprint while certificates are grouped. Alerts use
+# these rows, not the first server's frame. The cap is stored on the certificate.
+MAX_CERT_OBSERVATIONS = 20
 WELL_KNOWN_PORT_MAX = 1023
 
 # tshark fields, in output order. New fields are appended so the leading six keep
@@ -782,7 +785,7 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
     if ssl_df is None or ssl_df.empty:
         return []
 
-    from app.services.lineage import clean_uid
+    from app.services.lineage import _float_or_none, clean_uid
 
     certs = []
     # to_dict("records") is much faster than iterrows(); the body only uses
@@ -807,6 +810,9 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
             uid = clean_uid(row.get("uid"))
             if uid:
                 cert["uid"] = uid
+            ts = _float_or_none(row.get("ts"))
+            if ts is not None:
+                cert["ts"] = ts
 
             # Check for issues
             issues = []
@@ -850,21 +856,23 @@ def _zeek_certificate_alerts(zeek_certs: list[dict[str, Any]], seen: set[tuple[s
                 continue
             seen.add((alert_type, dst))
             server_name = entry.get("server_name", "")
-            alerts.append(
-                {
-                    "type": alert_type,
-                    "severity": severity,
-                    "cert": server_name
-                    if server_name and server_name not in ("-", "nan")
-                    else entry.get("subject", ""),
-                    "dst_ip": dst,
-                    "dst_port": entry.get("port", 0),
-                    "server_name": server_name,
-                    "fingerprint_sha256": "",
-                    "timestamp": None,
-                    "source": "zeek",
-                }
-            )
+            alert = {
+                "type": alert_type,
+                "severity": severity,
+                "cert": server_name if server_name and server_name not in ("-", "nan") else entry.get("subject", ""),
+                "dst_ip": dst,
+                "dst_port": entry.get("port", 0),
+                "server_name": server_name,
+                "fingerprint_sha256": "",
+                "timestamp": None,
+                "source": "zeek",
+            }
+            from app.services.lineage import evidence_for_zeek_ssl
+
+            evidence = evidence_for_zeek_ssl(entry)
+            if evidence:
+                alert["evidence"] = [evidence]
+            alerts.append(alert)
     return alerts
 
 
@@ -920,16 +928,30 @@ def analyze_certificates(
         if z.get("server_name") and z["server_name"] not in ("-", "nan")
     }
 
-    # Deduplicate by fingerprint, remembering every server that presented it
+    # Deduplicate by fingerprint, remembering every server that presented it.
+    # Observations stay per server so a later alert does not inherit the first frame.
     unique_certs = []
     seen_fingerprints = set()
     servers_by_fp: dict[str, list[str]] = {}
+    observations_by_fp: dict[str, list[dict[str, Any]]] = {}
+    truncated_fps: set[str] = set()
     for c in certificates:
         if not c.server_name:
             c.server_name = zeek_names.get((c.dst_ip, c.dst_port), "")
         servers = servers_by_fp.setdefault(c.fingerprint_sha256, [])
         if c.cert_role == "server" and c.dst_ip and c.dst_ip not in servers and len(servers) < MAX_SERVER_IPS_PER_CERT:
             servers.append(c.dst_ip)
+        if c.cert_role == "server" and c.dst_ip:
+            bucket = observations_by_fp.setdefault(c.fingerprint_sha256, [])
+            if len(bucket) >= MAX_CERT_OBSERVATIONS:
+                truncated_fps.add(c.fingerprint_sha256)
+            else:
+                observed: dict[str, Any] = {"server_ip": c.dst_ip, "port": c.dst_port, "client_ip": c.src_ip}
+                if type(c.frame_number) is int and c.frame_number > 0:
+                    observed["frame_number"] = c.frame_number
+                if c.observed_at is not None:
+                    observed["epoch"] = c.observed_at.timestamp()
+                bucket.append(observed)
         if c.fingerprint_sha256 not in seen_fingerprints:
             unique_certs.append(c)
             seen_fingerprints.add(c.fingerprint_sha256)
@@ -973,6 +995,9 @@ def analyze_certificates(
             "chain_length": c.chain_length,
             "observed_at": c.observed_at.isoformat() if c.observed_at else "",
             "validity_reference": c.validity_reference,
+            "server_observations": list(observations_by_fp.get(c.fingerprint_sha256, [])),
+            "server_observations_cap": MAX_CERT_OBSERVATIONS,
+            "server_observations_truncated": c.fingerprint_sha256 in truncated_fps,
         }
         for c in unique_certs
     ]
@@ -985,6 +1010,7 @@ def analyze_certificates(
         certificate_alerts.extend(_certificate_alerts_for(cert_dict))
     alerted = {(a["type"], a["dst_ip"]) for a in certificate_alerts}
     certificate_alerts.extend(_zeek_certificate_alerts(zeek_certs, alerted))
+    _stamp_certificate_evidence(certificate_alerts, cert_dicts, zeek_certs)
 
     result = {
         "total_certificates": len(unique_certs),
@@ -1027,7 +1053,32 @@ def analyze_certificates(
             summary += " (timed out, partial results)"
         phase.done(summary)
 
-    from app.services.lineage import attach_tls_lineage
-
-    attach_tls_lineage(result)
     return result
+
+
+def _stamp_certificate_evidence(
+    alerts: list[dict[str, Any]],
+    cert_dicts: list[dict[str, Any]],
+    zeek_entries: list[dict[str, Any]],
+) -> None:
+    """Attach each tshark alert to the observation that produced it.
+
+    Zeek-only alerts are stamped by ``_zeek_certificate_alerts`` from the row
+    that emitted them. This pass does not fall back to the first session at
+    the destination.
+    """
+    from app.services.lineage import evidence_for_certificate_server
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for cert in cert_dicts:
+        fingerprint = str(cert.get("fingerprint_sha256") or "")
+        for observation in cert.get("server_observations") or []:
+            if isinstance(observation, dict):
+                grouped.setdefault((fingerprint, str(observation.get("server_ip") or "")), []).append(observation)
+    for alert in alerts:
+        if not isinstance(alert, dict) or alert.get("source") == "zeek" or alert.get("evidence"):
+            continue
+        key = (str(alert.get("fingerprint_sha256") or ""), str(alert.get("dst_ip") or ""))
+        evidence = evidence_for_certificate_server(grouped.get(key, []), zeek_entries)
+        if evidence:
+            alert["evidence"] = [evidence]

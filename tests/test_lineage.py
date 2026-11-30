@@ -381,8 +381,10 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
     )
     tls = analyze_certificates(zeek_tables={"ssl.log": zeek_ssl})
     assert tls["zeek_ssl_summary"]["entries"][0]["uid"] == "Cssluid"
+    assert tls["zeek_ssl_summary"]["entries"][0]["ts"] == CAPTURE_TS
     assert tls["certificate_alerts"][0]["evidence"][0]["source"] == "zeek.ssl"
     assert tls["certificate_alerts"][0]["evidence"][0]["uid"] == "Cssluid"
+    assert tls["certificate_alerts"][0]["evidence"][0]["t0"] == CAPTURE_TS
 
     observed = datetime.fromtimestamp(CAPTURE_TS, tz=timezone.utc)
     cert = Certificate(

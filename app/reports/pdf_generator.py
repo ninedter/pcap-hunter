@@ -171,6 +171,7 @@ class PDFReportGenerator:
     # intra-document links rely on them.
     SECTION_REGISTRY: tuple[tuple[str, str], ...] = (
         ("summary", "Executive Summary"),
+        ("llm-claims", "Evidence-Cited AI Claims"),
         ("charts", "Visual Overview"),
         ("correlations", "Threat Correlation Summary"),
         ("iocs", "Indicators of Compromise"),
@@ -231,6 +232,7 @@ class PDFReportGenerator:
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
+        cited_report: dict | None = None,
     ) -> PDFReport | None:
         """
         Generate a complete PDF report.
@@ -267,6 +269,7 @@ class PDFReportGenerator:
                 correlations=correlations,
                 geoip_data=geoip_data,
                 attack_timeline=attack_timeline,
+                cited_report=cited_report,
             )
 
             # Generate PDF with accurate page count
@@ -310,6 +313,7 @@ class PDFReportGenerator:
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
+        cited_report: dict | None = None,
     ) -> str:
         """Build the complete HTML document."""
         # --- Section assembly: render first, number after (see _h2). ---
@@ -322,6 +326,8 @@ class PDFReportGenerator:
 
         # Executive Summary (from LLM report)
         candidates.append(("summary", self._render_executive_summary(report_md)))
+        if cited_report:
+            candidates.append(("llm-claims", self._render_llm_claims_section(cited_report)))
 
         # Visual dashboard (charts embedded as PNG)
         if self.config.include_charts:
@@ -475,6 +481,45 @@ class PDFReportGenerator:
     </div>
 </section>
 <div class="page-break"></div>
+"""
+
+    def _render_llm_claims_section(self, cited_report: dict) -> str:
+        """Render only resolved claims; escape every model and evidence value."""
+        from pydantic import ValidationError
+
+        from app.contracts.llm import CitedReport
+
+        try:
+            report = CitedReport.model_validate(cited_report)
+        except ValidationError:
+            logger.warning("Omitting invalid saved cited report from PDF")
+            return ""
+        rows = []
+        for claim in report.claims:
+            ids = ", ".join(self._escape(record_id) for record_id in claim.evidence_ids)
+            techniques = ", ".join(self._escape(item) for item in claim.techniques)
+            rows.append(
+                "<tr>"
+                f"<td>{self._escape(claim.statement)}</td>"
+                f"<td>{self._escape(claim.severity)}</td>"
+                f"<td>{self._escape(claim.confidence)}</td>"
+                f"<td class='hash'>{ids}</td>"
+                f"<td>{techniques}</td>"
+                "</tr>"
+            )
+        if not rows:
+            rows.append("<tr><td colspan='5'>No evidence-supported AI claims.</td></tr>")
+        return f"""
+<section id="llm-claims">
+    {self._h2("llm-claims")}
+    <p>Outcome: {self._escape(report.outcome)}. Snapshot: {self._escape(report.snapshot_id)}.
+    Rejected claims: {report.dropped_claims}.</p>
+    <table class="ioc-table">
+        <thead><tr><th>Claim</th><th>Severity</th><th>Confidence</th>
+        <th>Evidence IDs</th><th>Techniques</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
+    </table>
+</section>
 """
 
     def _render_charts_section(
@@ -1448,6 +1493,7 @@ def generate_pdf_report(
     correlations: list | None = None,
     geoip_data: list | None = None,
     attack_timeline: list | None = None,
+    cited_report: dict | None = None,
 ) -> PDFReport | None:
     """
     Convenience function to generate a PDF report.
@@ -1478,4 +1524,5 @@ def generate_pdf_report(
         correlations=correlations,
         geoip_data=geoip_data,
         attack_timeline=attack_timeline,
+        cited_report=cited_report,
     )

@@ -159,6 +159,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         "ja3_records": list(source.ja3.records),
         "ja3_analysis": dict(source.ja3.summary),
         "ja3_coverage": source.ja3.coverage,
+        "detection_profile": profile.name,
         "pipeline_warnings": warnings,
         "pipeline_stages": list(source.stages_run or []),
         "duration_seconds": source.duration_seconds,

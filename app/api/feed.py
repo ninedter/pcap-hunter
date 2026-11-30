@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
 from app.database.repository import CaseRepository
 
@@ -70,31 +75,51 @@ def _register_sql_helpers(conn: sqlite3.Connection) -> None:
     conn.create_function("ph_stored_epoch", 1, _stored_epoch, deterministic=True)
 
 
+class InvalidFeedCursor(ValueError):
+    """The cursor cannot be used with this feed query."""
+
+
+def _cursor_binding(filt: IOCFilter) -> list[bytes]:
+    filters = [filt.since, filt.min_score, sorted(set(filt.types)), filt.tag, filt.case_id]
+    return [b"pcap-hunter-ioc-feed-v1", json.dumps(filters, separators=(",", ":")).encode()]
+
+
+def _decode_cursor(codec: AESSIV, cursor: str, filt: IOCFilter) -> tuple[int, str, int]:
+    try:
+        if len(cursor) > 256 or not cursor.startswith("v1."):
+            raise ValueError
+        encrypted = base64.b64decode(cursor[3:], altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(encrypted).decode() != cursor[3:]:
+            raise ValueError
+        data = json.loads(codec.decrypt(encrypted, _cursor_binding(filt)))
+        if (
+            not isinstance(data, list)
+            or len(data) != 3
+            or type(data[0]) is not int
+            or not 0 <= data[0] <= 2**63 - 1
+            or not isinstance(data[1], str)
+            or type(data[2]) is not int
+            or not 0 < data[2] <= data[0]
+        ):
+            raise ValueError
+        return tuple(data)
+    except (InvalidTag, ValueError, TypeError):
+        raise InvalidFeedCursor("Invalid IOC feed cursor") from None
+
+
 def query_iocs(repo: CaseRepository, filt: IOCFilter) -> list[dict[str, Any]]:
-    """Aggregate IOCs across all cases with derived fields.
+    """Aggregate IOC entries for callers that only need the rows."""
+    return query_ioc_page(repo, filt)[0]
 
-    Scoring and min_score filtering happen in SQL so that LIMIT/OFFSET-based
-    pagination is correct — post-filter Python filtering previously caused the
-    page window to shrink silently, dropping rows the caller never saw.
 
-    Returns rows shaped like the API IOCEntry: type, value, score, severity,
-    tags, first_seen, last_seen, case_ids, mitre_techniques.
+def query_ioc_page(
+    repo: CaseRepository, filt: IOCFilter, *, cursor: str | None = None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Return an IOC page and an opaque cursor bound to its filters.
 
-    Raises:
-        ValueError: If ``filt.since`` is set but is not an ISO 8601 datetime.
-    """
-    sql = f"""
-        SELECT i.ioc_type, i.value,
-               {_SCORE_CASE} AS score,
-               MIN(a.analyzed_at) AS first_seen,
-               MAX(a.analyzed_at) AS last_seen,
-               GROUP_CONCAT(DISTINCT a.case_id) AS case_ids,
-               GROUP_CONCAT(DISTINCT i.analysis_id) AS analysis_ids,
-               GROUP_CONCAT(DISTINCT t.name) AS tag_names
-        FROM iocs i
-        JOIN analyses a ON i.analysis_id = a.id
-        LEFT JOIN case_tags ct ON ct.case_id = a.case_id
-        LEFT JOIN tags t ON t.id = ct.tag_id
+    An IOC id watermark freezes membership against later inserts, including
+    backdated analyses and new observations of existing indicators. Updates
+    and deletes to existing data do not have historical versions.
     """
     where: list[str] = []
     params: list[Any] = []
@@ -120,19 +145,66 @@ def query_iocs(repo: CaseRepository, filt: IOCFilter) -> list[dict[str, Any]]:
         )
         params.append(filt.tag)
 
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " GROUP BY i.ioc_type, i.value"
-    if filt.min_score:
-        sql += f" HAVING {_SCORE_CASE} >= ?"
-        params.append(filt.min_score)
-    sql += " ORDER BY MAX(a.analyzed_at) DESC, i.value LIMIT ? OFFSET ?"
-    params.extend([filt.limit, filt.offset])
-
     conn = repo._get_conn()
     try:
+        conn.execute("BEGIN")
         _register_sql_helpers(conn)
-        rows = conn.execute(sql, params).fetchall()
+        key = conn.execute("SELECT value FROM agent_state WHERE name='cursor_key'").fetchone()[0]
+        codec = AESSIV(bytes.fromhex(key))
+        if cursor is None:
+            watermark = conn.execute("SELECT COALESCE(MAX(id), 0) FROM iocs").fetchone()[0]
+            seek = ""
+            seek_params = []
+        else:
+            watermark, last_seen, anchor_id = _decode_cursor(codec, cursor, filt)
+            anchor = conn.execute("SELECT value, ioc_type FROM iocs WHERE id = ?", (anchor_id,)).fetchone()
+            if anchor is None:
+                raise InvalidFeedCursor("IOC feed cursor anchor no longer exists")
+            seek = """(COALESCE(MAX(a.analyzed_at), '') < ?
+                    OR (COALESCE(MAX(a.analyzed_at), '') = ? AND (i.value,i.ioc_type) > (?,?)))"""
+            seek_params = [last_seen, last_seen, anchor["value"], anchor["ioc_type"]]
+        where.append("i.id <= ?")
+        params.append(watermark)
+        conditions = " AND ".join(where)
+        having = ([f"{_SCORE_CASE} >= ?"] if filt.min_score else []) + ([seek] if seek else [])
+        having_sql = " HAVING " + " AND ".join(having) if having else ""
+        key_params = ([filt.min_score] if filt.min_score else []) + seek_params
+        paging_sql = "LIMIT ? OFFSET ?" if filt.offset else "LIMIT ?"
+        paging_params = [filt.limit + 1, filt.offset] if filt.offset else [filt.limit + 1]
+        # Find the page using only the sort and score keys. Tag and analysis
+        # joins/aggregates then scale with the page, even for deep cursors.
+        sql = f"""
+            WITH page AS MATERIALIZED (
+                SELECT i.ioc_type, i.value, COALESCE(MAX(a.analyzed_at), '') AS sort_time, MIN(i.id) AS anchor_id
+                FROM iocs i JOIN analyses a ON a.id = i.analysis_id
+                WHERE {conditions}
+                GROUP BY i.ioc_type, i.value
+                {having_sql}
+                ORDER BY sort_time DESC, i.value, i.ioc_type
+                {paging_sql}
+            )
+            SELECT page.ioc_type, page.value, page.sort_time, page.anchor_id, {_SCORE_CASE} AS score,
+                   MIN(a.analyzed_at) AS first_seen, MAX(a.analyzed_at) AS last_seen,
+                   GROUP_CONCAT(DISTINCT a.case_id) AS case_ids,
+                   GROUP_CONCAT(DISTINCT i.analysis_id) AS analysis_ids,
+                   GROUP_CONCAT(DISTINCT t.name) AS tag_names
+            FROM page
+            JOIN iocs i ON i.ioc_type = page.ioc_type AND i.value = page.value
+            JOIN analyses a ON i.analysis_id = a.id
+            LEFT JOIN case_tags ct ON ct.case_id = a.case_id
+            LEFT JOIN tags t ON t.id = ct.tag_id
+            WHERE {conditions}
+            GROUP BY page.ioc_type, page.value, page.sort_time, page.anchor_id
+            ORDER BY page.sort_time DESC, page.value, page.ioc_type
+        """
+        rows = conn.execute(sql, [*params, *key_params, *paging_params, *params]).fetchall()
+        next_cursor = None
+        if len(rows) > filt.limit:
+            rows = rows[: filt.limit]
+            last = rows[-1]
+            payload = json.dumps([watermark, last["sort_time"], last["anchor_id"]], separators=(",", ":")).encode()
+            encrypted = codec.encrypt(payload, _cursor_binding(filt))
+            next_cursor = "v1." + base64.urlsafe_b64encode(encrypted).decode()
         analysis_ids = {
             analysis_id for row in rows for analysis_id in (row["analysis_ids"] or "").split(",") if analysis_id
         }
@@ -175,4 +247,4 @@ def query_iocs(repo: CaseRepository, filt: IOCFilter) -> list[dict[str, Any]]:
                 "mitre_techniques": techniques,
             }
         )
-    return out
+    return out, next_cursor

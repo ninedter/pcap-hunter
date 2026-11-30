@@ -28,6 +28,7 @@ RECEIPT_OPTIONS = frozenset(
         "pyshark_packet_limit",
         "osint_top_n",
         "egress_policy",
+        "detection_profile",
         "_max_wall_seconds",
     }
 )

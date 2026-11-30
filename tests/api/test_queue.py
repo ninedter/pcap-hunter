@@ -658,14 +658,35 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     """Streamlit background jobs keep the LLM result outside Session State."""
     import app.llm.providers as provider_mod
     import app.pipeline.runner as runner_mod
+    from app.detectors import profiles
     from app.pipeline.runner import PipelineResult
+
+    default = profiles.load_detection_profile()
+    monkeypatch.setattr(profiles, "_ROOT", tmp_path)
+    (tmp_path / "default.yaml").write_text(default.path.read_text())
+    (tmp_path / "triage.yaml").write_text(
+        default.path.read_text()
+        .replace("name: default", "name: triage")
+        .replace("c2_ports: [4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337]", "c2_ports: [9443]")
+    )
 
     def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
         return PipelineResult(
             case_id=case_id,
             packet_count=1,
             features={
-                "flows": [],
+                "flows": [
+                    {
+                        "src": "10.0.0.5",
+                        "dst": "93.184.216.34",
+                        "sport": 1234,
+                        "dport": port,
+                        "proto": "tcp",
+                        "count": 1,
+                        "bytes": 100,
+                    }
+                    for port in (4444, 9443)
+                ],
                 "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []},
             },
         )
@@ -696,7 +717,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
         job_id,
         db,
         str(fake_pcap),
-        {"osint_enabled": False, "llm_enabled": True, "do_yara": False},
+        {"osint_enabled": False, "llm_enabled": True, "do_yara": False, "detection_profile": "triage"},
     )
 
     result = json.loads(repo.get_job(job_id).result_json)
@@ -712,7 +733,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     assert "llm" in persisted.session_artifacts["report_stages"]
     assert "correlations" in captured_llm_context
     assert "flow_asymmetry" in captured_llm_context
-    assert "port_anomalies" in captured_llm_context
+    assert [item.port for item in captured_llm_context["port_anomalies"]] == [9443]
     assert "ja3_analysis" in captured_llm_context
     assert captured_llm_context["capture_metrics"]["detectors"]["correlation"] == "available"
     assert "pipeline_warnings" in captured_llm_context

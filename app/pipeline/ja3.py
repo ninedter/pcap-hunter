@@ -512,26 +512,18 @@ def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
 
 
 def populate_ja3_artifacts(features: dict, records: list[dict]) -> None:
-    """Carry observed JA3/JA3S handshake pairs into the mapping input."""
-    artifacts = features.setdefault("artifacts", {})
-    existing = list(artifacts.get("ja3") or [])
-    pairs = []
-    paired_clients = set()
-    seen = set()
+    """Keep client hashes compatible with existing readers and retain JA3S alongside."""
+    from app.contracts.ja3 import ja3_artifact_servers, with_ja3_artifacts
+
+    artifacts = features.get("artifacts") or {}
+    servers_by_client = ja3_artifact_servers(artifacts)
     for row in records:
         client, server = str(row.get("ja3") or "").lower(), str(row.get("ja3s") or "").lower()
-        if not client:
-            continue
-        pair = (client, server)
-        if pair in seen:
-            continue
-        seen.add(pair)
-        paired_clients.add(client)
-        pairs.append({"ja3": client, "ja3s": server})
-    artifacts["ja3"] = [
-        value for value in existing if not isinstance(value, str) or value.lower() not in paired_clients
-    ]
-    artifacts["ja3"].extend(pairs)
+        if client:
+            servers = servers_by_client.setdefault(client, set())
+            if server:
+                servers.add(server)
+    features["artifacts"] = with_ja3_artifacts(artifacts, servers_by_client)
 
 
 def extract_ja3_from_multiple_runs(paths_list: list[dict[str, str]]) -> tuple[pd.DataFrame, dict[str, Any]]:

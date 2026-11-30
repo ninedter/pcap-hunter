@@ -73,9 +73,22 @@ class FindingStore:
             )
             suppression_id = cursor.lastrowid
             conn.execute(
-                "INSERT INTO finding_suppression_audit (suppression_id,action,actor,reason,at) "
-                "VALUES (?,'mark_benign',?,?,?)",
-                (suppression_id, actor, reason, now),
+                "INSERT INTO finding_suppression_audit (suppression_id,action,actor,reason,at,scope,"
+                "analysis_id,finding_id,"
+                "detector,entity_type,entity_value,expires_at) VALUES (?,'mark_benign',?,?,?,?,?,?,?,?,?,?)",
+                (
+                    suppression_id,
+                    actor,
+                    reason,
+                    now,
+                    scope,
+                    analysis_id,
+                    finding_id,
+                    finding.detector,
+                    entity_type if scope != "finding" else None,
+                    entity_value if scope != "finding" else None,
+                    expires_at.isoformat() if expires_at else None,
+                ),
             )
             conn.commit()
             return {
@@ -97,7 +110,8 @@ class FindingStore:
         conn = self._get_conn()
         try:
             rows = conn.execute(
-                "SELECT id,suppression_id,action,actor,reason,at FROM finding_suppression_audit "
+                "SELECT id,suppression_id,action,actor,reason,at,scope,analysis_id,finding_id,detector,entity_type,"
+                "entity_value,expires_at FROM finding_suppression_audit "
                 "WHERE suppression_id=? ORDER BY id",
                 (suppression_id,),
             ).fetchall()

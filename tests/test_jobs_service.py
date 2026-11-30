@@ -1,0 +1,188 @@
+"""Durable queue integration across the workbench and Integrations API."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api.queue import JobSubmission
+from app.database.job_store import JobLeaseLostError
+from app.database.models import Analysis, Case, JobStatus
+from app.database.repository import CaseRepository
+from app.services import jobs
+
+CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return CaseRepository(str(tmp_path / "cases.db"))
+
+
+def enqueue(repo):
+    case_id = repo.create_case(Case(title="Lease test"))
+    return jobs.DurableJobQueue(repo, queue_depth=10).enqueue(
+        JobSubmission(case_id=case_id, pcap_path=str(CAPTURE.resolve()), options={"egress_policy": "offline"})
+    )
+
+
+def worker_exit(*args):
+    os._exit(23)
+
+
+def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
+    from app.api import deps
+    from app.api.app import create_app as create_api
+    from app.web.app import create_app as create_web
+
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "jobs-key")
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(repo._db_path))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", "external")
+    for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
+        getter.cache_clear()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as submitters:
+            web = submitters.submit(
+                TestClient(create_web(), base_url="http://localhost").post,
+                "/api/ui/uploads?include_llm=false&egress_policy=offline",
+                files={"files": ("tiny.pcap", CAPTURE.read_bytes())},
+            )
+            api = submitters.submit(
+                TestClient(create_api()).post,
+                "/api/v1/pcaps",
+                headers={"Authorization": "Bearer jobs-key"},
+                files={"pcap": ("tiny.pcap", CAPTURE.read_bytes())},
+                data={"egress_policy": "offline"},
+            )
+            web, api = web.result(), api.result()
+        assert web.status_code == api.status_code == 202, (web.text, api.text)
+        ids = [web.json()["jobs"][0]["job_id"], api.json()["job_id"]]
+        assert all(repo.get_job(job_id).status == JobStatus.QUEUED for job_id in ids)
+        assert all("jobs service" in repo.get_job(job_id).progress_message for job_id in ids)
+
+        with jobs.JobsService(repo, max_workers=1) as service:
+            until = time.monotonic() + 30
+            while time.monotonic() < until and any(repo.get_job(job_id).status != JobStatus.DONE for job_id in ids):
+                service.run_once()
+                time.sleep(0.02)
+        for job_id in ids:
+            job = repo.get_job(job_id)
+            assert job.status == JobStatus.DONE, job.error_detail
+            assert json.loads(job.result_json)["analysis_id"]
+    finally:
+        for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
+            getter.cache_clear()
+
+
+def test_claim_race_expiry_and_fencing(repo):
+    job_id = enqueue(repo)
+    start = threading.Barrier(2)
+
+    def race():
+        start.wait(timeout=5)
+        return jobs.claim_job(repo, repo.get_job(job_id).id, expected_owner=None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(race), pool.submit(race)
+        leases = [lease for lease in (first.result(), second.result()) if lease is not None]
+    assert len(leases) == 1
+    old = leases[0]
+    old_repo = CaseRepository(str(repo._db_path), job_lease=old)
+    assert old_repo.touch_job_heartbeat(job_id)
+    assert jobs.claim_job(repo, job_id, expected_owner=old.token) is None
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE jobs SET heartbeat_at=? WHERE id=?",
+            ((datetime.now() - timedelta(hours=1)).isoformat(), job_id),
+        )
+    assert not old_repo.touch_job_heartbeat(job_id)
+    new = jobs.claim_job(repo, job_id, expected_owner=old.token)
+    assert new is not None and new.token != old.token
+    assert not old_repo.complete_job(job_id, b'{"schema_version":1,"analysis_id":"old"}')
+    old_repo.update_job_stage(job_id, "stale stage")
+    assert repo.get_job(job_id).progress_stage is None
+    with pytest.raises(JobLeaseLostError):
+        old_repo.save_analysis(Analysis(case_id=repo.get_job(job_id).case_id, pcap_path=str(CAPTURE.resolve())))
+    new_repo = CaseRepository(str(repo._db_path), job_lease=new)
+    assert new_repo.complete_job(job_id, b'{"schema_version":1,"analysis_id":"new"}')
+    assert json.loads(repo.get_job(job_id).result_json)["analysis_id"] == "new"
+
+
+def test_cancel_queued_job_and_recover_after_worker_crash(repo):
+    cancelled, crashed, next_job = enqueue(repo), enqueue(repo), enqueue(repo)
+    assert jobs.cancel_queued_job(repo, cancelled)
+    with jobs.JobsService(repo, max_workers=1) as service:
+        service.run_once(execute=worker_exit)
+        until = time.monotonic() + 30
+        while time.monotonic() < until and repo.get_job(next_job).status != JobStatus.DONE:
+            service.run_once()
+            time.sleep(0.02)
+    assert repo.get_job(cancelled).status == JobStatus.CANCELLED
+    assert repo.get_job(crashed).error_code == "worker_crashed"
+    assert repo.get_job(next_job).status == JobStatus.DONE
+
+
+def test_shutdown_drains_in_flight_job_and_keeps_queued_job(repo):
+    active, waiting = enqueue(repo), enqueue(repo)
+    with jobs.JobsService(repo, max_workers=1) as service:
+        service.run_once()
+        assert repo.get_job(active).status == JobStatus.RUNNING
+    assert repo.get_job(active).status == JobStatus.DONE
+    assert repo.get_job(waiting).status == JobStatus.QUEUED
+
+
+def worker_with_expired_deadline(*args):
+    from app import config
+    from app.api.queue import _worker_run
+
+    config.JOB_DEADLINE_SECONDS = 0
+    _worker_run(*args)
+
+
+def test_worker_persists_partial_result_at_deadline(repo):
+    job_id = enqueue(repo)
+    with jobs.JobsService(repo, max_workers=1) as service:
+        service.run_once(execute=worker_with_expired_deadline)
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.DONE, job.error_detail
+    result = json.loads(job.result_json)
+    assert "job_deadline" in result["warnings"]
+    assert repo.analysis_exists(result["analysis_id"])
+
+
+def test_standalone_workbench_uses_same_jobs_service(repo, monkeypatch, tmp_path):
+    from app.api import deps
+    from app.web.app import create_app
+
+    monkeypatch.delenv("PCAP_HUNTER_JOBS_MODE", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(repo._db_path))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("PCAP_HUNTER_API_WORKERS", "1")
+    for getter in (deps.get_repo, deps.get_queue, deps.get_settings):
+        getter.cache_clear()
+    try:
+        with TestClient(create_app(), base_url="http://localhost") as client:
+            response = client.post(
+                "/api/ui/uploads?include_llm=false&egress_policy=offline",
+                files={"files": ("tiny.pcap", CAPTURE.read_bytes())},
+            )
+            assert response.status_code == 202, response.text
+            job_id = response.json()["jobs"][0]["job_id"]
+            until = time.monotonic() + 30
+            while repo.get_job(job_id).status == JobStatus.QUEUED and time.monotonic() < until:
+                time.sleep(0.02)
+        job = repo.get_job(job_id)
+        assert job.status == JobStatus.DONE, job.error_detail
+    finally:
+        for getter in (deps.get_repo, deps.get_queue, deps.get_settings):
+            getter.cache_clear()

@@ -49,7 +49,12 @@ def process(job_id):
     capture = inbox / "capture.pcap"
     if capture.is_symlink() or not capture.is_file() or capture.stat().st_size > 100 * 1024 * 1024:
         raise ValueError("invalid capture")
-    options = {"osint_enabled": False, "llm_enabled": False, "pyshark_packet_limit": 200000}
+    options = {
+        "osint_enabled": False,
+        "llm_enabled": False,
+        "pyshark_packet_limit": 200000,
+        "detection_profile": request.get("detection_profile") or "default",
+    }
 
     # Stage progress stays inside the container: the trusted launcher publishes only
     # its own heartbeat, so a parser cannot influence what the job status reports.

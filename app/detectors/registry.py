@@ -205,25 +205,35 @@ def _ja3(ctx: DetectionContext) -> list[Finding]:
 
 
 def _exfil(ctx: DetectionContext) -> list[Finding]:
+    suspicious = {(row.src, row.dst): row for row in ctx.asymmetry if row.is_suspicious}
+    supporting_flows: dict[tuple[str, str], list[dict]] = {}
+    for flow in ctx.features.get("flows") or []:
+        pair = (flow.get("src"), flow.get("dst"))
+        if pair in suspicious and flow.get("dport"):
+            supporting_flows.setdefault(pair, []).append(flow)
+
     result = []
-    for item in ctx.asymmetry:
-        row = item.to_dict() if hasattr(item, "to_dict") else item
-        if not isinstance(row, dict) or not row.get("is_suspicious"):
-            continue
-        src, dst = str(row["src"]), str(row["dst"])
-        result.append(
-            _finding(
-                "flow_exfil",
-                {"src": src, "dst": dst},
-                category="flow",
-                severity="high",
-                confidence=float(row.get("score") or 0),
-                title="Outbound traffic asymmetry",
-                summary=str(row.get("reason") or "Asymmetric transfer"),
-                entities={"ips": [src, dst]},
-                ref=EvidenceRef(source="flow", src=src, dst=dst),
+    for (src, dst), row in suspicious.items():
+        for flow in supporting_flows.get((src, dst), [{}]):
+            key = {"src": src, "dst": dst}
+            uid = flow.get("uid")
+            if port := flow.get("dport"):
+                key["dport"] = str(port)
+            if flow_id := flow.get("flow_id") or uid:
+                key["flow_id"] = str(flow_id)
+            result.append(
+                _finding(
+                    "flow_exfil",
+                    key,
+                    category="flow",
+                    severity="high",
+                    confidence=row.score,
+                    title="Outbound traffic asymmetry",
+                    summary=row.reason,
+                    entities={"ips": [src, dst]},
+                    ref=EvidenceRef(source="flow", uid=uid, src=src, dst=dst),
+                )
             )
-        )
     return result
 
 
@@ -357,28 +367,45 @@ _HTTP_FINDINGS = (
 
 def _http(ctx: DetectionContext) -> list[Finding]:
     analysis = ctx.features.get("http_analysis") or {}
-    result = []
+    signals = {}
     for bucket, identity_fields, title, severity in _HTTP_FINDINGS:
         for row in analysis.get(bucket, []):
             src, dst = row["src"], row["dst"]
-            identity = {field: row[field] if field == "uri" else row[field].lower() for field in identity_fields}
+            uid = row.get("uid") or ""
             host = row.get("host") or ""
-            entities = {"ips": [ip for ip in (src, dst) if ip]}
-            if host:
-                entities["hosts"] = [host]
-            result.append(
-                _finding(
-                    "http",
-                    {"signal": bucket, "src": src, "dst": dst, **identity},
-                    category="http",
-                    severity=severity,
-                    confidence=row.get("score", 0.75),
-                    title=title,
-                    summary=row.get("reason") or host or title,
-                    entities=entities,
-                    ref=EvidenceRef(source="zeek:http.log", uid=row.get("uid") or None, src=src, dst=dst),
-                )
+            if uid:
+                key = {"uid": uid, "host": host.lower(), "uri": row.get("uri") or ""}
+            else:
+                # Aggregates such as periodic POST series have no request UID.
+                key = {"signal": bucket, "src": src, "dst": dst}
+                key.update({field: row[field] if field == "uri" else row[field].lower() for field in identity_fields})
+            identity = tuple(sorted(key.items()))
+            details = signals.setdefault(identity, {"titles": [], "severity": severity, "score": 0, "row": row})
+            details["titles"].append(title)
+            if severity == "high":
+                details["severity"] = severity
+            details["score"] = max(details["score"], row.get("score", 0.75))
+
+    result = []
+    for identity, details in signals.items():
+        row = details["row"]
+        src, dst = row["src"], row["dst"]
+        entities = {"ips": [ip for ip in (src, dst) if ip]}
+        if host := row.get("host"):
+            entities["hosts"] = [host]
+        result.append(
+            _finding(
+                "http",
+                dict(identity),
+                category="http",
+                severity=details["severity"],
+                confidence=details["score"],
+                title=details["titles"][-1],
+                summary=", ".join(details["titles"]),
+                entities=entities,
+                ref=EvidenceRef(source="zeek:http.log", uid=row.get("uid") or None, src=src, dst=dst),
             )
+        )
     return result
 
 

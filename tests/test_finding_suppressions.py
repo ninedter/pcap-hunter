@@ -90,7 +90,8 @@ def test_detector_entity_scope_requires_both_matches_and_audit_is_immutable(tmp_
 
     with pytest.raises(ValueError, match="entity must belong to the finding"):
         repo.mark_finding_benign(**rule, entity_value="unrelated.test")
-    entry = repo.mark_finding_benign(**rule, entity_value="noise.test")
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    entry = repo.mark_finding_benign(**rule, entity_value="noise.test", expires_at=expiry)
     same_target = _analysis(repo, case_id, "noise.test")
     different_detector = _analysis(repo, case_id, "noise.test", detector="dns_tunnel")
     different_entity = _analysis(repo, case_id, "other.test")
@@ -103,4 +104,47 @@ def test_detector_entity_scope_requires_both_matches_and_audit_is_immutable(tmp_
             conn.execute("UPDATE finding_suppression_audit SET reason='altered' WHERE suppression_id=?", (entry["id"],))
         with pytest.raises(sqlite3.IntegrityError, match="audit_is_append_only"):
             conn.execute("DELETE FROM finding_suppression_audit WHERE suppression_id=?", (entry["id"],))
-    assert repo.list_finding_suppression_audit(entry["id"])[0]["reason"] == rule["reason"]
+        with pytest.raises(sqlite3.IntegrityError, match="suppression_is_append_only"):
+            conn.execute(
+                "UPDATE finding_suppressions SET entity_value='altered.test', expires_at=NULL WHERE id=?",
+                (entry["id"],),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="suppression_is_append_only"):
+            conn.execute("DELETE FROM finding_suppressions WHERE id=?", (entry["id"],))
+    (audit,) = repo.list_finding_suppression_audit(entry["id"])
+    assert {name: audit[name] for name in rule} == rule
+    assert audit["detector"] == "dns_dga"
+    assert audit["entity_value"] == "noise.test"
+    assert audit["expires_at"] == expiry.isoformat()
+
+
+def test_v4_audit_upgrade_preserves_original_and_appends_recorded_rule_snapshot(tmp_path):
+    from app.database.migrations import _finding_schema
+
+    path = str(tmp_path / "cases.db")
+    repo = CaseRepository(db_path=path)
+    with closing(repo._get_conn()) as conn, conn:
+        conn.execute("DROP TABLE finding_suppression_audit")
+        conn.execute("DROP TABLE finding_suppressions")
+        _finding_schema(conn)
+        expiry = "2099-02-01T00:00:00+00:00"
+        conn.execute(
+            "INSERT INTO finding_suppressions "
+            "(id,scope,detector,entity_type,entity_value,reason,actor,created_at,expires_at) "
+            "VALUES (1,'detector_entity','dns_dga','domains','noise.test','original','analyst','2026-11-30',?)",
+            (expiry,),
+        )
+        conn.execute(
+            "INSERT INTO finding_suppression_audit (suppression_id,action,actor,reason,at) "
+            "VALUES (1,'mark_benign','analyst','original','2026-11-30')"
+        )
+        conn.execute("PRAGMA user_version=4")
+
+    repo = CaseRepository(db_path=path)
+    original, snapshot = repo.list_finding_suppression_audit(1)
+    assert original["scope"] is None
+    assert snapshot["action"] == "legacy_rule_snapshot"
+    assert snapshot["scope"] == "detector_entity"
+    assert snapshot["entity_value"] == "noise.test"
+    assert snapshot["expires_at"] == expiry
+    assert len(CaseRepository(db_path=path).list_finding_suppression_audit(1)) == 2

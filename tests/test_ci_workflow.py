@@ -26,7 +26,7 @@ UNTRUSTED_EXPRESSION = re.compile(r"\$\{\{\s*(?:inputs\.|github\.event\.|github\
 HEX_16 = re.compile(r"^[0-9a-f]{16}$")
 
 FAST_REQUIRED_JOBS = {"quick", "python-fast"}
-SLOW_NON_REQUIRED_JOBS = {"platform-test", "corpus-ratchet", "benchmark"}
+SLOW_NON_REQUIRED_JOBS = {"platform-test", "corpus-ratchet", "benchmark", "web-e2e"}
 SHARED_ACCEPTANCE_SUBCOMMANDS = (
     "record-runner-identity",
     "run-test-image",

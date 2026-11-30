@@ -185,7 +185,7 @@ secrets stay write-only and are encrypted at rest.
 
 ### Multi-PCAP Batch Processing
 - **Multi-File Upload** — Upload and analyze multiple PCAP files simultaneously.
-- **Validated Streaming Upload Intake** — The shared streaming multipart parser writes request chunks directly into destination `.pcap`/`.pcapng` files under `./data/uploads` (without spooling a second copy), enforces file and batch limits plus magic bytes, and rolls back created files and the provisional case if validation or queueing fails.
+- **Validated Streaming Upload Intake** — The shared streaming multipart parser writes request chunks directly into destination `.pcap`/`.pcapng` files under `./data/api_uploads` by default, enforces file and batch limits plus magic bytes, and rolls back created files and the provisional case if validation or queueing fails.
 - **Cross-File Correlation** — Detects shared IPs, domains, and JA3 fingerprints across files.
 - **Merged Dashboard** — Aggregated results with per-file detail cards and batch summary.
 - **Resource Limits** — 2 GiB per file by default (`PCAP_HUNTER_API_MAX_PCAP_BYTES`), 50 files, and 5 GiB per workbench batch. The browser reads these limits from the server.
@@ -305,7 +305,7 @@ app/
 │   ├── key_auth.py  # DB + env-var authentication pipeline
 │   ├── key_repository.py  # SQLite API key store
 │   ├── rate_limiter.py    # Sliding-window per-key rate limiter
-│   └── queue.py     # Background pipeline execution (ProcessPoolExecutor, forkserver)
+│   └── queue.py     # Compatibility import for the former API worker module
 ├── contracts/       # Versioned persistence blobs, analysis/TLS/UI Pydantic wire contracts
 ├── database/        # SQLite connection helper, user_version migrations, Case/Analysis/Job/Evidence stores
 ├── llm/             # LLM client, multi-provider dispatch (providers.py), subscription CLI/bridge
@@ -324,7 +324,7 @@ app/
 │   └── yara_scan.py # YARA rule scanning (bounded time budget)
 ├── reports/         # PDF report generation (WeasyPrint + SVG charts, charts.py & colors.py)
 ├── security/        # Egress policy, parser env/rlimit isolation, OPSEC hardening & sanitization
-├── services/        # Application services (finalize_analysis, RunSettings, DataPaths, lineage)
+├── services/        # Application services (jobs.py shared queue and pool, analysis, settings, paths)
 ├── threat_intel/    # MITRE ATT&CK mapping
 ├── web/             # Production FastAPI UI service, optional launch token, React static assets
 ├── ui/              # Optional legacy Streamlit interface (`pip install -e '.[legacy]'`)
@@ -396,16 +396,18 @@ Compose notes:
   equivalent write access to `uid 1000` on that bind path).
 - The workbench (`POST /api/ui/uploads`) and Integrations API capture upload
   (`POST /api/v1/pcaps`) stream multipart request chunks **directly** into
-  destination files under `./data/uploads` (mounted at `/app/data/uploads`)
-  without spooling a second copy in `pcap-hunter-upload-tmp`
-  (`TMPDIR=/app/upload-tmp`). Ensure free space on the actual data bind
-  (`./data` or `PCAP_HUNTER_DATA_BIND`) — expanding `pcap-hunter-upload-tmp`
-  will not fix a full data bind for those routes. By contrast, case-scoped
-  agent capture submissions (`POST /api/v1/agent/captures`) use FastAPI
-  `UploadFile` / `request.form()`, which spools through Starlette to
-  `TMPDIR` (`/app/upload-tmp`) before copying into `./data/uploads` (capped at
-  100 MiB), so `pcap-hunter-upload-tmp` still needs room for agent captures
-  alongside tool scratch files. If limits, magic-byte validation, or queueing
+  destination files under `./data/api_uploads` by default (`/app/data/api_uploads`
+  in Compose). To override the destination, follow the
+  [Compose upload directory example](#customize-the-compose-upload-directory).
+  These routes need free space at the destination (`./data` or
+  `PCAP_HUNTER_DATA_BIND` with the default upload directory). Case-scoped
+  agent submissions (`POST /api/v1/agent/captures`) first parse the multipart
+  request through Starlette. Small uploads stay in memory and larger ones
+  spool to `TMPDIR` (`/app/upload-tmp` in Compose), so leave space in
+  `pcap-hunter-upload-tmp` for agent uploads and tool scratch files. The copy
+  into the upload directory is capped at the smaller of
+  `PCAP_HUNTER_API_MAX_PCAP_BYTES` and 100 MiB. The preceding spool can exceed
+  that cap. If limits, magic-byte validation, or queueing
   fail, any files created for that batch are removed. The workbench accepts up
   to 2 GiB per file by default, 5 GiB per batch, and 50 files.
 - Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable automatic expiry
@@ -426,16 +428,51 @@ Compose notes:
   start after upgrading, the application copies an existing key from the home
   volume, verifies it can decrypt saved credentials, then removes the old copy.
   The pinned `hostname:` still supports migration of older machine-derived
-  ciphertext. Back up **both named volumes together** while the UI and API are
-  stopped; restore both before starting either service. Restoring the config
-  without its matching key makes saved API credentials unreadable. Also back up
-  `./data` for cases and captures.
+  ciphertext. Before backing up or restoring, suspend submissions. Keep
+  `pcap-hunter-api` and `pcap-hunter-agent-worker` running until all queued and
+  running agent jobs reach `done`, `failed`, or `cancelled`. The API broker
+  saves successful results to SQLite. Check job status through
+  `GET /api/v1/agent/jobs/{job_id}` with an agent key that has `jobs:read` for
+  the case. Then stop the UI, API, agent launcher, and any other writers. Let
+  `pcap-hunter-jobs` drain and stop. Keep the two named volumes together with
+  the database and captures on the data bind (`./data` by default). Restore
+  all of them before restarting services.
 - LM Studio running on the host is reachable from the container —
   `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
 - Subscription mode reaches a helper on the host at `http://host.docker.internal:28765`;
   start it with `make subscription-bridge`. See [LLM subscription mode](#llm-subscription-mode).
 - A second compose service (`pcap-hunter-api`) serves the Integrations API on
   port 8000 from the same image.
+
+#### Customize the Compose upload directory
+
+Use a Compose override to give the UI and API the same absolute container
+path. A shell export or `.env` entry by itself leaves the stock Compose
+services on the default. The API uses this directory for cleanup, and the
+jobs service reads the absolute path saved with each job.
+
+Save this as `compose.uploads.yml` beside `docker-compose.yml`. The example
+reuses the `/app/data` bind mount shared by the UI, API, and jobs service.
+
+```yaml
+services:
+  pcap-hunter-ui:
+    environment:
+      PCAP_HUNTER_API_UPLOADS_DIR: /app/data/custom_uploads
+  pcap-hunter-api:
+    environment:
+      PCAP_HUNTER_API_UPLOADS_DIR: /app/data/custom_uploads
+```
+
+```bash
+docker compose -f docker-compose.yml -f compose.uploads.yml up -d
+```
+
+Use both files for subsequent Compose commands. If you choose a path outside
+`/app/data`, add a shared mount at that same container path on
+`pcap-hunter-ui`, `pcap-hunter-api`, and `pcap-hunter-jobs`. Give UID 1000
+write access to the upload directory and keep enough free space for captures.
+Include any separate upload mount in the data backup.
 
 ### Option B — Standalone install (host development & optional legacy Streamlit UI)
 
@@ -449,15 +486,17 @@ Compose notes:
 > `app/main.py` + `app/ui/`) is outside `requirements-runtime.txt` and the
 > production Docker image (`requirements-legacy.txt`). Core PDF/chart generation
 > lives in `app/reports/` (`charts.py` and `colors.py`) and does not require
-> Streamlit. Install the optional `legacy` extra (`pip install -e '.[legacy]'`)
-> only if you specifically need `make run`. Unused runtime packages
+> Streamlit. For a runtime-only Python install, use
+> `python3 -m pip install -r requirements-runtime.txt` with the system
+> dependencies already installed. The `legacy` extra
+> (`pip install -e '.[legacy]'`) adds support for `make run`. Unused runtime packages
 > `matplotlib`, `pyshark`, and `scapy` are also removed from runtime
 > dependencies — packet parsing invokes `tshark` directly.
 >
 > **Python:** 3.13 is the supported, tested version — the Docker image, CI and
 > the hash-pinned `requirements*.lock` files all target it. The standalone
-> installer installs from the unpinned ranges in `requirements.txt` instead of
-> the locks, and no other interpreter version is exercised by CI.
+> developer installer uses the unpinned ranges in `requirements.txt`, which
+> includes runtime, development, and legacy dependencies.
 
 All install logic lives in a single cross-platform script
 (`scripts/install.py`) that detects your OS and package manager, installs
@@ -614,7 +653,9 @@ their own schedules. Existing `PCAP_HUNTER_API_PCAP_TTL_DAYS` and
 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` remain fallbacks when the corresponding new
 variable is unset. Cached PDFs and finished jobs retain their existing 30-day
 defaults. The same carved TTL also controls pruning when the next carve run
-starts, including the legacy fallback and `0` (no pruning).
+starts, including the legacy fallback and `0` (no pruning). In Compose, set
+the same carved TTL on `pcap-hunter-api` and `pcap-hunter-jobs` so hourly
+cleanup and per-run pruning use the same value.
 
 ---
 
@@ -647,9 +688,9 @@ and subscription checks require **Full**.
 Every TShark parser invocation uses `-n`, and every parser child receives
 `ZEEK_DNS_FAKE=1`, which Zeek documents as disabling DNS lookups. These controls
 prevent parser name resolution; the hard network boundary for parsers is the
-container network. Agent job containers are networkless today. Ordinary
-workbench/API uploads still use the application container's network; Phase 5
-SEC-1B is planned to put all uploads behind the container network boundary.
+container network. In Compose, ordinary workbench and Integrations API jobs
+run in the shared `pcap-hunter-jobs` service and use its container network.
+The separate agent job containers run without a network.
 
 ### LLM subscription mode
 
@@ -747,8 +788,9 @@ component minimum versions and removed package families with
 have separate hash locks. Compilers and test dependencies stay outside runtime.
 
 CI scans the resolved runtime and retains a full scan, SBOM and native component
-manifest. **All HIGH and CRITICAL matches, including unfixed matches, fail the
-gate**; no blanket distribution exception is configured. Wolfi is a rolling
+manifest. All HIGH and CRITICAL matches, including unfixed matches, fail the
+native platform jobs and block release publication. The required PR check
+`test` depends only on `quick` and `python-fast`. Wolfi is a rolling
 container distribution, so rebuild and rescan before each release. A successful
 scan covers known advisories in its feeds, not every possible vulnerability.
 First native builds can take tens of minutes; BuildKit retains Zeek objects
@@ -789,7 +831,7 @@ Container builds install only from three hash-pinned locks compiled by
 | Lock | Compiled from | Used by |
 |------|---------------|---------|
 | `requirements.lock` | `requirements-runtime.txt` | runtime image |
-| `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` | test image, CI quick checks (Ruff) |
+| `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` + `requirements-legacy.txt` | test image, CI quick checks (Ruff) |
 | `requirements-build.lock` | `requirements-build.txt` | build tools and hash-pinned uv for CI lock checks |
 
 ```bash

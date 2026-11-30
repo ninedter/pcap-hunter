@@ -245,6 +245,32 @@ def _apply_fp_penalties(score: float, src: str, dst: str, proto: str, dport: str
     return score
 
 
+def _lineage_evidence(members: list[dict[str, object]]) -> list[dict[str, object]] | None:
+    """Copy evidence already stamped on member flows. Cap and dedupe; omit when absent."""
+    refs: list[dict[str, object]] = []
+    seen: set[tuple[str, str, tuple]] = set()
+    for member in members:
+        evidence = member.get("evidence")
+        if not isinstance(evidence, list):
+            continue
+        for item in evidence:
+            if not isinstance(item, dict):
+                continue
+            frames = item.get("frames")
+            marker = (
+                str(item.get("source") or ""),
+                str(item.get("uid") or ""),
+                tuple(frames) if isinstance(frames, list) else (),
+            )
+            if marker in seen:
+                continue
+            seen.add(marker)
+            refs.append(item)
+            if len(refs) >= 20:
+                return refs
+    return refs or None
+
+
 def _flow_start(flow: dict[str, object]) -> float | None:
     """Start time of a flow: ``first_ts`` when present, else its earliest sampled packet."""
     first_ts = flow.get("first_ts")
@@ -295,27 +321,29 @@ def _connection_series_rows(flows: list[dict[str, object]]) -> list[dict[str, ob
         )
 
         last_seen = [m.get("last_ts") for m in members if isinstance(m.get("last_ts"), (int, float))]
-        rows.append(
-            {
-                "src": src,
-                "dst": dst,
-                "sport": None,  # one ephemeral port per connection
-                "dport": dport,
-                "proto": proto,
-                "pkts": sum(int(m.get("count") or len(m.get("pkt_times") or [])) for m in members),
-                "mean_gap": mean_gap,
-                "std_gap": stats["std_gap"],
-                "cv": stats["cv"],
-                "entropy": stats["entropy"],
-                "score": round(final_score, 4),
-                "dominant_interval": jitter["dominant_interval"],
-                "jitter_pct": jitter["jitter_pct"],
-                "aggregation": AGG_CONNECTION,
-                "connections": len(members),
-                "first_ts": starts[0],
-                "last_ts": max(last_seen) if last_seen else starts[-1],
-            }
-        )
+        row: dict[str, object] = {
+            "src": src,
+            "dst": dst,
+            "sport": None,  # one ephemeral port per connection
+            "dport": dport,
+            "proto": proto,
+            "pkts": sum(int(m.get("count") or len(m.get("pkt_times") or [])) for m in members),
+            "mean_gap": mean_gap,
+            "std_gap": stats["std_gap"],
+            "cv": stats["cv"],
+            "entropy": stats["entropy"],
+            "score": round(final_score, 4),
+            "dominant_interval": jitter["dominant_interval"],
+            "jitter_pct": jitter["jitter_pct"],
+            "aggregation": AGG_CONNECTION,
+            "connections": len(members),
+            "first_ts": starts[0],
+            "last_ts": max(last_seen) if last_seen else starts[-1],
+        }
+        evidence = _lineage_evidence(members)
+        if evidence:
+            row["evidence"] = evidence
+        rows.append(row)
     return rows
 
 
@@ -373,29 +401,31 @@ def rank_beaconing(flows: list[dict[str, object]], top_n: int = 20) -> pd.DataFr
             if avg_pkt_size > 500:
                 final_score *= 0.25
 
-        rows.append(
-            {
-                "src": f.get("src"),
-                "dst": dst,
-                "sport": f.get("sport"),
-                "dport": dport,
-                "proto": f.get("proto"),
-                # True packet total (survives the per-flow sample cap); all
-                # scoring statistics above remain computed on the sampled ts.
-                "pkts": f.get("count", len(ts)),
-                "mean_gap": stats["mean_gap"],
-                "std_gap": stats["std_gap"],
-                "cv": stats["cv"],
-                "entropy": stats["entropy"],
-                "score": round(final_score, 4),
-                "dominant_interval": jitter["dominant_interval"],
-                "jitter_pct": jitter["jitter_pct"],
-                "aggregation": AGG_FLOW,
-                "connections": 1,
-                "first_ts": f.get("first_ts", ts[0]),
-                "last_ts": f.get("last_ts", ts[-1]),
-            }
-        )
+        row = {
+            "src": f.get("src"),
+            "dst": dst,
+            "sport": f.get("sport"),
+            "dport": dport,
+            "proto": f.get("proto"),
+            # True packet total (survives the per-flow sample cap); all
+            # scoring statistics above remain computed on the sampled ts.
+            "pkts": f.get("count", len(ts)),
+            "mean_gap": stats["mean_gap"],
+            "std_gap": stats["std_gap"],
+            "cv": stats["cv"],
+            "entropy": stats["entropy"],
+            "score": round(final_score, 4),
+            "dominant_interval": jitter["dominant_interval"],
+            "jitter_pct": jitter["jitter_pct"],
+            "aggregation": AGG_FLOW,
+            "connections": 1,
+            "first_ts": f.get("first_ts", ts[0]),
+            "last_ts": f.get("last_ts", ts[-1]),
+        }
+        evidence = _lineage_evidence([f])
+        if evidence:
+            row["evidence"] = evidence
+        rows.append(row)
 
     rows.extend(_connection_series_rows(flows))
     df = pd.DataFrame(rows)

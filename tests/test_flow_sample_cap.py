@@ -442,3 +442,55 @@ class TestRunnerBeaconStrip:
         for rec in result.beacon_df_records:
             assert "pkt_times" not in rec, f"pkt_times leaked into beacon record: {list(rec.keys())}"
             assert "pkt_lens" not in rec, f"pkt_lens leaked into beacon record: {list(rec.keys())}"
+
+
+def _make_tshark_line_with_frame(i: int, frame: int) -> str:
+    """13-field line plus ``frame.number`` in the slot appended after ``frame.len``."""
+    return _make_tshark_line(i).rstrip("\n") + f"\t{frame}\n"
+
+
+class TestFlowFrameExtents:
+    """Frame numbers are true extents; the sample list keeps the same cap as pkt_times."""
+
+    def test_legacy_lines_without_frame_numbers_still_parse(self, monkeypatch):
+        monkeypatch.setattr(C, "MAX_FLOW_SAMPLES", 50)
+        lines = [_make_tshark_line(i) for i in range(3)]
+        fake = FakePopen(lines)
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=fake),
+        ):
+            from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+            result = parse_pcap_pyshark("/dev/null", limit_packets=None, phase=None, total_packets=None)
+        flow = result["flows"][0]
+        assert flow["count"] == 3
+        assert "frame_min" not in flow
+        assert "frames" not in flow
+
+    def test_frame_extents_cover_every_packet_while_the_sample_is_capped(self, monkeypatch):
+        monkeypatch.setattr(C, "MAX_FLOW_SAMPLES", 50)
+        lines = [_make_tshark_line_with_frame(i, frame=1000 + i) for i in range(200)]
+        fake = FakePopen(lines)
+        seen: dict[str, list[str]] = {}
+
+        def _popen(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return fake
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", side_effect=_popen),
+        ):
+            from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+            result = parse_pcap_pyshark("/dev/null", limit_packets=None, phase=None, total_packets=None)
+
+        assert "frame.number" in seen["argv"]
+        assert seen["argv"].index("frame.number") > seen["argv"].index("frame.len")
+        flow = result["flows"][0]
+        assert flow["count"] == 200
+        assert flow["frame_min"] == 1000
+        assert flow["frame_max"] == 1199
+        assert flow["frames"] == list(range(1000, 1050))
+        assert len(flow["frames"]) == len(flow["pkt_times"]) == 50

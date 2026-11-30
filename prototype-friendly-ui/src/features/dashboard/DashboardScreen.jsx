@@ -9,14 +9,16 @@ import { getTrafficViewTool } from "../../trafficViews.js";
 import { downloadText } from "../../lib/download.js";
 import { getScrollBehavior } from "../../lib/motion.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
+import { ChunkErrorBoundary } from "../../components/ChunkErrorBoundary.jsx";
 import { CaptureMetricCards, CaptureScope, EndpointRanking } from "../../components/CaptureMetrics.jsx";
 import { ProtocolByteDistribution } from "../../components/ProtocolByteDistribution.jsx";
 import { TrafficOverview } from "../../components/TrafficOverview.jsx";
 import { FamiliarVisualizations } from "./FamiliarVisualizations.jsx";
 
-const WorldFlowMap = lazy(() => import("./WorldFlowMap.jsx"));
+const loadWorldFlowMap = () => import("./WorldFlowMap.jsx");
 
 export function DashboardScreen({ workbench, onNavigate }) {
+  const [WorldFlowMapComponent, setWorldFlowMapComponent] = useState(() => lazy(loadWorldFlowMap));
   const [query, setQuery] = useState("");
   const [protocol, setProtocol] = useState("All");
   const [timeBucket, setTimeBucket] = useState("");
@@ -124,14 +126,22 @@ export function DashboardScreen({ workbench, onNavigate }) {
           {describeMappedDestinations(mapFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total)} · home anchor included
         </span>
       </div>
-      <Suspense fallback={<section className="panel world-map-panel map-loading-fallback" role="status">Loading global flow map…</section>}>
-        <WorldFlowMap
-          flows={mapFlows}
-          home={dashboard.home}
-          autoFocus={focusTarget === "world-flow-map"}
-          onOpenFlows={(flow) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: flow?.ip || "" })}
-        />
-      </Suspense>
+      <ChunkErrorBoundary
+        resetKey={workbench.active_analysis_id || "world-flow-map"}
+        className="panel world-map-panel chunk-error-panel"
+        title="Global flow map could not be loaded"
+        description="The map module failed to load, which can happen after a deployment update. All other Dashboard metrics, charts, and tables remain available."
+        onRetry={() => setWorldFlowMapComponent(() => lazy(loadWorldFlowMap))}
+      >
+        <Suspense fallback={<section className="panel world-map-panel map-loading-fallback" role="status">Loading global flow map…</section>}>
+          <WorldFlowMapComponent
+            flows={mapFlows}
+            home={dashboard.home}
+            autoFocus={focusTarget === "world-flow-map"}
+            onOpenFlows={(flow) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: flow?.ip || "" })}
+          />
+        </Suspense>
+      </ChunkErrorBoundary>
       <TrafficOverview
         expanded
         data={dashboard}

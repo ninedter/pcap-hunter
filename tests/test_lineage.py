@@ -675,6 +675,17 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
     assert "F2" not in file_rows
     assert "Cfile10" not in file_rows
 
+    (tsv / "files.log").write_text(
+        "#separator \\x09\n#fields\tfuid\tuid\tid.orig_h\tid.resp_h\n#types\tstring\tstring\taddr\taddr\n"
+        "Fscalar\tCfile1\t10.0.0.5\t203.0.113.9\nFother\tCfile10\t10.0.0.5\t203.0.113.9\n",
+        encoding="utf-8",
+    )
+    assert "Fscalar" in _run_copy_command(files.zeek_cut, tsv)
+    assert "Fother" not in _run_copy_command(files.zeek_cut, tsv)
+
+    if shutil.which("jq") is None:
+        pytest.skip("jq is not installed; the JSON copy commands were not executed")
+
     js = tmp_path / "json"
     js.mkdir()
     (js / "conn.log").write_text(
@@ -697,13 +708,6 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
     scalar = _run_copy_command("jq -c 'select(.uid == \"Cfile1\")' files.log", js)
     assert "F1" not in scalar
     assert "F2" in scalar
-    (tsv / "files.log").write_text(
-        "#separator \\x09\n#fields\tfuid\tuid\tid.orig_h\tid.resp_h\n#types\tstring\tstring\taddr\taddr\n"
-        "Fscalar\tCfile1\t10.0.0.5\t203.0.113.9\nFother\tCfile10\t10.0.0.5\t203.0.113.9\n",
-        encoding="utf-8",
-    )
-    assert "Fscalar" in _run_copy_command(files.zeek_cut, tsv)
-    assert "Fother" not in _run_copy_command(files.zeek_cut, tsv)
 
 
 def _run_copy_command(command: str, cwd: Path) -> str:

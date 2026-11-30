@@ -11,6 +11,7 @@ from app.analysis.correlation import correlate_indicators
 from app.analysis.flow_analysis import detect_flow_asymmetry
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
+from app.contracts.perf import attach_perf
 from app.database.models import Analysis
 from app.detectors.profiles import load_detection_profile
 from app.detectors.registry import DetectionContext, run_detectors
@@ -135,6 +136,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     provenance = dict(source.provenance) if source.provenance is not None else None
     if provenance is not None and isinstance(provenance.get("egress"), dict):
         metrics["egress"] = provenance["egress"]
+    attach_perf(metrics, source.perf)
 
     findings, detector_versions = run_detectors(
         DetectionContext(

@@ -253,7 +253,7 @@ def test_stages_4_to_7_run_concurrently(monkeypatch, tmp_path):
         "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": [], "macs": []},
     }
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 10)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 10)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
     dns_log = tmp_path / "d.log"
     dns_log.write_text('{"query":"a.com"}\n', encoding="utf-8")
@@ -326,7 +326,7 @@ def test_stage_order_deterministic_and_carve_hashes_backfilled(monkeypatch, tmp_
     }
     carved_sha = "ff" * 32
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 10)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 10)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
     dns_log = tmp_path / "d.log"
     dns_log.write_text('{"query":"a.com"}\n', encoding="utf-8")
@@ -418,7 +418,7 @@ def test_zeek_http_notice_and_file_logs_reach_the_runner(monkeypatch, tmp_path):
     for name, frame in frames.items():
         frame.to_json(tmp_path / name, orient="records", lines=True)
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 4)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 4)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
     monkeypatch.setattr(
         R,

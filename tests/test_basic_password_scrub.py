@@ -159,6 +159,7 @@ def test_unscrubbable_zeek_log_is_deleted_before_loading(monkeypatch, tmp_path, 
     assert not result.zeek_tables
     assert not result.http_analysis
     assert "zeek_log_scrub_failed" in result.warnings
+    assert result.capture_metrics["perf"]["stages"]["zeek"]["partial"] is True
     assert not loaded
     assert not any(pathlib.Path(path).exists() for path in logs.values())
     assert not list(pathlib.Path(logs["http.log"]).parent.glob(".zeek-scrub-*"))

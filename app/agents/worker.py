@@ -39,7 +39,7 @@ def process(job_id):
     from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
-    from app.pipeline.yara_scan import scan_carved_files
+    from app.pipeline.yara_scan import scan_carved_files, scan_was_truncated
     from app.security.egress import EgressPolicy, new_egress_receipt
 
     inbox = input_root() / job_id
@@ -65,6 +65,13 @@ def process(job_id):
     ja3 = derive_ja3_evidence(result.zeek_log_paths)
     if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
         result.warnings.append(WARNING_JA3_UNAVAILABLE)
+    yara_results = None
+    if result.carved_items:
+        with result.timing.stage("yara_scan") as sample:
+            yara_results = scan_carved_files(result.carved_items)
+            if scan_was_truncated(yara_results):
+                sample.mark_partial()
+        result.refresh_perf()
     data = result.to_dict() | {"features": result.features}
     data["ja3"] = {"records": ja3.records, "summary": ja3.summary, "coverage": ja3.coverage}
     from app.pipeline.zeek import redact_zeek_tables
@@ -76,8 +83,8 @@ def process(job_id):
         }
     )
     data["carved_items"] = list(result.carved_items)
-    if result.carved_items:
-        data["yara_results"] = scan_carved_files(result.carved_items)
+    if yara_results is not None:
+        data["yara_results"] = yara_results
     provenance = capture_provenance(SimpleNamespace(id=job_id, pcap_path=str(capture)), options)
     provenance["completed_at"] = datetime.now(timezone.utc).isoformat()
     with capture.open("rb") as source:

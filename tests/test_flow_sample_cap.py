@@ -417,7 +417,7 @@ class TestRunnerBeaconStrip:
                 ]
             )
 
-        monkeypatch.setattr(R, "count_packets_fast", lambda p: 200)
+        monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 200)
         monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
         monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {})
         monkeypatch.setattr(R, "rank_beaconing", _fake_rank_beaconing)

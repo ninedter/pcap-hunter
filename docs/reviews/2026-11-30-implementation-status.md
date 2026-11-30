@@ -94,6 +94,25 @@ remain outside the merged scope. The fused read, bounded Zeek ingestion,
 batched progress updates and coordinated enrichment address the related
 pipeline and runtime work identified in the earlier research.
 
+## Final verification (2026-12-01)
+
+- Host gate on the final integration head: `make verify` (Ruff, scoped mypy,
+  full pytest with coverage) passed with 2,782 tests and 78.28% coverage. The
+  frontend build, 144 `test:ui` tests, 11 Vitest tests, `typecheck:ui` and the
+  four Playwright/axe smokes passed with a Docker socket present on the host.
+- Canonical image gate on `92d0aa0`: the `test` image passed its in-image
+  Ruff and pytest run (2,762 passed), and the runtime candidate passed
+  `verify_runtime.py`, the worker-isolation control and the offline native
+  parser/chart/PDF controls.
+- SEC-1B live acceptance on `92d0aa0`: uploads through the workbench and the
+  Integrations API each ran in a parser container with `NetworkMode=none`, a
+  read-only root, `CapDrop=ALL` and UID/GID 1000, and were removed afterwards.
+  In-process parsing was refused while the Docker socket was mounted.
+- Changes after that acceptance: missing job-container configuration now fails
+  closed with an actionable error, the e2e harness and host-development Make
+  targets select the explicit in-process mode, and the in-process guard was
+  scoped as described below. Their own gates passed; see the merge log.
+
 ## Known follow-ups and accepted limits
 
 - Rerun the live LM Studio smoke after addressing the 120-second request
@@ -104,8 +123,16 @@ pipeline and runtime work identified in the earlier research.
   installation can still resolve from the live repository. This requires a
   fresh native build. If adding actionlint, use a version that recognizes the
   configured GitHub concurrency queue.
-- Tighten Ruff/mypy exclusions around SEC-1B and audit the deferred Ruff rule
-  families. Native runtime and release scans still have their own gates.
+- Audit the deferred Ruff rule families (`BLE`, `TRY`) and widen mypy beyond
+  `app/pipeline` and `app/api`. The temporary SEC-1B exclusions were removed in
+  the second lint pass. Native runtime and release scans still have their own gates.
+- Re-measure the host benchmark on a quiet machine. The 2026-12-01 baseline
+  shows the 10 MiB median wall time rising from 1.03 s to 1.67 s while
+  100 MiB improved by 11%; it was recorded while other agents were active, so
+  profile the small-capture fixed overhead before drawing conclusions.
+- In-process host parsing is an explicit, visibly marked development mode. On
+  Linux it is refused whenever a Docker socket is configured or visible; on
+  macOS and Windows hosts it is allowed only with the explicit opt-in.
 - Overlapping stage times cannot be summed. Synthetic corpus performance,
   host benchmark results and fixture digest parity do not establish analyst
   accuracy or end-to-end throughput on production captures.

@@ -6,6 +6,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -512,8 +513,11 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         monkeypatch.setattr(pdf_generator, "HTML", capture_html, raising=False)
         monkeypatch.setattr(pdf_generator, "CSS", lambda **_kwargs: None, raising=False)
         monkeypatch.setattr(pdf_generator.PDFReportGenerator, "_render_charts_section", lambda *_a, **_kw: "")
-        for analysis in analyses:
-            response = build_case_report_response(analysis.case_id, repo)
+        # Cross a second boundary on every render without slowing the test down.
+        for second, analysis in enumerate(analyses):
+            with patch.object(pdf_generator, "datetime", wraps=datetime) as report_clock:
+                report_clock.now.side_effect = lambda tz=None: datetime(2026, 1, 1, second=second, tzinfo=tz)
+                response = build_case_report_response(analysis.case_id, repo)
             assert Path(response.path).read_bytes() == b"%PDF-test"
 
         sections = [
@@ -529,7 +533,15 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         assert "8.8.8.8" in sections[0]["beacons"]
         if populated_osint:
             assert "vt_detections" in sections[0]["correlations"]
-        assert all(section == sections[0] for section in sections[1:])
+        for section in sections:
+            section["appendix"], count = re.subn(
+                r"(<li>Generated: )\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC(</li>)",
+                r"\1[timestamp] UTC\2",
+                section["appendix"],
+            )
+            assert count == 1
+        for section in sections[1:]:
+            assert section == sections[0]
     finally:
         st.session_state.clear()
         queue.shutdown(wait=False)

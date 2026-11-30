@@ -530,7 +530,7 @@ class TestLLMMarkdownTableRendering:
         assert "<th>Category</th>" in summary
         assert "<th>Likelihood</th>" in summary
         assert "<td>None observed</td>" in summary
-        assert "34.12.37.224" in summary
+        assert "34[.]12[.]37[.]224" in summary
 
     def test_pipe_table_does_not_leak_as_literal_text(self, realistic_features):
         summary = self._summary_html(realistic_features)

@@ -51,6 +51,39 @@ def test_post_pcap_returns_202_and_ids(client):
     assert body["links"]["status"].endswith(body["job_id"])
 
 
+@pytest.mark.skipif(not FIXTURE.exists(), reason="fixture missing")
+def test_egress_policy_and_legacy_osint_combine_without_widening(client, monkeypatch):
+    captured = []
+
+    class Queue:
+        def enqueue(self, submission):
+            captured.append(submission.options)
+            return f"j_{len(captured)}"
+
+    monkeypatch.setattr("app.api.routers.pcaps.get_queue", lambda: Queue())
+    fields_list = (
+        {},
+        {"osint_enabled": "true"},
+        {"egress_policy": "offline", "osint_enabled": "true"},
+        {"egress_policy": "full", "osint_enabled": "false"},
+    )
+    for fields in fields_list:
+        with FIXTURE.open("rb") as capture:
+            response = client.post(
+                "/api/v1/pcaps",
+                headers={"Authorization": "Bearer MAIN"},
+                files={"pcap": ("tiny.pcap", capture, "application/vnd.tcpdump.pcap")},
+                data=fields,
+            )
+        assert response.status_code == 202, response.text
+    assert [(item["egress_policy"], item["osint_enabled"]) for item in captured] == [
+        ("offline", False),
+        ("intel-only", True),
+        ("offline", False),
+        ("full", False),
+    ]
+
+
 def test_post_without_auth_returns_401(client):
     r = client.post("/api/v1/pcaps", files={"pcap": ("a.pcap", b"\x00" * 100)})
     assert r.status_code == 401

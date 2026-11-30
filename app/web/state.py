@@ -789,6 +789,8 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
             "network": [],
             "attack_timeline": [],
             "report": "",
+            "egress": None,
+            "report_egress": None,
             "stages": [],
             "warnings": [],
             "raw_flows": [],
@@ -887,6 +889,9 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "network": _network(flows),
         "attack_timeline": [],
         "report": analysis.report or "",
+        "egress": (analysis.capture_metrics or {}).get("egress")
+        or (artifacts.get("evidence_provenance") or {}).get("egress"),
+        "report_egress": (analysis.capture_metrics or {}).get("report_egress") or artifacts.get("report_egress"),
         "stages": artifacts.get("pipeline_stages") or [],
         "warnings": artifacts.get("pipeline_warnings") or [],
         "raw_flows": _raw_flow_rows(flows),

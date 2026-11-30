@@ -8,10 +8,12 @@ import logging
 import os
 import socket
 import threading
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -24,7 +26,16 @@ from app import config as C
 from app.database.models import Job, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
-from app.utils.network_utils import bulk_resolve_ips, is_public_ip, pick_top_public_ips
+from app.security.egress import (
+    EgressDenied,
+    EgressKind,
+    EgressPolicy,
+    allows,
+    llm_endpoint_class,
+    new_egress_receipt,
+    require_llm_egress,
+)
+from app.utils.network_utils import is_public_ip, pick_top_public_ips
 
 if TYPE_CHECKING:
     from app.pipeline.runner import PipelineResult
@@ -39,9 +50,17 @@ WARNING_OSINT_FAILED = "osint_failed"
 WARNING_YARA_FAILED = "yara_failed"
 WARNING_LLM_NOT_CONFIGURED = "llm_not_configured"
 WARNING_LLM_FAILED = "llm_failed"
+WARNING_CLOUD_LLM_BLOCKED = "cloud_llm_blocked_by_egress_policy"
+WARNING_RDNS_COVERAGE_LIMITED = "rdns_coverage_limited"
 # An environment-supplied provider key was not sent because the configured base URL
 # points at a different origin than the one that key was provisioned for.
 WARNING_LLM_ENV_KEY_WITHHELD = "llm_env_key_withheld_base_url_changed"
+
+# A timed-out libc PTR lookup cannot be cancelled. Keep one bounded pool for
+# this worker process and retain its slot until the resolver really exits.
+_RDNS_POOL_SIZE = max(1, C.RDNS_MAX_WORKERS)
+_rdns_executor = ThreadPoolExecutor(max_workers=_RDNS_POOL_SIZE, thread_name_prefix="rdns-bounded")
+_rdns_slots = threading.BoundedSemaphore(_RDNS_POOL_SIZE)
 
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # LM Studio ignores the key; this non-secret placeholder keeps keyless local use working.
@@ -268,20 +287,114 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
     return yara_results
 
 
+def _effective_egress_policy(opts: dict) -> EgressPolicy:
+    """Resolve a submitted policy, including legacy jobs with explicit OSINT opt-in."""
+    if opts.get("egress_policy") is not None:
+        return EgressPolicy(opts["egress_policy"])
+    # The legacy Streamlit UI has no policy selector. Preserve its pre-policy
+    # cloud-report behavior while the shipped workbench and API default offline.
+    if opts.get("_origin") == "streamlit":
+        return EgressPolicy.FULL
+    return EgressPolicy.INTEL_ONLY if opts.get("osint_enabled") is True else EgressPolicy.OFFLINE
+
+
+def _egress_metrics(result: PipelineResult, opts: dict) -> dict:
+    """Attach run-local egress accounting to existing capture metrics."""
+    if result.capture_metrics is None:
+        result.capture_metrics = {}
+    return result.capture_metrics.setdefault("egress", new_egress_receipt(_effective_egress_policy(opts)))
+
+
+def _bounded_rdns(ips: list[str]) -> tuple[dict[str, str], dict[str, int]]:
+    """Resolve PTRs within a run cap, timeout breaker and total wall budget."""
+    start = time.monotonic()
+    memo: dict[str, str | None] = {}
+    coverage = {"lookups": 0, "skipped": 0, "cache_hits": 0, "timeouts": 0}
+    unique = list(dict.fromkeys(ip for ip in ips if is_public_ip(ip)))
+    selected = unique[: C.RDNS_MAX_IPS]
+    coverage["skipped"] = len(unique) - len(selected)
+    try:
+        from app.pipeline.rdns_cache import get_rdns_cache
+
+        cached = get_rdns_cache().get_batch(selected)
+    except Exception:
+        cached = {}
+    answers: dict[str, str] = {}
+    consecutive_timeouts = 0
+    for index, ip in enumerate(selected):
+        if ip in memo:
+            hostname = memo[ip]
+        elif ip in cached:
+            hostname = cached[ip]
+            memo[ip] = hostname
+            coverage["cache_hits"] += 1
+        else:
+            remaining = C.RDNS_TOTAL_BUDGET_SECONDS - (time.monotonic() - start)
+            if remaining <= 0 or consecutive_timeouts >= C.RDNS_TIMEOUT_BREAKER:
+                coverage["skipped"] += len(selected) - index
+                break
+            slots = _rdns_slots
+            if not slots.acquire(blocking=False):
+                coverage["skipped"] += len(selected) - index
+                break
+            try:
+                future = _rdns_executor.submit(socket.gethostbyaddr, ip)
+            except RuntimeError:
+                slots.release()
+                coverage["skipped"] += len(selected) - index
+                break
+            future.add_done_callback(lambda _future, held=slots: held.release())
+            coverage["lookups"] += 1
+            try:
+                hostname = future.result(timeout=min(C.RDNS_LOOKUP_TIMEOUT_SECONDS, remaining))[0]
+                consecutive_timeouts = 0
+            except FutureTimeoutError:
+                future.cancel()
+                hostname = None
+                coverage["timeouts"] += 1
+                consecutive_timeouts += 1
+            except (OSError, ValueError):
+                hostname = None
+                consecutive_timeouts = 0
+            memo[ip] = hostname
+        if hostname:
+            cleaned = str(hostname).strip().rstrip(".")
+            if cleaned:
+                answers[ip] = cleaned
+    new_entries = [(ip, host) for ip, host in answers.items() if ip not in cached]
+    if new_entries:
+        try:
+            get_rdns_cache().set_batch(new_entries)
+        except Exception:
+            logger.debug("rDNS cache write failed", exc_info=True)
+    return answers, coverage
+
+
 def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseRepository) -> dict:
     """Stage 9: OSINT enrichment + rDNS (mirrors app/main.py); returns osint data, empty when skipped or failed.
 
     Appends to result.stages_run/warnings and touches the job heartbeat.
     """
     osint_data: dict = {"ips": {}, "domains": {}, "ja3": {}}
-    if opts.get("osint_enabled", True):
+    policy = _effective_egress_policy(opts)
+    metrics = _egress_metrics(result, opts)
+    feats = result.features if isinstance(result.features, dict) else {}
+    public_ips = list(dict.fromkeys(ip for ip in feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)))
+    if opts.get("osint_enabled") is False or not allows(policy, EgressKind.OSINT):
+        metrics["rdns"]["skipped"] = len(public_ips)
+        return osint_data
+    if allows(policy, EgressKind.OSINT):
         _update_manual_stage(repo, job_id, "OSINT enrichment", message="Querying configured reputation providers")
         keys = _load_osint_keys()
         if not keys:
             result.warnings.append(WARNING_OSINT_NOT_CONFIGURED)
         else:
+            request_counts = metrics["osint_requests"]
+
+            def note_request(provider: str) -> None:
+                request_counts[provider] = request_counts.get(provider, 0) + 1
+
             try:
-                feats = result.features if isinstance(result.features, dict) else {}
                 arts = dict(feats.get("artifacts", {}))
                 top_n = int(opts.get("osint_top_n") or 50)
                 arts["ips"] = (
@@ -289,25 +402,28 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
                     if top_n > 0
                     else [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
                 )
-                osint_data = osint_enrich(arts, keys, dns_analysis=result.dns_analysis or None)
+                osint_data = osint_enrich(
+                    arts, keys, dns_analysis=result.dns_analysis or None, resolve_ptr=False, on_request=note_request
+                )
                 osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
+                metrics["osint_requests"] = osint_data.get("request_counts") or request_counts
                 result.stages_run.append("osint")
             except Exception:
                 logger.exception("Job %s: osint stage failed", job_id)
                 result.warnings.append(WARNING_OSINT_FAILED)
         _update_manual_stage(repo, job_id, "OSINT enrichment", completed=True, message="Provider enrichment complete")
 
-    # PTR lookups are capture enrichment, not a paid reputation-provider feature.
-    # Run them even when OSINT is disabled or no provider keys are configured, and
-    # retain results for IPs that no provider happened to return.
+    # The OSINT helper's own PTR pass is disabled above. This is the only PTR
+    # path for a worker run and it shares the policy's OSINT opt-out.
     try:
-        feats = result.features if isinstance(result.features, dict) else {}
-        all_public = [ip for ip in feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
+        ranked = pick_top_public_ips(feats, C.RDNS_MAX_IPS)
+        selected = list(dict.fromkeys([*ranked, *public_ips]))
         ip_records = osint_data.setdefault("ips", {})
-        for ip, hostname in bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS).items():
-            hostname = str(hostname).strip().rstrip(".")
-            if not hostname:
-                continue
+        ptrs, coverage = _bounded_rdns(selected)
+        metrics["rdns"] = coverage
+        if coverage["skipped"] or coverage["timeouts"]:
+            result.warnings.append(WARNING_RDNS_COVERAGE_LIMITED)
+        for ip, hostname in ptrs.items():
             details = ip_records.get(ip)
             if not isinstance(details, dict):
                 details = {}
@@ -481,6 +597,20 @@ def _run_llm_stage(
 
     _update_manual_stage(repo, job_id, "LLM report", message="Generating the saved threat narrative")
     provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode = _load_llm_settings()
+    metrics = _egress_metrics(result, opts)
+    metrics["llm"] = {
+        "provider": provider,
+        "endpoint_class": llm_endpoint_class(provider, base_url, auth_mode),
+        "attempted": False,
+        "blocked": False,
+    }
+    try:
+        require_llm_egress(_effective_egress_policy(opts), provider, base_url, auth_mode)
+    except EgressDenied:
+        metrics["llm"]["blocked"] = True
+        result.warnings.append(WARNING_CLOUD_LLM_BLOCKED)
+        _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Blocked by egress policy")
+        return
     if auth_mode != llm_providers.AUTH_SUBSCRIPTION:
         # Subscription mode uses the signed-in CLI: no key to withhold, no key or model to require.
         withheld = _withheld_env_key_warning(provider, base_url, api_key)
@@ -545,6 +675,7 @@ def _run_llm_stage(
         logger.exception("Job %s: ATT&CK mapping for LLM context failed", job_id)
 
     try:
+        existing_egress = (result.capture_metrics or {}).get("egress")
         result.capture_metrics = build_capture_metrics(
             {
                 "features": result.features,
@@ -558,6 +689,8 @@ def _run_llm_stage(
                 "pipeline_warnings": result.warnings,
             }
         )
+        if existing_egress is not None:
+            result.capture_metrics["egress"] = existing_egress
     except Exception:
         logger.exception("Job %s: capture metrics for LLM context failed", job_id)
 
@@ -602,6 +735,7 @@ def _run_llm_stage(
         },
     }
     try:
+        metrics["llm"]["attempted"] = True
         result.summary_narrative = llm_providers.synthesize_report(
             provider,
             base_url=base_url,
@@ -612,6 +746,7 @@ def _run_llm_stage(
             context_window_tokens=context_window,
             unlimited_context=unlimited_context,
             auth_mode=auth_mode,
+            egress_policy=_effective_egress_policy(opts),
         )
         if result.summary_narrative:
             result.stages_run.append("llm")
@@ -650,6 +785,7 @@ def _persist_analysis(
         )
         result.attack_mapping = mapping.to_dict()
         result.mitre_techniques = [technique.technique_id for technique in mapping.techniques]
+        existing_egress = (result.capture_metrics or {}).get("egress")
         result.capture_metrics = build_capture_metrics(
             {
                 "features": result.features,
@@ -662,7 +798,12 @@ def _persist_analysis(
                 "pipeline_warnings": result.warnings,
             }
         )
+        if existing_egress is not None:
+            result.capture_metrics["egress"] = existing_egress
         from app.agents.provenance import capture_provenance
+
+        provenance = capture_provenance(job, json.loads(job.options_json or "{}"))
+        provenance["egress"] = result.capture_metrics.get("egress", {})
 
         analysis = Analysis(
             case_id=job.case_id,
@@ -678,7 +819,7 @@ def _persist_analysis(
             attack_mapping=result.attack_mapping,
             capture_metrics=result.capture_metrics,
             session_artifacts={
-                "evidence_provenance": capture_provenance(job, json.loads(job.options_json or "{}")),
+                "evidence_provenance": provenance,
                 "zeek_tables": {name: _json_safe_records(table) for name, table in (result.zeek_tables or {}).items()},
                 "zeek_log_paths": dict(result.zeek_log_paths or {}),
                 "carved": list(result.carved_items or []),
@@ -730,13 +871,19 @@ def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> N
         zeek_log_paths=dict(artifacts.get("zeek_log_paths") or {}),
         carved_items=list(artifacts.get("carved") or []),
         attack_mapping=analysis.attack_mapping,
-        capture_metrics=analysis.capture_metrics,
+        capture_metrics={key: value for key, value in (analysis.capture_metrics or {}).items() if key != "egress"},
     )
     _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results)
     if result.summary_narrative:
         analysis.report = result.summary_narrative
     artifacts["pipeline_stages"] = list(result.stages_run)
     artifacts["pipeline_warnings"] = list(result.warnings)
+    report_egress = (result.capture_metrics or {}).get("egress")
+    if report_egress:
+        metrics = dict(analysis.capture_metrics or {})
+        metrics["report_egress"] = report_egress
+        analysis.capture_metrics = metrics
+        artifacts["report_egress"] = report_egress
     analysis.session_artifacts = artifacts
     repo.save_analysis(analysis)
     if not repo.complete_job(job.id, json.dumps(result.to_dict()).encode("utf-8")):

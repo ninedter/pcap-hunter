@@ -26,6 +26,7 @@ from app.llm import client as _client
 from app.llm import subscription
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
 from app.llm.subscription_cli import CLI_FOR_PROVIDER, CLI_LABELS, SubscriptionCliError
+from app.security.egress import EgressPolicy, require_llm_egress
 
 logger = logging.getLogger(__name__)
 
@@ -585,6 +586,7 @@ def synthesize_report(
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
     unlimited_context: bool = False,
     auth_mode: str = AUTH_API_KEY,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """Generate a threat report using the selected provider.
 
@@ -599,11 +601,14 @@ def synthesize_report(
         unlimited_context: Send all available evidence in one request without applying window caps.
         auth_mode: ``"api_key"`` (default) or ``"subscription"`` (OpenAI/Anthropic only: the
             signed-in Codex / Claude Code CLI writes the report; ``api_key`` and ``base_url`` are unused).
+        egress_policy: Per-run network policy. Callers with capture data must pass
+            their effective policy; blocked cloud requests raise EgressDenied.
 
     Returns:
         Markdown report text. Backend errors are returned as a graceful ``_…_``
         string rather than raised, so the pipeline never aborts on an LLM failure.
     """
+    require_llm_egress(egress_policy, provider, base_url, auth_mode)
     if provider in CLI_FOR_PROVIDER and auth_mode == AUTH_SUBSCRIPTION:
         return _synthesize_subscription(
             provider=provider,

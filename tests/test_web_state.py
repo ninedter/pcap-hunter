@@ -90,6 +90,20 @@ def test_empty_workbench_state_is_complete(tmp_path):
     assert state["jobs"] == []
 
 
+def test_analysis_view_exposes_effective_egress_receipt(tmp_path):
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="egress", title="egress evidence"))
+    analysis = Analysis(
+        id="egress-analysis",
+        case_id="egress",
+        capture_metrics={"egress": {"policy": "intel-only", "rdns": {"lookups": 2, "skipped": 1}}},
+    )
+    repo.save_analysis(analysis)
+    state = build_workbench_state(repo)
+    assert state["dashboard"]["egress"]["policy"] == "intel-only"
+    assert state["dashboard"]["egress"]["rdns"]["lookups"] == 2
+
+
 def test_workbench_maps_saved_analysis_to_prototype_views(tmp_path):
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case = Case(

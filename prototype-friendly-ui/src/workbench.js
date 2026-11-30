@@ -7,6 +7,10 @@ import { parseSettingsSaveResult } from "./settingsFeedback.js";
 
 export { getLlmAuthMode, getLlmFieldKeys };
 
+export function normalizeEgressPolicy(value) {
+  return value === "intel-only" || value === "full" ? value : "offline";
+}
+
 const emptyDashboard = {
   risk: "N/A",
   packets: 0,
@@ -30,6 +34,8 @@ const emptyDashboard = {
   network: [],
   attack_timeline: [],
   report: "",
+  egress: null,
+  report_egress: null,
   stages: [],
   warnings: [],
   raw_flows: [],
@@ -359,24 +365,24 @@ export function useWorkbench() {
     };
   }, [hasActiveJobs, loaded, pollJobs]);
 
-  const submitCaptures = useCallback(async (files, includeLlm) => {
+  const submitCaptures = useCallback(async (files, includeLlm, egressPolicy = "offline") => {
     if (!files.length) throw new Error("Add at least one PCAP or PCAPNG file first.");
     const body = new FormData();
     files.forEach((file) => body.append("files", file));
     const payload = await responseJson(
-      await fetch(`/api/ui/uploads?include_llm=${includeLlm ? "true" : "false"}`, { method: "POST", body }),
+      await fetch(`/api/ui/uploads?include_llm=${includeLlm ? "true" : "false"}&egress_policy=${normalizeEgressPolicy(egressPolicy)}`, { method: "POST", body }),
     );
     await refresh();
     return payload;
   }, [refresh]);
 
-  const submitPaths = useCallback(async (paths, includeLlm) => {
+  const submitPaths = useCallback(async (paths, includeLlm, egressPolicy = "offline") => {
     if (!paths.length) throw new Error("Add at least one allowed capture path first.");
     const payload = await responseJson(
       await fetch("/api/ui/paths", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paths, include_llm: includeLlm }),
+        body: JSON.stringify({ paths, include_llm: includeLlm, egress_policy: normalizeEgressPolicy(egressPolicy) }),
       }),
     );
     await refresh();

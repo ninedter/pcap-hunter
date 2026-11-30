@@ -60,6 +60,7 @@ def _seed(manager, **values):
         ("cfg_osint_cache_enabled", "yes", "true or false"),
         ("cfg_llm_unlimited_context", 1, "true or false"),
         ("cfg_llm_provider", "evilcorp", "one of"),
+        ("cfg_egress_policy", "allow-all", "one of"),
         ("cfg_llm_model", ["a"], "text"),
         ("cfg_yara_rules_dir", "x" * 5000, "at most"),
         ("cfg_zeek_bin", "zeek\n--evil", "control characters"),

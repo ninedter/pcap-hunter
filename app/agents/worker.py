@@ -32,6 +32,7 @@ def process(job_id):
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from app.pipeline.yara_scan import scan_carved_files
+    from app.security.egress import EgressPolicy, new_egress_receipt
 
     inbox = input_root() / job_id
     request = json.loads((inbox / "request.json").read_text())
@@ -46,6 +47,8 @@ def process(job_id):
     # its own heartbeat, so a parser cannot influence what the job status reports.
     progress = CallbackProgress(lambda event: None)
     result = run_pipeline(str(capture), request["case_id"], PipelineOptions(**options), progress)
+    result.capture_metrics = dict(result.capture_metrics or {})
+    result.capture_metrics["egress"] = new_egress_receipt(EgressPolicy.OFFLINE)
     data = result.to_dict() | {"features": result.features}
     if result.carved_items:
         data["yara_results"] = scan_carved_files(result.carved_items)

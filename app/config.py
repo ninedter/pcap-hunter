@@ -108,6 +108,10 @@ MAX_FLOW_SAMPLES = 5000
 # Reverse DNS
 RDNS_CACHE_TTL_HOURS = 168  # 7 days
 RDNS_MAX_WORKERS = 10  # Concurrent rDNS lookups
+RDNS_MAX_IPS = 50  # Top public IPs by packet volume; independent of the OSINT IP cap
+RDNS_LOOKUP_TIMEOUT_SECONDS = 2.0
+RDNS_TOTAL_BUDGET_SECONDS = 10.0
+RDNS_TIMEOUT_BREAKER = 3  # Stop the run after consecutive PTR timeouts
 
 # Batch processing
 BATCH_MAX_FILES = 50

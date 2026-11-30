@@ -128,7 +128,14 @@ def test_worker_records_a_warning_code_and_makes_no_llm_call(settings, monkeypat
     )
 
     with caplog.at_level(logging.WARNING, logger="app.api.queue"):
-        _run_llm_stage(result, {"llm_enabled": True}, job_id, repo, {"ips": {}, "domains": {}, "ja3": {}}, None)
+        _run_llm_stage(
+            result,
+            {"llm_enabled": True, "egress_policy": "full"},
+            job_id,
+            repo,
+            {"ips": {}, "domains": {}, "ja3": {}},
+            None,
+        )
 
     assert WARNING_LLM_ENV_KEY_WITHHELD in result.warnings
     assert queue_mod.WARNING_LLM_NOT_CONFIGURED in result.warnings

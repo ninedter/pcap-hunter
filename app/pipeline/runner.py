@@ -55,6 +55,7 @@ from app.pipeline.zeek import (
     merge_zeek_dns,
     run_zeek,
 )
+from app.security.egress import EgressPolicy
 from app.threat_intel.attack_mapping import ATTACKMapper
 from app.utils.string_utils import uniq_sorted
 
@@ -118,6 +119,7 @@ class PipelineOptions:
 
     osint_enabled: bool = True
     llm_enabled: bool = True
+    egress_policy: EgressPolicy = EgressPolicy.OFFLINE
     do_pyshark: bool = True
     do_zeek: bool = True
     do_carve: bool = True

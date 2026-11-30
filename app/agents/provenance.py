@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from app.agents.registry import digest
+from app.security.egress import EgressPolicy, new_egress_receipt
 
 RECEIPT_OPTIONS = frozenset(
     {
@@ -21,6 +22,7 @@ RECEIPT_OPTIONS = frozenset(
         "pre_count",
         "pyshark_packet_limit",
         "osint_top_n",
+        "egress_policy",
         "_max_wall_seconds",
     }
 )
@@ -73,6 +75,10 @@ def capture_provenance(job, options):
         "attempt_id": job.id,
         "input_bytes": path.stat().st_size,
         "options": selected,
+        "egress": new_egress_receipt(
+            options.get("egress_policy")
+            or (EgressPolicy.INTEL_ONLY if options.get("osint_enabled") is True else "offline")
+        ),
         "tool_versions": versions,
         "rules_sha256": digest(rule_hashes) if rule_hashes else None,
         "rules_coverage": "hashed" if rule_hashes else "none_or_unavailable",

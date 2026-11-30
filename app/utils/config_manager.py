@@ -35,6 +35,7 @@ SENSITIVE_KEYS = {
 
 # Default configuration values
 DEFAULT_CONFIG = {
+    "cfg_egress_policy": "offline",
     "cfg_llm_endpoint": C.LM_BASE_URL,
     "cfg_llm_model": C.LM_MODEL,
     "cfg_llm_language": "US English",

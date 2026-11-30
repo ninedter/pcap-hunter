@@ -212,6 +212,51 @@ def test_legacy_streamlit_save_keeps_a_provider_the_user_already_set(manager, mo
         st.session_state.clear()
 
 
+def test_legacy_save_preserves_explicit_offline_under_full_environment_fallback(manager, monkeypatch):
+    import streamlit as st
+
+    from app.security.egress import EgressPolicy
+    from app.services.settings import read_trusted_egress_policy
+    from app.ui.config_ui import save_config
+
+    manager.set("cfg_egress_policy", "offline")
+    manager.set("cfg_openai_auth_mode", "subscription")
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setenv("PCAP_HUNTER_EGRESS_POLICY", "full")
+    st.session_state.clear()
+    try:
+        st.session_state["cfg_osint_top_ips"] = 10
+
+        assert save_config()
+        assert manager.load_saved_value("cfg_osint_top_ips") == 10
+        assert manager.load_saved_value("cfg_openai_auth_mode") == "subscription"
+        assert manager.load_saved_value("cfg_egress_policy") == "offline"
+        assert read_trusted_egress_policy(lambda: manager) is EgressPolicy.OFFLINE
+    finally:
+        st.session_state.clear()
+
+
+def test_legacy_save_keeps_unreadable_policy_fail_closed(manager, monkeypatch):
+    import streamlit as st
+
+    from app.security.egress import EgressPolicy
+    from app.services.settings import read_trusted_egress_policy
+    from app.ui.config_ui import save_config
+
+    malformed = '{"schema_version": 1, "_explicit_keys": "cfg_egress_policy"}'
+    manager.config_path.write_text(malformed)
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setenv("PCAP_HUNTER_EGRESS_POLICY", "full")
+    st.session_state.clear()
+    try:
+        st.session_state["cfg_osint_top_ips"] = 10
+        assert not save_config()
+        assert manager.config_path.read_text() == malformed
+        assert read_trusted_egress_policy(lambda: manager) is EgressPolicy.OFFLINE
+    finally:
+        st.session_state.clear()
+
+
 def test_legacy_save_does_not_pin_environment_seeded_credentials(manager, monkeypatch):
     """An unrelated legacy save must not freeze keys that init copied from the environment.
 

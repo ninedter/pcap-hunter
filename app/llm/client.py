@@ -1869,6 +1869,24 @@ def _get_translations() -> dict:
     }
 
 
+def _probe_error_message(error: Exception) -> str:
+    """Describe a provider failure without using its URL, payload, or exception text."""
+    denied = egress_denial(error)
+    if denied is not None:
+        return str(denied)
+
+    status = getattr(error, "status_code", None)
+    if status in (401, 403):
+        return "Authentication failed. Check the provider API key."
+    if status == 429:
+        return "Rate limited. Check the provider quota and try again."
+    if status in (400, 404, 422):
+        return "The provider rejected the request. Check the endpoint and model."
+    if isinstance(status, int) and 300 <= status < 400:
+        return "The provider redirected the request. Check the configured endpoint."
+    return "Could not complete the provider request. Check the connection and try again."
+
+
 def test_connection(
     base_url: str,
     api_key: str,
@@ -1899,7 +1917,7 @@ def test_connection(
             )
         return ""
     except Exception as e:
-        return str(e)
+        return _probe_error_message(e)
 
 
 def fetch_models(
@@ -1927,5 +1945,8 @@ def fetch_models(
             models = client.models.list()
             return [m.id for m in models]
     except Exception as e:
-        logger.warning("failed to fetch models from %s: %s", base_url, e)
+        denied = egress_denial(e)
+        if denied is not None:
+            raise denied from None
+        logger.warning("Could not load the model list. %s", _probe_error_message(e))
         return []

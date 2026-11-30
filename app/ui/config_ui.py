@@ -246,14 +246,18 @@ def save_config() -> bool:
     st.session_state.pop("_save_config_error", None)
 
     try:
-        loaded = cm.load()
-        explicit = set(cm.explicit_keys())
-        changed = {
-            key
-            for key, value in config_to_save.items()
-            if key not in loaded or not _values_match(value, loaded.get(key))
-        }
-        cm.save(config_to_save, explicit=explicit | changed)
+        with cm._lock:
+            # Reject an unreadable policy before a save can replace it with the environment fallback.
+            cm.load_saved_value("cfg_egress_policy")
+            loaded = cm.load()
+            explicit = cm.explicit_keys()
+            changed = {
+                key
+                for key, value in config_to_save.items()
+                if key not in loaded or not _values_match(value, loaded.get(key))
+            }
+            loaded.update(config_to_save)
+            cm.save(loaded, explicit=explicit | changed)
         return True
     except Exception:
         return False
@@ -318,12 +322,12 @@ def _fetch_provider_models(provider: str) -> None:
     policy = read_trusted_egress_policy(get_config_manager)
     try:
         require_llm_probe_egress(policy, provider, base_url)
+        with st.spinner("Fetching models..."):
+            models = fetch_models(base_url, api_key, local_compatible=local_compatible, egress_policy=policy)
     except EgressDenied as exc:
         st.error(str(exc))
         return
 
-    with st.spinner("Fetching models..."):
-        models = fetch_models(base_url, api_key, local_compatible=local_compatible, egress_policy=policy)
     if models:
         st.session_state[f"available_models_{provider}"] = models
         st.success(f"Found {len(models)} models.")

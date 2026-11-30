@@ -5,6 +5,66 @@ from unittest.mock import MagicMock, patch
 from app.llm.client import fetch_models
 
 
+def test_connection_hides_provider_error_body_and_api_key():
+    import httpx
+    from openai import AuthenticationError
+
+    from app.llm import client
+
+    secret = "dummy-provider-key"
+    response = httpx.Response(401, request=httpx.Request("POST", "https://models.example/v1/chat/completions"))
+    error = AuthenticationError(f"provider echoed {secret}", response=response, body={"error": secret})
+    with patch.object(client, "OpenAI") as sdk:
+        sdk.return_value.chat.completions.create.side_effect = error
+        message = client.test_connection("https://models.example/v1", secret, "demo-model")
+
+    assert "Authentication failed" in message
+    assert secret not in message
+
+
+def test_connection_keeps_an_actionable_policy_denial():
+    import httpx
+    from openai import APIConnectionError
+
+    from app.llm import client
+    from app.security.egress import EgressDenied
+
+    error = APIConnectionError(request=httpx.Request("POST", "http://localhost:1234/v1/chat/completions"))
+    error.__cause__ = EgressDenied("LLM destination is blocked by the intel-only egress policy")
+    with patch.object(client, "OpenAI") as sdk:
+        sdk.return_value.chat.completions.create.side_effect = error
+        message = client.test_connection("http://localhost:1234/v1", "dummy-key", "demo-model")
+
+    assert "blocked by the intel-only egress policy" in message
+
+
+def test_model_fetch_logs_category_without_url_or_error_body(caplog):
+    endpoint = "https://models.example/private-deployment/v1"
+    with patch("app.llm.client.OpenAI") as sdk:
+        sdk.return_value.models.list.side_effect = RuntimeError("provider echoed dummy-model-fetch-key")
+        assert fetch_models(endpoint, "dummy-model-fetch-key") == []
+
+    assert "model list" in caplog.text.lower()
+    assert endpoint not in caplog.text
+    assert "dummy-model-fetch-key" not in caplog.text
+
+
+def test_model_fetch_keeps_an_actionable_policy_denial(caplog):
+    import httpx
+    import pytest
+    from openai import APIConnectionError
+
+    from app.security.egress import EgressDenied
+
+    error = APIConnectionError(request=httpx.Request("GET", "http://localhost:1234/v1/models"))
+    error.__cause__ = EgressDenied("LLM destination is blocked by the intel-only egress policy")
+    with patch("app.llm.client.OpenAI") as sdk:
+        sdk.return_value.models.list.side_effect = error
+        with pytest.raises(EgressDenied, match="blocked by the intel-only egress policy"):
+            fetch_models("http://localhost:1234/v1", "dummy-key")
+    assert "dummy-key" not in caplog.text
+
+
 class TestLLMClient(unittest.TestCase):
     @patch("app.llm.client.OpenAI")
     def test_fetch_models_success(self, mock_openai_cls):

@@ -42,4 +42,26 @@ describe("upload validation and limits", () => {
     expect(screen.getAllByText("Ready")).toHaveLength(2);
     expect(screen.getByRole("button", { name: "Analyze 2 captures" })).toBeEnabled();
   });
+
+  it("rejects a pair that each fit the per-file cap but together exceed the batch byte cap", async () => {
+    const bootstrap = buildBootstrap({
+      upload_limits: { maxFiles: 5, maxFileBytes: 2048, maxTotalBytes: 3000 },
+    });
+    await renderWorkbench(bootstrap);
+    const zone = screen.getByRole("button", { name: /Drop PCAP or PCAPNG files here/ });
+
+    fireEvent.drop(zone, {
+      dataTransfer: {
+        files: [fileOf("first.pcap", 1600), fileOf("second.pcap", 1600)],
+      },
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "1 file was not added: second.pcap (adding it would exceed the 2.9 KB batch limit).",
+    );
+    expect(screen.getAllByText("Ready")).toHaveLength(1);
+    expect(screen.getByText("first.pcap")).toBeVisible();
+    expect(screen.queryByText("second.pcap")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Analyze capture" })).toBeEnabled();
+  });
 });

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
-from app.pipeline.tls_certs import certificate_alerts_from_analysis
+from app.contracts.tls import certificate_alerts_from_analysis
 
 if TYPE_CHECKING:
     from app.threat_intel.attack_mapping import AttackMapping

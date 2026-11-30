@@ -1,0 +1,429 @@
+"""Atomic, idempotent SQLite migrations shared by case and key repositories.
+
+Version 1 was previously assigned to the resumable OSINT secret redaction.
+Versions 2 and 3 add job/analysis metadata and agent evidence storage.
+"""
+
+from __future__ import annotations
+
+import secrets
+import sqlite3
+from collections.abc import Callable
+
+LATEST_CASES_VERSION = 3
+LATEST_KEYS_VERSION = 1
+
+
+class UnsupportedSchemaVersion(ValueError):
+    """The database was written by a newer application version."""
+
+
+class MigrationError(ValueError):
+    """The database layout cannot be safely upgraded."""
+
+
+def _version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _columns(conn: sqlite3.Connection, table: str, declarations: dict[str, str]) -> None:
+    existing = _table_columns(conn, table)
+    for name, declaration in declarations.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+
+
+def _profile(conn: sqlite3.Connection, component: str) -> str:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_profile (singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+        "profile TEXT NOT NULL CHECK(profile IN ('cases','keys','combined')))"
+    )
+    row = conn.execute("SELECT profile FROM schema_profile WHERE singleton=1").fetchone()
+    current = row[0] if row else None
+    if current is not None and current not in {"cases", "keys", "combined"}:
+        raise MigrationError(f"Invalid schema profile: {current}")
+    if current is None:
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        known = {
+            "schema_profile",
+            "sqlite_sequence",
+            "osint_redaction_progress",
+            "cases",
+            "analyses",
+            "iocs",
+            "notes",
+            "tags",
+            "case_tags",
+            "jobs",
+            "api_keys",
+            "api_key_usage",
+            "agent_state",
+            "agent_keys",
+            "agent_usage",
+            "agent_audit",
+            "agent_retries",
+            "evidence_snapshots",
+            "evidence_records",
+        }
+        if names - known:
+            raise MigrationError(f"Ambiguous database schema: {sorted(names - known)}")
+        if "api_keys" in names and "cases" in names:
+            current = "combined"
+        elif "api_keys" in names:
+            current = "keys"
+        elif "cases" in names:
+            current = "cases"
+        else:
+            current = component
+        conn.execute("INSERT INTO schema_profile VALUES (1,?)", (current,))
+    if current != component and current != "combined":
+        current = "combined"
+        conn.execute("UPDATE schema_profile SET profile='combined' WHERE singleton=1")
+    return current
+
+
+def _core_cases(conn: sqlite3.Connection) -> None:
+    statements = (
+        "CREATE TABLE IF NOT EXISTS cases (id TEXT PRIMARY KEY,title TEXT NOT NULL,description TEXT,"
+        "status TEXT DEFAULT 'open',severity TEXT DEFAULT 'medium',created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+        "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,closed_at TIMESTAMP,source TEXT DEFAULT 'ui')",
+        "CREATE TABLE IF NOT EXISTS analyses (id TEXT PRIMARY KEY,case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,"
+        "pcap_path TEXT NOT NULL,pcap_hash TEXT,packet_count INTEGER DEFAULT 0,"
+        "analyzed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,features_json BLOB,osint_json BLOB,report_md TEXT,"
+        "yara_json BLOB,dns_json BLOB,tls_json BLOB,attack_mapping_json BLOB,capture_metrics_json BLOB,"
+        "correlations_json BLOB,attack_timeline_json BLOB,session_artifacts_json BLOB,report_updated_at TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS iocs (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "analysis_id TEXT REFERENCES analyses(id) ON DELETE CASCADE,ioc_type TEXT NOT NULL,value TEXT NOT NULL,"
+        "context TEXT,severity TEXT DEFAULT 'medium',UNIQUE(analysis_id,ioc_type,value))",
+        "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,"
+        "analysis_id TEXT REFERENCES analyses(id) ON DELETE CASCADE,"
+        "content TEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT UNIQUE NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS case_tags (case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,"
+        "tag_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,PRIMARY KEY(case_id,tag_id))",
+        "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,"
+        "pcap_path TEXT NOT NULL,options_json TEXT,status TEXT NOT NULL DEFAULT 'queued',progress_stage TEXT,"
+        "progress_done INTEGER DEFAULT 0,progress_total INTEGER DEFAULT 10,progress_percent INTEGER DEFAULT 0,"
+        "progress_message TEXT,submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,started_at TIMESTAMP,"
+        "finished_at TIMESTAMP,heartbeat_at TIMESTAMP,error_code TEXT,error_detail TEXT,result_json BLOB,"
+        "owner_token TEXT)",
+    )
+    for statement in statements:
+        conn.execute(statement)
+    for table, declarations in (
+        (
+            "cases",
+            {
+                "description": "TEXT",
+                "status": "TEXT DEFAULT 'open'",
+                "severity": "TEXT DEFAULT 'medium'",
+                "created_at": "TIMESTAMP",
+                "updated_at": "TIMESTAMP",
+                "closed_at": "TIMESTAMP",
+                "source": "TEXT DEFAULT 'ui'",
+            },
+        ),
+        (
+            "analyses",
+            {
+                "pcap_hash": "TEXT",
+                "packet_count": "INTEGER DEFAULT 0",
+                "analyzed_at": "TIMESTAMP",
+                "features_json": "BLOB",
+                "osint_json": "BLOB",
+                "report_md": "TEXT",
+                "yara_json": "BLOB",
+                "dns_json": "BLOB",
+                "tls_json": "BLOB",
+                "attack_mapping_json": "BLOB",
+                "capture_metrics_json": "BLOB",
+                "correlations_json": "BLOB",
+                "attack_timeline_json": "BLOB",
+                "session_artifacts_json": "BLOB",
+                "report_updated_at": "TIMESTAMP",
+            },
+        ),
+        (
+            "jobs",
+            {
+                "status": "TEXT NOT NULL DEFAULT 'queued'",
+                "progress_stage": "TEXT",
+                "progress_done": "INTEGER DEFAULT 0",
+                "progress_total": "INTEGER DEFAULT 10",
+                "progress_percent": "INTEGER DEFAULT 0",
+                "progress_message": "TEXT",
+                "submitted_at": "TIMESTAMP",
+                "started_at": "TIMESTAMP",
+                "finished_at": "TIMESTAMP",
+                "heartbeat_at": "TIMESTAMP",
+                "error_code": "TEXT",
+                "error_detail": "TEXT",
+                "result_json": "BLOB",
+                "owner_token": "TEXT",
+            },
+        ),
+    ):
+        _columns(conn, table, declarations)
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS idx_analyses_case ON analyses(case_id)",
+        "CREATE INDEX IF NOT EXISTS idx_iocs_analysis ON iocs(analysis_id)",
+        "CREATE INDEX IF NOT EXISTS idx_iocs_type_value ON iocs(ioc_type,value)",
+        "CREATE INDEX IF NOT EXISTS idx_notes_case ON notes(case_id)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_status_heartbeat ON jobs(status,heartbeat_at)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_case ON jobs(case_id)",
+    ):
+        conn.execute(statement)
+
+
+def _cases_current(conn: sqlite3.Connection) -> bool:
+    """Read-only fast path for already migrated databases under active writers."""
+    if _version(conn) != LATEST_CASES_VERSION:
+        return False
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    if (
+        not {
+            "schema_profile",
+            "cases",
+            "analyses",
+            "jobs",
+            "evidence_snapshots",
+            "evidence_records",
+            "agent_cancelled_job_no_analysis",
+        }
+        <= names
+    ):
+        return False
+    return {
+        "correlations_json",
+        "attack_timeline_json",
+        "session_artifacts_json",
+        "report_updated_at",
+    } <= _table_columns(conn, "analyses") and ("kind" in _table_columns(conn, "jobs"))
+
+
+def prepare_cases_db(conn: sqlite3.Connection) -> int:
+    """Install missing legacy core structures before the version-1 redaction."""
+    if _version(conn) > LATEST_CASES_VERSION:
+        raise UnsupportedSchemaVersion("Unsupported cases database version")
+    if _cases_current(conn):
+        return LATEST_CASES_VERSION
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if _version(conn) > LATEST_CASES_VERSION:
+            raise UnsupportedSchemaVersion("Unsupported cases database version")
+        _profile(conn, "cases")
+        _core_cases(conn)
+        if _version(conn) == LATEST_CASES_VERSION:
+            _evidence_schema(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return _version(conn)
+
+
+def _job_kind(options: str | None) -> str:
+    if options is None:
+        return "analysis"
+    import json
+
+    try:
+        parsed = json.loads(options)
+    except (TypeError, ValueError):
+        return "unknown"
+    if not isinstance(parsed, dict):
+        return "unknown"
+    agent = parsed.get("_agent_id")
+    report = parsed.get("_job_type")
+    if agent and report:
+        return "unknown"
+    if agent:
+        return "agent_analysis" if isinstance(agent, str) else "unknown"
+    if report:
+        return "llm_report" if report == "llm_report" else "unknown"
+    return "analysis"
+
+
+def _phase2_cases(conn: sqlite3.Connection) -> None:
+    _columns(conn, "analyses", {"correlations_json": "BLOB", "attack_timeline_json": "BLOB"})
+    _columns(conn, "jobs", {"kind": "TEXT NOT NULL DEFAULT 'analysis'"})
+    for row in conn.execute("SELECT id,options_json FROM jobs"):
+        conn.execute("UPDATE jobs SET kind=? WHERE id=?", (_job_kind(row[1]), row[0]))
+
+
+def _evidence_schema(conn: sqlite3.Connection) -> None:
+    statements = (
+        "CREATE TABLE IF NOT EXISTS agent_state (name TEXT PRIMARY KEY,value TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS agent_keys (id TEXT PRIMARY KEY,token_hash TEXT UNIQUE NOT NULL,name TEXT NOT NULL,"
+        "permissions TEXT NOT NULL,cases TEXT NOT NULL,expires_at TEXT NOT NULL,revoked INTEGER NOT NULL DEFAULT 0,"
+        "rpm INTEGER NOT NULL,daily_requests INTEGER NOT NULL,"
+        "daily_submissions INTEGER NOT NULL,created_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS agent_usage (actor TEXT NOT NULL,bucket TEXT NOT NULL,count INTEGER NOT NULL,"
+        "PRIMARY KEY(actor,bucket))",
+        "CREATE TABLE IF NOT EXISTS agent_audit (id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,"
+        "action TEXT NOT NULL,case_id TEXT,outcome INTEGER NOT NULL,request_id TEXT NOT NULL,at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS agent_retries (actor TEXT NOT NULL,key TEXT NOT NULL,operation TEXT NOT NULL,"
+        "digest TEXT NOT NULL,response TEXT NOT NULL,at TEXT NOT NULL,PRIMARY KEY(actor,key))",
+        "CREATE INDEX IF NOT EXISTS idx_agent_audit_actor ON agent_audit(actor,id)",
+        "CREATE TRIGGER IF NOT EXISTS agent_audit_no_update BEFORE UPDATE ON agent_audit "
+        "BEGIN SELECT RAISE(ABORT,'audit_is_append_only'); END",
+        "CREATE TRIGGER IF NOT EXISTS agent_audit_no_delete BEFORE DELETE ON agent_audit "
+        "BEGIN SELECT RAISE(ABORT,'audit_is_append_only'); END",
+        "CREATE TABLE IF NOT EXISTS evidence_snapshots (analysis_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,"
+        "case_id TEXT NOT NULL,manifest TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(analysis_id,snapshot_id))",
+        "CREATE TABLE IF NOT EXISTS evidence_records (analysis_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,"
+        "kind TEXT NOT NULL,position INTEGER NOT NULL,id TEXT NOT NULL,type TEXT NOT NULL,value TEXT NOT NULL,"
+        "protocol TEXT,source TEXT,destination TEXT,record TEXT NOT NULL,"
+        "PRIMARY KEY(analysis_id,snapshot_id,kind,position),UNIQUE(analysis_id,snapshot_id,id))",
+        "CREATE INDEX IF NOT EXISTS idx_evidence_filter ON evidence_records(analysis_id,snapshot_id,kind,type,value)",
+        "CREATE INDEX IF NOT EXISTS idx_evidence_flow "
+        "ON evidence_records(analysis_id,snapshot_id,kind,protocol,source,destination)",
+        "CREATE TRIGGER IF NOT EXISTS snapshots_no_update BEFORE UPDATE ON evidence_snapshots "
+        "BEGIN SELECT RAISE(ABORT,'snapshot_is_immutable'); END",
+        "CREATE TRIGGER IF NOT EXISTS evidence_no_update BEFORE UPDATE ON evidence_records "
+        "BEGIN SELECT RAISE(ABORT,'evidence_is_immutable'); END",
+        "CREATE TRIGGER IF NOT EXISTS agent_cancelled_job_no_analysis BEFORE INSERT ON analyses "
+        "WHEN NEW.id LIKE 'j!_%!_analysis' ESCAPE '!' AND EXISTS(SELECT 1 FROM jobs "
+        "WHERE id=substr(NEW.id,1,length(NEW.id)-9) AND status='cancelled') "
+        "AND NOT EXISTS(SELECT 1 FROM analyses WHERE id=NEW.id) "
+        "BEGIN SELECT RAISE(ABORT,'agent_job_cancelled'); END",
+    )
+    for statement in statements:
+        conn.execute(statement)
+    conn.execute("INSERT OR IGNORE INTO agent_state VALUES ('cursor_key',?)", (secrets.token_hex(32),))
+    conn.execute("DROP TRIGGER IF EXISTS snapshots_no_delete")
+    conn.execute("DROP TRIGGER IF EXISTS evidence_no_delete")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS snapshots_no_delete_v2 BEFORE DELETE ON evidence_snapshots "
+        "WHEN EXISTS(SELECT 1 FROM cases WHERE id=OLD.case_id) "
+        "BEGIN SELECT RAISE(ABORT,'snapshot_is_immutable'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS evidence_no_delete_v2 BEFORE DELETE ON evidence_records "
+        "WHEN EXISTS(SELECT 1 FROM evidence_snapshots s JOIN cases c ON c.id=s.case_id "
+        "WHERE s.analysis_id=OLD.analysis_id AND s.snapshot_id=OLD.snapshot_id) "
+        "BEGIN SELECT RAISE(ABORT,'evidence_is_immutable'); END"
+    )
+
+
+def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], None] | None = None) -> int:
+    """Upgrade case storage after preserving the legacy redaction migration."""
+    if _cases_current(conn):
+        return LATEST_CASES_VERSION
+    prepare_cases_db(conn)
+    if _version(conn) == 0:
+        if redact_legacy is None:
+            if conn.execute("SELECT 1 FROM analyses WHERE osint_json IS NOT NULL LIMIT 1").fetchone():
+                raise MigrationError("OSINT redaction is required before schema migration")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("PRAGMA user_version=1")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        else:
+            redact_legacy()
+    for target, step in ((2, _phase2_cases), (3, _evidence_schema)):
+        if _version(conn) >= target:
+            continue
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if _version(conn) < target:
+                step(conn)
+                conn.execute(f"PRAGMA user_version={target}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return _version(conn)
+
+
+def _core_keys(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY,key_hash TEXT NOT NULL UNIQUE,"
+        "key_prefix TEXT NOT NULL,name TEXT NOT NULL,scope TEXT NOT NULL DEFAULT 'feed',description TEXT DEFAULT '',"
+        "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,expires_at TIMESTAMP,revoked_at TIMESTAMP,"
+        "last_used_at TIMESTAMP,total_requests INTEGER DEFAULT 0,rate_limit_rpm INTEGER,source TEXT DEFAULT 'admin')"
+    )
+    _columns(
+        conn,
+        "api_keys",
+        {
+            "scope": "TEXT NOT NULL DEFAULT 'feed'",
+            "description": "TEXT DEFAULT ''",
+            "created_at": "TIMESTAMP",
+            "expires_at": "TIMESTAMP",
+            "revoked_at": "TIMESTAMP",
+            "last_used_at": "TIMESTAMP",
+            "total_requests": "INTEGER DEFAULT 0",
+            "rate_limit_rpm": "INTEGER",
+            "source": "TEXT DEFAULT 'admin'",
+        },
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS api_key_usage (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,date TEXT NOT NULL,"
+        "requests INTEGER NOT NULL DEFAULT 0,UNIQUE(key_id,date))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_api_key_usage_key_date ON api_key_usage(key_id,date)")
+
+
+def migrate_keys_db(conn: sqlite3.Connection) -> int:
+    """Upgrade a key database, promoting a case file to combined if needed."""
+    if _version(conn) > LATEST_CASES_VERSION:
+        raise UnsupportedSchemaVersion("Unsupported key database version")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        profile = _profile(conn, "keys")
+        _core_keys(conn)
+        if profile == "keys" and _version(conn) < LATEST_KEYS_VERSION:
+            conn.execute(f"PRAGMA user_version={LATEST_KEYS_VERSION}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return _version(conn)
+
+
+def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], None] | None = None) -> int:
+    """Install both schemas under one final write lock and version stamp."""
+    if _cases_current(conn):
+        marker = conn.execute("SELECT profile FROM schema_profile WHERE singleton=1").fetchone()
+        if (
+            marker
+            and marker[0] == "combined"
+            and conn.execute("SELECT 1 FROM sqlite_master WHERE name='api_keys'").fetchone()
+        ):
+            return LATEST_CASES_VERSION
+    prepare_cases_db(conn)
+    if _version(conn) == 0:
+        if redact_legacy is None:
+            if conn.execute("SELECT 1 FROM analyses WHERE osint_json IS NOT NULL LIMIT 1").fetchone():
+                raise MigrationError("OSINT redaction is required before schema migration")
+        else:
+            redact_legacy()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if _version(conn) > LATEST_CASES_VERSION:
+            raise UnsupportedSchemaVersion("Unsupported combined database version")
+        _profile(conn, "cases")
+        _profile(conn, "keys")
+        _core_keys(conn)
+        if _version(conn) < 2:
+            _phase2_cases(conn)
+        if _version(conn) < 3:
+            _evidence_schema(conn)
+        conn.execute(f"PRAGMA user_version={LATEST_CASES_VERSION}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return _version(conn)

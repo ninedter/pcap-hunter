@@ -13,7 +13,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from app.agents.registry import canonical
 from app.agents.spool import atomic_json, input_root, output_root
+
+MAX_WORKER_RESULT_BYTES = 32 * 1024 * 1024
+
+
+class AgentResultTooLarge(ValueError):
+    """Complete worker evidence cannot fit in the bounded result protocol."""
 
 
 def _finite(value):
@@ -29,6 +36,7 @@ def _finite(value):
 
 def process(job_id):
     from app.agents.provenance import capture_provenance
+    from app.pipeline.ja3 import derive_ja3_evidence
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from app.pipeline.yara_scan import scan_carved_files
@@ -50,6 +58,13 @@ def process(job_id):
     result.capture_metrics = dict(result.capture_metrics or {})
     result.capture_metrics["egress"] = new_egress_receipt(EgressPolicy.OFFLINE)
     data = result.to_dict() | {"features": result.features}
+    ja3 = derive_ja3_evidence(result.zeek_log_paths)
+    data["ja3"] = {"records": ja3.records, "summary": ja3.summary, "coverage": ja3.coverage}
+    data["zeek_tables"] = {
+        name: json.loads(table.to_json(orient="records", date_format="iso"))
+        for name, table in result.zeek_tables.items()
+    }
+    data["carved_items"] = list(result.carved_items)
     if result.carved_items:
         data["yara_results"] = scan_carved_files(result.carved_items)
     provenance = capture_provenance(SimpleNamespace(id=job_id, pcap_path=str(capture)), options)
@@ -59,8 +74,8 @@ def process(job_id):
     # Strict JSON has no NaN/Infinity; a stray non-finite metric must not fail the whole job.
     payload = _finite({"ok": True, "input_sha256": input_hash, "provenance": provenance, "result": data})
     output = output_root() / (job_id + ".json")
-    if len(json.dumps(payload)) > 32 * 1024 * 1024:
-        raise ValueError("result too large")
+    if len(canonical(payload).encode("utf-8")) > MAX_WORKER_RESULT_BYTES:
+        raise AgentResultTooLarge("complete worker result exceeds the 32 MiB protocol limit")
     atomic_json(output, payload)
 
 
@@ -78,6 +93,8 @@ def main():
         Path("/job", name).mkdir(exist_ok=True)
     try:
         process(args.job)
+    except AgentResultTooLarge:
+        atomic_json(output_root() / (args.job + ".json"), {"ok": False, "error_code": "agent_result_too_large"})
     except Exception:
         atomic_json(output_root() / (args.job + ".json"), {"ok": False, "error_code": "offline_worker_failed"})
     # Keep tmpfs mounted until the trusted supervisor collects the bounded result.

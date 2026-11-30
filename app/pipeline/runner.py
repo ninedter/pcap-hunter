@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import pathlib
 import re
 import shutil
@@ -275,8 +274,8 @@ def run_pipeline(
     carve_base = pathlib.Path(C.CARVE_DIR).resolve() if C.CARVE_DIR != C._DATA_PATHS.carved else paths.carved
     zeek_run_dir = DataPaths._run_child(zeek_base, run_id)
     carve_run_dir = DataPaths._run_child(carve_base, run_id)
-    # Saved analyses still re-read ssl.log for JA3 on reopen/report refresh.
-    if options.do_zeek and os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") != "1":
+    # JA3 rows are persisted before cleanup, so saved cases can outlive raw logs.
+    if options.do_zeek:
         _prune_stale_run_dirs(zeek_base, C.RUN_DIR_RETENTION_SECONDS)
     if options.do_carve:
         carved_retention_seconds = _carved_run_retention_seconds()

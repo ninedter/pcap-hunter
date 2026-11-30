@@ -1,0 +1,186 @@
+"""Finalize one analysis consistently across API, agent, and legacy callers."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import pandas as pd
+
+from app.analysis.correlation import correlate_indicators
+from app.analysis.flow_analysis import detect_flow_asymmetry
+from app.analysis.narrator import AttackNarrator
+from app.analysis.visibility import build_capture_metrics
+from app.database.models import Analysis
+from app.threat_intel.attack_mapping import ATTACKMapper
+
+if TYPE_CHECKING:
+    from app.contracts.analysis import FinalizationInput
+    from app.database.repository import CaseRepository
+
+logger = logging.getLogger(__name__)
+
+WARNING_CORRELATION_UNAVAILABLE = "correlation_unavailable"
+WARNING_TIMELINE_UNAVAILABLE = "attack_timeline_unavailable"
+WARNING_ATTACK_MAPPING_UNAVAILABLE = "attack_mapping_unavailable"
+
+
+def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Analysis:
+    """Compute derived evidence, construct an Analysis, and save it atomically.
+
+    Args:
+        source: Adapter-normalized pipeline or legacy session data.
+        repo: Repository that saves the analysis and its evidence snapshot.
+
+    Returns:
+        The saved analysis, including its repository-assigned ID.
+    """
+    features = dict(source.features or {})
+    beacons = list(source.beacon_records or [])
+    features["beacon_records"] = beacons
+    osint = dict(source.osint or {})
+    warnings = list(source.warnings or [])
+    flows = features.get("flows") or []
+
+    try:
+        asymmetry = detect_flow_asymmetry(flows) if flows else []
+        correlations = [
+            result.to_dict()
+            for result in correlate_indicators(
+                features=features,
+                osint=osint,
+                beacon_df=pd.DataFrame.from_records(beacons),
+                dns_analysis=source.dns_analysis,
+                tls_analysis=source.tls_analysis,
+                yara_results=source.yara_results,
+                asymmetry_results=asymmetry,
+            )
+        ]
+    except Exception:
+        logger.exception("Could not finalize correlations for case %s", source.case_id)
+        correlations = None
+        warnings.append(WARNING_CORRELATION_UNAVAILABLE)
+
+    try:
+        timeline = [
+            event.to_dict()
+            for event in AttackNarrator().create_timeline(
+                features=features,
+                dns_analysis=source.dns_analysis,
+                yara_results=source.yara_results,
+                beacon_results=beacons,
+                tls_analysis=source.tls_analysis,
+            )
+        ]
+    except Exception:
+        logger.exception("Could not finalize timeline for case %s", source.case_id)
+        timeline = None
+        warnings.append(WARNING_TIMELINE_UNAVAILABLE)
+
+    try:
+        mapping = (
+            ATTACKMapper()
+            .map_analysis(
+                features=features,
+                dns_analysis=source.dns_analysis or {},
+                tls_analysis=source.tls_analysis or {},
+                yara_results=source.yara_results or {},
+                beacon_results=beacons,
+                osint=osint,
+            )
+            .to_dict()
+        )
+    except Exception:
+        logger.exception("Could not finalize ATT&CK mapping for case %s", source.case_id)
+        mapping = None
+        warnings.append(WARNING_ATTACK_MAPPING_UNAVAILABLE)
+
+    metrics = build_capture_metrics(
+        {
+            "features": features,
+            "__total_pkts": source.packet_count,
+            "dns_analysis": source.dns_analysis,
+            "tls_analysis": source.tls_analysis,
+            "zeek_tables": source.zeek_tables,
+            "yara_results": source.yara_results,
+            "osint": osint,
+            "correlations": correlations,
+            "pipeline_warnings": warnings,
+        }
+    )
+    provenance = dict(source.provenance) if source.provenance is not None else None
+    if provenance is not None and isinstance(provenance.get("egress"), dict):
+        metrics["egress"] = provenance["egress"]
+
+    if source.ja3.coverage not in {"complete", "not_run", "unavailable"}:
+        raise ValueError("invalid JA3 coverage")
+    artifacts = {
+        "zeek_tables": dict(source.zeek_tables or {}),
+        "zeek_log_paths": dict(source.zeek_log_paths or {}),
+        "carved": list(source.carved_items or []),
+        "beacon_records": beacons,
+        "ja3_records": list(source.ja3.records),
+        "ja3_analysis": dict(source.ja3.summary),
+        "ja3_coverage": source.ja3.coverage,
+        "pipeline_warnings": warnings,
+        "pipeline_stages": list(source.stages_run or []),
+        "duration_seconds": source.duration_seconds,
+        "rdns_map": dict(source.rdns_map or {}),
+    }
+    if provenance is not None:
+        artifacts["evidence_provenance"] = provenance
+
+    kwargs = {}
+    if source.analysis_id is not None:
+        kwargs["id"] = source.analysis_id
+    if source.analyzed_at is not None:
+        kwargs["analyzed_at"] = source.analyzed_at
+    analysis = Analysis(
+        case_id=source.case_id,
+        pcap_path=source.pcap_path,
+        pcap_hash=source.pcap_hash,
+        packet_count=source.packet_count,
+        features=features,
+        osint=osint,
+        report=source.report,
+        yara_results=source.yara_results,
+        dns_analysis=source.dns_analysis,
+        tls_analysis=source.tls_analysis,
+        attack_mapping=mapping,
+        capture_metrics=metrics,
+        correlations=correlations,
+        attack_timeline=timeline,
+        session_artifacts=artifacts,
+        **kwargs,
+    )
+    analysis.iocs = repo.extract_iocs(analysis)
+    analysis.id = repo.save_analysis(analysis)
+    return analysis
+
+
+def update_analysis_report(
+    analysis: Analysis, *, narrative: str, stages: list[str], warnings: list[str], repo: CaseRepository
+) -> Analysis:
+    """Save a refreshed narrative without recomputing or replacing capture findings.
+
+    Args:
+        analysis: Previously saved analysis.
+        narrative: New report text, if generation succeeded.
+        stages: Stages completed after report generation.
+        warnings: Warnings observed during report generation.
+        repo: Repository that applies report freshness and snapshot semantics.
+
+    Returns:
+        The updated analysis object.
+    """
+    if narrative:
+        analysis.report = narrative
+    artifacts = dict(analysis.session_artifacts or {})
+    # Capture stages/warnings are part of the immutable evidence snapshot.
+    # Report-only work is tracked separately so re-saving the narrative cannot
+    # change the capture coverage or mint a replacement snapshot.
+    artifacts["report_stages"] = list(stages)
+    artifacts["report_warnings"] = list(warnings)
+    analysis.session_artifacts = artifacts
+    repo.save_analysis(analysis)
+    return analysis

@@ -52,6 +52,29 @@ def _make_analysis(**overrides) -> Analysis:
     return Analysis(**base)
 
 
+def test_background_recovery_uses_persisted_job_kind(tmp_path, monkeypatch):
+    import json
+
+    from app.database.models import Job, JobKind
+    from app.ui import background_analysis as background
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="report"))
+    repo.create_job(
+        Job(
+            case_id=case_id,
+            pcap_path="capture.pcap",
+            kind=JobKind.LLM_REPORT,
+            options_json=json.dumps({"_origin": "streamlit", "_analysis_id": "saved"}),
+        )
+    )
+    monkeypatch.setattr(background, "get_background_repo", lambda: repo)
+
+    recovered = background.find_recoverable_background_run()
+
+    assert recovered["report_only"] is True
+
+
 class TestRestoreAnalysisToSession:
     def setup_method(self):
         st.session_state.clear()
@@ -142,7 +165,7 @@ class TestRestoreAnalysisToSession:
         _restore_analysis_to_session(
             _make_analysis(
                 features={"flows": [flow], "artifacts": {"ips": ["8.8.8.8"]}},
-                correlations=[],
+                correlations=None,
                 session_artifacts={"pipeline_stages": ["pyshark_pass"]},
                 osint={},
                 dns_analysis={},
@@ -152,6 +175,22 @@ class TestRestoreAnalysisToSession:
         )
 
         assert any(signal.name == "flow_asymmetry" for signal in st.session_state["correlations"][0].signals)
+
+    def test_saved_empty_correlations_are_not_recomputed(self):
+        analysis = _make_analysis(
+            features={
+                "flows": [
+                    {"src": "10.0.0.1", "dst": "8.8.8.8", "sport": "55000", "dport": "443", "proto": "tcp", "count": 10}
+                ],
+                "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"]},
+            },
+            correlations=[],
+        )
+        with patch("app.analysis.correlation.correlate_indicators") as correlate_mock:
+            _restore_analysis_to_session(analysis)
+
+        correlate_mock.assert_not_called()
+        assert st.session_state["correlations"] == []
 
     def test_empty_report_normalized_to_none(self):
         """Model default is "" but the app's no-report sentinel is None."""
@@ -176,12 +215,12 @@ class TestRestoreAnalysisToSession:
         st.session_state["flow_asymmetry"] = [{"src": "9.9.9.9"}]
         st.session_state["port_anomalies"] = [{"port": 31337}]
         st.session_state["rdns_map"] = {"9.9.9.9": "old.host"}
-        _restore_analysis_to_session(_make_analysis())
+        _restore_analysis_to_session(_make_analysis(correlations=None))
         assert st.session_state["ja3_df"].empty
         assert st.session_state["ja3_analysis"] == {}
         assert st.session_state["zeek_tables"] == {}
         assert st.session_state["carved"] == []
-        # Empty saved correlations keep the existing "not available" UI state.
+        # Unknown historical coverage keeps the "not available" UI state.
         assert st.session_state["correlations"] is None
         assert st.session_state["flow_asymmetry"] is None
         assert st.session_state["port_anomalies"] is None
@@ -339,15 +378,45 @@ class TestDetailViewAutoRestoreGuard:
 
 
 def test_legacy_quick_save_persists_live_correlations_and_timeline(tmp_path):
+    import json
+
     from app.analysis.correlation import CorrelationResult, CorrelationSignal
+    from app.pipeline.ja3 import derive_ja3_evidence
 
     st.session_state.clear()
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     st.session_state["case_repo"] = repo
     st.session_state["features"] = {"flows": [], "artifacts": {"ips": ["8.8.8.8"]}}
     st.session_state["beacon_df"] = pd.DataFrame.from_records(
-        [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9, "first_ts": 1700000000}]
+        [
+            {
+                "src": "10.0.0.1",
+                "dst": "8.8.8.8",
+                "dport": 443,
+                "score": 0.9,
+                "cv": 0.1,
+                "pkts": 20,
+                "first_ts": 1700000000,
+            }
+        ]
     )
+    ssl_log = tmp_path / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "ja3": "51c64c77e60f3980eea90869b68c58a8",
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "server_name": "example.com",
+            }
+        )
+        + "\n"
+    )
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl_log)})
+    st.session_state["ja3_df"] = pd.DataFrame.from_records(ja3.records)
+    st.session_state["ja3_analysis"] = ja3.summary
+    st.session_state["ja3_coverage"] = ja3.coverage
     st.session_state["correlations"] = [
         CorrelationResult(
             indicator="8.8.8.8",
@@ -362,4 +431,7 @@ def test_legacy_quick_save_persists_live_correlations_and_timeline(tmp_path):
     saved = repo.get_case(st.session_state["selected_case_id"]).analyses[0]
     assert saved.correlations[0]["signals"][0]["name"] == "beacon_score"
     assert saved.attack_timeline[0]["event_type"] == "c2_beacon"
+    assert saved.session_artifacts["ja3_records"] == ja3.records
+    assert saved.session_artifacts["ja3_analysis"] == ja3.summary
+    assert saved.session_artifacts["ja3_coverage"] == "complete"
     st.session_state.clear()

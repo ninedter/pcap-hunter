@@ -80,6 +80,98 @@ def test_historical_analysis_can_express_unknown_correlations_and_timeline():
     assert UiAnalysisDetail.model_validate(historical).correlations is None
 
 
+def test_finalized_findings_survive_the_workbench_wire_contract(monkeypatch, tmp_path):
+    from app.contracts.analysis import FinalizationInput
+    from app.contracts.ui import UiBootstrapResponse, UiCaseDetail
+    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.services.analysis import finalize_analysis
+
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    case_id = repo.create_case(Case(title="Finalized capture"))
+    ssl_log = tmp_path / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "id.orig_p": 54321,
+                "id.resp_p": 443,
+                "ja3": "72a589da586844d7f0818ce684948eea",
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "server_name": "example.com",
+                "version": "TLSv12",
+                "cipher": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            }
+        )
+        + "\n"
+    )
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl_log)})
+    beacon = {
+        "src": "10.0.0.1",
+        "dst": "8.8.8.8",
+        "dport": 443,
+        "score": 0.92,
+        "cv": 0.1,
+        "pkts": 100,
+        "first_ts": 1_700_000_000,
+    }
+    saved = finalize_analysis(
+        FinalizationInput(
+            case_id=case_id,
+            pcap_path="capture.pcap",
+            pcap_hash="a" * 64,
+            packet_count=100,
+            features={
+                "flows": [
+                    {
+                        "src": "10.0.0.1",
+                        "dst": "8.8.8.8",
+                        "sport": "54321",
+                        "dport": "443",
+                        "proto": "tcp",
+                        "count": 100,
+                        "bytes": 2_000_000,
+                        "first_ts": 1_700_000_000,
+                        "last_ts": 1_700_000_120,
+                    }
+                ],
+                "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"], "domains": [], "ja3": [ja3.records[0]["ja3"]]},
+            },
+            osint={},
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            beacon_records=[beacon],
+            zeek_tables={},
+            zeek_log_paths={"ssl.log": str(ssl_log)},
+            ja3=ja3,
+            carved_items=[],
+            stages_run=["pyshark_pass", "beacon"],
+            warnings=[],
+            duration_seconds=1.5,
+            report="",
+            provenance={"egress": {"policy": "offline"}},
+            rdns_map={},
+        ),
+        repo=repo,
+    )
+    ssl_log.unlink()
+
+    case_response = client.get(f"/api/ui/cases/{case_id}")
+    bootstrap_response = client.get("/api/ui/bootstrap")
+
+    assert case_response.status_code == bootstrap_response.status_code == 200
+    detail = UiCaseDetail.model_validate(case_response.json()).analyses[0]
+    dashboard = UiBootstrapResponse.model_validate(bootstrap_response.json()).dashboard
+    assert detail.id == saved.id
+    assert any(signal["name"] == "beacon_score" for row in detail.correlations for signal in row["signals"])
+    assert any(event.event_type == "c2_beacon" for event in detail.attack_timeline)
+    assert detail.session_artifacts["ja3_coverage"] == "complete"
+    assert detail.session_artifacts["ja3_records"][0]["src"] == "10.0.0.1"
+    assert detail.session_artifacts["ja3_analysis"]["total_tls_sessions"] == 1
+    assert any(row.event_type == "c2_beacon" for row in dashboard.attack_timeline)
+
+
 def test_bootstrap_and_poll_jobs_validate_against_the_same_job_model(monkeypatch, tmp_path):
     from app.contracts.ui import UiBootstrapResponse, UiJob, UiJobsResponse
 

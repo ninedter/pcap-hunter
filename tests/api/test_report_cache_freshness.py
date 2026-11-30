@@ -8,8 +8,42 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.database.models import Analysis, Case
+from app.database.models import Analysis, Case, JobKind
 from app.database.repository import CaseRepository
+
+
+def test_report_cache_uses_resolved_data_root(tmp_path, monkeypatch):
+    from app.api.routers.cases import _reports_dir
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "custom-data"))
+    monkeypatch.delenv("PCAP_HUNTER_API_REPORTS_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_REPORTS_DIR", raising=False)
+
+    assert _reports_dir() == (tmp_path / "custom-data" / "reports").resolve()
+
+
+def test_case_delete_cleans_artifacts_in_resolved_data_root(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+
+    root = tmp_path / "custom-data"
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.delenv("PCAP_HUNTER_API_REPORTS_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_REPORTS_DIR", raising=False)
+    case_id = get_repo().create_case(Case(id="rootcase1", title="custom root"))
+    paths = (
+        root / "api_uploads" / f"{case_id}.pcap",
+        root / "reports" / f"{case_id}.pdf",
+        root / "zeek" / f"{case_id}_deadbeef" / "conn.log",
+        root / "carved" / f"{case_id}_deadbeef" / "payload.bin",
+    )
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"evidence")
+
+    response = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
+
+    assert response.status_code == 204
+    assert all(not path.exists() for path in paths)
 
 
 def test_report_stamp_moves_only_when_the_narrative_changes(tmp_path):
@@ -119,7 +153,9 @@ def test_report_only_llm_job_invalidates_the_cached_pdf(client, tmp_path, monkey
     )
     monkeypatch.setattr(llm_providers, "synthesize_report", lambda *a, **kw: "new narrative")
     options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True}
-    job_id = repo.create_job(Job(case_id="pdfllm", pcap_path="x.pcap", options_json=json.dumps(options)))
+    job_id = repo.create_job(
+        Job(case_id="pdfllm", pcap_path="x.pcap", options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    )
     queue_mod._worker_run(job_id, str(repo._db_path), "x.pcap", options)
     assert repo.get_job(job_id).status == JobStatus.DONE
     assert repo.get_analysis(analysis_id).analyzed_at == analysis.analyzed_at

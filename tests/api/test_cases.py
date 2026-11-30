@@ -438,15 +438,12 @@ def test_report_pdf_selects_200_public_ips_after_private_prefix(client, tmp_path
 
 def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     """DELETE must clean up the uploaded pcap, cached pdf, and per-run zeek/carve dirs."""
-    from app import config as config_module
-
     uploads = pathlib.Path(os.environ["PCAP_HUNTER_API_UPLOADS_DIR"])
     reports = tmp_path / "reports"
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports))
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path))
     zeek_base = tmp_path / "zeek"
     carve_base = tmp_path / "carved"
-    monkeypatch.setattr(config_module, "ZEEK_DIR", zeek_base)
-    monkeypatch.setattr(config_module, "CARVE_DIR", carve_base)
 
     case_id = _seed_case_with_analysis("delfiles1")
 

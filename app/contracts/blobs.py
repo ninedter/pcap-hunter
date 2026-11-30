@@ -207,11 +207,23 @@ def _check_nesting(raw: bytes) -> None:
             depth -= 1
 
 
+def _upgrade_nested(kind: BlobKind, payload: JsonValue) -> JsonValue:
+    """Upgrade nested blocks whose version is independent of the outer envelope."""
+    if kind != "capture_metrics" or not isinstance(payload, dict) or payload.get("perf") is None:
+        return payload
+    # Imported lazily: this module is the contract root and must not cycle on import.
+    from app.contracts.perf import upgrade_perf
+
+    upgraded = dict(payload)
+    upgraded["perf"] = upgrade_perf(payload["perf"])
+    return upgraded
+
+
 def upgrade_blob(kind: BlobKind, version: int, payload: JsonValue) -> JsonValue:
     """Validate a version-zero or current payload without modifying saved bytes."""
     if version not in (0, _VERSION):
         raise UnsupportedBlobVersion(f"Unsupported {kind} blob version {version}")
-    cleaned = _clean(payload)
+    cleaned = _upgrade_nested(kind, _clean(payload))
     return _check_shape(kind, cleaned)
 
 

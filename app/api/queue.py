@@ -854,7 +854,8 @@ def _run_llm_stage(
         logger.exception("Job %s: ATT&CK mapping for LLM context failed", job_id)
 
     try:
-        existing_egress = (result.capture_metrics or {}).get("egress")
+        previous_metrics = result.capture_metrics or {}
+        existing_egress = previous_metrics.get("egress")
         result.capture_metrics = build_capture_metrics(
             {
                 "features": result.features,
@@ -870,6 +871,9 @@ def _run_llm_stage(
         )
         if existing_egress is not None:
             result.capture_metrics["egress"] = existing_egress
+        from app.contracts.perf import copy_perf
+
+        copy_perf(previous_metrics, result.capture_metrics)
     except Exception:
         logger.exception("Job %s: capture metrics for LLM context failed", job_id)
 
@@ -1043,6 +1047,9 @@ def _persist_analysis(
             duration_seconds=result.duration_seconds,
             provenance=provenance,
             rdns_map=rdns_map,
+            perf=(result.capture_metrics or {}).get("perf")
+            if isinstance((result.capture_metrics or {}).get("perf"), dict)
+            else None,
         )
         analysis = finalize_analysis(source, repo=repo)
         result.analysis_id = analysis.id

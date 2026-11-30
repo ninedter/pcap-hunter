@@ -540,6 +540,7 @@ def collect(repo, now=None):
             if any(not isinstance(rows, list) for rows in zeek_tables.values()):
                 raise ValueError("invalid Zeek table rows")
             provenance = broker_provenance(job, opts, isolation, reported, completed_at)
+            reported_metrics = data.get("capture_metrics") if isinstance(data.get("capture_metrics"), dict) else {}
             source = FinalizationInput(
                 analysis_id=analysis_id,
                 case_id=job.case_id,
@@ -563,6 +564,7 @@ def collect(repo, now=None):
                 duration_seconds=data.get("duration_seconds"),
                 provenance=provenance,
                 rdns_map={},
+                perf=reported_metrics.get("perf") if isinstance(reported_metrics.get("perf"), dict) else None,
             )
             try:
                 analysis = finalize_analysis(source, repo=repo)

@@ -40,3 +40,4 @@ class FinalizationInput:
     rdns_map: dict[str, str]
     analysis_id: str | None = None
     analyzed_at: datetime | None = None
+    perf: dict[str, JsonValue] | None = None

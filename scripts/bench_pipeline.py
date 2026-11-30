@@ -7,6 +7,10 @@ Examples:
 Phase times overlap because the runner executes independent stages in parallel.
 The evidence-size estimate reproduces repository JSON compression but excludes
 SQLite row/index overhead and evidence-snapshot tables.
+
+Each run also reports the pipeline's persisted ``capture_metrics["perf"]``
+block: per-stage wall time, child CPU, peak RSS, known byte counts, and the
+partial flag. Those numbers are what later comparisons attribute to a stage.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import pandas as pd
 
 from app import config as C
 from app.analysis.narrator import build_saved_findings
+from app.contracts.perf import STAGE_ORDER
 from app.database.repository import JSON_COMPRESSION_LEVEL, CaseRepository
 from app.pipeline.progress import CallbackProgress, ProgressEvent
 from app.pipeline.runner import PipelineOptions, PipelineResult, run_pipeline
@@ -297,6 +302,7 @@ def _one_run(capture: Path, packet_limit: int | None) -> tuple[dict, PipelineRes
             "warnings": result.warnings,
             "parsed_packets": result.features.get("parse_stats", {}).get("lines_read", 0),
             "parsed_flows": len(flows),
+            "perf": _persisted_perf(result),
         }
     return row, result
 
@@ -346,6 +352,7 @@ def benchmark_capture(capture: Path, *, runs: int = 3, packet_limit: int | None 
                 stage: round(statistics.median(row["stage_wall_seconds"].get(stage, 0) for row in records), 6)
                 for stage in sorted({stage for row in records for stage in row["stage_wall_seconds"]})
             },
+            **_perf_summary(records),
         },
     }
 
@@ -378,6 +385,16 @@ def compare_reports(current: dict, baseline: dict) -> list[str]:
             updated = new_stages.get(stage, 0)
             stage_delta = (updated / previous - 1) * 100 if previous else math.nan
             lines.append(f"{label} / {stage}: {previous:.3f}s -> {updated:.3f}s ({stage_delta:+.1f}%)")
+        old_perf = prior["summary"].get("perf_stage_wall_median_seconds") or {}
+        new_perf = entry["summary"].get("perf_stage_wall_median_seconds") or {}
+        # A baseline from before instrumentation has no persisted stages. Skip
+        # those zeros so the first perf-aware run is not reported as a regression.
+        if old_perf:
+            for stage in sorted(old_perf.keys() | new_perf.keys()):
+                previous = old_perf.get(stage, 0)
+                updated = new_perf.get(stage, 0)
+                stage_delta = (updated / previous - 1) * 100 if previous else math.nan
+                lines.append(f"{label} / perf {stage}: {previous:.3f}s -> {updated:.3f}s ({stage_delta:+.1f}%)")
     return lines
 
 
@@ -402,6 +419,107 @@ def _hardware() -> dict:
         "platform": platform.platform(),
         "python": platform.python_version(),
     }
+
+
+def _persisted_perf(result: PipelineResult) -> dict:
+    """Return the pipeline's perf block, or an empty object when it is absent."""
+    metrics = result.capture_metrics if isinstance(result.capture_metrics, dict) else {}
+    perf = metrics.get("perf")
+    return perf if isinstance(perf, dict) else {}
+
+
+def _stage_map(row: dict) -> dict:
+    perf = row.get("perf")
+    if not isinstance(perf, dict):
+        return {}
+    stages = perf.get("stages")
+    return stages if isinstance(stages, dict) else {}
+
+
+def _perf_summary(records: list[dict]) -> dict:
+    """Median persisted stage timings across the runs of one capture."""
+    stages_per_row = [_stage_map(row) for row in records]
+    names: set[str] = set()
+    for stages in stages_per_row:
+        names.update(name for name, stage in stages.items() if isinstance(stage, dict))
+    ordered = [name for name in STAGE_ORDER if name in names]
+    ordered.extend(sorted(name for name in names if name not in ordered))
+
+    def numbers(name: str, key: str) -> list[int | float]:
+        found: list[int | float] = []
+        for stages in stages_per_row:
+            stage = stages.get(name)
+            if not isinstance(stage, dict):
+                continue
+            value = stage.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            found.append(value)
+        return found
+
+    wall: dict[str, float] = {}
+    cpu: dict[str, float] = {}
+    rss: dict[str, int] = {}
+    read: dict[str, int | None] = {}
+    written: dict[str, int | None] = {}
+    partial: dict[str, bool] = {}
+    for name in ordered:
+        wall_values = numbers(name, "wall_seconds")
+        cpu_values = numbers(name, "child_cpu_seconds")
+        rss_values = numbers(name, "peak_rss_bytes")
+        read_values = numbers(name, "bytes_read")
+        written_values = numbers(name, "bytes_written")
+        wall[name] = round(statistics.median(wall_values), 6) if wall_values else 0.0
+        cpu[name] = round(statistics.median(cpu_values), 6) if cpu_values else 0.0
+        rss[name] = int(max(rss_values)) if rss_values else 0
+        read[name] = int(statistics.median(read_values)) if read_values else None
+        written[name] = int(statistics.median(written_values)) if written_values else None
+        partial[name] = any(
+            isinstance(stages.get(name), dict) and stages[name].get("partial") is True for stages in stages_per_row
+        )
+    return {
+        "perf_stage_wall_median_seconds": wall,
+        "perf_stage_child_cpu_median_seconds": cpu,
+        "perf_stage_peak_rss_max_bytes": rss,
+        "perf_stage_bytes_read_median": read,
+        "perf_stage_bytes_written_median": written,
+        "perf_stage_partial": partial,
+    }
+
+
+def _byte_cell(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return "—"
+    return f"{value}"
+
+
+def perf_table(report: dict) -> str:
+    """Render persisted per-stage timings. Empty when a report has none."""
+    lines = [
+        "| Capture | Stage | Wall median | Child CPU median | Peak RSS max | Bytes read | Bytes written | Partial |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    found = False
+    for label, entry in report.get("benchmarks", {}).items():
+        summary = entry.get("summary") or {}
+        walls = summary.get("perf_stage_wall_median_seconds") or {}
+        if not walls:
+            continue
+        found = True
+        cpus = summary.get("perf_stage_child_cpu_median_seconds") or {}
+        rss = summary.get("perf_stage_peak_rss_max_bytes") or {}
+        reads = summary.get("perf_stage_bytes_read_median") or {}
+        writes = summary.get("perf_stage_bytes_written_median") or {}
+        partials = summary.get("perf_stage_partial") or {}
+        for stage, wall in walls.items():
+            lines.append(
+                f"| {label} | {stage} | {float(wall):.3f}s | {float(cpus.get(stage, 0)):.3f}s | "
+                f"{int(rss.get(stage, 0))} | {_byte_cell(reads.get(stage))} | {_byte_cell(writes.get(stage))} | "
+                f"{'yes' if partials.get(stage) else 'no'} |"
+            )
+    if not found:
+        return ""
+    return "\n".join(lines)
 
 
 def markdown_table(report: dict) -> str:
@@ -464,6 +582,9 @@ def main() -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(markdown_table(report))
+    persisted = perf_table(report)
+    if persisted:
+        print(persisted)
     if args.compare:
         baseline = json.loads(args.compare.read_text(encoding="utf-8"))
         differences = compare_reports(report, baseline)

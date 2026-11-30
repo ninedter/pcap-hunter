@@ -11,6 +11,7 @@ from app.analysis.correlation import correlate_indicators
 from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
+from app.contracts.perf import attach_perf
 from app.database.models import Analysis
 from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.threat_intel.attack_mapping import ATTACKMapper
@@ -119,6 +120,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     provenance = dict(source.provenance) if source.provenance is not None else None
     if provenance is not None and isinstance(provenance.get("egress"), dict):
         metrics["egress"] = provenance["egress"]
+    attach_perf(metrics, source.perf)
 
     if source.ja3.coverage not in {"complete", "not_run", "unavailable"}:
         raise ValueError("invalid JA3 coverage")

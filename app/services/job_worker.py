@@ -1136,6 +1136,8 @@ def _persist_analysis(
         )
         analysis = finalize_analysis(source, repo=repo)
         result.analysis_id = analysis.id
+        # The report stage also needs the JA3/JA3S artifacts assembled by finalization.
+        result.features = {**result.features, "artifacts": analysis.features["artifacts"]}
         result.attack_mapping = analysis.attack_mapping
         result.capture_metrics = analysis.capture_metrics
         result.mitre_techniques = [

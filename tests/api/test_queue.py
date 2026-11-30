@@ -700,12 +700,32 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
         default.path.read_text()
         .replace("name: default", "name: triage")
         .replace("c2_ports: [4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337]", "c2_ports: [9443]")
+        .replace("flow_asymmetry_min_bytes: 1000000", "flow_asymmetry_min_bytes: 800000")
+    )
+    client = "72a589da586844d7f0818ce684948eea"
+    server = "b742b407517bac9536a77a7b0fee28e9"
+    ssl_log = tmp_path / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "uid": "Ctestssljob",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "93.184.216.34",
+                "id.orig_p": 1234,
+                "id.resp_p": 443,
+                "ja3": client,
+                "ja3s": server,
+            }
+        )
+        + "\n"
     )
 
     def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
+        assert options.detection_profile == "triage"
         return PipelineResult(
             case_id=case_id,
-            packet_count=1,
+            packet_count=2000,
+            zeek_log_paths={"ssl.log": str(ssl_log)},
             capture_metrics={"perf": perf},
             features={
                 "flows": [
@@ -715,8 +735,8 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
                         "sport": 1234,
                         "dport": port,
                         "proto": "tcp",
-                        "count": 1,
-                        "bytes": 100,
+                        "count": 1000,
+                        "bytes": 450_000,
                     }
                     for port in (4444, 9443)
                 ],
@@ -744,14 +764,10 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     db = str(tmp_path / "t.db")
     repo = CaseRepository(db_path=db)
     repo.create_case(Case(id="cafe0007", title="t", status=CaseStatus.IN_PROGRESS, severity=Severity.LOW))
-    job_id = repo.create_job(Job(case_id="cafe0007", pcap_path=str(fake_pcap), options_json="{}"))
+    options = {"osint_enabled": False, "llm_enabled": True, "do_yara": False, "detection_profile": "triage"}
+    job_id = repo.create_job(Job(case_id="cafe0007", pcap_path=str(fake_pcap), options_json=json.dumps(options)))
 
-    _worker_run(
-        job_id,
-        db,
-        str(fake_pcap),
-        {"osint_enabled": False, "llm_enabled": True, "do_yara": False, "detection_profile": "triage"},
-    )
+    _worker_run(job_id, db, str(fake_pcap), options)
 
     result = json.loads(repo.get_job(job_id).result_json)
     persisted = repo.get_analysis(result["analysis_id"])
@@ -769,9 +785,17 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     }
     assert "llm" in persisted.session_artifacts["report_stages"]
     assert "correlations" in captured_llm_context
-    assert "flow_asymmetry" in captured_llm_context
+    (asymmetry,) = captured_llm_context["flow_asymmetry"]
+    assert asymmetry.is_suspicious and asymmetry.outbound_bytes == 900_000
+    assert sum(finding.detector == "flow_exfil" for finding in persisted.findings) == 2
     assert [item.port for item in captured_llm_context["port_anomalies"]] == [9443]
-    assert "ja3_analysis" in captured_llm_context
+    assert persisted.session_artifacts["detection_profile"] == "triage"
+    assert persisted.detection_profile_hash == profiles.load_detection_profile("triage").sha256
+    assert captured_llm_context["ja3_analysis"] == persisted.session_artifacts["ja3_analysis"]
+    assert captured_llm_context["features"]["artifacts"]["ja3"] == [client]
+    assert captured_llm_context["features"]["artifacts"]["ja3s_by_client"] == {client: [server]}
+    assert "T1071.001" in result["mitre_techniques"]
+    assert result["attack_mapping"] == captured_llm_context["attack_mapping"] == persisted.attack_mapping
     assert captured_llm_context["capture_metrics"]["detectors"]["correlation"] == "available"
     assert "pipeline_warnings" in captured_llm_context
 

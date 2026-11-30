@@ -12,7 +12,6 @@ from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT_FILES = ("README.md", "CHANGELOG.md")
-DEFAULT_EXCLUDED_DIRS = ("docs/reviews",)
 
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
@@ -292,7 +291,9 @@ def collect_doc_files(repo_root: Path, *, include_reviews: bool = False) -> list
 
     docs_dir = root / "docs"
     if docs_dir.is_dir():
-        excluded = () if include_reviews else tuple((root / rel).resolve() for rel in DEFAULT_EXCLUDED_DIRS)
+        excluded = [(docs_dir / "superpowers").resolve()]
+        if not include_reviews:
+            excluded.append((docs_dir / "reviews").resolve())
         for path in sorted(docs_dir.rglob("*.md")):
             resolved = path.resolve()
             if any(resolved == ex or ex in resolved.parents for ex in excluded):

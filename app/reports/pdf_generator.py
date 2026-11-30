@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     import pandas as pd
 
-from app.ui.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
+from app.reports.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -501,7 +501,7 @@ class PDFReportGenerator:
 
         # 1) Protocol distribution — pie chart of packets per protocol
         try:
-            from app.ui.charts import plot_protocol_distribution
+            from app.reports.charts import plot_protocol_distribution
 
             proto_counts: dict[str, int] = {}
             for f in flows:
@@ -519,7 +519,7 @@ class PDFReportGenerator:
 
         # 2) Top talkers — stacked bar of top source/destination IPs and ports
         try:
-            from app.ui.charts import plot_top_n_charts
+            from app.reports.charts import plot_top_n_charts
 
             src_counts: dict[str, int] = {}
             dst_counts: dict[str, int] = {}
@@ -555,7 +555,7 @@ class PDFReportGenerator:
 
         # 3) Flow timeline — packets-per-minute over the capture window
         try:
-            from app.ui.charts import plot_flow_timeline
+            from app.reports.charts import plot_flow_timeline
 
             if flows:
                 fig = plot_flow_timeline(flows)
@@ -565,7 +565,7 @@ class PDFReportGenerator:
 
         # 4) Network graph — IP-to-IP connectivity
         try:
-            from app.ui.charts import plot_network_graph
+            from app.reports.charts import plot_network_graph
 
             if flows:
                 fig = plot_network_graph(flows)
@@ -575,7 +575,7 @@ class PDFReportGenerator:
 
         # 5) World map — geographic distribution of external IPs
         try:
-            from app.ui.charts import plot_world_map
+            from app.reports.charts import plot_world_map
 
             if geoip_data:
                 fig = plot_world_map(geoip_data)
@@ -594,7 +594,7 @@ class PDFReportGenerator:
         # 6) Attack timeline — ATT&CK-mapped events ordered by severity/time
         try:
             if attack_timeline:
-                from app.ui.charts import plot_attack_timeline
+                from app.reports.charts import plot_attack_timeline
 
                 fig = plot_attack_timeline(attack_timeline)
                 specs.append(ChartSpec(title="Attack Timeline", fig=fig, alt="Attack timeline", width=900, height=420))

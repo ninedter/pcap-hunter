@@ -1,6 +1,36 @@
+[build-system]
+requires = ["setuptools>=80.9,<100", "wheel>=0.45,<1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pcap-hunter"
+description = "Local threat hunting workbench for PCAP investigations"
+requires-python = ">=3.13"
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+[project.scripts]
+pcap-hunter = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.web" = ["static/*", "static/assets/*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "app.__version__"}
+dependencies = {file = ["requirements-runtime.txt"]}
+
+[tool.setuptools.dynamic.optional-dependencies]
+legacy = {file = ["requirements-legacy.txt"]}
+dev = {file = ["requirements-dev.txt"]}
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "G", "I", "W"]

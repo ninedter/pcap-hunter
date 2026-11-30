@@ -4,7 +4,8 @@
 
 # Prefer the Python interpreter that streamlit is installed under. Falls back
 # to whatever python3 is on $PATH. This matters on macOS where framework
-# Python and Homebrew Python often coexist.
+# Python and Homebrew Python often coexist. Install the optional legacy extra
+# with `pip install -r requirements-legacy.txt` or `pip install .[legacy]`.
 PYTHON := $(shell command -v streamlit >/dev/null 2>&1 && head -n1 "$$(command -v streamlit)" | sed 's/^\#!//' || echo python3)
 COVERAGE_FLOOR := 66
 
@@ -103,13 +104,13 @@ run-web: web-build
 # Dependency locks
 #
 # The three hash-pinned locks are compiled by uv from the requirements-*.txt
-# input ranges. These are exactly the commands recorded in each lock's header.
+# input ranges. The test lock includes the optional legacy interface.
 # uv keeps the pins already present in an existing lock unless the inputs no
 # longer allow them, so `make lock` after an input edit produces a minimal diff.
 # -------------------------------------------------------------------------
 
 UV ?= uv
-LOCK_INPUTS := requirements-build.txt requirements-runtime.txt requirements-dev.txt
+LOCK_INPUTS := requirements-build.txt requirements-runtime.txt requirements-dev.txt requirements-legacy.txt
 LOCK_FILES := requirements-build.lock requirements.lock requirements-test.lock
 # Scratch copy for lock-check; tmp/ is gitignored and the copy is overwritten on every run.
 LOCK_CHECK_DIR := tmp/lock-check
@@ -117,7 +118,7 @@ LOCK_CHECK_DIR := tmp/lock-check
 UV_COMPILE := "$(UV)" pip compile --universal --python-version 3.13 --generate-hashes
 LOCK_BUILD := $(UV_COMPILE) requirements-build.txt -o requirements-build.lock
 LOCK_RUNTIME := $(UV_COMPILE) requirements-runtime.txt -o requirements.lock
-LOCK_TEST := $(UV_COMPILE) requirements-runtime.txt requirements-dev.txt -o requirements-test.lock
+LOCK_TEST := $(UV_COMPILE) requirements-runtime.txt requirements-dev.txt requirements-legacy.txt -o requirements-test.lock
 
 lock:
 	$(LOCK_BUILD)
@@ -191,7 +192,7 @@ help:
 	@echo "  make install-python   Python packages only"
 	@echo "  make check-deps       Verify all dependencies are present"
 	@echo "  make doctor           Alias for check-deps"
-	@echo "  make run              Start the LEGACY Streamlit UI (checks deps first)"
+	@echo "  make run              Start the LEGACY Streamlit UI (requires pip install .[legacy])"
 	@echo "  make web-build        Build the v3 React workbench into app/web/static/"
 	@echo "  make run-web          Build + serve the v3 workbench on 127.0.0.1:8501 (dev)"
 	@echo "  make test             Run the test suite with coverage"

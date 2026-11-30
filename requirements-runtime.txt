@@ -1,5 +1,4 @@
 # Runtime input constraints. Docker installs the reviewed requirements.lock.
-streamlit>=1.66.1,<2
 pandas>=2.3,<3
 numpy>=1.26,<3
 openai>=2.0,<3

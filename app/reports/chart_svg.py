@@ -9,12 +9,15 @@ from __future__ import annotations
 import json
 import math
 import re
+from colorsys import hls_to_rgb, rgb_to_hls
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
 from itertools import cycle
 from pathlib import Path
 from xml.etree.ElementTree import Element, SubElement, tostring
+
+from PIL import ImageColor
 
 from app.reports.colors import severity_color
 
@@ -114,11 +117,19 @@ def _path(points):
     return " ".join(f"{'M' if i == 0 else 'L'}{x:.2f},{y:.2f}" for i, (x, y) in enumerate(points))
 
 
+def _shift_lightness(color, delta):
+    red, green, blue, alpha = ImageColor.getcolor(color, "RGBA")
+    hue, lightness, saturation = rgb_to_hls(red / 255, green / 255, blue / 255)
+    rgb = hls_to_rgb(hue, min(1, max(0, lightness + delta)), saturation)
+    shifted = "".join(f"{int(channel * 255 + 0.5):02x}" for channel in rgb)
+    return f"#{shifted}" if alpha == 255 else f"#{shifted}{alpha:02x}"
+
+
 def _pie(canvas, trace, layout):
-    colors = cycle(trace.marker.colors or layout.piecolorway)
+    explicit_colors = trace.marker.colors or ()
     items = [
-        (label, value, color)
-        for label, raw, color in zip(trace.labels, trace.values, colors)
+        (label, value, explicit_colors[index] if index < len(explicit_colors) else None)
+        for index, (label, raw) in enumerate(zip(trace.labels, trace.values))
         if (value := _number(raw)) is not None and value > 0
     ]
     items.sort(key=lambda item: item[1], reverse=True)
@@ -127,6 +138,13 @@ def _pie(canvas, trace, layout):
     total = sum(item[1] for item in items)
     if not math.isfinite(total):
         return False
+    default_count = sum(not color for _, _, color in items)
+    if default_count:
+        palette = tuple(layout.piecolorway or layout.colorway or layout.template.layout.colorway)
+        if layout.extendpiecolors is not False and default_count > len(palette):
+            palette += tuple(_shift_lightness(color, delta) for delta in (0.2, -0.2) for color in palette)
+        colors = cycle(palette)
+        items = [(label, value, color or next(colors)) for label, value, color in items]
     cx, cy = canvas.width * 0.37, (canvas.height + 30) / 2
     outer = min(cx - 15, cy - 35)
     inner = outer * trace.hole

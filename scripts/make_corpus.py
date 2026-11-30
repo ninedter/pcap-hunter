@@ -195,6 +195,8 @@ def _http(
     username: str | None = None,
     status_code: int = 200,
     sport: int = 52000,
+    dport: int = 80,
+    request_body_len: int | None = None,
 ) -> dict:
     """One Zeek http.log JSON row. Passwords are never written."""
     row = {
@@ -203,7 +205,7 @@ def _http(
         "id.orig_h": CLIENT,
         "id.orig_p": sport,
         "id.resp_h": dst,
-        "id.resp_p": 80,
+        "id.resp_p": dport,
         "method": method,
         "host": host,
         "uri": uri,
@@ -212,6 +214,8 @@ def _http(
     }
     if username is not None:
         row["username"] = username
+    if request_body_len is not None:
+        row["request_body_len"] = request_body_len
     return row
 
 
@@ -385,6 +389,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     "uri": "/archive",
                     "user_agent": "SyntheticBackup/1.0",
                     "status_code": 200,
+                    "request_body_len": 47_500_000,
                 }
             ],
             limitations=[
@@ -761,6 +766,8 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     user_agent="SyntheticSync/2.0",
                     status_code=201,
                     sport=45001,
+                    dport=443,
+                    request_body_len=14_800_000,
                     ts=EPOCH,
                 )
             ],
@@ -877,6 +884,32 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             http=[_http(0, THEFT_IP, method="POST", host="drop.unknown.test", uri="/archive", sport=45120)],
             expected={"exfil": [{"src": CLIENT, "dst": THEFT_IP}]},
             limitations=["Successful HTTP and a DNS-shaped Host provide no destination approval."],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_shared_destination_upload",
+            "A 64-byte approved request and a separate 48 MB transfer to the same server IP",
+            flows=[
+                _flow(CLIENT, EXAMPLE_IP, 45121, 80, [EPOCH, EPOCH + 0.4], lengths=[350, 450]),
+                _flow(EXAMPLE_IP, CLIENT, 80, 45121, [EPOCH + 0.2], lengths=[600]),
+                _flow(CLIENT, EXAMPLE_IP, 45122, 80, [EPOCH, EPOCH + 1], total_bytes=48_000_000),
+                _flow(EXAMPLE_IP, CLIENT, 80, 45122, [EPOCH + 0.5], total_bytes=10_000),
+            ],
+            http=[
+                _http(
+                    0,
+                    EXAMPLE_IP,
+                    method="POST",
+                    host="backup.service.test",
+                    uri="/health",
+                    sport=45121,
+                    request_body_len=64,
+                )
+            ],
+            expected={"exfil": [{"src": CLIENT, "dst": EXAMPLE_IP}]},
+            limitations=["The successful approved request and unexplained transfer have distinct TCP ports."],
         )
     )
     cases.append(

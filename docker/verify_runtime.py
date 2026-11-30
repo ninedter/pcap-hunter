@@ -49,20 +49,27 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def version_output(executable):
+def linkage_output(executable: str) -> str:
+    """Check the loader's full dependency trace before running the native parser."""
+    result = subprocess.run(
+        [executable],
+        env=dict(os.environ, LD_TRACE_LOADED_OBJECTS="1"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=15,
+    )
+    missing = re.findall(r"^\s*(\S+)[ \t]+=>[ \t]+not found[ \t]*$", result.stdout, re.MULTILINE)
+    require(not missing, f"{executable}: unresolved shared objects: {', '.join(missing)}")
+    require(result.returncode == 0, f"{executable}: loader trace exit {result.returncode}: {result.stdout.strip()}")
+    return result.stdout
+
+
+def version_output(executable: str) -> str:
     result = subprocess.run(
         [executable, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15
     )
-    if result.returncode:
-        linkage = subprocess.run(
-            [executable],
-            env=dict(os.environ, LD_TRACE_LOADED_OBJECTS="1"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=15,
-        ).stdout
-        raise RuntimeError(f"{executable} cannot run: {result.stdout[-2000:]}\n{linkage[-6000:]}")
+    require(result.returncode == 0, f"{executable} cannot run: {result.stdout[-2000:]}")
     return result.stdout
 
 
@@ -89,8 +96,11 @@ def verify():
     tiff = features.version("libtiff")
     require(tuple(map(int, tiff.split("."))) >= (4, 7, 2), f"Old bundled TIFF library: {tiff}")
     tools = {}
+    linkage = {}
     for name, minimum in {"tshark": (4, 6, 9), "zeek": (9, 0, 1)}.items():
         executable = shutil.which(name)
+        require(executable is not None, f"Missing runtime parser: {name}")
+        linkage[name] = linkage_output(executable)
         text = version_output(executable)
         version = tuple(map(int, re.search(r"\b(\d+)\.(\d+)\.(\d+)", text).groups()))
         require(version >= minimum, f"Old {name}: {version}")
@@ -102,17 +112,13 @@ def verify():
         and all(shutil.which(name) is None for name in BROWSER_BINARIES),
         "Chrome or Chromium must not be installed in runtime",
     )
-    linked = subprocess.check_output(
-        [shutil.which("tshark")], env=dict(os.environ, LD_TRACE_LOADED_OBJECTS="1"), text=True
-    )
+    linked = linkage["tshark"]
     require(
         bool(re.search(r"libxml2\.so\.16\s+=>\s+/usr/lib/libxml2\.so\.16", linked))
         and not re.search(r"libxml2\.so\.2(?:\s|$)", linked),
         "TShark must link the patched system XML library",
     )
-    zeek_linked = subprocess.check_output(
-        [shutil.which("zeek")], env=dict(os.environ, LD_TRACE_LOADED_OBJECTS="1"), text=True
-    )
+    zeek_linked = linkage["zeek"]
     require(
         bool(re.search(r"libcares\.so\.2\s+=>\s+/usr/lib/libcares\.so\.2", zeek_linked)),
         "Zeek must use patched system c-ares instead of its older bundled copy",

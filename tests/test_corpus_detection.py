@@ -94,6 +94,7 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
         "heldout_fixed_pool",
         "heldout_named_theft",
         "heldout_48mb_named_theft",
+        "heldout_shared_destination_upload",
         "heldout_reused_small_flux_pool",
         "heldout_reused_large_flux_pool",
         "heldout_http_virtual_hosts",

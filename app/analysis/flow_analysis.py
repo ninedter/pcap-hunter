@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 import pandas as pd
 
 from app.pipeline.http_analysis import host_is_ip_literal
-from app.pipeline.zeek import ATTR_BAD_LINES, ATTR_TOTAL_ROWS, ATTR_TRUNCATED
+from app.pipeline.zeek import ATTR_BAD_LINES, ATTR_TOTAL_ROWS, ATTR_TRUNCATED, parse_zeek_timestamp, redact_zeek_record
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,23 @@ LARGE_VOLUME_BYTES = 100_000_000
 # Rows kept for the named-upload check. Past this, uniqueness is not knowable
 # and the discount is skipped so a large capture cannot hide an upload.
 HTTP_EXFIL_MAX_ROWS = 2000
-_HTTP_EXFIL_COLUMNS = ("id.orig_h", "id.resp_h", "id_orig_h", "id_resp_h", "method", "status_code", "host")
+_HTTP_EXFIL_COLUMNS = (
+    "id.orig_h",
+    "id.resp_h",
+    "id.orig_p",
+    "id.resp_p",
+    "id_orig_h",
+    "id_resp_h",
+    "id_orig_p",
+    "id_resp_p",
+    "ts",
+    "method",
+    "status_code",
+    "host",
+    "request_body_len",
+)
+# Zeek's log timestamps may round the underlying packet time to microseconds.
+_ZEEK_TIMESTAMP_TOLERANCE = 0.000001
 HIGH_PORT_THRESHOLD = 10000
 
 # Transfer directions, by address scope of the two endpoints
@@ -177,13 +193,11 @@ def _http_missing(value: Any) -> bool:
     return False
 
 
-def _http_endpoint(row: dict[str, Any], key: str) -> str:
+def _http_value(row: dict[str, Any], key: str) -> Any:
     value = row.get(key)
     if _http_missing(value) or str(value).strip() in {"", "-"}:
         value = row.get(key.replace(".", "_"))
-    if _http_missing(value):
-        return ""
-    return str(value).strip()
+    return None if _http_missing(value) else value
 
 
 def _http_rows_truncated(http_rows: list[dict[str, Any]] | None) -> bool:
@@ -213,7 +227,7 @@ def project_http_exfil_rows(frame: Any) -> list[dict[str, Any]]:
     columns = [name for name in _HTTP_EXFIL_COLUMNS if name in posts.columns]
     if not columns:
         return []
-    return posts.loc[:, columns].to_dict("records")
+    return [redact_zeek_record(row) for row in posts.loc[:, columns].to_dict("records")]
 
 
 def _project_http_record_list(rows: list[Any]) -> list[dict[str, Any]]:
@@ -226,7 +240,7 @@ def _project_http_record_list(rows: list[Any]) -> list[dict[str, Any]]:
         method = str(row.get("method") or "").strip().upper()
         if method not in {"POST", "PUT"}:
             continue
-        projected.append({key: row.get(key) for key in _HTTP_EXFIL_COLUMNS if key in row})
+        projected.append(redact_zeek_record({key: row[key] for key in _HTTP_EXFIL_COLUMNS if key in row}))
         if len(projected) > HTTP_EXFIL_MAX_ROWS:
             return [{"_http_rows_truncated": len(rows)}]
     return projected
@@ -259,32 +273,136 @@ def http_rows_for_asymmetry(features: dict | None, zeek_tables: Any = None) -> l
     return None
 
 
-def _approved_single_upload(
-    src: str, dst: str, http_rows: list[dict[str, Any]] | None, approved_uploads: dict[str, frozenset[str]]
-) -> bool:
-    """Check one successful POST/PUT against the operator's endpoint inventory."""
-    if not http_rows or _http_rows_truncated(http_rows):
-        return False
-    matches = [
-        row
-        for row in http_rows
-        if isinstance(row, dict) and _http_endpoint(row, "id.orig_h") == src and _http_endpoint(row, "id.resp_h") == dst
-    ]
-    if len(matches) != 1:
-        return False
-    row = matches[0]
+@dataclass(frozen=True)
+class _ApprovedUpload:
+    ports: tuple[str, str]
+    timestamp: float
+    body_bytes: int
+
+
+def _integer(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not an integer field")
+    number = int(value)
+    if not isinstance(value, str) and value != number:
+        raise ValueError("Fractional integer field")
+    return number
+
+
+def _approved_upload(dst: str, row: dict[str, Any], inventory: dict[str, frozenset[str]]) -> _ApprovedUpload | None:
     if str(row.get("method") or "").strip().upper() not in {"POST", "PUT"}:
-        return False
+        return None
     try:
-        status = int(row.get("status_code"))
+        status = _integer(row.get("status_code"))
         endpoint = str(ipaddress.ip_address(dst))
+        sport = _integer(_http_value(row, "id.orig_p"))
+        dport = _integer(_http_value(row, "id.resp_p"))
+        body_bytes = _integer(row.get("request_body_len"))
     except (TypeError, ValueError, OverflowError):
-        return False
+        return None
+    timestamp = parse_zeek_timestamp(row.get("ts"))
     host = str(row.get("host") or "").strip().lower()
     if host_is_ip_literal(host):
-        return False
+        return None
     host = host.partition(":")[0].rstrip(".")
-    return 200 <= status < 300 and endpoint in approved_uploads.get(host, ())
+    if not (
+        200 <= status < 300
+        and endpoint in inventory.get(host, ())
+        and timestamp is not None
+        and 0 < sport <= 65535
+        and 0 < dport <= 65535
+        and 0 < body_bytes <= LARGE_VOLUME_BYTES
+    ):
+        return None
+    return _ApprovedUpload((str(sport), str(dport)), timestamp, body_bytes)
+
+
+def _approved_uploads_by_pair(
+    rows: list[dict[str, Any]] | None, inventory: dict[str, frozenset[str]]
+) -> dict[tuple[str, str], _ApprovedUpload]:
+    if not inventory or not rows or _http_rows_truncated(rows):
+        return {}
+    rows_by_pair = defaultdict(list)
+    for row in rows:
+        if isinstance(row, dict):
+            src = str(_http_value(row, "id.orig_h") or "").strip()
+            dst = str(_http_value(row, "id.resp_h") or "").strip()
+            rows_by_pair[(src, dst)].append(row)
+
+    approved = {}
+    for pair, matches in rows_by_pair.items():
+        if len(matches) == 1 and (upload := _approved_upload(pair[1], matches[0], inventory)) is not None:
+            approved[pair] = upload
+    return approved
+
+
+def _upload_flow_totals(
+    flows: list[tuple[dict[str, Any], int]], ports: tuple[str, str], *, timestamp: float | None = None
+) -> tuple[int, int]:
+    """Count matching packet flows, with the request time bound to the outgoing tuple."""
+    volume = packets = 0
+    starts, ends = [], []
+    for flow, size in flows:
+        # TShark's highest-layer protocol can differ between HTTP data and TCP ACKs.
+        if flow.get("proto") not in {"tcp", "http"} or (str(flow.get("sport")), str(flow.get("dport"))) != ports:
+            continue
+        if timestamp is not None:
+            start = parse_zeek_timestamp(flow.get("first_ts"))
+            end = parse_zeek_timestamp(flow.get("last_ts"))
+            if start is None or end is None or start > end:
+                return 0, 0
+            starts.append(start)
+            ends.append(end)
+        # Exclude estimates and sample-only byte counts from approval attribution.
+        if flow.get("bytes") != size:
+            return 0, 0
+        volume += size
+        packets += flow.get("count", 0)
+    if timestamp is not None and (
+        not starts or not min(starts) - _ZEEK_TIMESTAMP_TOLERANCE <= timestamp <= max(ends) + _ZEEK_TIMESTAMP_TOLERANCE
+    ):
+        return 0, 0
+    return volume, packets
+
+
+def _score_transfer(
+    src: str,
+    dst: str,
+    direction: str,
+    outbound: int,
+    inbound: int,
+    packets: int,
+    profile: DetectionProfile | None,
+    *,
+    approved: bool = False,
+) -> FlowAsymmetryResult | None:
+    min_bytes = profile.get("flow_asymmetry_min_bytes") if profile else ASYMMETRY_MIN_BYTES
+    if outbound < min_bytes:
+        return None
+
+    ratio = outbound / max(inbound, 1)
+    if ratio >= 100:
+        score, reasons = 0.5, [f"extreme ratio ({ratio:.0f}:1)"]
+    elif ratio >= (profile.get("flow_asymmetry_ratio") if profile else ASYMMETRY_RATIO_THRESHOLD):
+        score, reasons = 0.3, [f"high ratio ({ratio:.1f}:1)"]
+    elif ratio >= (profile.get("flow_asymmetry_elevated_ratio") if profile else 5):
+        score, reasons = 0.15, [f"elevated ratio ({ratio:.1f}:1)"]
+    else:
+        return None
+
+    if outbound > LARGE_VOLUME_BYTES:
+        score += 0.3
+        reasons.append(f"large volume ({outbound / 1_000_000:.1f} MB)")
+    elif outbound > NOTABLE_VOLUME_BYTES:
+        score += 0.15
+        reasons.append(f"notable volume ({outbound / 1_000_000:.1f} MB)")
+
+    if approved:
+        score *= NAMED_UPLOAD_PENALTY
+        reasons.append("single approved upload")
+    return FlowAsymmetryResult(
+        src, dst, outbound, inbound, ratio, packets, score, score >= 0.4, "; ".join(reasons), direction
+    )
 
 
 def detect_flow_asymmetry(
@@ -305,16 +423,16 @@ def detect_flow_asymmetry(
 
     Args:
         flows: List of flow dicts from pyshark_pass
-        http_rows: Optional bounded http.log records. One successful POST
-            or PUT at or below the large-volume cutoff can be discounted
-            when both Host and destination address are approved in the
-            detection profile and the HTTP sample is complete.
+        http_rows: Optional bounded http.log records. An approved POST or PUT's
+            request bytes can be discounted when the HTTP sample is complete
+            and the request matches an observed TCP connection.
 
     Returns:
         List of FlowAsymmetryResult sorted by score descending
     """
-    # Group flows by (src, dst) pair
+    uploads = _approved_uploads_by_pair(http_rows, profile.approved_uploads if profile else {})
     pair_stats: dict[tuple[str, str], dict] = defaultdict(lambda: {"outbound_bytes": 0, "total_packets": 0})
+    upload_pairs: dict[tuple[str, str], list[tuple[dict[str, Any], int]]] = defaultdict(list)
 
     for flow in flows:
         src = flow.get("src", "")
@@ -339,13 +457,14 @@ def detect_flow_asymmetry(
 
         pair_stats[(src, dst)]["outbound_bytes"] += total_bytes
         pair_stats[(src, dst)]["total_packets"] += count
+        if uploads and ((src, dst) in uploads or (dst, src) in uploads):
+            upload_pairs[(src, dst)].append((flow, total_bytes))
 
     results: list[FlowAsymmetryResult] = []
-    approved_uploads = profile.approved_uploads if profile else {}
 
     # Evaluate BOTH orientations of each pair. The heavy direction is whichever
     # one carries the bytes; only one orientation can clear the ratio threshold.
-    for (src, dst), stats in list(pair_stats.items()):
+    for (src, dst), stats in pair_stats.items():
         outbound = stats["outbound_bytes"]
         min_bytes = profile.get("flow_asymmetry_min_bytes") if profile else ASYMMETRY_MIN_BYTES
         if outbound < min_bytes:
@@ -359,56 +478,37 @@ def detect_flow_asymmetry(
         if direction == DIRECTION_INBOUND:
             continue  # internal client downloading from a public server
 
-        ratio = outbound / max(inbound, 1)
+        upload = uploads.get((src, dst))
+        if upload is not None:
+            matched_out, sent = _upload_flow_totals(upload_pairs[(src, dst)], upload.ports, timestamp=upload.timestamp)
+            if upload.body_bytes <= matched_out <= LARGE_VOLUME_BYTES:
+                sport, dport = upload.ports
+                matched_in, received = _upload_flow_totals(upload_pairs[(dst, src)], (dport, sport))
+                # Evaluate unexplained traffic separately by connection group and
+                # together across the pair. Only the observed request body is discounted.
+                scoped_packets = sent + received
+                candidates = (
+                    (outbound - matched_out, inbound - matched_in, total_packets - scoped_packets, False),
+                    (matched_out - upload.body_bytes, matched_in, scoped_packets, False),
+                    (outbound - upload.body_bytes, inbound, total_packets, False),
+                    (upload.body_bytes, matched_in, scoped_packets, True),
+                )
+                scores = (
+                    _score_transfer(src, dst, direction, up, down, packets, profile, approved=approved)
+                    for up, down, packets, approved in candidates
+                )
+                result = max(
+                    (row for row in scores if row is not None),
+                    key=lambda row: row.score,
+                    default=None,
+                )
+                if result is not None:
+                    results.append(result)
+                continue
 
-        # Score based on ratio magnitude and volume
-        score = 0.0
-        reasons = []
-
-        if ratio >= 100:
-            score += 0.5
-            reasons.append(f"extreme ratio ({ratio:.0f}:1)")
-        elif ratio >= (profile.get("flow_asymmetry_ratio") if profile else ASYMMETRY_RATIO_THRESHOLD):
-            score += 0.3
-            reasons.append(f"high ratio ({ratio:.1f}:1)")
-        elif ratio >= (profile.get("flow_asymmetry_elevated_ratio") if profile else 5):
-            score += 0.15
-            reasons.append(f"elevated ratio ({ratio:.1f}:1)")
-        else:
-            continue  # Below threshold
-
-        # Volume bonus
-        if outbound > LARGE_VOLUME_BYTES:
-            score += 0.3
-            reasons.append(f"large volume ({outbound / 1_000_000:.1f} MB)")
-        elif outbound > NOTABLE_VOLUME_BYTES:
-            score += 0.15
-            reasons.append(f"notable volume ({outbound / 1_000_000:.1f} MB)")
-
-        score = min(score, 1.0)
-        if (
-            approved_uploads
-            and outbound <= LARGE_VOLUME_BYTES
-            and _approved_single_upload(src, dst, http_rows, approved_uploads)
-        ):
-            score *= NAMED_UPLOAD_PENALTY
-            reasons.append("single approved upload")
-        is_suspicious = score >= 0.4
-
-        results.append(
-            FlowAsymmetryResult(
-                src=src,
-                dst=dst,
-                outbound_bytes=outbound,
-                inbound_bytes=inbound,
-                ratio=ratio,
-                total_packets=total_packets,
-                score=score,
-                is_suspicious=is_suspicious,
-                reason="; ".join(reasons),
-                direction=direction,
-            )
-        )
+        result = _score_transfer(src, dst, direction, outbound, inbound, total_packets, profile)
+        if result is not None:
+            results.append(result)
 
     results.sort(key=lambda r: r.score, reverse=True)
     return results

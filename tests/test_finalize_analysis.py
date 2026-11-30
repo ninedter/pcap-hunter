@@ -6,7 +6,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -224,19 +224,26 @@ def test_saved_approved_upload_discount_does_not_hide_theft(tmp_path, monkeypatc
     backup = "93.184.216.34"
     theft = "93.184.216.36"
 
-    def pair(dst: str, outbound: int) -> list[dict]:
+    def pair(dst: str, outbound: int, *, sport: int = 40100, inbound: int = 10_000) -> list[dict]:
+        start = 1_700_000_000.0
+        bounds = {"proto": "tcp", "first_ts": start, "last_ts": start + 1}
         return [
-            {"src": client, "dst": dst, "count": 3, "bytes": outbound, "pkt_lens": [120, 120, 120]},
-            {"src": dst, "dst": client, "count": 2, "bytes": 10_000, "pkt_lens": [80, 80]},
+            dict(bounds, src=client, dst=dst, sport=str(sport), dport="80", count=3, bytes=outbound),
+            dict(bounds, src=dst, dst=client, sport="80", dport=str(sport), count=2, bytes=inbound),
         ]
 
     named = {
+        "uid": "CBackup",
+        "ts": 1_700_000_000.5,
         "id.orig_h": client,
+        "id.orig_p": 40100,
         "id.resp_h": backup,
+        "id.resp_p": 80,
         "method": "POST",
         "host": "backup.service.test",
         "status_code": 200,
         "uri": "/archive",
+        "request_body_len": 48_000_000,
     }
     huge = dict(named, **{"id.resp_h": theft, "host": "drop.unknown.test", "uri": "/put"})
     artifacts = {"artifacts": {"ips": [backup, theft], "domains": []}}
@@ -245,6 +252,17 @@ def test_saved_approved_upload_discount_does_not_hide_theft(tmp_path, monkeypatc
         tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]}, profile="corpus"
     )
     assert _asymmetry(saved_backup, backup) == []
+
+    saved_mixed = _finalize(
+        tmp_path,
+        "mixed",
+        pair(backup, 800, inbound=600) + pair(backup, 48_000_000, sport=40101),
+        artifacts | {"http_exfil_rows": [dict(named, request_body_len=64)]},
+        profile="corpus",
+    )
+    mixed_signals = _asymmetry(saved_mixed, backup)
+    assert len(mixed_signals) == 1
+    assert mixed_signals[0]["score"] > 0.3
 
     saved_raw = _finalize(tmp_path, "raw", pair(backup, 48_000_000), dict(artifacts))
     raw_signals = _asymmetry(saved_raw, backup)
@@ -521,16 +539,6 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
 
         rendered_html = []
 
-        class ReportClock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                fixed = cls(2026, 11, 30, 12, tzinfo=timezone.utc)
-                return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
-
-        # The appendix includes generated_at at second precision. Compare
-        # evidence across adapters at one report time, even on a loaded host.
-        monkeypatch.setattr(pdf_generator, "datetime", ReportClock)
-
         def capture_html(*, string, **_kwargs):
             rendered_html.append(string)
             document = SimpleNamespace(pages=[], write_pdf=lambda buffer: buffer.write(b"%PDF-test"))
@@ -540,8 +548,11 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         monkeypatch.setattr(pdf_generator, "HTML", capture_html, raising=False)
         monkeypatch.setattr(pdf_generator, "CSS", lambda **_kwargs: None, raising=False)
         monkeypatch.setattr(pdf_generator.PDFReportGenerator, "_render_charts_section", lambda *_a, **_kw: "")
-        for analysis in analyses:
-            response = build_case_report_response(analysis.case_id, repo)
+        # Cross a second boundary on every render without slowing the test down.
+        for second, analysis in enumerate(analyses):
+            with patch.object(pdf_generator, "datetime", wraps=datetime) as report_clock:
+                report_clock.now.side_effect = lambda tz=None: datetime(2026, 1, 1, second=second, tzinfo=tz)
+                response = build_case_report_response(analysis.case_id, repo)
             assert Path(response.path).read_bytes() == b"%PDF-test"
 
         sections = [
@@ -557,6 +568,13 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         assert "8.8.8.8" in sections[0]["beacons"]
         if populated_osint:
             assert "vt_detections" in sections[0]["correlations"]
+        for section in sections:
+            section["appendix"], count = re.subn(
+                r"(<li>Generated: )\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC(</li>)",
+                r"\1[timestamp] UTC\2",
+                section["appendix"],
+            )
+            assert count == 1
         for section in sections[1:]:
             assert section == sections[0]
     finally:

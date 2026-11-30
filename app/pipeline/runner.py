@@ -54,9 +54,9 @@ from app.pipeline.zeek import (
     ATTR_TOTAL_ROWS,
     ATTR_TRUNCATED,
     WARNING_ZEEK_LOG_SCRUB_FAILED,
-    drop_password_columns,
     load_zeek_any,
     merge_zeek_dns,
+    redact_zeek_frame,
     run_zeek,
     scrub_password_logs,
 )
@@ -428,7 +428,7 @@ def run_pipeline(
                 # The sample is an independent copy so releasing the full table frees it.
                 # Basic passwords stay on the in-memory analyzer frame long enough to
                 # record presence, and are absent from the display copy and the file.
-                zeek_tables[name] = drop_password_columns(df.head(display_rows).copy())
+                zeek_tables[name] = redact_zeek_frame(df.head(display_rows))
                 if analyzed_log:
                     zeek_full[name] = df
                 zeek_coverage[name] = _zeek_row_accounting(df, zeek_tables[name], analyzed_log=analyzed_log)

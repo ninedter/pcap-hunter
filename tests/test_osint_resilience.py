@@ -6,7 +6,6 @@ import json
 import socket
 import sys
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -15,7 +14,8 @@ import pytest
 
 from app import config as C
 from app.analysis.visibility import build_capture_metrics
-from app.pipeline import osint
+from app.llm import deadline as llm_deadline
+from app.pipeline import osint, progress
 from app.pipeline.dns_analysis import analyze_dns
 from app.pipeline.osint import (
     ProviderGuard,
@@ -78,15 +78,25 @@ class Router:
         return sum(1 for u in self.calls if needle in u)
 
 
-def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result(monkeypatch):
+@pytest.fixture
+def deadline_clock(monkeypatch):
+    clock = SimpleNamespace(now=100.0)
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr(progress, "time", fake_time)
+    monkeypatch.setattr(llm_deadline, "time", fake_time)
+    return clock
+
+
+def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result(monkeypatch, deadline_clock):
     calls = []
 
     class Session:
         def get(self, url, *, timeout=None, **kwargs):
             calls.append((url, timeout))
             if "8.8.8.8" in url:
+                deadline_clock.now += 2
                 return FakeResponse(200, {"reputation": "known"})
-            time.sleep(timeout + 0.01)
+            deadline_clock.now += timeout
             raise TimeoutError("request timed out")
 
     cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
@@ -97,7 +107,7 @@ def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result
     monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
     monkeypatch.setattr(osint, "resolve_ip", lambda ip: None)
     monkeypatch.setattr(osint.GeoIP, "lookup", classmethod(lambda cls, ip: None))
-    deadline = JobDeadline.after(0.05)
+    deadline = JobDeadline.after(10)
 
     result = enrich(
         {"ips": ["8.8.8.8", "1.1.1.1"], "domains": []},
@@ -107,23 +117,30 @@ def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result
     )
 
     assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
-    assert calls[1][1] is not None and 0 < calls[1][1] <= 0.05
+    assert [timeout for _, timeout in calls] == [10, 8]
+    assert result["ips"]["1.1.1.1"]["greynoise"]["_skipped"] is True
     assert deadline.expired()
 
 
-def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_result(monkeypatch):
+def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_result(monkeypatch, deadline_clock):
     class TrickleResponse(FakeResponse):
         def __init__(self):
             super().__init__(200, {"reputation": "too late"})
-            self.closed = False
+            self.closed = threading.Event()
+            self.body_finished = threading.Event()
+            self.chunks = 0
 
         def iter_content(self, chunk_size=1):
-            for char in self.text.encode():
-                time.sleep(0.025)
-                yield bytes([char])
+            try:
+                for char in self.text.encode():
+                    self.chunks += 1
+                    deadline_clock.now += 3
+                    yield bytes([char])
+            finally:
+                self.body_finished.set()
 
-        def json(self):
-            return json.loads(b"".join(self.iter_content()).decode())
+        def close(self):
+            self.closed.set()
 
     slow = TrickleResponse()
 
@@ -141,8 +158,7 @@ def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_
     monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
     monkeypatch.setattr(osint, "resolve_ip", lambda ip: None)
     monkeypatch.setattr(osint.GeoIP, "lookup", classmethod(lambda cls, ip: None))
-    deadline = JobDeadline.after(0.09)
-    started = time.monotonic()
+    deadline = JobDeadline.after(6)
 
     result = enrich(
         {"ips": ["8.8.8.8", "1.1.1.1"], "domains": []},
@@ -153,34 +169,38 @@ def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_
 
     assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
     assert result["ips"]["1.1.1.1"]["greynoise"]["_skipped"] is True
-    assert slow.closed
-    assert time.monotonic() - started < 0.3
+    assert slow.body_finished.wait(5)
+    assert slow.closed.wait(5)
+    assert slow.chunks == 2
 
 
 def test_trickled_response_headers_obey_absolute_deadline(monkeypatch):
     stop = threading.Event()
+    headers_sent = threading.Event()
     disconnected = threading.Event()
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
-    listener.settimeout(2)
+    listener.settimeout(10)
     port = listener.getsockname()[1]
 
     def send_slow_headers():
         try:
             connection, _ = listener.accept()
             with connection:
-                connection.settimeout(1)
+                connection.settimeout(10)
                 connection.recv(4096)
-                for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}":
-                    if stop.is_set():
-                        break
+                connection.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                headers_sent.set()
+                # Keep making progress without ever completing the header.
+                for _ in range(200):
+                    if stop.wait(0.05):
+                        return
                     try:
-                        connection.sendall(bytes([byte]))
+                        connection.sendall(b"x")
                     except OSError:
                         disconnected.set()
-                        break
-                    time.sleep(0.025)
+                        return
         except OSError:
             pass
         finally:
@@ -189,17 +209,15 @@ def test_trickled_response_headers_obey_absolute_deadline(monkeypatch):
     server = threading.Thread(target=send_slow_headers, daemon=True)
     server.start()
     monkeypatch.setattr(osint, "_get_session", lambda: hardened_session(timeout=12))
-    deadline = JobDeadline.after(0.12)
-    started = time.monotonic()
+    deadline = JobDeadline.after(2)
     try:
         result = _j_with_retry(f"http://127.0.0.1:{port}/lookup", provider="vt", guard=ProviderGuard(deadline=deadline))
-        elapsed = time.monotonic() - started
+        assert headers_sent.is_set()
         assert result["_skipped"] is True
-        assert elapsed < 0.3
-        assert disconnected.wait(0.4), "expired request left the header socket open"
+        assert disconnected.wait(5), "expired request left the header socket open"
     finally:
         stop.set()
-        server.join(timeout=2)
+        server.join(timeout=10)
 
 
 def test_expired_osint_budget_without_phase_returns_empty_evidence():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import tracemalloc
 
 import pandas as pd
 
@@ -65,7 +66,11 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
     monkeypatch.setattr(R, "analyze_certificates", lambda *args, **kwargs: {})
     pcap = tmp_path / "capture.pcap"
     pcap.write_bytes(b"")
-    row = _http_row(username="", password=SECRET)
+    row = _http_row(
+        username="",
+        password=SECRET,
+        context={"realm": "example", "fields": [{"http.password": JSON_SECRET, "user": "guest"}]},
+    )
 
     def write_log(_pcap, out_dir, phase=None):
         path = pathlib.Path(out_dir) / "http.log"
@@ -85,6 +90,7 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
     assert "password" not in table.columns
     log_text = pathlib.Path(result.zeek_log_paths["http.log"]).read_text(encoding="utf-8")
     assert SECRET not in log_text
+    assert JSON_SECRET not in log_text
     assert "password" not in log_text
     finding = result.http_analysis["basic_auth"]
     assert len(finding) == 1
@@ -98,6 +104,8 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
         }
     )
     assert SECRET not in blob
+    assert JSON_SECRET not in blob
+    assert table.iloc[0]["context"] == {"realm": "example", "fields": [{"user": "guest"}]}
 
 
 def _saved(tmp_path, *, zeek_tables, zeek_log_paths, features, warnings=()):
@@ -183,6 +191,29 @@ def test_scrub_leaves_a_log_without_a_password_field_unchanged(tmp_path):
     path.write_text(text, encoding="utf-8")
     scrub_password_log(str(path))
     assert path.read_text(encoding="utf-8") == text
+
+
+def test_raw_scrub_uses_bounded_memory_and_cleans_late_rows(tmp_path):
+    path = tmp_path / "http.log"
+    ordinary = json.dumps(_http_row(uri="/" + "a" * 2048)) + "\n"
+    with path.open("w", encoding="utf-8") as stream:
+        for _ in range(4096):
+            stream.write(ordinary)
+        stream.write(json.dumps(_http_row(password=SECRET)) + "\n")
+    assert path.stat().st_size > 8_000_000
+
+    tracemalloc.start()
+    try:
+        scrub_password_log(str(path))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 2_000_000
+    with path.open(encoding="utf-8") as stream:
+        assert next(stream) == ordinary
+        last = next(line for line in stream if line != ordinary)
+        assert json.loads(last) == _http_row()
 
 
 def test_tsv_timestamps_drive_periodic_posts_and_notice_order(tmp_path):
@@ -276,6 +307,7 @@ def test_raw_scrub_drops_qualified_escaped_and_malformed_secrets(tmp_path):
     log.write_text(
         '{"uid":"kept","uri":"/password-reset"}\n'
         '{"uid":"redacted","http.password":"one","\\u0070assword":"two","http":{"password":"three"}}\n'
+        '{"uid":"duplicate","http":{"password":"hidden"},"http":{}}\n'
         '{"uid":"broken","http.password":"four"\n',
         encoding="utf-8",
     )
@@ -284,6 +316,7 @@ def test_raw_scrub_drops_qualified_escaped_and_malformed_secrets(tmp_path):
     assert log.read_text().splitlines() == [
         '{"uid":"kept","uri":"/password-reset"}',
         '{"uid":"redacted","http":{}}',
+        '{"uid":"duplicate","http":{}}',
         "{",
     ]
     assert load_zeek_any(str(log)).attrs["zeek_bad_lines"] == 1

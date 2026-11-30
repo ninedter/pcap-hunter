@@ -30,17 +30,49 @@ def _assert_renders(fig, label: str, element: str):
     return root
 
 
+def _assert_pie(root, expected):
+    strokes = [element.attrib["stroke"] for element in root.findall("svg:circle", _NS)]
+    swatches = [element.attrib["fill"] for element in root.findall("svg:rect", _NS)]
+    labels = [element.text.split(" (", 1)[0] for element in root.findall("svg:text", _NS) if " (" in element.text]
+    assert list(zip(labels, strokes, strict=True)) == expected
+    assert swatches == strokes
+
+
 class TestChartRendering:
     """Each chart function used in the PDF is exercised here."""
 
     def test_protocol_distribution_renders(self):
         fig = plot_protocol_distribution({"TCP": 966, "UDP": 237, "TLS": 678, "QUIC": 138})
-        _assert_renders(fig, "protocol distribution", "circle")
+        root = _assert_renders(fig, "protocol distribution", "circle")
+        _assert_pie(root, [("TCP", "#2b8de0"), ("TLS", "#7d46c8"), ("UDP", "#2fac55"), ("QUIC", "#f3aa35")])
+
+    def test_protocol_distribution_assigns_default_colors_after_sorting(self):
+        fig = plot_protocol_distribution({"UDP": 10, "ZERO": 0, "TCP": 100, "NEGATIVE": -10})
+        root = _assert_renders(fig, "sorted distribution", "circle")
+        _assert_pie(root, [("TCP", "#2b8de0"), ("UDP", "#7d46c8")])
+
+    def test_protocol_distribution_preserves_explicit_label_colors(self):
+        fig = plot_protocol_distribution({"UDP": 10, "TCP": 100})
+        fig.update_traces(marker_colors=["#ff0000", "#00ff00"])
+        root = _assert_renders(fig, "explicit colors", "circle")
+        _assert_pie(root, [("TCP", "#00ff00"), ("UDP", "#ff0000")])
+
+    def test_protocol_distribution_extends_palette_before_repeating(self):
+        protocols = ["TCP", "UDP", "TLS", "QUIC", "DNS", "HTTP", "SSH", "ARP", "ICMP", "NTP", "DHCP"]
+        fig = plot_protocol_distribution(dict(zip(protocols, range(11, 0, -1), strict=True)))
+        root = _assert_renders(fig, "extended distribution", "circle")
+        colors = [element.attrib["stroke"] for element in root.findall("svg:circle", _NS)]
+        assert len(set(colors)) == len(colors) == len(protocols)
+        assert colors[5] == "#84bded"
+        assert colors[10] == "#155890"
+        _assert_pie(root, list(zip(protocols, colors, strict=True)))
 
     def test_protocol_distribution_single_proto(self):
         """Single-protocol capture should still produce a valid chart."""
         fig = plot_protocol_distribution({"TCP": 100})
-        _assert_renders(fig, "single-proto distribution", "circle")
+        root = _assert_renders(fig, "single-proto distribution", "circle")
+        _assert_pie(root, [("TCP", "#2b8de0")])
+        assert "TCP (100.0%)" in [node.text for node in root.findall("svg:text", _NS)]
 
     def test_top_n_flat_dict(self):
         """plot_top_n_charts takes a flat dict[str, int] — this is the shape
@@ -50,7 +82,15 @@ class TestChartRendering:
             {"8.8.8.8": 245, "1.1.1.1": 40, "34.12.37.224": 1200},
             "Top Destination IPs",
         )
-        _assert_renders(fig, "top-N chart", "rect")
+        root = _assert_renders(fig, "top-N chart", "rect")
+        labels = [node.text for node in root.findall("svg:text", _NS) if node.get("text-anchor") == "end"]
+        assert labels == ["34.12.37.224", "8.8.8.8", "1.1.1.1"]
+        bars = root.findall("svg:rect", _NS)
+        widths = [float(bar.attrib["width"]) for bar in bars]
+        assert len(widths) == 3
+        assert math.isclose(widths[1] / widths[0], 245 / 1200, abs_tol=1e-5)
+        assert math.isclose(widths[2] / widths[0], 40 / 1200, abs_tol=1e-5)
+        assert {bar.attrib["fill"] for bar in bars} == {"rgba(74, 144, 226, 0.7)"}
 
     def test_top_n_count_label_matches_call_site_semantics(self):
         """The count axis must say what the values count: the dashboard passes
@@ -59,7 +99,9 @@ class TestChartRendering:
         assert default_fig.layout.xaxis.title.text == "Flows"
         pdf_fig = plot_top_n_charts({"8.8.8.8": 245}, "Top Destination IPs", count_label="Packets")
         assert pdf_fig.layout.xaxis.title.text == "Packets"
-        _assert_renders(pdf_fig, "top-N chart with packet label", "rect")
+        for fig, unit in [(default_fig, "Flows"), (pdf_fig, "Packets")]:
+            root = _assert_renders(fig, f"top-N chart with {unit.lower()} label", "rect")
+            assert [node.text for node in root.findall("svg:text", _NS)][-1] == unit
 
     def test_flow_timeline(self):
         flows = [
@@ -86,7 +128,15 @@ class TestChartRendering:
             },
         ]
         fig = plot_flow_timeline(flows)
-        _assert_renders(fig, "flow timeline", "circle")
+        root = _assert_renders(fig, "flow timeline", "circle")
+        points = root.findall("svg:circle", _NS)
+        assert [point.attrib["fill"] for point in points] == ["#2b8de0", "#2b8de0", "#7d46c8"]
+        times = [float(point.attrib["cx"]) for point in points]
+        assert times[0] < times[1] < times[2]
+        durations = [float(point.attrib["cy"]) for point in points]
+        assert durations[0] > durations[1] > durations[2]
+        labels = {node.text for node in root.findall("svg:text", _NS)}
+        assert {"Flow Duration (s)", "Volume (pkts/sec)", "TCP", "UDP", "Volume"} <= labels
 
     def test_network_graph_takes_flows_positionally(self):
         """Regression guard: plot_network_graph takes ``flows`` as its first
@@ -98,15 +148,27 @@ class TestChartRendering:
             {"src": "10.0.0.2", "dst": "8.8.8.8", "count": 50},
         ]
         fig = plot_network_graph(flows)
-        _assert_renders(fig, "network graph", "circle")
+        root = _assert_renders(fig, "network graph", "circle")
+        labels = {node.text for node in root.findall("svg:text", _NS)}
+        assert {"10.0.0.1", "10.0.0.2", "8.8.8.8", "34.12.37.224"} <= labels
+        nodes = root.findall("svg:circle", _NS)
+        assert len(nodes) == 4 and {node.get("fill") for node in nodes} == {"#4dabf7"}
+        widths = [float(edge.attrib["stroke-width"]) for edge in root.findall("svg:line", _NS)]
+        assert len(widths) == 3 and max(widths) == 3.5
 
     def test_world_map(self):
         geo = [
             {"ip": "8.8.8.8", "country": "United States", "city": "Mountain View", "lat": 37.386, "lon": -122.083},
             {"ip": "1.1.1.1", "country": "Australia", "city": "Sydney", "lat": -33.494, "lon": 143.210},
         ]
-        fig = plot_world_map(geo)
-        _assert_renders(fig, "world map", "g")
+        fig = plot_world_map(geo, threat_scores={"8.8.8.8": 0.9})
+        root = _assert_renders(fig, "world map", "g")
+        basemap = root.findall("svg:g/svg:path", _NS)
+        assert [path.attrib["fill"] for path in basemap] == ["#222", "none"]
+        markers = root.findall("svg:circle", _NS)
+        assert [marker.attrib["fill"] for marker in markers] == ["#4dabf7", "#ff6b6b"]
+        assert float(markers[0].attrib["cx"]) > float(markers[1].attrib["cx"])
+        assert float(markers[0].attrib["cy"]) > float(markers[1].attrib["cy"])
 
     def test_attack_timeline(self):
         events = [
@@ -126,6 +188,10 @@ class TestChartRendering:
         root = _assert_renders(plot_attack_timeline(events), "attack timeline", "path")
         labels = {node.text for node in root.findall("svg:text", _NS)}
         assert {"Critical", "High", "C2 Beacon", "Dga Detection", "Time (UTC) · 2026-04-20", "10:00:00"} <= labels
+        markers = root.findall("svg:path", _NS)
+        assert [marker.attrib["fill"] for marker in markers] == ["#FF4444", "#FF8C00"]
+        positions = [tuple(map(float, marker.attrib["d"].split()[0][1:].split(","))) for marker in markers]
+        assert positions[0][0] < positions[1][0] and positions[0][1] < positions[1][1]
 
     def test_flow_timeline_ignores_nonfinite_points_and_handles_empty_series(self):
         flows = [

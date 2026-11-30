@@ -7,6 +7,8 @@ import os
 import pathlib
 import subprocess
 import tempfile
+from collections.abc import Iterable, Iterator
+from itertools import islice
 from typing import Any, Mapping
 
 import pandas as pd
@@ -99,19 +101,21 @@ def _redact_password_fields(value: Any) -> Any:
     return value
 
 
-def drop_password_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return ``frame`` without Zeek's HTTP Basic password column.
+def redact_zeek_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Copy a Zeek display table without Basic password fields.
 
     Args:
         frame: One loaded Zeek log.
 
     Returns:
-        The same frame when it has no password column, otherwise a copy.
+        A copy with password columns and nested password keys removed.
     """
     columns = [name for name in frame.columns if is_password_field(name)]
-    if not columns:
-        return frame
-    return frame.drop(columns=columns)
+    cleaned = frame.drop(columns=columns)
+    for name, values in cleaned.select_dtypes(include="object").items():
+        if any(isinstance(value, (dict, list)) for value in values):
+            cleaned[name] = values.map(_redact_password_fields)
+    return cleaned
 
 
 def redact_zeek_record(row: dict) -> dict:
@@ -120,7 +124,7 @@ def redact_zeek_record(row: dict) -> dict:
 
 
 def redact_zeek_tables(tables: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Drop password columns from display tables, DataFrames, or record lists.
+    """Remove password fields from display tables, DataFrames, or record lists.
 
     Args:
         tables: Log name to DataFrame or list of row dicts.
@@ -131,7 +135,7 @@ def redact_zeek_tables(tables: Mapping[str, Any] | None) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for name, table in (tables or {}).items():
         if isinstance(table, pd.DataFrame):
-            cleaned[name] = drop_password_columns(table)
+            cleaned[name] = redact_zeek_frame(table)
         elif isinstance(table, list):
             cleaned[name] = [redact_zeek_record(row) if isinstance(row, dict) else row for row in table]
         else:
@@ -159,56 +163,72 @@ def scrub_password_logs(paths: Mapping[str, str] | None) -> set[str]:
 
 
 def scrub_password_log(path: str) -> None:
-    """Atomically scrub a Zeek JSON-lines or TSV log before retaining its path."""
+    """Stream a scrubbed Zeek log to disk and replace the original if needed."""
     file_path = pathlib.Path(path)
-    with file_path.open(encoding="utf-8", newline="") as handle:
-        original = handle.readlines()
-    first = next((line for line in original if line.strip()), "")
-    if first.startswith(("#separator ", "#fields\t")):
-        cleaned = _scrub_tsv_passwords(original)
-    else:
-        cleaned = _scrub_json_passwords(original)
-    if original != cleaned:
-        _rewrite(file_path, "".join(cleaned))
-
-
-def _rewrite(path: pathlib.Path, text: str) -> None:
-    # Replace only with a complete redacted file on the same filesystem.
-    handle = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", newline="", dir=path.parent, prefix=".zeek-scrub-", delete=False
-    )
-    temporary = pathlib.Path(handle.name)
+    temporary = None
     try:
-        with handle:
-            handle.write(text)
-        os.replace(temporary, path)
+        with file_path.open(encoding="utf-8", newline="") as source:
+            first = next((line for line in source if line.strip()), "")
+            if not first:
+                return
+            source.seek(0)
+            scrub = _scrub_tsv_passwords if first.startswith(("#separator ", "#fields\t")) else _scrub_json_passwords
+            rows = scrub(source)
+            for index, (original, cleaned) in enumerate(rows):
+                if original == cleaned:
+                    continue
+                # Clean logs need no copy. Replay only the unchanged prefix of a log
+                # that contains a row requiring redaction.
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="", dir=file_path.parent, prefix=".zeek-scrub-", delete=False
+                ) as target:
+                    temporary = pathlib.Path(target.name)
+                    source.seek(0)
+                    target.writelines(islice(source, index))
+                    if next(source, None) != original:
+                        raise ValueError("Zeek log changed while scrubbing")
+                    target.write(cleaned)
+                    target.writelines(cleaned for _, cleaned in rows)
+                break
+        if temporary is not None:
+            os.replace(temporary, file_path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
-def _scrub_json_passwords(lines: list[str]) -> list[str]:
-    rewritten = []
+def _scrub_json_passwords(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
+    def clean_object(fields: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal contains_password
+        cleaned = {}
+        for key, value in fields:
+            if is_password_field(key):
+                contains_password = True
+            else:
+                cleaned[key] = value
+        return cleaned
+
     for line in lines:
         if not line.strip():
-            rewritten.append(line)
+            yield line, line
             continue
+        contains_password = False
         newline = line[len(line.rstrip("\r\n")) :]
         try:
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=clean_object)
         except ValueError:
             row = None
         if not isinstance(row, dict):
             # Preserve the downstream bad-row count without retaining any
             # contents of a row whose fields cannot be verified.
-            rewritten.append("{" + newline)
-            continue
-        cleaned = _redact_password_fields(row)
-        rewritten.append(json.dumps(cleaned, separators=(",", ":")) + newline if cleaned != row else line)
-    return rewritten
+            yield line, "{" + newline
+        elif contains_password:
+            yield line, json.dumps(row, separators=(",", ":")) + newline
+        else:
+            yield line, line
 
 
-def _scrub_tsv_passwords(lines: list[str]) -> list[str]:
-    rewritten = []
+def _scrub_tsv_passwords(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
     fields: list[str] = []
     indexes: list[int] = []
     for line in lines:
@@ -226,9 +246,9 @@ def _scrub_tsv_passwords(lines: list[str]) -> list[str]:
             for index in indexes:
                 if index < len(values):
                     values[index] = "-"
-            line = "\t".join(values) + line[len(text) :]
-        rewritten.append(line)
-    return rewritten
+            yield line, "\t".join(values) + line[len(text) :]
+            continue
+        yield line, line
 
 
 def run_zeek(pcap_path: str, out_dir: str, phase: PhaseHandle | None = None) -> dict[str, str]:

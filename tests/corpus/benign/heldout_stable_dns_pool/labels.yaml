@@ -15,5 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- Six addresses across twenty-four answers is reuse, which is what drops the score.
-  TTL 120 is outside the fast-flux TTL band and is not the suppressor.
+- A reused six-address pool with TTL 120 lacks the strong address-count and low-TTL
+  signals.

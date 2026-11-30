@@ -77,11 +77,12 @@ _FIELD_INDEX = {name: idx for idx, name in enumerate(TSHARK_CERT_FIELDS)}
 
 
 class CertificateResults(list):
-    """List of Certificate objects carrying whether tshark extraction timed out."""
+    """Certificates with TShark scan coverage."""
 
-    def __init__(self, iterable=(), *, timed_out: bool = False) -> None:
+    def __init__(self, iterable=(), *, timed_out: bool = False, scan_complete: bool = False) -> None:
         super().__init__(iterable)
         self.timed_out = timed_out
+        self.scan_complete = scan_complete
 
 
 @dataclass
@@ -517,7 +518,7 @@ def extract_certificates_tshark(
     if phase:
         phase.set(80, f"Found {len(certificates)} certificates")
 
-    return CertificateResults(certificates, timed_out=False)
+    return CertificateResults(certificates, scan_complete=proc is not None and proc.returncode == 0)
 
 
 def _parse_cert_with_cryptography(cert_der: bytes) -> dict[str, Any]:
@@ -1276,6 +1277,7 @@ def analyze_certificates(
         },
         "certificate_alerts": certificate_alerts[:MAX_CERTIFICATE_ALERTS],
         "timed_out": tls_timed_out,
+        "tshark_scan_complete": bool(getattr(certificates, "scan_complete", False)),
     }
 
     if phase:

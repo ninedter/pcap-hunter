@@ -66,12 +66,15 @@ class CarveError(Exception):
 
 
 class CarveResults(list):
-    """List of carved HTTP payload dicts carrying whether tshark timed out."""
+    """Carved payloads with completion status for the capture scan."""
 
-    def __init__(self, iterable=(), *, timed_out: bool = False, deadline_hit: bool = False) -> None:
+    def __init__(
+        self, iterable=(), *, timed_out: bool = False, deadline_hit: bool = False, scan_complete: bool = False
+    ) -> None:
         super().__init__(iterable)
         self.timed_out = timed_out
         self.deadline_hit = deadline_hit
+        self.scan_complete = scan_complete
 
 
 def _decode_tshark_file_data(value: str | bytes) -> bytes:
@@ -454,4 +457,5 @@ def carve_http_payloads(
             phase.done("HTTP carving skipped.")
         else:
             phase.done(f"Carved {len(acc.results)} bodies{' (limit reached)' if acc.truncated else ''}.")
-    return CarveResults(acc.results, timed_out=False, deadline_hit=deadline_hit)
+    scan_complete = proc is not None and not skipped_early and proc.returncode == 0
+    return CarveResults(acc.results, deadline_hit=deadline_hit, scan_complete=scan_complete)

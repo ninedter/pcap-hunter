@@ -1,4 +1,8 @@
-from unittest.mock import MagicMock, patch
+import socket
+import sys
+from unittest.mock import MagicMock, call, patch
+
+import pytest
 
 from app.utils.common import is_public_ipv4, make_slug, uniq_sorted
 
@@ -61,33 +65,161 @@ def test_resolve_ip():
         assert resolve_ip("1.2.3.4") is None
 
 
-def test_get_whois_info():
+def test_get_whois_info_uses_direct_sockets_with_ambient_proxy_configured(monkeypatch):
     from app.utils.common import get_whois_info
 
-    # Create a mock whois module
-    mock_whois_module = MagicMock()
+    monkeypatch.setenv("SOCKS", "proxy.example:1080")
+    proxy = MagicMock()
+    proxy.socksocket.side_effect = OSError("the test has no proxy")
+    monkeypatch.setitem(sys.modules, "socks", proxy)
+    dns = MagicMock(return_value=[])
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    iana = MagicMock()
+    iana.recv.side_effect = [b"whois: whois.verisign-grs.com\n", b""]
+    registry = MagicMock()
+    registry.recv.side_effect = [b"Domain Name: EXAMPLE.COM\r\nRegistrar: Example Registrar\r\n", b""]
+    make_socket = MagicMock(side_effect=[iana, registry])
+    monkeypatch.setattr(socket, "socket", make_socket)
 
-    # Test success (dict)
-    mock_whois_module.whois.return_value = {"domain_name": "example.com"}
-    with patch.dict("sys.modules", {"whois": mock_whois_module}):
-        info = get_whois_info("example.com")
-        assert isinstance(info, dict)
-        assert info["domain_name"] == "example.com"
+    info = get_whois_info("example.com")
 
-    # Test success (object with text)
-    mock_w = MagicMock()
-    mock_w.text = "Domain Name: EXAMPLE.COM"
-    mock_whois_module.whois.return_value = mock_w
-    with patch.dict("sys.modules", {"whois": mock_whois_module}):
-        info = get_whois_info("example.com")
-        assert info == mock_w
+    assert isinstance(info, dict)
+    assert info["domain_name"].lower() == "example.com"
+    assert "Example Registrar" in info.text
+    assert make_socket.call_args_list == [call(socket.AF_INET, socket.SOCK_STREAM)] * 2
+    iana.connect.assert_called_once_with(("whois.iana.org", 43))
+    registry.connect.assert_called_once_with(("whois.verisign-grs.com", 43))
+    registry.send.assert_called_once_with(b"example.com\r\n")
+    registry.close.assert_called_once()
+    dns.assert_not_called()
+    proxy.socksocket.assert_not_called()
 
-    # Test failure
-    mock_whois_module.whois.side_effect = Exception("Lookup failed")
-    with patch.dict("sys.modules", {"whois": mock_whois_module}):
-        info = get_whois_info("example.com")
-        assert isinstance(info, str)
-        assert "WHOIS lookup failed" in info
+
+def test_get_whois_info_handles_direct_socket_error(monkeypatch):
+    from app.utils.common import get_whois_info
+
+    monkeypatch.delenv("SOCKS", raising=False)
+    monkeypatch.setattr(socket, "socket", MagicMock(side_effect=OSError("lookup failed")))
+
+    assert "WHOIS lookup failed" in get_whois_info("example.com")
+
+
+@pytest.mark.parametrize("registrar_times_out", [False, True])
+def test_whois_keeps_registry_fields_when_registrar_lookup_fails(monkeypatch, registrar_times_out):
+    from app.utils.common import get_whois_info
+
+    monkeypatch.setenv("SOCKS", "proxy.example:1080")
+    proxy = MagicMock()
+    monkeypatch.setitem(sys.modules, "socks", proxy)
+    dns = MagicMock(return_value=[])
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    iana = MagicMock()
+    iana.recv.side_effect = [b"whois: whois.verisign-grs.com\n", b""]
+    registry = MagicMock()
+    registry.recv.side_effect = [
+        b"Domain Name: EXAMPLE.COM\r\nRegistrar WHOIS Server: whois.registrar.example\r\n"
+        b"Registrar: Example Registrar\r\nCreation Date: 1995-08-14T04:00:00Z\r\n",
+        b"",
+    ]
+    registrar = MagicMock()
+    registrar.recv.side_effect = (
+        [TimeoutError("registrar response timed out")]
+        if registrar_times_out
+        else [b"Registrant Organization: Example Organization\r\n", b""]
+    )
+    make_socket = MagicMock(side_effect=[iana, registry, registrar])
+    monkeypatch.setattr(socket, "socket", make_socket)
+
+    info = get_whois_info("example.com")
+
+    assert info["registrar"] == "Example Registrar"
+    assert info["creation_date"].isoformat().startswith("1995-08-14T04:00:00")
+    if registrar_times_out:
+        assert info["registrar_lookup_status"] == "failed"
+        assert "registrar response timed out" not in info.text
+    else:
+        assert "registrar_lookup_status" not in info
+        assert info["org"] == "Example Organization"
+    assert make_socket.call_args_list == [call(socket.AF_INET, socket.SOCK_STREAM)] * 3
+    registrar.connect.assert_called_once_with(("whois.registrar.example", 43))
+    registrar.close.assert_called_once()
+    dns.assert_not_called()
+    proxy.socksocket.assert_not_called()
+
+
+def test_rdap_allows_a_trusted_registry_referral():
+    from requests import Response, Session
+
+    from app.utils.common import get_whois_info
+
+    redirect = Response()
+    redirect.status_code = 302
+    redirect.headers["Location"] = "https://rdap.apnic.net/ip/1.1.1.1"
+    record = MagicMock(status_code=200, is_redirect=False)
+    record.json.return_value = {"handle": "TEST-APNIC", "name": "Example network"}
+    with Session() as session, patch.object(session, "get", side_effect=[redirect, record]) as get:
+        with patch("app.security.opsec.hardened_session", return_value=session):
+            info = get_whois_info("1.1.1.1")
+
+    assert info["domain_name"] == "TEST-APNIC"
+    assert [call.args[0] for call in get.call_args_list] == [
+        "https://rdap.arin.net/registry/ip/1.1.1.1",
+        "https://rdap.apnic.net/ip/1.1.1.1",
+    ]
+    assert all(call.kwargs["allow_redirects"] is False for call in get.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "https://untrusted.example/ip/1.1.1.1",
+        "http://rdap.apnic.net/ip/1.1.1.1",
+        "https://user@rdap.apnic.net/ip/1.1.1.1",
+    ],
+)
+def test_rdap_rejects_a_referral_outside_trusted_https_origins(destination):
+    from requests import Response, Session
+
+    from app.utils.common import get_whois_info
+
+    redirect = Response()
+    redirect.status_code = 302
+    redirect.headers["Location"] = destination
+    with Session() as session, patch.object(session, "get", return_value=redirect) as get:
+        with patch("app.security.opsec.hardened_session", return_value=session):
+            info = get_whois_info("1.1.1.1")
+
+    assert "untrusted RDAP referral" in info
+    get.assert_called_once_with("https://rdap.arin.net/registry/ip/1.1.1.1", allow_redirects=False)
+
+
+def test_rdap_caps_trusted_referrals_and_ignores_proxy_environment(monkeypatch):
+    from requests import Response
+    from requests.adapters import HTTPAdapter
+
+    from app.utils.common import get_whois_info
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", "")
+    sends = []
+
+    def send(_adapter, request, **kwargs):
+        sends.append(request.url)
+        assert not kwargs["proxies"]
+        response = Response()
+        response.url = request.url
+        response.request = request
+        response.status_code = 302
+        response.headers["Location"] = "https://rdap.apnic.net/ip/1.1.1.1"
+        response._content = b""
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    info = get_whois_info("1.1.1.1")
+
+    assert "too many RDAP referrals" in info
+    assert sends == ["https://rdap.arin.net/registry/ip/1.1.1.1", *(["https://rdap.apnic.net/ip/1.1.1.1"] * 3)]
 
 
 def test_filter_flows_by_protocol():

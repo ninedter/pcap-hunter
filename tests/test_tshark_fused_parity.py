@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from errno import EIO, EPERM
 from pathlib import Path
 from unittest.mock import patch
@@ -192,6 +193,8 @@ def test_zeek_first_exact_fields_reproduce_fixture_tls_records(tmp_path):
         expected_alert.update(
             dst_port=cert.dst_port, server_name=cert.server_name, timestamp=cert.observed_at.isoformat()
         )
+    assert actual.pop("tshark_scan_complete") is False
+    assert expected.pop("tshark_scan_complete") is True
     assert actual == expected
 
 
@@ -223,11 +226,13 @@ def test_fused_carve_preserves_multiple_http_occurrences(tmp_path):
     assert read_carved(session.carved[0]["path"]) == read_carved(separate[0]["path"])
 
 
-def test_fused_deadline_keeps_complete_carves_and_later_certificates(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cutoff", ["carve-timeout", "job-deadline", "tls-timeout"])
+def test_fused_cutoff_marks_only_the_truncated_stage(tmp_path, monkeypatch, cutoff):
     from app import config as C
-    from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline
+    from app.pipeline.progress import WARNING_JOB_DEADLINE, CallbackProgress, JobDeadline
+    from app.pipeline.runner import WARNING_CARVE_TIMEOUT, WARNING_TLS_CERTS_TIMEOUT
     from app.pipeline.tshark_fused import time
-    from tests.test_carve_streaming import FakePhase, FakePopen
+    from tests.test_carve_streaming import FakePopen
 
     capture = tmp_path / "mixed.pcap"
     write_capture(capture, size_bytes=256 * 1024, seed=20261130)
@@ -238,28 +243,41 @@ def test_fused_deadline_keeps_complete_carves_and_later_certificates(tmp_path, m
     assert len(bodies) > 1
     now = 100.0
 
-    def reached_deadline():
+    tls_cutoff = cutoff == "tls-timeout"
+
+    def reached_cutoff():
         nonlocal now
         yield bodies[0]
+        if tls_cutoff:
+            yield certificate
         now += 2
         yield certificate
         yield bodies[1]
 
     monkeypatch.setattr(time, "monotonic", lambda: now)
-    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 20)
-    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 30)
-    process = FakePopen(reached_deadline())
-    deadline = JobDeadline.after(1)
-    phase = DeadlinePhaseHandle(FakePhase(), deadline)
-    session = FusedSession(str(capture), str(tmp_path / "fused"), deadline=deadline, carve_phase=phase)
+    monkeypatch.setattr(C, "CARVE_DIR", tmp_path / "carved")
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 1 if cutoff == "carve-timeout" else 20)
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 1 if tls_cutoff else 30)
+    process = FakePopen(reached_cutoff())
+    deadline = JobDeadline.after(1) if cutoff == "job-deadline" else None
+    progress = CallbackProgress(lambda _event: None)
     with patch("subprocess.Popen", return_value=process):
-        session.run_once()
+        result = _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, progress, deadline=deadline)
 
-    assert len(session.carved) == 1
-    assert session.warnings == [WARNING_JOB_DEADLINE]
-    assert session.carved.deadline_hit and session.carved.timed_out
-    assert len(session.certificates) == 1
-    assert not session.certificates.timed_out
+    stages = result.capture_metrics["perf"]["stages"]
+    assert len(result.carved_items) == (2 if tls_cutoff else 1)
+    warnings = {
+        "tls-timeout": WARNING_TLS_CERTS_TIMEOUT,
+        "carve-timeout": WARNING_CARVE_TIMEOUT,
+        "job-deadline": WARNING_JOB_DEADLINE,
+    }
+    assert set(warnings.values()).intersection(result.warnings) == {warnings[cutoff]}
+    assert stages["carve"]["partial"] is not tls_cutoff
+    assert stages["carve"]["bytes_read"] == (capture.stat().st_size if tls_cutoff else None)
+    assert stages["carve"]["bytes_written"] == sum(Path(item["path"]).stat().st_size for item in result.carved_items)
+    assert result.tls_analysis["total_certificates"] == 1
+    assert stages["tls_certs"]["partial"] is tls_cutoff
+    assert stages["tls_certs"]["bytes_read"] == (None if tls_cutoff else capture.stat().st_size)
 
 
 def test_fused_carve_cap_keeps_tls_coverage(tmp_path, monkeypatch):
@@ -277,6 +295,8 @@ def test_fused_carve_cap_keeps_tls_coverage(tmp_path, monkeypatch):
     assert _manifest(session.carved) == _manifest(separate)
     assert session.warnings == warnings == [WARNING_CARVE_TRUNCATED]
     assert len(session.certificates) == 12
+    assert session.certificates.scan_complete
+    assert not session.carved.scan_complete
 
 
 def test_fused_watchdog_drains_complete_rows_and_drops_partial_tail(tmp_path, monkeypatch):
@@ -326,6 +346,7 @@ def test_fused_watchdog_drains_complete_rows_and_drops_partial_tail(tmp_path, mo
 
     assert killed.is_set()
     assert session.certificates.timed_out and session.carved.timed_out
+    assert not session.certificates.scan_complete and not session.carved.scan_complete
     assert [cert.frame_number for cert in session.certificates] == [
         certificate_from_tshark_line(certificate).frame_number
     ]
@@ -393,19 +414,21 @@ def test_fused_early_exit_closes_stdout_from_descendant_of_exited_wrapper(tmp_pa
     assert session.certificates.timed_out and not session.carved.timed_out
 
 
-def _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, progress):
-    import pandas as pd
-
+def _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, progress, *, deadline=None):
     import app.pipeline.runner as R
+    from tests.test_zeek_first_tls import _stock_ssl
 
+    ssl_log = tmp_path / "ssl.log"
+    _stock_ssl().to_json(ssl_log, orient="records", lines=True)
     monkeypatch.setattr(R.C, "ZEEK_DIR", tmp_path / "zeek")
-    monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"ssl.log": "ssl.log"})
-    monkeypatch.setattr(R, "load_zeek_any", lambda _path, max_rows=None: pd.DataFrame({"server_name": ["a.example"]}))
+    monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"ssl.log": str(ssl_log)})
     monkeypatch.setattr(R, "analyze_dns", lambda *_args, **_kwargs: {})
     return R.run_pipeline(
         str(capture),
         "review-fixture",
-        R.PipelineOptions(osint_enabled=False, llm_enabled=False, do_pyshark=False, do_yara=False, pre_count=False),
+        R.PipelineOptions(
+            osint_enabled=False, llm_enabled=False, do_pyshark=False, do_yara=False, pre_count=False, deadline=deadline
+        ),
         progress,
     )
 
@@ -597,56 +620,51 @@ def test_fused_watchdog_reaps_naturally_exited_parser(tmp_path, monkeypatch, exi
 
 def test_runner_fused_session_launches_one_tshark(tmp_path, monkeypatch):
     """Both stages share the capture read when Zeek cannot cover TLS."""
-    import pandas as pd
-
-    import app.pipeline.runner as R
+    from app import config as C
+    from app.pipeline.perf import PerfCollector
     from app.pipeline.progress import CallbackProgress
-    from app.pipeline.runner import PipelineOptions, run_pipeline
 
     capture = tmp_path / "bench.pcap"
     write_capture(capture, size_bytes=1024 * 1024, seed=20261130)
-    monkeypatch.setattr(R, "count_packets_fast", lambda _path: 10)
-    monkeypatch.setattr(
-        R,
-        "parse_pcap_pyshark",
-        lambda _path, **_kwargs: {
-            "flows": [],
-            "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": [], "macs": []},
-        },
-    )
-    monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"ssl.log": str(tmp_path / "ssl.log")})
-    monkeypatch.setattr(R, "load_zeek_any", lambda _path, max_rows=None: pd.DataFrame({"server_name": ["a.example"]}))
-    monkeypatch.setattr(R, "analyze_dns", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(C, "CARVE_DIR", tmp_path / "carved")
 
     launched: list[list[str]] = []
-    real_popen = __import__("subprocess").Popen
+    launch_samples = []
+    started_samples = set()
+    parser_launch = threading.Event()
+    real_popen = subprocess.Popen
+    real_stage = PerfCollector.stage
+
+    @contextmanager
+    def stage(collector, name, **kwargs):
+        if name == "carve":
+            # Let the TLS worker try to launch before the carve worker enters its timer.
+            parser_launch.wait(0.25)
+        with real_stage(collector, name, **kwargs) as sample:
+            started_samples.add(name)
+            yield sample
 
     def counting_popen(cmd, **kwargs):
         launched.append(list(cmd))
+        launch_samples.append(started_samples.copy())
+        parser_launch.set()
         return real_popen(cmd, **kwargs)
 
+    monkeypatch.setattr(PerfCollector, "stage", stage)
     with patch("subprocess.Popen", side_effect=counting_popen):
-        result = run_pipeline(
-            str(capture),
-            "fused-case",
-            PipelineOptions(
-                osint_enabled=False,
-                llm_enabled=False,
-                do_pyshark=True,
-                do_zeek=True,
-                do_carve=True,
-                do_yara=False,
-                pre_count=False,
-            ),
-            CallbackProgress(lambda _event: None),
-        )
+        result = _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, CallbackProgress(lambda _event: None))
 
     tshark_reads = [cmd for cmd in launched if _has_tshark(cmd) and "-r" in cmd]
     assert len(tshark_reads) == 1, tshark_reads
+    assert {"tls_certs", "carve"} <= launch_samples[0]
     assert result.tls_analysis["certificate_alerts"]
     assert result.carved_items
-    assert "tls_certs" in result.stages_run
-    assert "carve" in result.stages_run
+    perf = result.capture_metrics["perf"]
+    assert "post_parse" in perf["parallel_groups"]
+    for name in ("tls_certs", "carve"):
+        assert perf["stages"][name]["wall_seconds"] > 0
+        assert perf["stages"][name]["bytes_read"] == capture.stat().st_size
+        assert perf["stages"][name]["partial"] is False
 
 
 def _has_tshark(cmd: list[str]) -> bool:
@@ -663,8 +681,14 @@ def test_runner_keeps_a_separate_carve_when_zeek_covers_tls(tmp_path, monkeypatc
     covered = _covered_tables()
     capture = tmp_path / "bench.pcap"
     write_capture(capture, size_bytes=256 * 1024, seed=20261130)
-    monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"ssl.log": "ssl.log", "x509.log": "x509.log"})
-    monkeypatch.setattr(R, "load_zeek_any", lambda path, max_rows=None: covered[path])
+    logs = {}
+    for name, frame in covered.items():
+        path = tmp_path / name
+        frame.to_json(path, orient="records", lines=True)
+        logs[name] = str(path)
+    monkeypatch.setattr(R.C, "ZEEK_DIR", tmp_path / "zeek")
+    monkeypatch.setattr(R.C, "CARVE_DIR", tmp_path / "carved")
+    monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: logs)
     monkeypatch.setattr(R, "analyze_dns", lambda *_args, **_kwargs: {})
 
     launched: list[list[str]] = []
@@ -697,3 +721,6 @@ def test_runner_keeps_a_separate_carve_when_zeek_covers_tls(tmp_path, monkeypatc
     assert result.tls_analysis["certificate_alerts"][0]["dst_ip"] == "203.0.113.9"
     assert result.tls_analysis["certificate_alerts"][0]["source"] == "zeek"
     assert result.carved_items
+    stages = result.capture_metrics["perf"]["stages"]
+    assert stages["tls_certs"]["bytes_read"] is None
+    assert stages["carve"]["bytes_read"] == capture.stat().st_size

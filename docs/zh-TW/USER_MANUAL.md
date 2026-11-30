@@ -273,6 +273,7 @@ PCAP Hunter 執行 10 階段管道：
 
 - **供應商選擇器**（LM Studio / OpenAI / Anthropic），每個供應商有獨立欄位：base URL、API 金鑰，以及附 **Fetch Models** 按鈕的模型選單。
 - **Test Connection** 會實際探測所選供應商並就地回報結果。
+- **Test Connection** 與 **Fetch Models** 在使用本機端點時需要 **Intel only**，使用雲端端點時需要 **Full**。
 - **報告語言** — 即前述的 9 種語言選單。
 - **模型上下文視窗** — 可選擇 10K–1M token。PCAP Hunter 最多使用 50% 作為輸入證據，其餘空間保留給輸出與供應商/tokenizer 差異。
 - **無上下文視窗限制** — 在單次請求中傳送所有可用且已清理的證據，並停用滑桿。若超過模型的實際上下文上限，供應商仍可能拒絕請求。
@@ -281,6 +282,7 @@ PCAP Hunter 執行 10 階段管道：
 
 - VirusTotal、AbuseIPDB、GreyNoise、OTX、Shodan 的金鑰。環境變數（`VT_KEY`、`SHODAN_KEY` 等）會覆寫已儲存的設定。
 - **Test Providers** 會用無害的指標即時檢測每個已設定的供應商，回報與 OSINT 狀態標籤相同的狀態（ok / rate limited / key rejected / …）——輸入新金鑰後請執行一次。
+- **Test Providers** 與 WHOIS／RDAP 查詢需要 **Intel only** 或 **Full**。這些操作會套用工作台已保存的對外連線政策。若未保存，則使用部署環境變數 `PCAP_HUNTER_EGRESS_POLICY`，預設為 **Offline**。
 
 ### YARA Rules
 

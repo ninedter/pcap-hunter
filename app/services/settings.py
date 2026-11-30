@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+import logging
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -14,8 +16,9 @@ from app import config as C
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.runner import PipelineOptions, resolve_packet_limit
 from app.security.egress import EgressKind, EgressPolicy, allows
-from app.utils.config_manager import usable_stored_provider_key
+from app.utils.config_manager import ConfigManager, usable_stored_provider_key
 
+logger = logging.getLogger(__name__)
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _KEY_WITHHELD_WARNING = "llm_env_key_withheld_base_url_changed"
@@ -141,6 +144,31 @@ def _case_ceiling(policy: CasePolicy | EgressPolicy | str | Mapping[str, object]
     else:
         value = policy
     return EgressPolicy(value) if value is not None else None
+
+
+def read_trusted_egress_policy(
+    get_manager: Callable[[], ConfigManager], *, default: EgressPolicy = EgressPolicy.OFFLINE
+) -> EgressPolicy:
+    """Read the current saved policy or deployment fallback, failing closed."""
+    try:
+        manager = get_manager()
+        read_one = getattr(manager, "load_saved_value", None)
+        if callable(read_one):
+            value = read_one("cfg_egress_policy")
+        elif callable(read_saved := getattr(manager, "load_saved", None)):
+            value = (read_saved() or {}).get("cfg_egress_policy")
+        else:
+            value = manager.load().get("cfg_egress_policy") if "cfg_egress_policy" in manager.explicit_keys() else None
+    except Exception:
+        logger.warning("trusted_egress_config_unreadable: blocking outbound requests")
+        return EgressPolicy.OFFLINE
+    if value is None:
+        value = os.environ.get("PCAP_HUNTER_EGRESS_POLICY")
+    try:
+        return default if value is None else EgressPolicy(value)
+    except ValueError:
+        logger.warning("Invalid trusted egress policy; blocking outbound requests")
+        return EgressPolicy.OFFLINE
 
 
 @dataclass(frozen=True)

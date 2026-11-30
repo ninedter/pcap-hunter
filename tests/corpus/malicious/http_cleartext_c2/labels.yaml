@@ -28,6 +28,7 @@ expected:
   http_periodic_post:
   - src: 10.17.0.5
     dst: 93.184.216.34
+    host: 93.184.216.34
     uri: /gate
   http_basic_auth:
   - src: 10.17.0.5

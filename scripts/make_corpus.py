@@ -195,6 +195,8 @@ def _http(
     username: str | None = None,
     status_code: int = 200,
     sport: int = 52000,
+    dport: int = 80,
+    request_body_len: int | None = None,
 ) -> dict:
     """One Zeek http.log JSON row. Passwords are never written."""
     row = {
@@ -203,7 +205,7 @@ def _http(
         "id.orig_h": CLIENT,
         "id.orig_p": sport,
         "id.resp_h": dst,
-        "id.resp_p": 80,
+        "id.resp_p": dport,
         "method": method,
         "host": host,
         "uri": uri,
@@ -212,6 +214,8 @@ def _http(
     }
     if username is not None:
         row["username"] = username
+    if request_body_len is not None:
+        row["request_body_len"] = request_body_len
     return row
 
 
@@ -385,17 +389,20 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     "uri": "/archive",
                     "user_agent": "SyntheticBackup/1.0",
                     "status_code": 200,
+                    "request_body_len": 47_500_000,
                 }
             ],
             limitations=[
-                "Suppressed because it is one successful POST to a hostname at 48MB, under the "
-                "100MB large-volume tier. The hostname is not authorization. A one-shot upload "
-                "above that tier stays suspicious. No password is stored in the fixture."
+                "The authorized 48 MB POST is benign, but its raw byte asymmetry triggers the detector. "
+                "An audited analyst suppression can keep a known backup out of the findings view."
             ],
         )
     )
 
-    cdn_dns = [_dns("assets.cdn.test", i, answers=[f"198.51.100.{(i % 16) + 1}"], ttl=30) for i in range(40)]
+    cdn_dns = [
+        _dns("assets.cdn.test", i, answers=["assets.edgekey.net", f"198.51.100.{(i % 16) + 1}"], ttl=30)
+        for i in range(40)
+    ]
     cases.append(
         _case(
             "benign",
@@ -403,9 +410,8 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             "Authorized CDN pool rotating answers with low TTL",
             dns=cdn_dns,
             limitations=[
-                "The pool is recycled across more responses than it has addresses, so the "
-                "stable-pool penalty applies. A single pass that introduces a fixed set and then "
-                "stops is not suppressed. The penalty does not use a CDN name list."
+                "The original low-TTL rotation is paired with a consistent synthetic CDN CNAME. "
+                "Address reuse without the corroborating CNAME does not clear a strong alert."
             ],
         )
     )
@@ -693,7 +699,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     {"src": CLIENT, "dst": "198.51.100.10", "user_agent": "curl/8.5.0"},
                     {"src": CLIENT, "dst": EXAMPLE_IP, "user_agent": "curl/8.5.0"},
                 ],
-                "http_periodic_post": [{"src": CLIENT, "dst": EXAMPLE_IP, "uri": "/gate"}],
+                "http_periodic_post": [{"src": CLIENT, "dst": EXAMPLE_IP, "host": EXAMPLE_IP, "uri": "/gate"}],
                 "http_basic_auth": [{"src": CLIENT, "dst": BENIGN_IP, "host": "login.service.test"}],
             },
             limitations=[
@@ -728,10 +734,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             "heldout_stable_dns_pool",
             "Twenty-four answers rotating through six addresses at TTL 120",
             dns=[_dns("edge.cdn.test", i * 2, answers=[f"198.51.100.{(i % 6) + 1}"], ttl=120) for i in range(24)],
-            limitations=[
-                "Six addresses across twenty-four answers is reuse, which is what drops the score. "
-                "TTL 120 is outside the fast-flux TTL band and is not the suppressor."
-            ],
+            limitations=["A reused six-address pool with TTL 120 lacks the strong address-count and low-TTL signals."],
         )
     )
     cases.append(
@@ -763,12 +766,14 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     user_agent="SyntheticSync/2.0",
                     status_code=201,
                     sport=45001,
+                    dport=443,
+                    request_body_len=14_800_000,
                     ts=EPOCH,
                 )
             ],
             limitations=[
-                "Different port, size, method, and host from backup_upload. Still one named-host "
-                "upload under the 100MB tier."
+                "This authorized backup triggers the raw byte-asymmetry detector "
+                "because of its upload-to-download ratio."
             ],
         )
     )
@@ -776,7 +781,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         _case(
             "malicious",
             "heldout_raw_upload",
-            "Eight megabytes outbound with no HTTP log, so the named-upload shape does not apply",
+            "Eight megabytes outbound with no HTTP log",
             flows=[
                 _flow(CLIENT, HELD_OUT_IP, 45010, 443, [EPOCH, EPOCH + 0.5, EPOCH + 1.1], total_bytes=8_000_000),
                 _flow(HELD_OUT_IP, CLIENT, 443, 45010, [EPOCH + 0.3, EPOCH + 0.9], total_bytes=10_000),
@@ -806,7 +811,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         _case(
             "malicious",
             "heldout_named_theft",
-            "One successful 180MB POST to a hostname, above the named-upload tier",
+            "One successful 180 MB POST to a hostname",
             flows=[
                 _flow(
                     CLIENT,
@@ -833,10 +838,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                 )
             ],
             expected={"exfil": [{"src": CLIENT, "dst": THEFT_IP}]},
-            limitations=[
-                "The hostname would clear a 48MB backup. It does not clear a transfer in the "
-                "large-volume tier. The name is not an authorization list."
-            ],
+            limitations=["The HTTP Host does not change the byte-asymmetry score."],
         )
     )
     cases.append(
@@ -861,7 +863,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             expected={
                 "http_ip_host": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP}],
                 "http_suspicious_ua": [{"src": CLIENT, "dst": MONITOR_IP, "user_agent": "curl/8.5.0"}],
-                "http_periodic_post": [{"src": CLIENT, "dst": MONITOR_IP, "uri": "/health"}],
+                "http_periodic_post": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP, "uri": "/health"}],
                 "http_basic_auth": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP}],
             },
             limitations=[
@@ -873,12 +875,109 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         )
     )
 
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_48mb_named_theft",
+            "One successful 48 MB upload to an unapproved HTTP destination",
+            flows=[
+                _flow(CLIENT, THEFT_IP, 45120, 80, [EPOCH, EPOCH + 1], total_bytes=48_000_000),
+                _flow(THEFT_IP, CLIENT, 80, 45120, [EPOCH + 0.4, EPOCH + 0.8], total_bytes=10_000),
+            ],
+            http=[_http(0, THEFT_IP, method="POST", host="drop.unknown.test", uri="/archive", sport=45120)],
+            expected={"exfil": [{"src": CLIENT, "dst": THEFT_IP}]},
+            limitations=["Successful HTTP and a DNS-shaped Host provide no destination approval."],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_shared_destination_upload",
+            "A 64-byte approved request and a separate 48 MB transfer to the same server IP",
+            flows=[
+                _flow(CLIENT, EXAMPLE_IP, 45121, 80, [EPOCH, EPOCH + 0.4], lengths=[350, 450]),
+                _flow(EXAMPLE_IP, CLIENT, 80, 45121, [EPOCH + 0.2], lengths=[600]),
+                _flow(CLIENT, EXAMPLE_IP, 45122, 80, [EPOCH, EPOCH + 1], total_bytes=48_000_000),
+                _flow(EXAMPLE_IP, CLIENT, 80, 45122, [EPOCH + 0.5], total_bytes=10_000),
+            ],
+            http=[
+                _http(
+                    0,
+                    EXAMPLE_IP,
+                    method="POST",
+                    host="backup.service.test",
+                    uri="/health",
+                    sport=45121,
+                    request_body_len=64,
+                )
+            ],
+            expected={"exfil": [{"src": CLIENT, "dst": EXAMPLE_IP}]},
+            limitations=["The successful approved request and unexplained transfer have distinct TCP ports."],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_reused_small_flux_pool",
+            "Eight low-TTL proxy addresses recycled across forty answers",
+            dns=[
+                _dns(
+                    "relays.fixed.test",
+                    i,
+                    answers=[f"203.0.113.{(2 * i) % 8 + 1}", f"203.0.113.{(2 * i) % 8 + 2}"],
+                    ttl=30,
+                )
+                for i in range(40)
+            ],
+            expected={"fast_flux": ["relays.fixed.test"]},
+            limitations=["The pool is smaller than the many-address threshold and has no CDN alias."],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_reused_large_flux_pool",
+            "Sixteen low-TTL proxy addresses recycled across thirty-two answers",
+            dns=[
+                _dns("relays.large.test", i, answers=fixed_pool[(2 * i) % 16 : (2 * i) % 16 + 2], ttl=30)
+                for i in range(32)
+            ],
+            expected={"fast_flux": ["relays.large.test"]},
+            limitations=["The same pool repeats four times with no CDN alias."],
+        )
+    )
+    vhosts = ("alpha.sync.test", "beta.sync.test")
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_http_virtual_hosts",
+            "Two periodic POST streams share a proxy IP and URI",
+            http=[
+                _http(i, EXAMPLE_IP, method="POST", host=vhosts[i % 2], uri="/sync", ts=EPOCH + i * 30)
+                for i in range(16)
+            ],
+            expected={
+                "http_periodic_post": [
+                    {"src": CLIENT, "dst": EXAMPLE_IP, "host": host, "uri": "/sync"} for host in vhosts
+                ],
+            },
+            limitations=["Host is part of the identity even when URI and endpoint addresses are identical."],
+        )
+    )
+
     return cases
 
 
 def generate(root: Path, seed: int = DEFAULT_SEED) -> list[Path]:
     """Write the complete corpus under ``root`` and return all generated paths."""
-    written: list[Path] = []
+    root.mkdir(parents=True, exist_ok=True)
+    default_profile = Path(__file__).resolve().parents[1] / "config" / "detection-profiles" / "default.yaml"
+    profile_path = root / "detection-profile.yaml"
+    profile_path.write_text(
+        default_profile.read_text(encoding="utf-8").replace("name: default", "name: corpus"),
+        encoding="utf-8",
+    )
+    written = [profile_path]
     for kind, name, files in build_cases(seed):
         case_dir = root / kind / name
         case_dir.mkdir(parents=True, exist_ok=True)

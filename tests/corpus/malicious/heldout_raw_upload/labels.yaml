@@ -1,6 +1,5 @@
 schema: 1
-description: Eight megabytes outbound with no HTTP log, so the named-upload shape
-  does not apply
+description: Eight megabytes outbound with no HTTP log
 expected:
   beacon: []
   dga: []

@@ -15,5 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- Different port, size, method, and host from backup_upload. Still one named-host
-  upload under the 100MB tier.
+- This authorized backup triggers the raw byte-asymmetry detector because of its upload-to-download
+  ratio.

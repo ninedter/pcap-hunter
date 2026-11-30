@@ -7,6 +7,7 @@ import streamlit as st
 
 from app import config as C
 from app.database.repository import CaseRepository
+from app.detectors.profiles import load_detection_profile
 from app.llm import providers as llm_providers
 from app.llm.client import fetch_models
 from app.pipeline.osint import (
@@ -17,7 +18,9 @@ from app.pipeline.osint import (
     probe_providers,
 )
 from app.pipeline.osint_cache import get_osint_cache
+from app.security.egress import EgressDenied, require_intel_egress, require_llm_probe_egress
 from app.services.paths import DataPaths
+from app.services.settings import read_trusted_egress_policy
 from app.utils import geo_data
 from app.utils.config_manager import (
     MIN_PROVIDER_KEY_LENGTH,
@@ -30,6 +33,9 @@ from app.utils.config_manager import (
 logger = logging.getLogger(__name__)
 
 _CONFIG_INITIALIZED_KEY = "_config_defaults_initialized"
+_CONFIG_LOAD_RESULT_KEY = "_config_load_result"
+_DETECTION_PROFILE_KEY = "cfg_detection_profile"
+_PROFILE_FALLBACK_KEY = "_detection_profile_fallback"
 # Session key -> value copied from the environment because nothing was saved.
 _ENV_SEEDED_KEYS = "_env_seeded_keys"
 
@@ -168,6 +174,8 @@ def init_config_defaults():
     _ss_default("cfg_pre_count", C.PRECNT_DEFAULT)
     _ss_default("cfg_osint_top_ips", saved_config.get("cfg_osint_top_ips", C.OSINT_TOP_IPS_DEFAULT))
     _ss_default("cfg_osint_cache_enabled", saved_config.get("cfg_osint_cache_enabled", False))
+    if _DETECTION_PROFILE_KEY in explicit:
+        _ss_default(_DETECTION_PROFILE_KEY, saved_config.get(_DETECTION_PROFILE_KEY))
 
     # Binary paths
     _ss_default("cfg_zeek_bin", saved_config.get("cfg_zeek_bin") or "")
@@ -244,14 +252,19 @@ def save_config() -> bool:
     st.session_state.pop("_save_config_error", None)
 
     try:
-        loaded = cm.load()
-        explicit = set(cm.explicit_keys())
-        changed = {
-            key
-            for key, value in config_to_save.items()
-            if key not in loaded or not _values_match(value, loaded.get(key))
-        }
-        cm.save(config_to_save, explicit=explicit | changed)
+        with cm._lock:
+            # Reject an unreadable policy before a save can replace it with the environment fallback.
+            cm.load_saved_value("cfg_egress_policy")
+            loaded = cm.load()
+            explicit = cm.explicit_keys()
+            changed = {
+                key
+                for key, value in config_to_save.items()
+                if key not in loaded or not _values_match(value, loaded.get(key))
+            }
+            # Keep settings managed elsewhere, including the saved detection profile.
+            loaded.update(config_to_save)
+            cm.save(loaded, explicit=explicit | changed)
         return True
     except Exception:
         return False
@@ -262,6 +275,15 @@ def load_config() -> bool:
     cm = get_config_manager()
     try:
         saved_config = cm.load()
+        detection_profile = None
+        profile_fallback = False
+        if _DETECTION_PROFILE_KEY in cm.explicit_keys():
+            try:
+                profile_name = cm.load_saved().get(_DETECTION_PROFILE_KEY)
+                detection_profile = load_detection_profile(profile_name).name
+            except (TypeError, ValueError):
+                detection_profile = "default"
+                profile_fallback = True
 
         for ss_key, cfg_key in PERSIST_KEYS.items():
             if cfg_key in saved_config and saved_config[cfg_key] is not None:
@@ -269,11 +291,17 @@ def load_config() -> bool:
                 if cfg_key in SENSITIVE_KEYS:
                     value = usable_stored_provider_key(cfg_key, value)
                 st.session_state[ss_key] = value
+        st.session_state[_DETECTION_PROFILE_KEY] = detection_profile
+        st.session_state[_PROFILE_FALLBACK_KEY] = profile_fallback
         st.session_state[_ENV_SEEDED_KEYS] = {}
         st.session_state[_CONFIG_INITIALIZED_KEY] = True
         return True
     except Exception:
         return False
+
+
+def _load_config_from_button() -> None:
+    st.session_state[_CONFIG_LOAD_RESULT_KEY] = load_config()
 
 
 def _active_provider() -> str:
@@ -306,6 +334,27 @@ def _active_provider_credentials() -> tuple[str, str, str]:
         st.session_state.get("cfg_lm_api_key", "") or "",
         st.session_state.get("cfg_lm_model", "") or "",
     )
+
+
+def _fetch_provider_models(provider: str) -> None:
+    base_url, api_key, _ = _active_provider_credentials()
+    local_compatible = provider == llm_providers.PROVIDER_LMSTUDIO
+    if provider == llm_providers.PROVIDER_OPENAI and not base_url:
+        base_url = "https://api.openai.com/v1"
+    policy = read_trusted_egress_policy(get_config_manager)
+    try:
+        require_llm_probe_egress(policy, provider, base_url)
+        with st.spinner("Fetching models..."):
+            models = fetch_models(base_url, api_key, local_compatible=local_compatible, egress_policy=policy)
+    except EgressDenied as exc:
+        st.error(str(exc))
+        return
+
+    if models:
+        st.session_state[f"available_models_{provider}"] = models
+        st.success(f"Found {len(models)} models.")
+    else:
+        st.error("Could not fetch models. Check the endpoint and API key.")
 
 
 def _render_llm_integration():
@@ -361,17 +410,7 @@ def _render_llm_integration():
                 st.rerun()
 
         if do_fetch:
-            with st.spinner("Fetching models..."):
-                models = fetch_models(
-                    st.session_state.get("cfg_lm_base_url"),
-                    st.session_state.get("cfg_lm_api_key"),
-                    local_compatible=True,
-                )
-                if models:
-                    st.session_state["available_models_lmstudio"] = models
-                    st.success(f"Found {len(models)} models.")
-                else:
-                    st.error("Could not fetch models. Check URL/Key.")
+            _fetch_provider_models(selected_provider)
 
         available = st.session_state.get("available_models_lmstudio", [])
         current_model = st.session_state.get("cfg_lm_model", "")
@@ -396,16 +435,7 @@ def _render_llm_integration():
             placeholder="https://api.openai.com/v1",
         )
         if st.button("Fetch Models", key="openai_fetch_models"):
-            with st.spinner("Fetching models..."):
-                models = fetch_models(
-                    st.session_state.get("cfg_openai_base_url") or "https://api.openai.com/v1",
-                    st.session_state.get("cfg_openai_api_key"),
-                )
-                if models:
-                    st.session_state["available_models_openai"] = models
-                    st.success(f"Found {len(models)} models.")
-                else:
-                    st.error("Could not fetch models. Check Key/Base URL.")
+            _fetch_provider_models(selected_provider)
 
         available = st.session_state.get("available_models_openai", [])
         current_model = st.session_state.get("cfg_openai_model", C.OPENAI_MODEL_DEFAULT)
@@ -431,9 +461,17 @@ def _render_llm_integration():
 
     # ---- Shared Test Connection result ----
     if do_test:
-        with st.spinner("Testing connection..."):
-            base_url, api_key, model = _active_provider_credentials()
-            ok, msg = llm_providers.probe_provider(selected_provider, base_url=base_url, api_key=api_key, model=model)
+        base_url, api_key, model = _active_provider_credentials()
+        policy = read_trusted_egress_policy(get_config_manager)
+        try:
+            require_llm_probe_egress(policy, selected_provider, base_url)
+        except EgressDenied as exc:
+            ok, msg = False, str(exc)
+        else:
+            with st.spinner("Testing connection..."):
+                ok, msg = llm_providers.probe_provider(
+                    selected_provider, base_url=base_url, api_key=api_key, model=model, egress_policy=policy
+                )
         if ok:
             st.success(f"✅ {msg}")
         else:
@@ -525,8 +563,14 @@ def render_config_tab():
             "GREYNOISE_KEY": st.session_state.get("cfg_greynoise", ""),
             "SHODAN_KEY": st.session_state.get("cfg_shodan", ""),
         }
-        with st.spinner("Probing OSINT providers…"):
-            probe_results = probe_providers(probe_keys)
+        try:
+            require_intel_egress(read_trusted_egress_policy(get_config_manager), "OSINT provider tests")
+        except EgressDenied as exc:
+            st.error(str(exc))
+            probe_results = []
+        else:
+            with st.spinner("Probing OSINT providers…"):
+                probe_results = probe_providers(probe_keys)
         for row in probe_results:
             provider, status, detail = row["provider"], row["status"], row.get("detail", "")
             if status == PROBE_RESULT_OK:
@@ -693,12 +737,14 @@ def render_config_tab():
             else:
                 st.error(st.session_state.pop("_save_config_error", None) or "Failed to save config.")
     with col_buttons[1]:
-        if st.button("Load Config"):
-            if load_config():
-                st.success("Config loaded!")
-                st.rerun()
-            else:
-                st.error("Failed to load config.")
+        st.button("Load Config", on_click=_load_config_from_button)
+        load_result = st.session_state.pop(_CONFIG_LOAD_RESULT_KEY, None)
+        if load_result is True:
+            st.success("Config loaded!")
+            if st.session_state.pop(_PROFILE_FALLBACK_KEY, False):
+                st.warning("The saved detection profile is missing or invalid. Using the default detection profile.")
+        elif load_result is False:
+            st.error("Failed to load config.")
     with col_buttons[2]:
         if st.button("Apply & Rerun"):
             st.rerun()

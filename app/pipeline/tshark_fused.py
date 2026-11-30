@@ -513,8 +513,17 @@ class FusedSession:
             if not certs and not tls_timed_out:
                 logger.warning("tshark returned %s: %s", proc.returncode, "".join(stderr_lines).strip())
 
-        self.certificates = CertificateResults(certs, timed_out=tls_timed_out)
-        self.carved = CarveResults(acc.results, timed_out=carve_timed_out, deadline_hit=deadline_hit)
+        scan_complete = proc is not None and not skipped_early and proc.returncode == 0
+        self.certificates = CertificateResults(
+            certs, timed_out=tls_timed_out, scan_complete=scan_complete and not tls_timed_out
+        )
+        # The peer can finish the read after carving stops consuming rows.
+        carve_complete = scan_complete and not (
+            carve_timed_out or carve_capped or carve_skipped or self.carve_error is not None
+        )
+        self.carved = CarveResults(
+            acc.results, timed_out=carve_timed_out, deadline_hit=deadline_hit, scan_complete=carve_complete
+        )
         if tls_timed_out:
             logger.warning(
                 "tshark timed out during certificate extraction after %ss; keeping %d parsed certificate(s)",

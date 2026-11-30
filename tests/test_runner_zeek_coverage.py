@@ -118,7 +118,7 @@ def pipeline(tmp_path, monkeypatch):
         seen["tls_tables"] = zeek_tables
         return {"total_certificates": 0, "certificates": []}
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 3)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 3)
     monkeypatch.setattr(R, "analyze_certificates", fake_tls)
 
     def run(logs: dict[str, str], features: dict | None = None, **option_overrides):
@@ -224,7 +224,7 @@ class TestFullTablesReachAnalyzers:
             for lim in result.capture_metrics["limitations"]
         )
 
-    def test_bad_zeek_lines_keep_the_log_and_warn(self, pipeline):
+    def test_bad_zeek_lines_discard_the_log_and_warn(self, pipeline):
         run, tmp_path = pipeline
         path = tmp_path / "dns.log"
         lines = [json.dumps(_dns_row(i)) for i in range(30)]
@@ -233,11 +233,10 @@ class TestFullTablesReachAnalyzers:
 
         result, _ = run({"dns.log": str(path)})
 
-        assert result.dns_analysis["total_records"] == 30
-        assert "zeek_bad_lines" in result.warnings
-        assert any(
-            "Malformed Zeek log lines were skipped: dns.log (1)" in lim for lim in result.capture_metrics["limitations"]
-        )
+        assert "dns.log" not in result.zeek_tables
+        assert "dns.log" not in result.zeek_log_paths
+        assert "zeek_log_scrub_failed" in result.warnings
+        assert not path.exists()
 
     def test_extra_zeek_logs_are_exposed_without_touching_existing_keys(self, pipeline):
         run, tmp_path = pipeline

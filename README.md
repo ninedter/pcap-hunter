@@ -635,14 +635,17 @@ On Linux, set `DOCKER_GID` to the Docker socket's group for Compose. The
 launcher requires Docker Engine API 1.47 and the default seccomp profile.
 
 For socket-free host development, set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`
-on the jobs process or the server that embeds it. Socket-enabled jobs services,
-including Compose, refuse to start in this mode. The saved egress receipt
-records `capture_execution` as `container` or `in-process`.
+on the jobs process or the server that embeds it. The jobs service checks for
+Docker socket access at startup and before parsing each capture. The offline
+`analyze` command and legacy Streamlit app also require a socket-free host.
+The saved egress receipt records `capture_execution` as `container` or `in-process`.
 
 Isolated jobs record the SHA-256 and byte count of the capture snapshot they
 parsed. The worker relays progress, preserves completed parsing evidence at a
-hard deadline, and reconciles abandoned containers using deployment labels.
-The result transfer limits JSON to 96 MiB and caps records, nesting, and strings.
+hard deadline, and periodically reconciles abandoned containers using deployment labels.
+The result transfer bounds bytes and record counts using the default 200,000-packet
+limit, per-flow sample limits, and Zeek row limits. An oversized result can fall
+back to an earlier valid checkpoint.
 Raw Zeek logs are ephemeral. Saved analyses retain bounded previews and derived
 JA3 evidence.
 

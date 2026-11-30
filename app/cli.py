@@ -62,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
+    from app.security.capture_guard import guarded_parser_commands
     from app.security.egress import EgressPolicy
 
     options = PipelineOptions(
@@ -74,12 +75,13 @@ def main(argv: list[str] | None = None) -> int:
         pyshark_packet_limit=arguments.packet_limit,
     )
     try:
-        result = run_pipeline(
-            str(capture),
-            arguments.case_id or capture.stem,
-            options,
-            CallbackProgress(lambda _event: None, total_phases=10),
-        )
+        with guarded_parser_commands():
+            result = run_pipeline(
+                str(capture),
+                arguments.case_id or capture.stem,
+                options,
+                CallbackProgress(lambda _event: None, total_phases=10),
+            )
         print(json.dumps(result.to_dict(), ensure_ascii=False, allow_nan=False))
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         logger.error("Analysis failed: %s", exc)

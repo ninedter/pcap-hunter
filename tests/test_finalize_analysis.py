@@ -435,6 +435,7 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     monkeypatch.setattr(runner_mod, "run_pipeline", run_pipeline)
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
     monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
     osint = (
@@ -661,6 +662,7 @@ def test_legacy_single_capture_respects_saved_and_requested_ceiling(
 
     manager = ConfigManager(tmp_path / "settings.json")
     manager.save({"cfg_egress_policy": saved})
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
     monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
     monkeypatch.setattr(runner, "run_pipeline", lambda **kwargs: production_capture.pipeline_result(kwargs["case_id"]))
     calls = []

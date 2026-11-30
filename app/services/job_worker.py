@@ -19,6 +19,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -1262,6 +1263,8 @@ def _worker_run(
     options_dict: dict,
     owner_token: str | None = None,
     lease: JobLease | None = None,
+    *,
+    capture_mode: str | None = None,
 ) -> None:
     """Top-level worker function (must be picklable for ProcessPoolExecutor).
 
@@ -1273,6 +1276,7 @@ def _worker_run(
         owner_token: Identity of the dispatching server process, recorded on
             the job so restart recovery knows whose job this is.
         lease: Execution attempt already claimed by the jobs service.
+        capture_mode: Operator setting read by the dispatching process for this attempt.
     """
     from app.utils.logger import get_logger
 
@@ -1340,9 +1344,10 @@ def _worker_run(
                 raise JobKindError("job_kind_mismatch", f"Job kind conflicts with analysis options: {job.kind}")
 
             from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
+            from app.security.capture_guard import guarded_parser_commands
             from app.services.capture_job import capture_execution, run_capture_job
 
-            execution = capture_execution()
+            execution = capture_execution(capture_mode)
             yara_results = None
             if execution == "container":
                 result, ja3, yara_results = run_capture_job(
@@ -1354,13 +1359,14 @@ def _worker_run(
                     heartbeat=lambda: repo.touch_job_heartbeat(job_id),
                 )
             else:
-                result = run_pipeline(
-                    pcap_path=pcap_path,
-                    case_id=job.case_id,
-                    options=options,
-                    progress=progress,
-                    heartbeat=lambda: repo.touch_job_heartbeat(job_id),
-                )
+                with guarded_parser_commands():
+                    result = run_pipeline(
+                        pcap_path=pcap_path,
+                        case_id=job.case_id,
+                        options=options,
+                        progress=progress,
+                        heartbeat=lambda: repo.touch_job_heartbeat(job_id),
+                    )
                 ja3 = derive_ja3_evidence(result.zeek_log_paths)
             result.deadline = options.deadline
 
@@ -1527,7 +1533,16 @@ class InProcessJobQueue(JobQueue):
             if options.get("_agent_id") or (options.get("_job_type") and options.get("_job_type") != job.kind.value):
                 self._repo.fail_job_if_active(job.id, "job_kind_mismatch", "Job kind conflicts with its options.")
                 return
-            args = (_worker_run, job_id, str(self._repo._db_path), job.pcap_path, options, process_owner_token())
+            task = _worker_run
+            if job.kind == JobKind.ANALYSIS:
+                from app.services.capture_job import capture_execution
+
+                try:
+                    task = partial(_worker_run, capture_mode=capture_execution())
+                except ValueError as error:
+                    self._repo.fail_job_if_active(job.id, "capture_execution_unavailable", str(error))
+                    return
+            args = (task, job_id, str(self._repo._db_path), job.pcap_path, options, process_owner_token())
             if self._submit(args, job_id):
                 self._redispatch_after_rebuild(job_id)
 

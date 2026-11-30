@@ -14,7 +14,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from urllib.parse import quote
@@ -33,6 +33,7 @@ from app.pipeline.runner import (
     run_pipeline,
 )
 from app.pipeline.yara_scan import scan_carved_files, scan_was_truncated
+from app.security.capture_guard import docker_socket_present, guard_worker_parser_commands, validate_socket_free_host
 from app.services.capture_transfer import (
     MAX_CAPTURE_RESULT,
     RESULT_FIELDS,
@@ -41,7 +42,14 @@ from app.services.capture_transfer import (
     decode_result,
     publish,
 )
-from app.services.job_container import Docker, bind_job_mounts, container_spec, job_container, read_job_result
+from app.services.job_container import (
+    Docker,
+    bind_job_mounts,
+    container_spec,
+    job_container,
+    open_job_result,
+    read_job_result,
+)
 from app.services.paths import DataPaths
 from app.services.upload_attempts import PREFIX, UploadStaging
 
@@ -55,30 +63,25 @@ PARSER_OPTIONS = (
     "detection_profile",
 )
 POLL_SECONDS = 0.2
+PARSE_CHECKPOINTS = {"pyshark_pass": "pyshark-pass.json", "zeek": "zeek-parse.json"}
+RESULT_CANDIDATES = {name: MAX_CAPTURE_RESULT for name in ("result.json", "parsed.json", *PARSE_CHECKPOINTS.values())}
+RESULT_CANDIDATES["packet-count.json"] = 32
 logger = logging.getLogger(__name__)
 
 
-def capture_execution() -> str:
+def capture_execution(mode: str | None = None) -> str:
     """Select a parser once per job from operator settings."""
-    mode = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    if mode is None:
+        mode = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
     if mode not in {"container", "in-process"}:
         raise ValueError("PCAP_HUNTER_CAPTURE_EXECUTION must be container or in-process")
-    if mode == "in-process" and (
-        os.environ.get("PCAP_HUNTER_JOB_SOCKET_MOUNTED") == "1" or Path("/.dockerenv").exists()
-    ):
+    if mode == "in-process":
         validate_socket_free_host()
+    else:
+        # Retain configured socket paths and the service marker even if a
+        # long-running service is later reconfigured for host parsing.
+        docker_socket_present()
     return mode
-
-
-def docker_socket_present() -> bool:
-    return os.environ.get("PCAP_HUNTER_JOB_SOCKET_MOUNTED") == "1" or any(
-        os.path.lexists(path) for path in ("/var/run/docker.sock", os.environ.get("PCAP_HUNTER_DOCKER_SOCKET")) if path
-    )
-
-
-def validate_socket_free_host() -> None:
-    if docker_socket_present():
-        raise ValueError("In-process capture parsing is disabled when a Docker socket is configured or mounted.")
 
 
 def _capture_source(path: str, roots: tuple[Path, ...]) -> Path:
@@ -223,12 +226,45 @@ def _restore_yara_paths(yara: dict | None, items: list[dict]) -> dict | None:
     return yara
 
 
-def _read_deadline_checkpoint(output: Path, name: str, limit: int) -> bytes | None:
-    try:
-        return read_job_result(output / name, limit)
-    except (OSError, ValueError):
-        logger.warning("Ignoring an unreadable isolated parser checkpoint")
-        return None
+def _collect_parser_result(files):
+    def decode(name, limit):
+        source = files.get(name)
+        if source is None:
+            return None, 0
+        try:
+            raw = source.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("Isolated parser result exceeds its byte budget")
+            value = json.loads(raw) if name == "packet-count.json" else decode_result(raw)
+            if name == "packet-count.json" and (type(value) is not int or value < 0):
+                raise ValueError("Invalid packet count checkpoint")
+            return value, len(raw)
+        except (OSError, ValueError, RecursionError):
+            logger.warning("Ignoring an invalid isolated parser checkpoint")
+            return None, 0
+
+    for name in ("result.json", "parsed.json"):
+        value, _ = decode(name, MAX_CAPTURE_RESULT)
+        if value is not None:
+            return value, name
+
+    packet, used = decode(PARSE_CHECKPOINTS["pyshark_pass"], MAX_CAPTURE_RESULT)
+    zeek, _ = decode(PARSE_CHECKPOINTS["zeek"], MAX_CAPTURE_RESULT - used)
+    if packet is not None and zeek is not None:
+        fields, _, _ = packet
+        zeek_fields, ja3, _ = zeek
+        fields["packet_count"] = max(fields["packet_count"], zeek_fields["packet_count"])
+        fields["duration_seconds"] = max(fields["duration_seconds"], zeek_fields["duration_seconds"])
+        fields["stages_run"] = list(dict.fromkeys(fields["stages_run"] + zeek_fields["stages_run"]))
+        fields["warnings"] = list(dict.fromkeys(fields["warnings"] + zeek_fields["warnings"]))
+        fields["features"]["coverage"] = zeek_fields["features"].get("coverage", {})
+        fields["zeek_tables"] = zeek_fields["zeek_tables"]
+        fields["capture_metrics"] = zeek_fields["capture_metrics"] or fields["capture_metrics"]
+        return (fields, ja3, None), "parse stages"
+    if packet is not None or zeek is not None:
+        return packet or zeek, "parse stage"
+    count, _ = decode("packet-count.json", 32)
+    return count, "packet-count.json"
 
 
 def run_capture_job(
@@ -271,7 +307,7 @@ def run_capture_job(
         result_volume if input_staging == staging else None
     )
     attempts.reconcile(docker)
-    with attempts.attempt() as (attempt, uploads, result_dir):
+    with attempts.attempt() as (attempt, uploads, result_dir), ExitStack() as checkpoints:
         output = result_dir / "results"
         output.mkdir()
         capture = uploads / ("capture" + source.suffix.lower())
@@ -318,8 +354,7 @@ def run_capture_job(
             mounts=mounts,
             labels=attempts.labels(attempt),
         )
-        raw = None
-        count_checkpoint = None
+        files = {}
         progress_reader = ParserProgressReader(progress)
         with job_container(docker, spec, name=PREFIX + attempt, platform=platform, reconcile=True) as container:
             if not deadline.expired():
@@ -335,40 +370,39 @@ def run_capture_job(
                 if deadline.expired():
                     break
                 if not state["Running"]:
-                    if state["ExitCode"]:
-                        raise RuntimeError("Isolated capture parser failed")
                     break
                 time.sleep(min(POLL_SECONDS, deadline.remaining_seconds()))
-            if deadline.expired():
-                raw = _read_deadline_checkpoint(output, "result.json", MAX_CAPTURE_RESULT)
-                if raw is None:
-                    raw = _read_deadline_checkpoint(output, "parsed.json", MAX_CAPTURE_RESULT)
-                if raw is None:
-                    count_checkpoint = _read_deadline_checkpoint(output, "packet-count.json", 32)
+            # Hold inode references before force removal. Read and decode only
+            # after the launcher confirms the writer can no longer modify them.
+            for name, limit in RESULT_CANDIDATES.items():
+                try:
+                    files[name] = checkpoints.enter_context(open_job_result(output / name, limit))
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError):
+                    logger.warning("Ignoring an unreadable isolated parser checkpoint")
         progress_reader.poll(output)
-        if raw is None:
-            raw = (
-                _read_deadline_checkpoint(output, "result.json", MAX_CAPTURE_RESULT)
-                if deadline.expired()
-                else read_job_result(output / "result.json", MAX_CAPTURE_RESULT)
-            )
-        if raw is None and deadline.expired():
-            if count_checkpoint is not None:
-                count = json.loads(count_checkpoint)
-                if type(count) is not int or count < 0:
-                    raise ValueError("Invalid packet count checkpoint")
-                partial[0].packet_count = count
+        recovered, checkpoint = _collect_parser_result(files)
+        expired = deadline.expired()
+        if checkpoint == "packet-count.json":
+            if recovered is not None:
+                partial[0].packet_count = recovered
                 partial[0].stages_run.append("pcap_count")
-            phase.done("Stopped: job deadline reached")
+            elif not expired:
+                raise ValueError("Isolated capture parser did not produce a usable result")
+            if not expired:
+                partial[0].warnings.remove(WARNING_JOB_DEADLINE)
+                partial[0].warnings.append("parser_result_incomplete")
+            phase.done("Stopped: job deadline reached" if expired else "Recovered partial parser results")
             return partial
-        if raw is None:
-            raise ValueError("Isolated capture parser did not produce a result")
-        fields, ja3, yara = decode_result(raw)
+        fields, ja3, yara = recovered
         result = PipelineResult(case_id=case_id, capture_input=identity, **fields)
         if staging_warning:
             result.warnings.append(staging_warning)
-        if deadline.expired() and WARNING_JOB_DEADLINE not in result.warnings:
+        if expired and WARNING_JOB_DEADLINE not in result.warnings:
             result.warnings.append(WARNING_JOB_DEADLINE)
+        elif not expired and checkpoint != "result.json":
+            result.warnings.append("parser_result_incomplete")
         if options.do_carve and (retention := _carved_run_retention_seconds()):
             _prune_stale_run_dirs(paths.carved, retention)
         result.carved_items = _restore_carves(result.carved_items, output, paths)
@@ -406,6 +440,8 @@ def main() -> None:
     parser.add_argument("--custom-rules", dest="custom_rules", action="store_true")
     parser.add_argument("--default-rules", dest="custom_rules", action="store_false")
     args = parser.parse_args()
+    validate_socket_free_host()
+    guard_worker_parser_commands()
     # Backstop if the worker controlling the Docker API dies.
     signal.setitimer(signal.ITIMER_REAL, max(0.001, args.budget + 15))
     for name in ("tmp", "home", "work"):
@@ -416,11 +452,11 @@ def main() -> None:
     output = Path("/job/results")
     progress = CallbackProgress(ParserProgressWriter(output))
 
-    def save_parsed(parsed: PipelineResult) -> None:
+    def save_parsed(parsed: PipelineResult, name: str = "parsed.json") -> None:
         try:
-            if not options.pre_count:
+            if name == "parsed.json" and not options.pre_count:
                 parsed.packet_count = parsed.features.get("parse_stats", {}).get("lines_read", 0)
-            _publish_result(output, parsed, derive_ja3_evidence(parsed.zeek_log_paths), None, name="parsed.json")
+            _publish_result(output, parsed, derive_ja3_evidence(parsed.zeek_log_paths), None, name=name)
         except (ValueError, OSError):
             logger.warning("Could not publish the isolated parser checkpoint")
 
@@ -431,6 +467,7 @@ def main() -> None:
         progress,
         packet_count_checkpoint=lambda count: publish(output, "packet-count.json", json.dumps(count).encode()),
         parsing_checkpoint=save_parsed,
+        parse_stage_checkpoint=lambda stage, parsed: save_parsed(parsed, PARSE_CHECKPOINTS[stage]),
     )
     for item in result.carved_items:
         source = Path(item["path"])

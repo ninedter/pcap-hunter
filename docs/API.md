@@ -2222,7 +2222,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
-| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. `in-process` is available for socket-free host development. A jobs worker with a Docker socket refuses this mode at startup. The analysis egress receipt records the mode. |
+| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. `in-process` is available for socket-free host development. The worker checks for Docker socket access at startup and before parsing each capture. The analysis egress receipt records the mode. |
 | `PCAP_HUNTER_JOBS_MODE` | `in-process` (`external` in Compose) | Runs the jobs service inside a standalone server or submits to an external jobs service |
 | `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | Sizes the jobs service's analysis process pool. In Compose, set it on `pcap-hunter-jobs` |
 | `PCAP_HUNTER_API_CORS_ORIGINS` | (none — CORS disabled) | Comma-separated allowed origins. When set, CORS allows methods `GET, POST, DELETE` and headers `Authorization, Content-Type, If-None-Match, X-Request-ID`, without credentials |

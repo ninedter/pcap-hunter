@@ -13,11 +13,13 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from app.database.job_store import LEASE_PREFIX, JobCapacityError, JobLease
 from app.database.models import JobKind, JobStatus
 from app.database.repository import CaseRepository
+from app.security.capture_guard import guard_worker_parser_commands
 from app.services.job_capacity import configured_worker_count
 from app.services.job_worker import (
     ERROR_INPUT_MISSING,
@@ -87,6 +89,7 @@ def claim_job(repo: CaseRepository, job_id: str, *, expected_owner: str | None) 
 def _init_worker() -> None:
     # The server handles Ctrl-C and drains; workers finish their in-flight work.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    guard_worker_parser_commands()
 
 
 class JobsService:
@@ -146,13 +149,22 @@ class JobsService:
             if job.kind != JobKind.UNKNOWN and not _job_input_available(self._repo, job, options):
                 self._fail(lease, ERROR_INPUT_MISSING, "The capture or analysis input is missing. Resubmit to retry.")
                 continue
+            task = execute
+            if execute is _worker_run and job.kind == JobKind.ANALYSIS:
+                from app.services.capture_job import capture_execution
+
+                try:
+                    task = partial(execute, capture_mode=capture_execution())
+                except ValueError as error:
+                    self._fail(lease, "capture_execution_unavailable", str(error))
+                    continue
             try:
                 if self._executor is None:
                     self._executor = ProcessPoolExecutor(
                         max_workers=self._max_workers, mp_context=_mp_context(), initializer=_init_worker
                     )
                 future = self._executor.submit(
-                    execute, job.id, str(self._repo._db_path), job.pcap_path, options, None, lease
+                    task, job.id, str(self._repo._db_path), job.pcap_path, options, None, lease
                 )
             except BrokenProcessPool:
                 self._fail(lease, "worker_crashed", "The worker pool exited during dispatch. Resubmit to retry.")
@@ -175,6 +187,7 @@ class JobsService:
                 if time.monotonic() >= self._next_sweep:
                     # Legacy in-flight rows already persisted by an older server.
                     recover_stale_running_jobs(self._repo, confirm_stale=True)
+                    _recover_capture_workers()
                     self._next_sweep = time.monotonic() + JOB_SWEEP_INTERVAL_SECONDS
                 interval = MIN_POLL_SECONDS if worked or self._active else min(interval * 2, MAX_POLL_SECONDS)
                 stop.wait(interval)
@@ -234,16 +247,20 @@ async def jobs_lifespan(repo: CaseRepository, max_workers: int) -> AsyncIterator
 
 
 def _prepare_capture_worker() -> None:
-    from app.services.capture_job import capture_execution, recover_upload_containers, validate_socket_free_host
-    from app.services.job_container import DockerUnavailable
+    from app.services.capture_job import capture_execution
 
-    if capture_execution() == "in-process":
-        validate_socket_free_host()
-    else:
-        try:
-            recover_upload_containers()
-        except DockerUnavailable:
-            logger.warning("Docker is unavailable for startup reconciliation; retrying before capture execution")
+    if capture_execution() == "container":
+        _recover_capture_workers()
+
+
+def _recover_capture_workers() -> None:
+    from app.services.capture_job import recover_upload_containers
+    from app.services.job_container import DockerError, DockerUnavailable
+
+    try:
+        recover_upload_containers()
+    except (DockerError, DockerUnavailable, OSError, KeyError, TypeError, ValueError):
+        logger.warning("Could not reconcile isolated parser containers; will retry at the next jobs sweep")
 
 
 def main() -> None:

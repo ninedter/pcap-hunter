@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from app import config as C
 from app.contracts.analysis import Ja3Evidence
 from app.pipeline.perf import PerfCollector
 from app.pipeline.progress import CallbackProgress
@@ -36,6 +37,55 @@ def test_result_rejects_malformed_flow_record(tmp_path):
         Ja3Evidence([], {}, "not_run"),
         None,
     )
+    with pytest.raises(ValueError, match="feature records"):
+        capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+
+
+def _flow(index: int) -> dict:
+    return {
+        "src": f"10.{(index >> 16) & 255}.{(index >> 8) & 255}.{index & 255}",
+        "dst": "192.0.2.1",
+        "sport": "49152",
+        "dport": "443",
+        "proto": "tls",
+        "transport": "tcp",
+        "count": 1,
+        "bytes": 104,
+        "first_ts": 1700000000.125,
+        "last_ts": 1700000000.125,
+        "pkt_times": [1700000000.125],
+        "pkt_lens": [104],
+        "mac_src": "02:11:22:33:44:55",
+        "mac_dst": "02:11:22:33:44:56",
+        "frame_min": index + 1,
+        "frame_max": index + 1,
+        "frames": [index + 1],
+    }
+
+
+def test_default_limit_transfers_200k_distinct_packet_flows(tmp_path):
+    packet_limit = C.DEFAULT_PYSHARK_LIMIT
+    assert packet_limit >= 200_000
+    _publish_result(
+        tmp_path,
+        PipelineResult(
+            packet_count=packet_limit,
+            stages_run=["pyshark_pass"],
+            features={"flows": [_flow(index) for index in range(packet_limit)]},
+        ),
+        Ja3Evidence([], {}, "not_run"),
+        None,
+    )
+    decoded, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    flows = decoded["features"]["flows"]
+    assert decoded["packet_count"] == len(flows) == packet_limit
+    assert flows[0] == _flow(0) and flows[-1] == _flow(packet_limit - 1)
+
+
+@pytest.mark.parametrize("field,invalid", [("pkt_times", {}), ("pkt_lens", ["104"]), ("frames", [False])])
+def test_result_rejects_invalid_nested_flow_samples(tmp_path, field, invalid):
+    result = PipelineResult(features={"flows": [_flow(0) | {field: invalid}]})
+    _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
     with pytest.raises(ValueError, match="feature records"):
         capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
 
@@ -109,3 +159,23 @@ def test_yara_staging_limits_do_not_prevent_other_rules(tmp_path):
     assert not complete
     assert fingerprint is not None
     assert list(staged.iterdir()) == [staged / "good.yar"]
+
+
+@pytest.mark.skipif(not YARA_AVAILABLE, reason="YARA runtime required for rule compilation")
+def test_isolated_yara_preserves_same_include_name_in_different_directories(tmp_path):
+    source = tmp_path / "original"
+    for name in ("left", "right"):
+        directory = source / name
+        directory.mkdir(parents=True)
+        (directory / "branch.inc").write_text('include "shared.inc"')
+        (directory / "shared.inc").write_text(f"rule {name} {{ condition: filesize > 0 }}")
+    (source / "good.yar").write_text('include "left/branch.inc"\ninclude "right/branch.inc"')
+    (source / "bad.yar").write_text('include "missing.inc"')
+    staged = tmp_path / "staged"
+    complete, _ = _stage_rules(source, staged)
+    assert complete
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b"fixture")
+    result = scan_carved_files([{"path": str(artifact)}], [str(staged)], isolated_rules=True)
+    assert result["rule_errors"] == ["bad"]
+    assert {match["rule_name"] for row in result["results"] for match in row["matches"]} == {"left", "right"}

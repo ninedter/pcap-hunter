@@ -39,8 +39,12 @@ def test_upload_routes_use_real_isolated_parsers(tmp_path, monkeypatch):
     monkeypatch.setattr(config_manager, "_config_manager", config_manager.ConfigManager(tmp_path / "settings.json"))
     rules = tmp_path / "data" / "yara_rules"
     rules.mkdir(parents=True)
-    (rules / "nonempty.yar").write_text('include "nonempty.inc"')
-    (rules / "nonempty.inc").write_text("rule NonemptyCaptureArtifact { condition: filesize > 0 }")
+    (rules / "nonempty.yar").write_text('include "left/branch.inc"\ninclude "right/branch.inc"')
+    for branch, rule in (("left", "NonemptyCaptureArtifact"), ("right", "NonemptyCaptureArtifactSibling")):
+        subtree = rules / branch
+        subtree.mkdir()
+        (subtree / "branch.inc").write_text('include "shared.inc"')
+        (subtree / "shared.inc").write_text(f"rule {rule} {{ condition: filesize > 0 }}")
     (rules / "broken.yar").write_text('include "missing.inc"')
     request = Docker.request
     started = []
@@ -119,7 +123,10 @@ def test_upload_routes_use_real_isolated_parsers(tmp_path, monkeypatch):
             restored = {item["path"] for item in saved.session_artifacts["carved"]}
             assert restored and all(Path(item).is_file() for item in restored)
             matches = [match for row in saved.yara_results["results"] for match in row["matches"]]
-            assert any(match["rule_name"] == "NonemptyCaptureArtifact" for match in matches)
+            assert {match["rule_name"] for match in matches} == {
+                "NonemptyCaptureArtifact",
+                "NonemptyCaptureArtifactSibling",
+            }
             assert all(match["file_path"] in restored for match in matches)
             assert saved.yara_results["rule_errors"] == ["broken"]
             assert "yara_rule_compile_failed" in result["warnings"]

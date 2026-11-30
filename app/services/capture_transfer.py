@@ -16,9 +16,18 @@ from app.contracts.perf import attach_perf
 from app.pipeline.progress import Progress, ProgressEvent
 from app.services.job_container import read_job_result
 
-MAX_CAPTURE_RESULT = 96 * 1024**2
-MAX_RECORDS = 300_000
-MAX_TOKENS = 6_000_000
+# Budget for every packet becoming a distinct flow, two endpoint artifacts per
+# packet, and Zeek display/analysis rows. The extra 25% covers wire overhead
+# and allows modestly larger custom runs without trusting the job's limit.
+_FLOW_ROWS = C.DEFAULT_PYSHARK_LIMIT * 5 // 4
+_ZEEK_TABLES = 32
+_DISPLAY_ROWS = _ZEEK_TABLES * C.ZEEK_DISPLAY_ROWS
+_ANALYSIS_ROWS = max(C.ZEEK_ANALYSIS_MAX_ROWS, C.DEFAULT_PYSHARK_LIMIT) * 5 // 4
+_ARTIFACT_ROWS = 2 * _FLOW_ROWS + _ANALYSIS_ROWS
+MAX_CAPTURE_RESULT = _FLOW_ROWS * 448 + _ARTIFACT_ROWS * 64 + _DISPLAY_ROWS * 512 + _ANALYSIS_ROWS * 256
+MAX_CAPTURE_RESULT += C.CARVE_MAX_FILES * 4096
+MAX_RECORDS = _FLOW_ROWS + _DISPLAY_ROWS + 3 * _ANALYSIS_ROWS + 64 * C.CARVE_MAX_FILES
+MAX_TOKENS = 100 * _FLOW_ROWS + 8 * _ARTIFACT_ROWS + 80 * _DISPLAY_ROWS + 112 * _ANALYSIS_ROWS
 MAX_STRING = 64 * 1024
 MAX_DEPTH = 64
 MAX_PROGRESS_BYTES = 12 * 1024
@@ -53,10 +62,12 @@ _TOKEN = re.compile(
     rb"(?P<literal>true|false|null)|(?P<space>[ \r\n\t]+)|(?P<syntax>[{}\[\],:])"
 )
 _ARRAY_LIMITS = {
+    "flows": _FLOW_ROWS,
     "carved_items": C.CARVE_MAX_FILES,
     "matches": 10_000,
     "pkt_times": C.MAX_FLOW_SAMPLES,
     "pkt_lens": C.MAX_FLOW_SAMPLES,
+    "frames": C.MAX_FLOW_SAMPLES,
     **{key: 256 for key in RESULT_STRINGS},
 }
 
@@ -128,8 +139,117 @@ def _records(value: object, limit: int = MAX_RECORDS) -> bool:
 
 
 def _flow_record(flow: dict) -> bool:
-    return all(isinstance(flow.get(key), str) for key in ("src", "dst", "sport", "dport", "proto")) and all(
-        type(flow.get(key)) is int and flow[key] >= 0 for key in ("count", "bytes")
+    if not all(_text(flow.get(key), 256) for key in ("src", "dst", "sport", "dport", "proto")) or not all(
+        _unsigned(flow.get(key)) for key in ("count", "bytes")
+    ):
+        return False
+    times, lengths, frames = (flow.get(key, []) for key in ("pkt_times", "pkt_lens", "frames"))
+    limit = min(flow["count"], C.MAX_FLOW_SAMPLES)
+    return (
+        isinstance(times, list)
+        and isinstance(lengths, list)
+        and isinstance(frames, list)
+        and len(times) == len(lengths) <= limit
+        and len(frames) <= limit
+        and all(_number(value) for value in times)
+        and all(_unsigned(value) for value in lengths)
+        and all(_unsigned(value) and value > 0 for value in frames)
+        and all(flow.get(key) is None or _number(flow[key]) for key in ("first_ts", "last_ts"))
+        and all(flow.get(key) is None or _unsigned(flow[key]) for key in ("frame_min", "frame_max"))
+        and all(flow.get(key) is None or _text(flow[key], 256) for key in ("mac_src", "mac_dst", "conn_uid"))
+        and flow.get("transport") in (None, "", "tcp", "udp")
+    )
+
+
+def _unsigned(value: object) -> bool:
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _number(value: object) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _text(value: object, limit: int = MAX_STRING) -> bool:
+    return isinstance(value, str) and len(value) <= limit
+
+
+def _strings(value: object, limit: int, width: int = MAX_STRING) -> bool:
+    return isinstance(value, list) and len(value) <= limit and all(_text(item, width) for item in value)
+
+
+def _features(features: dict) -> bool:
+    flows = features.get("flows", [])
+    artifacts = features.get("artifacts", {})
+    stats = features.get("parse_stats", {})
+    coverage = features.get("coverage", {})
+    if (
+        not _records(flows, _FLOW_ROWS)
+        or not all(_flow_record(flow) for flow in flows)
+        or sum(max(len(flow.get("pkt_times", [])), len(flow.get("frames", []))) for flow in flows) > _FLOW_ROWS
+        or not isinstance(artifacts, dict)
+        or artifacts.keys() - {"ips", "domains", "urls", "hashes", "ja3", "macs"}
+        or any(not _strings(rows, _ARTIFACT_ROWS) for rows in artifacts.values())
+        or not isinstance(stats, dict)
+        or any(key in stats and not _unsigned(stats[key]) for key in ("lines_read", "skipped_lines"))
+        or (stats.get("packet_limit") is not None and not _unsigned(stats["packet_limit"]))
+        or (stats.get("error") is not None and not _text(stats["error"]))
+        or any(type(stats.get(key, False)) is not bool for key in ("limit_reached", "timed_out", "scan_complete"))
+        or not isinstance(coverage, dict)
+        or not isinstance(coverage.get("zeek", {}), dict)
+    ):
+        return False
+    zeek_coverage = coverage.get("zeek", {})
+    return len(zeek_coverage) <= _ZEEK_TABLES and all(
+        isinstance(row, dict)
+        and all(
+            _unsigned(row.get(key, 0))
+            for key in ("total_rows", "loaded_rows", "analyzed_rows", "displayed_rows", "bad_lines")
+        )
+        and all(type(row.get(key, False)) is bool for key in ("analysis_truncated", "display_truncated"))
+        for row in zeek_coverage.values()
+    )
+
+
+def _section(fields: dict, lists: dict[str, int], objects: tuple[str, ...] = ()) -> bool:
+    return all(_records(fields.get(key, []), cap) for key, cap in lists.items()) and all(
+        isinstance(fields.get(key, {}), dict) for key in objects
+    )
+
+
+def _analysis_sections(fields: dict) -> bool:
+    dns = fields["dns_analysis"]
+    tls = fields["tls_analysis"]
+    return (
+        _section(
+            dns,
+            dict.fromkeys(("dga_detections", "tunneling_detections", "fast_flux_detections", "top_queried"), 256)
+            | {"query_velocity": _ANALYSIS_ROWS},
+            ("alerts", "nxdomain_analysis", "query_types", "response_codes"),
+        )
+        and _strings(dns.get("high_risk_domains", []), 2 * _ANALYSIS_ROWS)
+        and _section(tls, {"certificates": 256, "certificate_alerts": _DISPLAY_ROWS}, ("alerts", "zeek_ssl_summary"))
+        and _section(tls.get("zeek_ssl_summary", {}), {"entries": C.ZEEK_DISPLAY_ROWS})
+        and _section(
+            fields["http_analysis"],
+            dict.fromkeys(("ip_literal_hosts", "suspicious_user_agents", "periodic_posts", "basic_auth", "caps"), 256),
+            ("alerts",),
+        )
+        and _section(fields["notice_analysis"], {"notices": C.ZEEK_DISPLAY_ROWS, "findings": C.ZEEK_DISPLAY_ROWS})
+    )
+
+
+def _yara_match(match: dict) -> bool:
+    return (
+        _text(match.get("rule_name"), 256)
+        and _strings(match.get("rule_tags", []), 256, 256)
+        and _text(match.get("file_hash", ""), 64)
+        and isinstance(match.get("meta", {}), dict)
+        and all(type(value) in (bool, int, str) for value in match.get("meta", {}).values())
+        and _records(match.get("strings", []), 10)
+        and all(
+            _unsigned(item.get("offset")) and _text(item.get("identifier"), 256) and _text(item.get("data"))
+            for item in match.get("strings", [])
+        )
     )
 
 
@@ -156,44 +276,47 @@ def decode_result(raw: bytes) -> tuple[dict, Ja3Evidence, dict | None]:
     if (
         not isinstance(fields, dict)
         or fields.keys() != RESULT_FIELDS
-        or type(fields["packet_count"]) is not int
-        or fields["packet_count"] < 0
-        or type(fields["duration_seconds"]) not in (int, float)
-        or not math.isfinite(fields["duration_seconds"])
+        or not _unsigned(fields["packet_count"])
+        or not _number(fields["duration_seconds"])
         or fields["duration_seconds"] < 0
         or (fields["attack_mapping"] is not None and not isinstance(fields["attack_mapping"], dict))
         or any(not isinstance(fields[key], dict) for key in RESULT_OBJECTS)
-        or any(not _records(fields[key]) for key in RESULT_RECORDS)
-        or any(
-            not isinstance(fields[key], list)
-            or len(fields[key]) > 256
-            or any(not isinstance(item, str) or len(item) > 256 for item in fields[key])
-            for key in RESULT_STRINGS
-        )
+        or not _records(fields["beacon_df_records"], 256)
+        or not _records(fields["zeek_file_hashes"], C.ZEEK_DISPLAY_ROWS)
+        or not _records(fields["carved_items"], C.CARVE_MAX_FILES)
+        or any(not _strings(fields[key], 256, 256) for key in RESULT_STRINGS)
     ):
         raise ValueError("Invalid parser result fields")
-    features = fields["features"]
-    flows = features.get("flows", [])
     if (
-        not _records(flows)
-        or not all(_flow_record(flow) for flow in flows)
-        or not isinstance(features.get("artifacts", {}), dict)
-        or len(fields["zeek_tables"]) > 32
+        not _features(fields["features"])
+        or len(fields["zeek_tables"]) > _ZEEK_TABLES
         or any(not _records(rows, C.ZEEK_DISPLAY_ROWS) for rows in fields["zeek_tables"].values())
     ):
         raise ValueError("Invalid parser feature records")
+    if not _analysis_sections(fields) or any(
+        not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+        for item in fields["carved_items"]
+    ):
+        raise ValueError("Invalid parser analysis evidence")
     if (
         not isinstance(ja3, dict)
         or ja3.keys() != {"records", "summary", "coverage"}
-        or not _records(ja3["records"])
+        or not _records(ja3["records"], _ANALYSIS_ROWS)
+        or any(not _text(row.get("ja3", ""), 256) or not _text(row.get("ja3s", ""), 256) for row in ja3["records"])
         or not isinstance(ja3["summary"], dict)
+        or not _section(ja3["summary"], {"malware_ja3": _ANALYSIS_ROWS}, ("top_clients",))
         or ja3["coverage"] not in ("complete", "not_run", "unavailable")
     ):
         raise ValueError("Invalid parser JA3 evidence")
     if yara is not None and (
         not isinstance(yara, dict)
-        or not _records(yara.get("results"), 1_000)
-        or any(not _records(row.get("matches"), 10_000) for row in yara["results"])
+        or not _records(yara.get("results"), C.CARVE_MAX_FILES)
+        or any(
+            not _text(row.get("file_hash", ""), 64)
+            or not _records(row.get("matches"), 10_000)
+            or not all(_yara_match(match) for match in row["matches"])
+            for row in yara["results"]
+        )
     ):
         raise ValueError("Invalid parser YARA evidence")
     metrics = {}

@@ -16,6 +16,7 @@ CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
 def test_capture_execution_requires_explicit_opt_in_for_host_parsing(monkeypatch, jobs_mode):
     from app.services.capture_job import capture_execution
 
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
     if jobs_mode is None:
         monkeypatch.delenv("PCAP_HUNTER_JOBS_MODE", raising=False)
     else:
@@ -24,6 +25,28 @@ def test_capture_execution_requires_explicit_opt_in_for_host_parsing(monkeypatch
     assert capture_execution() == "container"
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     assert capture_execution() == "in-process"
+
+
+def test_host_fallback_checks_for_socket_added_after_startup(monkeypatch, tmp_path):
+    from app.security import capture_guard
+    from app.security.parser_exec import parser_command
+    from app.services.capture_job import capture_execution
+
+    lexists = capture_guard.os.path.lexists
+    monkeypatch.setattr(capture_guard, "_configured_sockets", set())
+    monkeypatch.setattr(capture_guard.os.path, "lexists", lambda path: Path(path) == socket and lexists(path))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    socket = tmp_path / "later.sock"
+    monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
+    assert capture_execution() == "in-process"
+    with capture_guard.guarded_parser_commands():
+        monkeypatch.delenv("PCAP_HUNTER_DOCKER_SOCKET")
+        socket.touch()
+        with pytest.raises(ValueError, match="Docker socket"):
+            capture_execution()
+        with pytest.raises(ValueError, match="Docker socket"):
+            parser_command(["tshark", "-r", str(CAPTURE)])
+        parser_command(["tshark", "--version"])
 
 
 def test_bind_job_container_isolation(tmp_path, monkeypatch):
@@ -107,9 +130,9 @@ def test_collect_result_is_bounded_and_rejects_symlinks(tmp_path):
 
 
 @pytest.mark.parametrize("expires_during_inspect", [False, True])
-@pytest.mark.parametrize("parsed_checkpoint", [False, True])
+@pytest.mark.parametrize("checkpoint_kind", ["count", "joined", "packet", "zeek", "split"])
 def test_container_deadline_removes_parser_before_returning_partial(
-    tmp_path, monkeypatch, expires_during_inspect, parsed_checkpoint
+    tmp_path, monkeypatch, expires_during_inspect, checkpoint_kind
 ):
     import pandas as pd
 
@@ -123,6 +146,27 @@ def test_container_deadline_removes_parser_before_returning_partial(
     capture = tmp_path / "uploads" / "capture.pcap"
     capture.parent.mkdir()
     copyfile(CAPTURE, capture)
+    packet_features = {
+        "flows": [
+            {
+                "src": "192.0.2.1",
+                "dst": "192.0.2.2",
+                "sport": "12345",
+                "dport": "443",
+                "proto": "tls",
+                "count": 12,
+                "bytes": 1000,
+            }
+        ]
+    }
+    zeek_tables = {"conn.log": pd.DataFrame([{"uid": "Ccheckpoint"}])}
+    expected_stages = {
+        "count": ["pcap_count"],
+        "joined": ["pyshark_pass", "zeek"],
+        "packet": ["pyshark_pass"],
+        "zeek": ["zeek"],
+        "split": ["pyshark_pass", "zeek"],
+    }[checkpoint_kind]
 
     class Engine:
         def json(self, method, path, payload=None):
@@ -146,34 +190,37 @@ def test_container_deadline_removes_parser_before_returning_partial(
             if method == "POST":
                 state.append("start")
                 capture.write_bytes(b"replacement")
-                if parsed_checkpoint:
-                    _publish_result(
-                        checkpoint.parent,
-                        PipelineResult(
-                            case_id="0123456789ab",
-                            packet_count=12,
-                            stages_run=["pyshark_pass", "zeek"],
-                            features={
-                                "flows": [
-                                    {
-                                        "src": "192.0.2.1",
-                                        "dst": "192.0.2.2",
-                                        "sport": "12345",
-                                        "dport": "443",
-                                        "proto": "tls",
-                                        "count": 12,
-                                        "bytes": 1000,
-                                    }
-                                ]
-                            },
-                            zeek_tables={"conn.log": pd.DataFrame([{"uid": "Ccheckpoint"}])},
-                        ),
-                        Ja3Evidence([], {}, "not_run"),
-                        None,
-                        name="parsed.json",
-                    )
-                else:
+                if checkpoint_kind == "count":
                     checkpoint.write_bytes(b"12")
+                else:
+                    # These files fit the byte cap, but their envelopes fail
+                    # validation. Recovery must continue after removal.
+                    (checkpoint.parent / "result.json").write_bytes(b'{"schema_version":999}')
+                    names = (
+                        {"parsed.json": expected_stages}
+                        if checkpoint_kind == "joined"
+                        else {
+                            "pyshark-pass.json" if stage == "pyshark_pass" else "zeek-parse.json": [stage]
+                            for stage in expected_stages
+                        }
+                    )
+                    if checkpoint_kind != "joined":
+                        (checkpoint.parent / "parsed.json").write_bytes(b'{"kind":"invalid"}')
+                    for name, stages in names.items():
+                        have_packets = "pyshark_pass" in stages
+                        _publish_result(
+                            checkpoint.parent,
+                            PipelineResult(
+                                case_id="0123456789ab",
+                                packet_count=12 if have_packets else 0,
+                                stages_run=stages,
+                                features=packet_features if have_packets else {},
+                                zeek_tables=zeek_tables if "zeek" in stages else {},
+                            ),
+                            Ja3Evidence([], {}, "not_run"),
+                            None,
+                            name=name,
+                        )
                 if not expires_during_inspect:
                     monkeypatch.setattr(JobDeadline, "expired", lambda self: True)
             else:
@@ -187,21 +234,22 @@ def test_container_deadline_removes_parser_before_returning_partial(
     result, ja3, yara = run_capture_job(
         str(capture),
         "0123456789ab",
-        PipelineOptions(deadline=JobDeadline.after(60), pre_count=not parsed_checkpoint),
+        PipelineOptions(deadline=JobDeadline.after(60), pre_count=checkpoint_kind == "count"),
         CallbackProgress(lambda event: None),
         roots=(capture.parent,),
         staging=tmp_path,
     )
     assert state == ["create", "start", "remove"]
     assert result.case_id == "0123456789ab"
-    assert result.packet_count == 12
+    assert result.packet_count == (0 if checkpoint_kind == "zeek" else 12)
     assert result.capture_input.sha256 == hashlib.sha256(CAPTURE.read_bytes()).hexdigest()
     assert result.capture_input.byte_count == CAPTURE.stat().st_size
-    assert result.stages_run == (["pyshark_pass", "zeek"] if parsed_checkpoint else ["pcap_count"])
+    assert result.stages_run == expected_stages
     assert result.warnings == ["job_deadline"]
-    assert ja3.coverage == ("not_run" if parsed_checkpoint else "unavailable")
-    if parsed_checkpoint:
+    assert ja3.coverage == ("unavailable" if checkpoint_kind == "count" else "not_run")
+    if "pyshark_pass" in expected_stages:
         assert result.features["flows"][0]["count"] == 12
+    if "zeek" in expected_stages:
         assert result.zeek_tables["conn.log"] == [{"uid": "Ccheckpoint"}]
     assert yara is None
 

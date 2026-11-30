@@ -36,6 +36,7 @@ def test_supervisor_command_delegates_to_existing_entrypoint(monkeypatch):
 
 def test_analyze_uses_offline_options_and_emits_json(monkeypatch, capsys):
     calls = []
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
 
     def fake_run(pcap_path, case_id, options, progress):
         calls.append((pcap_path, case_id, options, progress))
@@ -59,9 +60,23 @@ def test_analyze_rejects_missing_capture(capsys, tmp_path):
     assert "does not exist" in capsys.readouterr().err
 
 
+def test_analyze_refuses_docker_socket_before_parsing(monkeypatch, tmp_path, caplog):
+    socket = tmp_path / "docker.sock"
+    socket.touch()
+    monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
+
+    def blocked(*args, **kwargs):
+        pytest.fail("The CLI must refuse to start the parser")
+
+    monkeypatch.setattr("app.pipeline.runner.run_pipeline", blocked)
+    assert cli.main(["analyze", str(TINY_PCAP)]) == 1
+    assert "Docker socket" in caplog.text
+
+
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark is required for a real capture parse")
 def test_analyze_tiny_capture_through_real_tshark(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
 
     assert cli.main(["analyze", str(TINY_PCAP), "--no-zeek", "--no-carve"]) == 0
     output = json.loads(capsys.readouterr().out)

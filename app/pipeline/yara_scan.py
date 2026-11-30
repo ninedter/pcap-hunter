@@ -252,8 +252,13 @@ class YARAScanner:
 
             # Find all .yar and .yara files
             for ext in ["*.yar", "*.yara"]:
-                for rule_file in rules_dir.rglob(ext):
+                for rule_file in sorted(rules_dir.rglob(ext)):
                     namespace = rule_file.stem
+                    if self._isolated_rules and namespace in rule_files:
+                        ordinal = 2
+                        while f"{namespace}_{ordinal}" in rule_files:
+                            ordinal += 1
+                        namespace = f"{namespace}_{ordinal}"
                     rule_files[namespace] = str(rule_file)
 
         if not rule_files:
@@ -282,13 +287,18 @@ class YARAScanner:
         roots = [root.resolve() for root in self._rules_dirs]
 
         def compile_files(files: dict[str, str]):
-            sources = {namespace: {path: Path(path)} for namespace, path in files.items()}
+            ancestry = {namespace: [(path, Path(path))] for namespace, path in files.items()}
 
             def include(name, including, namespace):
-                known = sources.get(namespace, {})
-                source = known.get(including)
-                if source is None:
+                active = ancestry.get(namespace, [])
+                # libyara supplies the original include spelling, which can
+                # repeat in sibling trees. Resolve it on the active branch.
+                parents = [index for index, (alias, path) in enumerate(active) if including in (alias, str(path))]
+                if len(parents) != 1 or Path(name).is_absolute():
                     return None
+                index = parents[0]
+                source = active[index][1]
+                del active[index + 1 :]
                 root = next((root for root in roots if source.is_relative_to(root)), None)
                 target = source.parent / name
                 try:
@@ -299,10 +309,9 @@ class YARAScanner:
                         data = handle.read(4 * 1024**2 + 1)
                     if len(data) > 4 * 1024**2:
                         return None
-                    if name in known and known[name] != resolved:
+                    if any(path == resolved for _, path in active):
                         return None
-                    known[name] = resolved
-                    known[str(resolved)] = resolved
+                    active.append((name, resolved))
                     return data.decode()
                 except (OSError, ValueError):
                     return None

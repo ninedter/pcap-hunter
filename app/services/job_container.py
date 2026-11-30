@@ -129,16 +129,33 @@ def read_regular(path, maximum):
     return json.loads(_read_regular_bytes(path, maximum, "Invalid job input"))
 
 
-def _read_regular_bytes(path: Path, maximum: int, error_message: str) -> bytes:
+@contextmanager
+def _open_regular(path: Path, maximum: int, error_message: str):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         metadata = os.fstat(source.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > maximum:
             raise ValueError(error_message)
-        raw = source.read(maximum + 1)
-        if len(raw) > maximum:
-            raise ValueError(error_message)
-        return raw
+        yield source
+
+
+def read_bounded_result(source, maximum: int, error_message: str = "Invalid job result") -> bytes:
+    raw = source.read(maximum + 1)
+    if len(raw) > maximum:
+        raise ValueError(error_message)
+    return raw
+
+
+def _read_regular_bytes(path: Path, maximum: int, error_message: str) -> bytes:
+    with _open_regular(path, maximum, error_message) as source:
+        return read_bounded_result(source, maximum, error_message)
+
+
+@contextmanager
+def open_job_result(path: Path, maximum: int):
+    """Pin a regular result file while its writer is being removed."""
+    with _open_regular(path, maximum, "Invalid job result") as source:
+        yield source
 
 
 def read_job_result(path: Path, maximum: int = MAX_RESULT) -> bytes | None:

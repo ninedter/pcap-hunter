@@ -328,6 +328,7 @@ def run_pipeline(
     *,
     packet_count_checkpoint: Callable[[int], None] | None = None,
     parsing_checkpoint: Callable[[PipelineResult], None] | None = None,
+    parse_stage_checkpoint: Callable[[str, PipelineResult], None] | None = None,
 ) -> PipelineResult:
     """Run the 10-stage pipeline against ``pcap_path`` and return a structured result.
 
@@ -526,23 +527,47 @@ def run_pipeline(
                 warnings.append(WARNING_ZEEK_NO_LOGS)
             h.done("Zeek produced no logs.")
 
+    def checkpoint_stage(stage: str) -> None:
+        if parse_stage_checkpoint is None or stage not in stages_run:
+            return
+        packet_stage = stage == "pyshark_pass"
+        stage_features = features if packet_stage else {"coverage": {"zeek": zeek_coverage}}
+        parse_stats = stage_features.get("parse_stats", {})
+        parse_stage_checkpoint(
+            stage,
+            PipelineResult(
+                case_id=case_id,
+                packet_count=total_pkts if total_pkts is not None else parse_stats.get("lines_read", 0),
+                duration_seconds=time.time() - start,
+                stages_run=[name for name in stages_run if name in ("pcap_count", stage)],
+                warnings=list(warnings),
+                features=stage_features,
+                zeek_tables={} if packet_stage else zeek_tables,
+                zeek_log_paths={} if packet_stage else zeek_log_paths,
+                capture_metrics={"perf": perf.to_block()},
+            ),
+        )
+
     if options.do_pyshark and options.do_zeek:
         # Create phase handles on the main thread (widget creation needs ScriptRunContext),
         # then pass them to worker threads which only update existing widgets.
         h_pyshark = progress.start_phase("Parsing Packets")
         h_zeek = progress.start_phase("Zeek processing")
         with perf.parallel("parse"), ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline") as pool:
-            futures = [pool.submit(_run_pyshark, h_pyshark), pool.submit(_run_zeek, h_zeek)]
+            futures = {pool.submit(_run_pyshark, h_pyshark): "pyshark_pass", pool.submit(_run_zeek, h_zeek): "zeek"}
             for fut in as_completed(futures):
                 fut.result()  # re-raises if the callable raised past our try/except
+                checkpoint_stage(futures[fut])
         _emit_heartbeat()
     elif options.do_pyshark:
         h_pyshark = progress.start_phase("Parsing Packets")
         _run_pyshark(h_pyshark)
+        checkpoint_stage("pyshark_pass")
         _emit_heartbeat()
     elif options.do_zeek:
         h_zeek = progress.start_phase("Zeek processing")
         _run_zeek(h_zeek)
+        checkpoint_stage("zeek")
         _emit_heartbeat()
 
     # Merge Zeek DNS queries into artifacts (only meaningful when both stages ran)

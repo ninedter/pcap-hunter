@@ -38,6 +38,7 @@ from app.database.repository import CaseRepository
 @pytest.fixture(autouse=True)
 def _restore_process_role(monkeypatch):
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
     original = queue_mod._process_role
     yield
     queue_mod._process_role = original
@@ -392,7 +393,9 @@ def test_enqueue_records_the_dispatching_process(repo, tmp_path, monkeypatch):
 
     owner = parse_owner_token(repo.get_job(job_id).owner_token)
     assert (owner.role, owner.pid) == ("web", os.getpid())
-    assert submitted[0][0] is _worker_run
+    task = submitted[0][0]
+    assert task.func is _worker_run
+    assert task.keywords == {"capture_mode": "in-process"}
     assert submitted[0][-1] == process_owner_token(), "the worker is told who owns the job"
 
 

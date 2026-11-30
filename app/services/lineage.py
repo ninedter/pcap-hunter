@@ -59,6 +59,14 @@ _DISPLAY_LOGS = {
     "notice.log": ("notice", "zeek.notice"),
     "files.log": ("files", "zeek.files"),
 }
+_ZEEK_CUT_FIELDS = {
+    "conn.log": "uid id.orig_h id.orig_p id.resp_h id.resp_p proto ts duration",
+    "dns.log": "uid id.orig_h id.resp_h query qtype_name rcode_name ts",
+    "http.log": "uid id.orig_h id.resp_h method host uri status_code ts",
+    "ssl.log": "uid id.orig_h id.resp_h server_name version ts",
+    "notice.log": "uid id.orig_h id.resp_h note msg ts",
+    "files.log": "fuid conn_uids tx_hosts rx_hosts mime_type filename ts",
+}
 
 
 class LineageError(Exception):
@@ -158,6 +166,7 @@ def _float_or_none(value: Any) -> float | None:
 
 
 def _port_text(value: Any) -> str | None:
+    """TCP/UDP port, or None. Unicode digits are rejected before ``int``."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, float):
@@ -165,14 +174,33 @@ def _port_text(value: Any) -> str | None:
             return None
         value = int(value)
     text = str(value).strip()
-    if text.endswith(".0") and text[:-2].isdigit():
+    if text.endswith(".0"):
         text = text[:-2]
-    if not text.isdigit():
+    if not text.isascii() or not text.isdigit():
         return None
-    number = int(text)
+    try:
+        number = int(text)
+    except ValueError:
+        return None
     if not 0 <= number <= 65535:
         return None
     return str(number)
+
+
+def _transport(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"tcp", "udp"} else ""
+
+
+def _normal_host(value: Any) -> str | None:
+    host = _host(value)
+    if host is None:
+        return None
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return host
+    return address.compressed
 
 
 def _host(value: Any) -> str | None:
@@ -223,55 +251,101 @@ def _flow_frames(flow: dict[str, Any]) -> list[int]:
     return []
 
 
-def _times_overlap(first: float | None, last: float | None, conn_ts: float | None) -> bool:
-    """Require overlap only when both the flow and the conn row have times."""
-    if conn_ts is None or (first is None and last is None):
+def _intervals_overlap(
+    flow_start: float | None,
+    flow_end: float | None,
+    conn_start: float | None,
+    conn_end: float | None,
+) -> bool:
+    """True when the two closed intervals overlap. Missing times do not exclude a row."""
+    if conn_start is None or (flow_start is None and flow_end is None):
         return True
-    start = first if first is not None else last
-    end = last if last is not None else first
+    start = flow_start if flow_start is not None else flow_end
+    end = flow_end if flow_end is not None else flow_start
     if start is None or end is None:
         return True
-    return (start - 1) <= conn_ts <= (end + 1)
+    if start > end:
+        start, end = end, start
+    finish = conn_start if conn_end is None else conn_end
+    if finish < conn_start:
+        finish = conn_start
+    return conn_start <= end and start <= finish
+
+
+def _conn_bounds(row: dict[str, Any]) -> tuple[float | None, float | None]:
+    start = _float_or_none(row.get("ts"))
+    if start is None:
+        return None, None
+    duration = _float_or_none(row.get("duration"))
+    if duration is None or duration < 0:
+        return start, start
+    return start, start + duration
+
+
+def _index_conn_row(
+    index: dict[tuple[str, str, str, str, str], list[tuple[float | None, float | None, str]]], row: Any
+) -> None:
+    if not isinstance(row, dict):
+        return
+    uid = clean_uid(row.get("uid"))
+    src = _normal_host(row.get("id.orig_h"))
+    dst = _normal_host(row.get("id.resp_h"))
+    sport = _port_text(row.get("id.orig_p"))
+    dport = _port_text(row.get("id.resp_p"))
+    if not uid or not src or not dst or sport is None or dport is None:
+        return
+    start, end = _conn_bounds(row)
+    index.setdefault((src, sport, dst, dport, _transport(row.get("proto"))), []).append((start, end, uid))
 
 
 def attach_conn_uids(flows: list[dict[str, Any]], conn_log_path: str | None) -> None:
-    """Stamp conn uids onto flows and attach evidence when a uid or frame exists.
+    """Stamp a conn uid onto a flow only when one connection supports it.
 
     ``conn.log`` is read here, up to ``ZEEK_ANALYSIS_MAX_ROWS``, because the
     runner's display load of that log is capped at ``ZEEK_DISPLAY_ROWS`` and
-    must stay that way. Rows without ports are ignored so a port-less conn
-    sample cannot be attributed to a flow.
+    must stay that way. A row that cannot be parsed is skipped. If the log
+    cannot be loaded, flows still keep frame evidence. Several overlapping
+    connections omit the uid rather than attributing every flow to the first.
     """
     if not flows:
         return
-    index: dict[tuple[str, str, str, str], list[tuple[float | None, str]]] = {}
+    index: dict[tuple[str, str, str, str, str], list[tuple[float | None, float | None, str]]] = {}
     if conn_log_path:
-        from app.pipeline.zeek import load_zeek_any
-
-        cap = C.ZEEK_ANALYSIS_MAX_ROWS if C.ZEEK_ANALYSIS_MAX_ROWS > 0 else None
-        frame = load_zeek_any(conn_log_path, max_rows=cap)
         try:
-            if not frame.empty:
-                for row in frame.to_dict(orient="records"):
-                    uid = clean_uid(row.get("uid"))
-                    src = _host(row.get("id.orig_h"))
-                    dst = _host(row.get("id.resp_h"))
-                    sport = _port_text(row.get("id.orig_p"))
-                    dport = _port_text(row.get("id.resp_p"))
-                    if not uid or not src or not dst or sport is None or dport is None:
-                        continue
-                    index.setdefault((src, sport, dst, dport), []).append((_float_or_none(row.get("ts")), uid))
-        finally:
-            del frame
+            from app.pipeline.zeek import load_zeek_any
+
+            cap = C.ZEEK_ANALYSIS_MAX_ROWS if C.ZEEK_ANALYSIS_MAX_ROWS > 0 else None
+            frame = load_zeek_any(conn_log_path, max_rows=cap)
+        except Exception:
+            logger.warning("conn log unreadable; keeping frame-only lineage", exc_info=True)
+            frame = None
+        if frame is not None:
+            try:
+                if not frame.empty:
+                    for row in frame.to_dict(orient="records"):
+                        try:
+                            _index_conn_row(index, row)
+                        except Exception:
+                            logger.warning("Skipped a malformed conn row", exc_info=True)
+            finally:
+                del frame
 
     for flow in flows:
         if not isinstance(flow, dict):
             continue
-        uid = _matching_uid(flow, index)
+        try:
+            uids = _matching_uids(flow, index)
+        except Exception:
+            logger.warning("Skipped conn attribution for one flow", exc_info=True)
+            uids = []
         frames = _flow_frames(flow)
-        if uid:
+        uid = uids[0] if len(uids) == 1 else None
+        if len(uids) != 1:
+            flow.pop("uid", None)
+        else:
             flow["uid"] = uid
-        if not uid and not frames:
+        if uid is None and not frames:
+            flow.pop("evidence", None)
             continue
         flow["evidence"] = [
             EvidenceRef(
@@ -280,29 +354,36 @@ def attach_conn_uids(flows: list[dict[str, Any]], conn_log_path: str | None) -> 
                 frames=frames,
                 t0=_float_or_none(flow.get("first_ts")),
                 t1=_float_or_none(flow.get("last_ts")),
-                src=_host(flow.get("src")),
-                dst=_host(flow.get("dst")),
+                src=_normal_host(flow.get("src")),
+                dst=_normal_host(flow.get("dst")),
             ).to_dict()
         ]
 
 
-def _matching_uid(
+def _matching_uids(
     flow: dict[str, Any],
-    index: dict[tuple[str, str, str, str], list[tuple[float | None, str]]],
-) -> str | None:
-    src = _host(flow.get("src"))
-    dst = _host(flow.get("dst"))
+    index: dict[tuple[str, str, str, str, str], list[tuple[float | None, float | None, str]]],
+) -> list[str]:
+    src = _normal_host(flow.get("src"))
+    dst = _normal_host(flow.get("dst"))
     sport = _port_text(flow.get("sport"))
     dport = _port_text(flow.get("dport"))
     if not src or not dst or sport is None or dport is None:
-        return None
+        return []
+    transport = _transport(flow.get("transport")) or _transport(flow.get("proto"))
     first = _float_or_none(flow.get("first_ts"))
     last = _float_or_none(flow.get("last_ts"))
+    found: list[str] = []
+    seen: set[str] = set()
+    protos = (transport, "") if transport else ("",)
     for key in ((src, sport, dst, dport), (dst, dport, src, sport)):
-        for conn_ts, uid in index.get(key, []):
-            if _times_overlap(first, last, conn_ts):
-                return uid
-    return None
+        for proto in protos:
+            for conn_start, conn_end, uid in index.get((*key, proto), []):
+                if uid in seen or not _intervals_overlap(first, last, conn_start, conn_end):
+                    continue
+                seen.add(uid)
+                found.append(uid)
+    return found
 
 
 def evidence_from_dns_records(records: list[Any], *, limit: int = _EVIDENCE_CAP) -> list[dict[str, Any]]:
@@ -510,6 +591,22 @@ def _display_filter(query: LineageQuery) -> str | None:
     return _bounded_filter(" && ".join(clauses))
 
 
+def _zeek_commands(uid: str, log: str) -> tuple[str, str]:
+    """Uid-selective jq and zeek-cut commands for one supported log shape."""
+    quoted_uid = shlex.quote(uid)
+    quoted_log = shlex.quote(log)
+    if log == "files.log":
+        jq_filter = "select((.conn_uids // []) | index($uid))"
+        awk = f'awk -F \'\\t\' -v uid={quoted_uid} \'index("," $2 ",", "," uid ",")\''
+    else:
+        jq_filter = "select(.uid == $uid)"
+        awk = f"awk -F '\\t' -v uid={quoted_uid} '$1 == uid'"
+    fields = _ZEEK_CUT_FIELDS[log]
+    jq = f"jq -c --arg uid {quoted_uid} '{jq_filter}' {quoted_log}"
+    zeek_cut = f"zeek-cut {fields} < {quoted_log} | {awk}"
+    return jq, zeek_cut
+
+
 def build_lineage_filters(analysis: Any, query: LineageQuery) -> LineageFilterResponse:
     """Build tshark, jq, and zeek-cut commands from validated fields only."""
     display = _display_filter(query)
@@ -518,11 +615,7 @@ def build_lineage_filters(analysis: Any, query: LineageQuery) -> LineageFilterRe
     if display:
         tshark = f"tshark -r {shlex.quote(name)} -n -Y {shlex.quote(display)}"
     uid = clean_uid(query.uid) if query.uid else None
-    jq = None
-    zeek_cut = None
-    if uid and query.log:
-        jq = f"jq -c --arg uid {shlex.quote(uid)} 'select(.uid == $uid)' {shlex.quote(query.log)}"
-        zeek_cut = f"zeek-cut uid id.orig_h id.orig_p id.resp_h id.resp_p ts < {shlex.quote(query.log)}"
+    jq, zeek_cut = _zeek_commands(uid, query.log) if uid and query.log else (None, None)
     if tshark is None and jq is None:
         raise LineageError(422, "empty_filter")
     return LineageFilterResponse(filter=display, tshark=tshark, jq=jq, zeek_cut=zeek_cut)

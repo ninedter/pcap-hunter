@@ -125,6 +125,96 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
     assert "uid" not in framed
 
 
+def test_conn_join_omits_an_ambiguous_uid_and_uses_transport_and_duration(tmp_path):
+    """Two overlapping conns must not share one uid. A long reverse conn still matches."""
+    conn = _write_conn(
+        tmp_path / "conn.log",
+        [
+            {
+                "ts": CAPTURE_TS,
+                "duration": 30,
+                "uid": "Ctcp1",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS + 1,
+                "duration": 4,
+                "uid": "Ctcp2",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS,
+                "duration": 2,
+                "uid": "Cudp",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "udp",
+            },
+            {
+                "ts": CAPTURE_TS,
+                "duration": 10,
+                "uid": "Chttp",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50001,
+                "id.resp_h": SERVER,
+                "id.resp_p": 80,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS,
+                "duration": 30,
+                "uid": "Csameport",
+                "id.orig_h": "2001:db8:0:0:0:0:0:1",
+                "id.orig_p": 4444,
+                "id.resp_h": "2001:db8::2",
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+        ],
+    )
+    reused = _flow(transport="tcp", frames=[7], frame_min=7, frame_max=12)
+    udp = _flow(transport="udp", proto="udp")
+    tcp_only = _flow(proto="tcp", start=CAPTURE_TS + 20)
+    http = _flow(proto="http", transport="tcp", sport="50001", dport="80")
+    highest_layer = _flow(proto="http", sport="50001", dport="80")
+    reverse = _flow(
+        src="2001:db8::2",
+        dst="2001:db8::1",
+        sport="4444",
+        dport="4444",
+        proto="tcp",
+        transport="tcp",
+        start=CAPTURE_TS + 5,
+    )
+    bare = _flow(transport="tcp", frames=[7])
+    attach_conn_uids([reused, udp, tcp_only, http, highest_layer, reverse], conn)
+    attach_conn_uids([bare], None)
+
+    assert "uid" not in reused
+    assert reused["evidence"][0]["source"] == "tshark.flow"
+    assert reused["evidence"][0]["uid"] is None
+    assert reused["evidence"][0]["frames"] == [7]
+    assert udp["uid"] == "Cudp"
+    assert tcp_only["uid"] == "Ctcp1"
+    assert http["uid"] == "Chttp"
+    assert "uid" not in highest_layer
+    assert reverse["uid"] == "Csameport"
+    assert reverse["evidence"][0]["source"] == "zeek.conn"
+    assert bare["evidence"][0]["source"] == "tshark.flow"
+    assert bare["evidence"][0]["frames"] == [7]
+    assert "uid" not in bare
+
+
 def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
     marked = _flow(
         evidence=[
@@ -442,6 +532,126 @@ def test_runner_attaches_conn_uids_without_raising_the_display_loader_cap(tmp_pa
     assert "evidence" not in plain
 
 
+def test_malformed_conn_rows_do_not_drop_later_matches_or_frames(tmp_path):
+    """A Unicode digit port must not abort the log, and a bad file keeps frames."""
+    conn = _write_conn(
+        tmp_path / "conn.log",
+        [
+            {
+                "ts": CAPTURE_TS,
+                "uid": "Cbadport",
+                "id.orig_h": CLIENT,
+                "id.orig_p": "٤٤٣",
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS + 1,
+                "duration": 5,
+                "uid": "Cgood",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+        ],
+    )
+    good = _flow(transport="tcp")
+    framed = _flow(src="192.0.2.8", dst="192.0.2.9", sport="9", dport="9", frames=[4], frame_min=4, frame_max=4)
+    attach_conn_uids([good, framed], conn)
+    assert good["uid"] == "Cgood"
+    assert framed["evidence"][0]["source"] == "tshark.flow"
+    assert framed["evidence"][0]["frames"] == [4]
+
+    broken = tmp_path / "not-a-log"
+    broken.mkdir()
+    survivor = _flow(frames=[11, 12], frame_min=11, frame_max=40)
+    attach_conn_uids([survivor], str(broken))
+    assert "uid" not in survivor
+    assert survivor["evidence"][0]["source"] == "tshark.flow"
+    assert survivor["evidence"][0]["frames"] == [11, 12]
+    assert survivor["evidence"][0]["uid"] is None
+
+
+def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
+    """files.log ids live in conn_uids. A scalar uid filter misses that row."""
+    analysis = Analysis(pcap_path="capture.pcap", pcap_hash="ab" * 32)
+    files = build_lineage_filters(analysis, LineageQuery(uid="Cfile1", log="files.log"))
+    conn = build_lineage_filters(analysis, LineageQuery(uid="Ckeep", log="conn.log"))
+    assert "select(.uid == $uid)" not in files.jq
+    assert "conn_uids" in files.jq
+    assert "conn_uids" in files.zeek_cut
+
+    tsv = tmp_path / "tsv"
+    tsv.mkdir()
+    (tsv / "conn.log").write_text(
+        "#separator \\x09\n"
+        "#set_separator\t,\n"
+        "#empty_field\t(empty)\n"
+        "#unset_field\t-\n"
+        "#path\tconn\n"
+        "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tduration\n"
+        "#types\ttime\tstring\taddr\tport\taddr\tport\tenum\tinterval\n"
+        "1700000000.000000\tCkeep\t10.0.0.5\t50000\t203.0.113.9\t4444\ttcp\t1.0\n"
+        "1700000000.000000\tCdrop\t10.0.0.6\t50000\t203.0.113.9\t4444\ttcp\t1.0\n",
+        encoding="utf-8",
+    )
+    (tsv / "files.log").write_text(
+        "#separator \\x09\n"
+        "#set_separator\t,\n"
+        "#empty_field\t(empty)\n"
+        "#unset_field\t-\n"
+        "#path\tfiles\n"
+        "#fields\tts\tfuid\tconn_uids\ttx_hosts\trx_hosts\tmime_type\tfilename\n"
+        "#types\ttime\tstring\tset[string]\tset[addr]\tset[addr]\tstring\tstring\n"
+        "1700000000.000000\tF1\tCfile1,Cother\t10.0.0.5\t203.0.113.9\tapplication/x-dosexec\tevil.exe\n"
+        "1700000000.000000\tF2\tCnope\t10.0.0.5\t203.0.113.9\ttext/plain\tok.txt\n"
+        "1700000000.000000\tF3\tCfile10\t10.0.0.5\t203.0.113.9\ttext/plain\tprefix.txt\n",
+        encoding="utf-8",
+    )
+    conn_rows = _run_copy_command(conn.zeek_cut, tsv)
+    assert "Ckeep" in conn_rows
+    assert "Cdrop" not in conn_rows
+    file_rows = _run_copy_command(files.zeek_cut, tsv)
+    assert "F1" in file_rows
+    assert "Cfile1" in file_rows
+    assert "F2" not in file_rows
+    assert "Cfile10" not in file_rows
+
+    js = tmp_path / "json"
+    js.mkdir()
+    (js / "conn.log").write_text(
+        '{"uid":"Ckeep","id.orig_h":"10.0.0.5"}\n{"uid":"Cdrop","id.orig_h":"10.0.0.6"}\n',
+        encoding="utf-8",
+    )
+    (js / "files.log").write_text(
+        '{"fuid":"F1","conn_uids":["Cfile1","Cother"]}\n'
+        '{"fuid":"F2","uid":"Cfile1","conn_uids":["Cnope"]}\n'
+        '{"fuid":"F3","conn_uids":["Cfile10"]}\n',
+        encoding="utf-8",
+    )
+    conn_json = _run_copy_command(conn.jq, js)
+    assert "Ckeep" in conn_json
+    assert "Cdrop" not in conn_json
+    file_json = _run_copy_command(files.jq, js)
+    assert '"fuid":"F1"' in file_json.replace(" ", "")
+    assert "F2" not in file_json
+    assert "F3" not in file_json
+    scalar = _run_copy_command("jq -c 'select(.uid == \"Cfile1\")' files.log", js)
+    assert "F1" not in scalar
+    assert "F2" in scalar
+
+
+def _run_copy_command(command: str, cwd: Path) -> str:
+    completed = subprocess.run(
+        f"set -o pipefail; {command}", shell=True, cwd=cwd, capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
 def test_broken_conn_log_does_not_fail_the_pipeline(tmp_path, monkeypatch):
     import app.pipeline.runner as R
     from app.pipeline.progress import CallbackProgress
@@ -580,7 +790,10 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
     assert frames.filter == "frame.number in {1 2 3}"
     assert frames.tshark == "tshark -r demo.pcap -n -Y 'frame.number in {1 2 3}'"
     assert frames.jq == "jq -c --arg uid Cabc123 'select(.uid == $uid)' conn.log"
-    assert frames.zeek_cut == "zeek-cut uid id.orig_h id.orig_p id.resp_h id.resp_p ts < conn.log"
+    assert frames.zeek_cut == (
+        "zeek-cut uid id.orig_h id.orig_p id.resp_h id.resp_p proto ts duration < conn.log | "
+        "awk -F '\\t' -v uid=Cabc123 '$1 == uid'"
+    )
 
     window = build_lineage_filters(
         analysis,

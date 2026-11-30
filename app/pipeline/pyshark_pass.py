@@ -231,9 +231,16 @@ def parse_pcap_pyshark(
             if not src or not dst:
                 continue
 
-            # Ports
+            # Ports. ``proto`` stays the highest layer; ``transport`` is the L4
+            # protocol a later filter needs so HTTP and TLS keep their ports.
             sport = _first(tcp_sport or udp_sport)
             dport = _first(tcp_dport or udp_dport)
+            if tcp_sport or tcp_dport:
+                transport = "tcp"
+            elif udp_sport or udp_dport:
+                transport = "udp"
+            else:
+                transport = ""
 
             # Protocol (highest layer)
             # frame.protocols is like "eth:ethertype:ip:tcp:http"
@@ -251,6 +258,7 @@ def parse_pcap_pyshark(
                     "sport": str(sport),
                     "dport": str(dport),
                     "proto": proto,
+                    "transport": transport,
                     "count": 0,
                     # True totals tracked as scalars — these stay correct
                     # beyond the MAX_FLOW_SAMPLES cap on the lists below.

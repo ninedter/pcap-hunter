@@ -11,7 +11,8 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -84,24 +85,32 @@ def test_generate_returns_text(server):
     assert kwargs["model"] == "gpt-5" and kwargs["system_prompt"] == "sys" and kwargs["prompt"] == "hello"
 
 
-def test_generate_passes_remaining_job_budget_to_cli(server):
-    payload = {"cli": "codex", "model": "", "system_prompt": "sys", "prompt": "hello", "timeout_seconds": 0.25}
-    with patch.object(subscription_cli, "run_subscription_cli", return_value="report") as run:
+@pytest.mark.parametrize("queued_seconds", [3, 10])
+def test_generate_charges_queue_wait_to_job_budget(server, queued_seconds):
+    payload = {"cli": "codex", "model": "", "system_prompt": "sys", "prompt": "hello", "timeout_seconds": 10}
+    clock = SimpleNamespace(now=100.0)
+
+    def acquire(*, timeout):
+        assert timeout == 10
+        clock.now += queued_seconds
+        return True
+
+    lock = MagicMock()
+    lock.acquire.side_effect = acquire
+    with (
+        patch.object(subscription_bridge, "time", SimpleNamespace(monotonic=lambda: clock.now)),
+        patch.object(subscription_bridge, "_GENERATE_LOCK", lock),
+        patch.object(subscription_cli, "run_subscription_cli", return_value="report") as run,
+    ):
         status, body = _call(server, "/v1/generate", method="POST", body=payload)
-    assert status == 200 and body == {"text": "report"}
-    assert 0 < run.call_args.kwargs["timeout"] <= 0.25
 
-
-def test_generate_rejects_expired_budget_while_queued(server):
-    payload = {"cli": "codex", "model": "", "system_prompt": "sys", "prompt": "hello", "timeout_seconds": 0.02}
-    assert subscription_bridge._GENERATE_LOCK.acquire(blocking=False)
-    try:
-        with patch.object(subscription_cli, "run_subscription_cli") as run:
-            status, body = _call(server, "/v1/generate", method="POST", body=payload)
-    finally:
-        subscription_bridge._GENERATE_LOCK.release()
-    assert status == 503 and body["error"] == "timeout"
-    run.assert_not_called()
+    lock.release.assert_called_once()
+    if queued_seconds == 10:
+        assert status == 503 and body["error"] == "timeout"
+        run.assert_not_called()
+    else:
+        assert status == 200 and body == {"text": "report"}
+        assert run.call_args.kwargs["timeout"] == 7
 
 
 def test_generate_maps_cli_errors(server):

@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -535,6 +536,7 @@ def create_app() -> FastAPI:
         generated_token = secrets.token_urlsafe(32)
         launch_token = generated_token
     app.state.generated_ui_token = generated_token
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
     app.add_middleware(LocalWorkbenchMiddleware, launch_token=launch_token)
     app.include_router(local_agent_router)
     app.include_router(lineage_router)

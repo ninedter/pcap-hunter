@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from app.api.deps import get_repo, require_feed_scope
-from app.api.feed import IOCFilter, parse_feed_timestamp, query_iocs
+from app.api.feed import InvalidFeedCursor, IOCFilter, parse_feed_timestamp, query_ioc_page
 from app.utils.export import _sanitize_csv_value
 
 router = APIRouter(prefix="/api/v1", tags=["egress"])
@@ -28,38 +28,15 @@ def _build_filter(
     case_id: str | None,
     limit: int,
     cursor: str | None,
-) -> IOCFilter:
-    """Validate feed query parameters.
-
-    Paging limitation: ``cursor`` is a plain row offset into the feed ordered by
-    newest ``last_seen`` first. It is not a snapshot — if indicators are added
-    or removed between page requests, later pages can repeat or skip rows. For
-    an exact incremental pull, page until ``next_cursor`` is null and then
-    poll with ``since`` set to the time of the previous pull.
-
-    ``since`` is compared as an instant, so any ISO 8601 offset (or ``Z``) is
-    accepted; a value with no offset keeps its historical meaning of
-    server-local time.
-
-    Raises:
-        HTTPException: 422 for a non-numeric/negative ``cursor`` or a ``since``
-            that is not an ISO 8601 datetime.
-    """
+) -> tuple[IOCFilter, str | None]:
+    """Validate filters and accept numeric cursors from legacy feed clients."""
     type_list = [t.strip() for t in (types or "").split(",") if t.strip()]
     offset = 0
-    if cursor:
-        # A malformed cursor used to restart silently at row 0, handing the
-        # caller page one again as if it were the next page.
-        if not cursor.isascii() or not cursor.isdigit() or len(cursor) > 12:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "invalid_cursor",
-                    "title": "Unprocessable Entity",
-                    "detail": "cursor must be the next_cursor value returned by a previous page.",
-                },
-            )
+    if cursor and cursor.isascii() and cursor.isdigit():
+        if len(cursor) > 12:
+            raise _invalid_cursor()
         offset = int(cursor)
+        cursor = None
     if since is not None and parse_feed_timestamp(since) is None:
         raise HTTPException(
             status_code=422,
@@ -69,7 +46,7 @@ def _build_filter(
                 "detail": "since must be an ISO 8601 datetime, for example 2026-08-01T00:00:00Z.",
             },
         )
-    return IOCFilter(
+    filt = IOCFilter(
         since=since,
         min_score=min_score,
         types=type_list,
@@ -78,6 +55,26 @@ def _build_filter(
         limit=min(limit, 10000),
         offset=offset,
     )
+    return filt, cursor or None
+
+
+def _invalid_cursor() -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={
+            "code": "invalid_cursor",
+            "title": "Unprocessable Entity",
+            "detail": "cursor must be the next_cursor value returned by a previous page.",
+        },
+    )
+
+
+def _feed_page(repo, since, min_score, types, tag, case_id, limit, cursor):
+    filt, seek_cursor = _build_filter(since, min_score, types, tag, case_id, limit, cursor)
+    try:
+        return query_ioc_page(repo, filt, cursor=seek_cursor)
+    except InvalidFeedCursor:
+        raise _invalid_cursor() from None
 
 
 def _etag_for(payload: bytes) -> str:
@@ -106,9 +103,9 @@ def _http_date(iso_ts: str | None) -> str | None:
 def _conditional_response(request: Request, body: bytes, media_type: str, last_modified: str | None) -> Response:
     etag = _etag_for(body)
     inm = request.headers.get("If-None-Match")
-    if inm and inm.strip('"') == etag:
-        return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-    headers = {"ETag": f'"{etag}"', "Cache-Control": "private, max-age=60"}
+    headers = {"ETag": f'W/"{etag}"', "Cache-Control": "private, max-age=60"}
+    if inm and inm.removeprefix("W/").strip('"') == etag:
+        return Response(status_code=304, headers=headers | {"Vary": "Accept-Encoding"})
     http_date = _http_date(last_modified)
     if http_date:
         headers["Last-Modified"] = http_date
@@ -131,9 +128,11 @@ def iocs_json(
     _scope=Depends(require_feed_scope),
     repo=Depends(get_repo),
 ):
-    filt = _build_filter(since, min_score, type, tag, case_id, limit, cursor)
-    rows = query_iocs(repo, filt)
-    next_cursor = str(filt.offset + len(rows)) if len(rows) == filt.limit else None
+    """Page with the opaque `next_cursor` from the previous response.
+
+    Numeric cursor values remain supported as deprecated row offsets.
+    """
+    rows, next_cursor = _feed_page(repo, since, min_score, type, tag, case_id, limit, cursor)
     payload = {"iocs": rows, "count": len(rows), "next_cursor": next_cursor}
     body = json.dumps(payload).encode("utf-8")
     return _conditional_response(request, body, "application/json", _last_modified(rows))
@@ -172,8 +171,7 @@ def iocs_csv(
     _scope=Depends(require_feed_scope),
     repo=Depends(get_repo),
 ):
-    filt = _build_filter(since, min_score, type, tag, case_id, limit, cursor)
-    rows = query_iocs(repo, filt)
+    rows, _ = _feed_page(repo, since, min_score, type, tag, case_id, limit, cursor)
 
     out = io.StringIO()
     writer = csv.writer(out)
@@ -215,14 +213,11 @@ def iocs_stix(
 ):
     """STIX 2.1 indicator bundle of the IOC feed.
 
-    Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor``
-    as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so
-    rows can repeat or be skipped if the feed changes between pages (see
-    ``_build_filter``). The bundle itself carries no cursor; request pages with
-    ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+    Timestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON
+    feed with the same filters. Numeric cursor values remain supported as
+    deprecated row offsets. STIX bundles do not include a cursor.
     """
-    filt = _build_filter(since, min_score, type, tag, case_id, limit, cursor)
-    rows = query_iocs(repo, filt)
+    rows, _ = _feed_page(repo, since, min_score, type, tag, case_id, limit, cursor)
 
     bundle = _to_stix_bundle(rows)
     body = json.dumps(bundle).encode("utf-8")

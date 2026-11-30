@@ -3,12 +3,15 @@ from __future__ import annotations
 import os
 import pathlib
 
+from app.services.paths import DataPaths
+
 APP_NAME = "PCAP Threat Hunting Workbench"
 
 # Directories — support env-var overrides for Docker/container deploys
-DATA_DIR = pathlib.Path(os.getenv("PCAP_HUNTER_DATA_DIR", "data")).resolve()
-CARVE_DIR = DATA_DIR / "carved"
-ZEEK_DIR = DATA_DIR / "zeek"
+_DATA_PATHS = DataPaths.resolve()
+DATA_DIR = _DATA_PATHS.root
+CARVE_DIR = _DATA_PATHS.carved
+ZEEK_DIR = _DATA_PATHS.zeek
 
 # Each pipeline run writes Zeek logs and carved payloads into its own subdirectory
 # (CARVE_DIR/<run_id>, ZEEK_DIR/<run_id>) so concurrent jobs never clobber each other.

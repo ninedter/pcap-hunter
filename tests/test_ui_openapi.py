@@ -324,7 +324,12 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
     )
 
     client, _, _ = _client(monkeypatch, tmp_path)
-    monkeypatch.setattr(web_app, "get_queue", lambda: SimpleNamespace(enqueue=lambda submission: "queued-job"))
+    submissions = []
+    monkeypatch.setattr(
+        web_app,
+        "get_queue",
+        lambda: SimpleNamespace(enqueue=lambda submission: submissions.append(submission) or "queued-job"),
+    )
     monkeypatch.setattr(web_app, "_uploads_dir", lambda: tmp_path)
     monkeypatch.setattr(web_app, "_allowed_capture_path", lambda value: tmp_path / "capture.pcap")
     monkeypatch.setattr(web_app, "_discover_llm_models", lambda *args, **kwargs: ["local-model"])
@@ -354,6 +359,8 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
     upload = client.post("/api/ui/uploads", files={"files": ("capture.pcap", b"\xd4\xc3\xb2\xa1" + b"\x00" * 24)})
     assert upload.status_code == 202
     assert UiSubmitResponse.model_validate(upload.json()).jobs[0].name == "capture.pcap"
+    assert len(submissions) == 2
+    assert all("_llm_provider" in submission.options for submission in submissions)
     assert UiSettingsSaved.model_validate(
         client.put("/api/ui/settings", json={"cfg_llm_language": "US English"}).json()
     )

@@ -71,7 +71,9 @@ from app.llm.subscription_cli import (
     SubscriptionCliError,
     validate_model,
 )
-from app.security.egress import EgressKind, EgressPolicy, allows
+from app.security.egress import EgressPolicy
+from app.services.paths import DataPaths
+from app.services.settings import RunSettings, effective_option_snapshot
 from app.utils.config_manager import (
     MIN_PROVIDER_KEY_LENGTH,
     SENSITIVE_KEYS,
@@ -87,7 +89,7 @@ from app.web.state import build_workbench_state, public_config, serialize_jobs
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).with_name("static")
-UPLOADS_DIR_DEFAULT = pathlib.Path("data/api_uploads")
+UPLOADS_DIR_DEFAULT = DataPaths.resolve(environ={}).uploads
 MAX_CAPTURE_FILES = 50
 MAX_CAPTURE_TOTAL_BYTES = C.UPLOAD_MAX_BATCH_BYTES
 _UI_UPLOAD_REQUEST_BODY = {
@@ -447,33 +449,33 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def _uploads_dir() -> pathlib.Path:
-    path = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", str(UPLOADS_DIR_DEFAULT)))
+    path = DataPaths.resolve().uploads
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def _pipeline_options(include_llm: bool, egress_policy: EgressPolicy | str | None = None) -> dict[str, Any]:
-    config = get_config_manager().load()
+    manager = get_config_manager()
+    load_saved = getattr(manager, "load_saved", None)
+    try:
+        saved = load_saved() if callable(load_saved) else manager.load()
+    except (OSError, ValueError):
+        logger.warning("Saved run settings unavailable; using submission and environment values")
+        saved = {}
+    explicit: dict[str, object] = {"llm_enabled": include_llm}
     if egress_policy is not None:
-        policy = EgressPolicy(egress_policy)
-    else:
+        explicit["egress_policy"] = EgressPolicy(egress_policy).value
+    elif saved.get("cfg_egress_policy") is not None:
         try:
-            policy = EgressPolicy(config.get("cfg_egress_policy") or EgressPolicy.OFFLINE)
+            EgressPolicy(saved["cfg_egress_policy"])
         except ValueError:
             logger.warning("Invalid saved egress policy; using offline")
-            policy = EgressPolicy.OFFLINE
-    return {
-        "egress_policy": policy.value,
-        "osint_enabled": allows(policy, EgressKind.OSINT),
-        "llm_enabled": include_llm,
-        "do_yara": True,
-        "do_carve": True,
-        "do_pyshark": True,
-        "do_zeek": True,
-        "pre_count": True,
-        "pyshark_packet_limit": config.get("cfg_pyshark_limit", C.DEFAULT_PYSHARK_LIMIT),
-        "osint_top_n": config.get("cfg_osint_top_ips", C.OSINT_TOP_IPS_DEFAULT),
-    }
+            saved = {**saved, "cfg_egress_policy": EgressPolicy.OFFLINE.value}
+    try:
+        resolved = RunSettings.resolve(explicit=explicit, saved=saved, environ=os.environ)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="invalid_run_settings") from exc
+    return effective_option_snapshot(resolved)
 
 
 def _json_safe_whois(value: Any) -> Any:
@@ -504,7 +506,10 @@ def _allowed_capture_path(value: str) -> pathlib.Path:
     candidate = pathlib.Path(value).expanduser().resolve()
     if candidate.suffix.lower() not in {".pcap", ".pcapng"} or not candidate.is_file():
         raise HTTPException(status_code=422, detail=f"Capture path is not a readable PCAP file: {value}")
-    for allowed in C.ALLOWED_PCAP_DIRS:
+    # The configured data root is resolved for each request; the remaining
+    # public capture roots retain their legacy policy from app.config.
+    allowed_roots = (DataPaths.resolve().root, *C.ALLOWED_PCAP_DIRS[1:])
+    for allowed in allowed_roots:
         try:
             candidate.relative_to(pathlib.Path(allowed).resolve())
             return candidate

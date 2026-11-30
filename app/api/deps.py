@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 
 from fastapi import Header, HTTPException, Request
@@ -15,6 +14,7 @@ from app.api.rate_limiter import RateLimiter
 from app.api.settings import APISettings
 from app.api.usage_tracker import UsageTracker
 from app.database.repository import CaseRepository
+from app.services.paths import DataPaths
 
 
 @lru_cache(maxsize=1)
@@ -24,8 +24,9 @@ def get_settings() -> APISettings:
 
 @lru_cache(maxsize=1)
 def get_repo() -> CaseRepository:
-    db_path = os.environ.get("PCAP_HUNTER_API_DB_PATH")
-    return CaseRepository(db_path=db_path)
+    paths = DataPaths.resolve()
+    paths.assert_safe_database_locations()
+    return CaseRepository(db_path=str(paths.cases_db))
 
 
 @lru_cache(maxsize=1)
@@ -41,8 +42,9 @@ def get_queue() -> InProcessJobQueue:
 @lru_cache(maxsize=1)
 def get_key_repo() -> KeyRepository:
     """Singleton KeyRepository for API key management."""
-    db_path = os.environ.get("PCAP_HUNTER_API_DB_PATH")
-    return KeyRepository(db_path=db_path)
+    paths = DataPaths.resolve()
+    paths.assert_safe_database_locations()
+    return KeyRepository(db_path=str(paths.api_keys_db))
 
 
 @lru_cache(maxsize=1)

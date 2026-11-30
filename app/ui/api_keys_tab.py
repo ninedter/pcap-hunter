@@ -11,13 +11,15 @@ import streamlit as st
 from app.api.auth import Scope
 from app.api.key_models import APIKey, generate_api_key
 from app.api.key_repository import KeyRepository
+from app.services.paths import DataPaths
 
 
 def _get_key_repo() -> KeyRepository:
     """Get or create KeyRepository singleton in session state."""
     if "key_repo" not in st.session_state:
-        db_path = os.environ.get("PCAP_HUNTER_API_DB_PATH")
-        st.session_state["key_repo"] = KeyRepository(db_path=db_path)
+        paths = DataPaths.resolve()
+        paths.assert_safe_database_locations()
+        st.session_state["key_repo"] = KeyRepository(db_path=str(paths.api_keys_db))
     return st.session_state["key_repo"]
 
 

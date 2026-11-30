@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from app import config as C
+from app.pipeline.zeek import extract_ja3_from_zeek_tables
 from scripts.make_corpus import DEFAULT_SEED, FLOW_SAMPLE_CAP, generate
 from tests.corpus.harness import (
     CORPUS_ROOT,
@@ -12,6 +13,7 @@ from tests.corpus.harness import (
     CaseResult,
     baseline_payload,
     case_dirs,
+    evaluate_case,
     evaluate_corpus,
     fixture_digest,
     metrics,
@@ -63,6 +65,7 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
     assert {
         "polling_heartbeat",
         "backup_upload",
+        "windows_update_tls",
         "noisy_cdn_dns",
         "ipv6_traffic",
         "jittered_c2_beacon",
@@ -79,8 +82,21 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
     ssl_rows = [json.loads(line) for line in (late / "ssl.log").read_text(encoding="utf-8").splitlines()]
     flows = json.loads((late / "flow_features.json").read_text(encoding="utf-8"))["flows"]
     assert len(dns_rows) > 300 and dns_rows[300]["query"] == "xkqjzvbnmwpl.test"
-    assert len(ssl_rows) > 300 and ssl_rows[300]["ja3"] == "72a589da586844d7f0818ce684948eea"
+    assert len(ssl_rows) > 300 and ssl_rows[300]["ja3"] == "6734f37431670b3ab4292b8f60f29984"
     assert len(flows) > 260 and flows[260]["dport"] == "4444"
+
+
+def test_shared_windows_ja3_with_ordinary_ja3s_is_benign():
+    """The production Zeek extraction path must retain JA3S without flagging a shared JA3."""
+    case = CORPUS_ROOT / "benign" / "windows_update_tls"
+    rows, summary = extract_ja3_from_zeek_tables({"ssl.log": str(case / "ssl.log")})
+    assert rows["ja3"].tolist() == ["72a589da586844d7f0818ce684948eea"]
+    assert rows["ja3s"].tolist() == ["3f4e5d6c7b8a9012a3b4c5d6e7f8091a"]
+    assert rows["ja3_malware"].tolist() == [False]
+    assert summary["malware_detected"] is False
+    result = evaluate_case(case / "labels.yaml")
+    assert result.kind == "benign"
+    assert result.expected["ja3_malware"] == result.observed["ja3_malware"] == frozenset()
 
 
 def test_detector_precision_recall_and_benign_fp_do_not_regress():

@@ -111,7 +111,9 @@ pipeline and runtime work identified in the earlier research.
 - Changes after that acceptance: missing job-container configuration now fails
   closed with an actionable error, the e2e harness and host-development Make
   targets select the explicit in-process mode, and the in-process guard was
-  scoped as described below. Their own gates passed; see the merge log.
+  scoped as described below. Their own gates passed; see the merge log. The
+  canonical `test` image was rebuilt on the final head (`bfccacd`) and passed
+  in-image Ruff and pytest (2,780 passed, 78.23% coverage).
 
 ## Known follow-ups and accepted limits
 

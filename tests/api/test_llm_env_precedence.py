@@ -3,14 +3,23 @@
 Regression: ConfigManager.load() merges DEFAULT_CONFIG, so a truthy default such
 as cfg_llm_provider="lmstudio" used to hide LLM_PROVIDER and the other LLM env
 vars. Precedence is explicit file key, then env, then the built-in default.
+
+A later regression: set(), the workbench settings save, and legacy key migration
+write that merged dict back to disk. Explicitness has to survive those writes.
+Only keys the user set are explicit, including a choice equal to the default.
 """
 
 from __future__ import annotations
 
+import json
+
 import pytest
+from fastapi.testclient import TestClient
 
 from app.api.queue import _load_llm_settings
+from app.database.repository import CaseRepository
 from app.utils.config_manager import DEFAULT_CONFIG, ConfigManager
+from app.web import app as web_app
 
 LLM_ENV = (
     "LLM_PROVIDER",
@@ -89,6 +98,64 @@ def test_explicit_value_wins_even_when_it_equals_the_default(manager, monkeypatc
     # Model was not saved, so the environment still applies.
     assert model == "env-local-model"
     assert manager.explicit_keys() == {"cfg_llm_provider", "cfg_llm_unlimited_context"}
+
+
+def test_set_of_an_unrelated_key_does_not_pin_the_default_provider(manager, monkeypatch):
+    """set() persists merged defaults; that must not count as choosing LM Studio."""
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+
+    manager.set("cfg_osint_top_ips", 10)
+
+    assert manager.load()["cfg_osint_top_ips"] == 10
+    assert "cfg_llm_provider" not in manager.explicit_keys()
+    assert _load_llm_settings()[0] == "openai"
+
+
+def test_unrelated_workbench_save_keeps_the_environment_provider(manager, monkeypatch, tmp_path):
+    """The settings form re-sends every displayed default. Only the edit is explicit."""
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.web.state.get_config_manager", lambda: manager)
+    monkeypatch.setattr(web_app, "get_repo", lambda: CaseRepository(db_path=str(tmp_path / "cases.db")))
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    current = manager.load()
+    draft = {key: current[key] for key in web_app.CONFIG_KEYS if key in current}
+    draft["cfg_osint_top_ips"] = 10
+
+    with TestClient(web_app.create_app(), base_url="http://localhost") as client:
+        response = client.put("/api/ui/settings", json=draft)
+
+    assert response.status_code == 200, response.text
+    assert manager.load()["cfg_osint_top_ips"] == 10
+    assert "cfg_llm_provider" not in manager.explicit_keys()
+    assert _load_llm_settings()[0] == "openai"
+
+
+def test_legacy_plaintext_key_migration_keeps_the_environment_provider(manager, monkeypatch):
+    """Rewriting a pre-record file must not promote every merged default to explicit."""
+    manager.config_path.write_text(json.dumps({"cfg_vt_key": "legacy-dummy"}))
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+
+    assert manager.load()["cfg_vt_key"] == "legacy-dummy"
+    assert "ENC2[" in manager.config_path.read_text()
+    assert "legacy-dummy" not in manager.config_path.read_text()
+    assert manager.explicit_keys() == {"cfg_vt_key"}
+    assert _load_llm_settings()[0] == "openai"
+
+
+def test_set_of_the_default_provider_still_beats_the_environment(manager, monkeypatch):
+    """A real user choice of lmstudio stays explicit after another setting is saved."""
+    manager.set("cfg_llm_provider", "lmstudio")
+    manager.set("cfg_osint_top_ips", 10)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_UNLIMITED_CONTEXT", "true")
+
+    provider, _base, _key, _model, _language, _context, unlimited, _auth = _load_llm_settings()
+
+    assert provider == "lmstudio"
+    # Unlimited context was never set by the user, so the environment still applies.
+    assert unlimited is True
+    assert "cfg_llm_provider" in manager.explicit_keys()
+    assert "cfg_llm_unlimited_context" not in manager.explicit_keys()
 
 
 def test_saved_subscription_auth_ignores_the_environment_key(manager, monkeypatch):

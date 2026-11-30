@@ -684,9 +684,23 @@ def create_app() -> FastAPI:
             # concurrent saves cannot interleave and drop each other's fields.
             with _SETTINGS_LOCK, file_lock if hasattr(file_lock, "__enter__") else nullcontext():
                 current = manager.load()
+                before = dict(current)
+                # Only keys the user had already set, plus fields this request
+                # actually changes. Echoing the displayed defaults must not make
+                # those defaults explicit or they would hide environment overrides.
+                explicit = set(manager.explicit_keys())
                 errors, cleared = _apply_settings_update(current, payload)
                 if not errors:
-                    manager.save({key: value for key, value in current.items() if key in CONFIG_KEYS})
+                    changed = {
+                        key
+                        for key in CONFIG_KEYS
+                        if key in current
+                        and (current.get(key) != before.get(key) or type(current.get(key)) is not type(before.get(key)))
+                    }
+                    manager.save(
+                        {key: value for key, value in current.items() if key in CONFIG_KEYS},
+                        explicit=explicit | changed,
+                    )
                 return errors, cleared
 
         errors, cleared = await run_in_threadpool(_save)

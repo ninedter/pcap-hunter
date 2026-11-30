@@ -56,6 +56,9 @@ def test_agent_offline_run_does_not_depend_on_unrelated_llm_configuration():
 def test_api_ingress_keeps_llm_opt_in_even_when_full_egress_is_selected(
     tmp_path, monkeypatch, packet_limit, expected_limit
 ):
+    # Run from an empty cwd so a developer checkout's real ./data is never treated as the legacy data root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("app.services.paths._PROJECT_DATA", tmp_path / "no-legacy-data")
     from app.api.app import create_app
     from app.api.deps import get_key_repo, get_queue, get_repo, get_settings
     from app.api.routers import pcaps

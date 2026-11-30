@@ -23,6 +23,9 @@ def test_report_cache_uses_resolved_data_root(tmp_path, monkeypatch):
 
 
 def test_case_delete_cleans_artifacts_in_resolved_data_root(client, tmp_path, monkeypatch):
+    # Run from an empty cwd so a developer checkout's real ./data is never treated as the legacy data root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("app.services.paths._PROJECT_DATA", tmp_path / "no-legacy-data")
     from app.api.deps import get_repo
 
     root = tmp_path / "custom-data"

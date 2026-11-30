@@ -438,6 +438,9 @@ def test_report_pdf_selects_200_public_ips_after_private_prefix(client, tmp_path
 
 def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     """DELETE must clean up the uploaded pcap, cached pdf, and per-run zeek/carve dirs."""
+    # Run from an empty cwd so a developer checkout's real ./data is never treated as the legacy data root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("app.services.paths._PROJECT_DATA", tmp_path / "no-legacy-data")
     uploads = pathlib.Path(os.environ["PCAP_HUNTER_API_UPLOADS_DIR"])
     reports = tmp_path / "reports"
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports))

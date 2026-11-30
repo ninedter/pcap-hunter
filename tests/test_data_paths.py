@@ -186,6 +186,9 @@ def test_api_upload_path_uses_cwd_data_when_no_root_override(tmp_path, monkeypat
 
 
 def test_api_dependencies_use_custom_root_for_both_databases(tmp_path, monkeypatch):
+    # Run from an empty cwd so a developer checkout's real ./data is never treated as the legacy data root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("app.services.paths._PROJECT_DATA", tmp_path / "no-legacy-data")
     from app.api import deps
     from app.services import paths as paths_module
 

@@ -1,13 +1,10 @@
 import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { isPrivacyMode } from "./privacy.js";
 const AgentsSettings = lazy(() => import("./AgentsSettings.jsx"));
-const EvidenceExplorer = lazy(() => import("./EvidenceExplorer.jsx"));
-const AnalysisScope = lazy(() => import("./EvidenceExplorer.jsx").then((module) => ({ default: module.AnalysisScope })));
 import {
   ArrowLeft,
   ArrowRight,
   Brain,
-  ChartLine,
   ChartPieSlice,
   CheckCircle,
   ClockCounterClockwise,
@@ -18,57 +15,37 @@ import {
   File,
   FileArrowDown,
   FolderSimple,
-  Funnel,
   GlobeHemisphereWest,
   HardDrives,
   Key,
   MagnifyingGlass,
   MapPin,
   Plus,
-  Pulse,
-  ShareNetwork,
   SlidersHorizontal,
   Sparkle,
   Target,
   WarningCircle,
-  Waveform,
-  X,
 } from "@phosphor-icons/react";
 const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
-import { STAGE_COVERAGE_LABELS, buildStageCoverage } from "./progress.js";
 import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, describeEgressSkippedStages, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
 import { buildDashboardViewRoute, buildScreenRoute, isCurrentRoute } from "./dashboardFilters.js";
 import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
-import { getTrafficViewTool, trafficViewTools } from "./trafficViews.js";
-import { buildAttackNavigatorLayer, buildIocCsv } from "./uiActions.js";
+import { getTrafficViewTool } from "./trafficViews.js";
+import { buildIocCsv } from "./uiActions.js";
 import { acceptsLlmDiscoveryResponse, describeSubscriptionStatus, getLlmConnectionSignature, getLlmFieldKeys, getLlmModelPickerState, nextLlmDiscoveryGeneration, normalizeEgressPolicy, shouldResetLlmDiscoveryForConfigSync, shouldSyncSettingsDraft, useWorkbench } from "./workbench.js";
-import TrafficReplay from "./TrafficReplay.jsx";
-import { summarizeTrafficReplayEvents } from "./trafficReplay.js";
 import { downloadText } from "./lib/download.js";
 import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
-import { getScrollBehavior } from "./lib/motion.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
 import { PageHeading } from "./components/PageHeading.jsx";
 import { SegmentedTabs } from "./components/SegmentedTabs.jsx";
 import { Toggle } from "./components/Toggle.jsx";
 import { Notice } from "./components/Notice.jsx";
 import { EgressPolicyControl, EgressReceipt } from "./components/EgressControls.jsx";
-import { ExportCards } from "./components/ExportCards.jsx";
-import { CaptureMetricCards, CaptureScope, EndpointRanking } from "./components/CaptureMetrics.jsx";
-import { ProtocolByteDistribution } from "./components/ProtocolByteDistribution.jsx";
-import { TrafficOverview } from "./components/TrafficOverview.jsx";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 const FindingsScreen = lazy(() => import("./features/findings/FindingsScreen.jsx"));
 const DashboardScreen = lazy(() => import("./features/dashboard/DashboardScreen.jsx"));
-
-const investigateTabs = [
-  { id: "evidence", label: "Evidence", icon: MagnifyingGlass },
-  { id: "traffic", label: "Traffic", icon: Waveform },
-  { id: "mitre", label: "MITRE ATT&CK", icon: Target },
-  { id: "intel", label: "Threat intel", icon: GlobeHemisphereWest },
-  { id: "raw", label: "Raw data", icon: Database },
-];
+const InvestigateScreen = lazy(() => import("./features/investigate/InvestigateScreen.jsx"));
 
 const settingsNavigation = [
   { id: "llm", label: "LLM & reports", icon: Brain },
@@ -81,164 +58,6 @@ const settingsNavigation = [
   { id: "data", label: "Data & retention", icon: Database },
   { id: "logs", label: "Runtime logs", icon: Code },
 ];
-
-function Investigate({ workbench, onOpenTrafficView }) {
-  const requestedTab = window.history.state?.investigateTab;
-  const [tab, setTab] = useState(investigateTabs.some((item) => item.id === requestedTab) ? requestedTab : "evidence");
-  return (
-    <div className="screen">
-      <PageHeading title="Investigate" description="Move from the verdict into traffic, behaviors, enrichment, and underlying evidence." />
-      <AnalysisScope workbench={workbench} />
-      <SegmentedTabs items={investigateTabs} active={tab} onChange={setTab} label="Investigation workspace" />
-      {tab === "evidence" && <EvidenceExplorer workbench={workbench} />}
-      {tab === "traffic" && <TrafficWorkspace data={workbench.dashboard} onOpenTrafficView={onOpenTrafficView} onChangeTab={setTab} />}
-      {tab === "mitre" && <MitreWorkspace data={workbench.dashboard} initialView={window.history.state?.mitreView || "findings"} />}
-      {tab === "intel" && <ThreatIntelWorkspace data={workbench.dashboard} config={workbench.config} lookupWhois={workbench.lookupWhois} />}
-      {tab === "raw" && <EvidenceExplorer workbench={workbench} kind="flows" />}
-    </div>
-  );
-}
-
-function IndicatorValue({ row }) {
-  return <strong className="indicator-value"><span>{row.hostname || row.value}</span>{row.hostname && <small>{row.value} · PTR</small>}</strong>;
-}
-
-function firstWhoisValue(value) {
-  if (Array.isArray(value)) return value.filter(Boolean).join(", ") || "Not available";
-  return value || "Not available";
-}
-
-function WhoisDialog({ indicator, lookupWhois, onClose }) {
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState("");
-  const dialogRef = useRef(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
-
-  useEffect(() => {
-    let active = true;
-    setResult(null);
-    setError("");
-    lookupWhois(indicator.value)
-      .then((payload) => { if (active) setResult(payload); })
-      .catch((requestError) => { if (active) setError(requestError.message); });
-    return () => { active = false; };
-  }, [indicator.value, lookupWhois]);
-
-  // Move focus into the dialog, close on Escape, and hand focus back to the opener.
-  useEffect(() => {
-    const opener = document.activeElement;
-    dialogRef.current?.focus();
-    const onKeyDown = (event) => { if (event.key === "Escape") { event.stopPropagation(); closeRef.current(); } };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      if (opener instanceof HTMLElement && document.contains(opener)) opener.focus();
-    };
-  }, []);
-
-  const record = result?.record || {};
-  const fields = [
-    ["Registrar / network", record.registrar || record.name],
-    ["Organization", record.org || record.organization],
-    ["Registrant", record.registrant || record.registrant_name || record.name],
-    ["Country", record.country],
-    ["Created", record.creation_date || record.created],
-    ["Updated", record.updated_date || record.last_changed],
-    ["Expires", record.expiration_date],
-    ["Status", record.status],
-    ["Email", record.emails || record.email],
-    ["Name servers", record.name_servers],
-  ];
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="settings-modal whois-modal" role="dialog" aria-modal="true" aria-labelledby="whois-title" tabIndex={-1} ref={dialogRef}><div className="modal-head"><div><span className="eyebrow">WHOIS / RDAP lookup</span><h2 id="whois-title">{indicator.hostname || indicator.value}</h2><p>{indicator.hostname ? `${indicator.value} · reverse DNS result` : `${indicator.type} registration details`}</p></div><button className="icon-button" onClick={onClose} aria-label="Close WHOIS details"><X size={20} /></button></div>{!result && !error && <div className="whois-loading"><GlobeHemisphereWest size={25} weight="duotone" /><div><strong>Looking up registration data…</strong><span>This can take a few seconds.</span></div></div>}{error && <div className="error-notice" role="alert"><WarningCircle size={18} /><span>{error}</span></div>}{result && <><div className="whois-grid">{fields.map(([label, value]) => <div key={label}><span>{label}</span><strong>{firstWhoisValue(value)}</strong></div>)}</div><details className="whois-raw"><summary>Full WHOIS record</summary><pre>{JSON.stringify(record, null, 2)}</pre></details></>}<div className="modal-actions"><button className="button secondary" onClick={onClose}>Close</button></div></section></div>;
-}
-
-function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab }) {
-  const [filterMode, setFilterMode] = useState(() => window.history.state?.trafficIp ? "ip" : window.history.state?.trafficProtocol ? "protocol" : "all");
-  const [ipQuery, setIpQuery] = useState(() => window.history.state?.trafficIp || "");
-  const [protocol, setProtocol] = useState(() => window.history.state?.trafficProtocol || "All");
-  const [timeBucket, setTimeBucket] = useState("");
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
-  const [excludePrivate, setExcludePrivate] = useState(false);
-  const protocolNames = (data.protocols || []).map((item) => item.name);
-  const timeBuckets = (data.traffic || []).map((item) => item.time);
-  const replayFilters = { ip: ipQuery, protocol, from, to, excludePrivate };
-  const hasActiveTrafficFilters = Boolean(ipQuery.trim() || protocol !== "All" || timeBucket || from || to || excludePrivate);
-  const scopedReplay = useMemo(() => summarizeTrafficReplayEvents(data.traffic_replay, replayFilters), [data.traffic_replay, replayFilters.ip, replayFilters.protocol, replayFilters.from, replayFilters.to, replayFilters.excludePrivate]);
-  const clearFilters = () => { setFilterMode("all"); setIpQuery(""); setProtocol("All"); setTimeBucket(""); setFrom(""); setTo(""); setExcludePrivate(false); };
-  const chooseMode = (nextMode) => {
-    if (nextMode === "all") return clearFilters();
-    setFilterMode(nextMode);
-    if (nextMode === "ip") { setProtocol("All"); setTimeBucket(""); setFrom(""); setTo(""); }
-    if (nextMode === "protocol") { setIpQuery(""); setTimeBucket(""); setFrom(""); setTo(""); }
-    if (nextMode === "time") { setIpQuery(""); setProtocol("All"); setTimeBucket(""); }
-  };
-  const shortcuts = [
-    ["Cross-file correlation", "Review shared indicators across captures", ShareNetwork, "evidence"],
-    ["Beacon candidates", `${data.beacons || 0} candidate${data.beacons === 1 ? "" : "s"} detected`, Pulse, "mitre"],
-    ["Flow anomalies", "Inspect exact packets, ports, and timestamps", Waveform, "raw"],
-  ];
-  const selectProtocol = (value) => { if (value === "All") return clearFilters(); setProtocol(value); setIpQuery(""); setTimeBucket(""); setFrom(""); setTo(""); setFilterMode("protocol"); };
-  useEffect(() => {
-    if (window.history.state?.trafficChart !== "all-capture-protocol-distribution") return undefined;
-    const frame = window.requestAnimationFrame(() => {
-      const target = document.getElementById("all-capture-protocol-distribution");
-      target?.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
-      target?.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, []);
-  return <div className="workspace-stack">
-    <CaptureScope summary={data.capture_summary} replay={data.traffic_replay} />
-    <CaptureMetricCards replayScope={{ event_count: scopedReplay.events.length, bytes: scopedReplay.totalBytes, flow_count: scopedReplay.flowCount, endpoint_count: scopedReplay.endpointCount }} />
-    <ProtocolByteDistribution protocols={data.protocol_distribution} activeProtocol={protocol} onProtocolSelect={selectProtocol} title="All-capture protocol bytes" description="Parsed byte volume across the active capture. Selecting a protocol filters replay widgets below; it does not change these all-capture values." expandByDefault sectionId="all-capture-protocol-distribution" />
-    <div className="filter-bar" aria-label="Traffic filters"><button className={`filter-chip ${filterMode === "all" ? "active" : ""}`} onClick={() => chooseMode("all")} aria-pressed={filterMode === "all"}><Funnel size={15} /> All flows</button><button className={`filter-chip ${filterMode === "ip" ? "active" : ""}`} onClick={() => chooseMode("ip")} aria-pressed={filterMode === "ip"}>IP</button><button className={`filter-chip ${filterMode === "protocol" ? "active" : ""}`} onClick={() => chooseMode("protocol")} aria-pressed={filterMode === "protocol"}>Protocol</button><button className={`filter-chip ${filterMode === "time" ? "active" : ""}`} onClick={() => chooseMode("time")} aria-pressed={filterMode === "time"}>Time range</button><label className="compact-check"><input type="checkbox" checked={excludePrivate} onChange={(event) => setExcludePrivate(event.target.checked)} /> Exclude private IPs</label><button className="text-button" onClick={clearFilters} disabled={!hasActiveTrafficFilters}>Clear filters</button></div>
-    {filterMode !== "all" && <div className="traffic-filter-controls">{filterMode === "ip" && <label>Filter traffic by IP<input value={ipQuery} onChange={(event) => setIpQuery(event.target.value)} /></label>}{filterMode === "protocol" && <label>Protocol<select value={protocol} onChange={(event) => selectProtocol(event.target.value)}><option>All</option>{protocolNames.map((item) => <option key={item}>{item}</option>)}</select></label>}{filterMode === "time" && <><label>From<input type="datetime-local" value={from} onChange={(event) => setFrom(event.target.value)} /></label><label>To<input type="datetime-local" value={to} onChange={(event) => setTo(event.target.value)} /></label><label>Overview-only time point<select value={timeBucket} onChange={(event) => setTimeBucket(event.target.value)}><option value="">All times</option>{timeBuckets.map((item) => <option key={item}>{item}</option>)}</select></label></>}<span>{scopedReplay.events.length} replay events · {scopedReplay.endpointCount} endpoints</span></div>}
-    <ProtocolByteDistribution protocols={scopedReplay.protocol_distribution} activeProtocol={protocol} onProtocolSelect={selectProtocol} title="Replay-sample protocol lengths" description="Known returned-event lengths after the current filters. Events without sampled lengths are excluded, so these totals can differ from all-capture bytes above." expandByDefault sectionId="replay-sample-protocol-distribution" />
-    <TrafficReplay replay={data.traffic_replay} filters={replayFilters} onFilterChange={({ protocol: value }) => value !== undefined && selectProtocol(value || "All")} />
-    <TrafficOverview expanded data={data} activeProtocol={protocol} activeTime={timeBucket} onProtocolSelect={selectProtocol} onTimeSelect={(value) => { if (!value) return clearFilters(); setTimeBucket(value); setIpQuery(""); setProtocol("All"); setFrom(""); setTo(""); setFilterMode("time"); }} onClearFilters={clearFilters} filterTarget="workspace" contextMode="workspace" />
-    <EndpointRanking endpoints={scopedReplay.endpoint_ranking} onOpen={(nextIp) => { setIpQuery(nextIp); setProtocol("All"); setTimeBucket(""); setFrom(""); setTo(""); setFilterMode("ip"); }} description="Known returned-event lengths across the current replay sample; events without sampled lengths are excluded." />
-    <div className="three-card-grid">{shortcuts.map(([title, copy, Icon, target]) => <button className="mini-card" key={title} onClick={() => onChangeTab(target)} aria-label={`${title}: open ${target === "mitre" ? "MITRE ATT&CK" : target}`}><Icon size={24} weight="duotone" /><div><h3>{title}</h3><p>{copy}</p></div><ArrowRight size={18} /></button>)}</div>
-    <section className="panel" id="additional-traffic-views"><div className="panel-title compact"><div><h2>Additional traffic views</h2><p>Open the visualization that best answers your current question.</p></div></div><div className="tool-grid">{trafficViewTools.map((tool) => <button key={tool.target} onClick={() => onOpenTrafficView(tool.target)} aria-label={`Open ${tool.label} on the dashboard`}><ChartLine size={19} />{tool.label}<ArrowRight size={16} /></button>)}</div></section>
-  </div>;
-}
-
-function MitreWorkspace({ data, initialView = "findings" }) {
-  const [view, setView] = useState(["findings", "coverage", "export"].includes(initialView) ? initialView : "findings");
-  const [selectedTechnique, setSelectedTechnique] = useState(null);
-  const mapping = data.attack_mapping || {};
-  const techniques = Array.isArray(mapping.techniques) ? mapping.techniques : [];
-  const tactics = Object.keys(mapping.tactics_summary || {});
-  const stageCoverage = buildStageCoverage(data.stages);
-  const visibilityGaps = stageCoverage.filter((item) => item.gap).length;
-  const exportActions = [
-    {
-      title: "ATT&CK Navigator layer",
-      copy: "Download a Navigator-compatible layer with confidence scores, evidence, and limitations.",
-      label: "Download",
-      action: () => downloadText("pcap-hunter-attack-navigator.json", JSON.stringify(buildAttackNavigatorLayer(mapping), null, 2), "application/json"),
-    },
-    {
-      title: "Technique evidence JSON",
-      copy: "Export every network hypothesis with its supporting evidence and analyst caveats.",
-      label: "Download",
-      action: () => downloadText("pcap-hunter-attack-evidence.json", JSON.stringify(mapping, null, 2), "application/json"),
-    },
-  ];
-  return <div className="workspace-stack"><div className="scope-banner"><WarningCircle size={21} /><div><strong>Network evidence creates ATT&CK hypotheses, not proof of endpoint execution.</strong><span>Validate raw flows and endpoint telemetry before confirming a technique.</span></div></div><div className="metric-grid five"><article><strong>{techniques.length}</strong><span>Hypotheses</span></article><article><strong>{tactics.length}</strong><span>Tactics</span></article><article><strong>{visibilityGaps}</strong><span>Visibility gaps</span></article><article><strong>{data.flows}</strong><span>Parsed flows</span></article><article><strong>{String(mapping.overall_severity || "low").toUpperCase()}</strong><span>Mapping severity</span></article></div><SegmentedTabs items={[{ id: "findings", label: "Findings" }, { id: "coverage", label: "Coverage & gaps" }, { id: "export", label: "Exports" }]} active={view} onChange={(next) => { setView(next); setSelectedTechnique(null); }} label="MITRE view" />{view === "findings" && <section className="panel table-panel"><div className="data-table mitre-table"><div className="table-row table-head"><span>ID</span><span>Technique</span><span>Tactic</span><span>Confidence</span><span>Disposition</span></div>{techniques.length ? techniques.map((item, index) => { const id = item.technique_id || item.id || `Hypothesis ${index + 1}`; const confidence = Number(item.confidence || item.score || 0); return <button className="table-row" key={id} onClick={() => setSelectedTechnique(item)} aria-expanded={selectedTechnique === item}><strong>{id}</strong><span>{item.technique_name || item.name || "Mapped network behavior"}</span><span>{item.tactic || item.tactic_name || "Unspecified"}</span><span>{Math.round(confidence * (confidence <= 1 ? 100 : 1))}%</span><span>{item.disposition || "Unreviewed"}</span></button>; }) : <div className="empty-state-note"><CheckCircle size={17} weight="fill" /><span>No ATT&CK hypotheses were produced for this analysis.</span></div>}</div>{selectedTechnique && <div className="technique-detail" role="region" aria-live="polite"><div className="technique-detail-head"><div><span className="eyebrow">ATT&CK hypothesis</span><h3>{selectedTechnique.technique_id || selectedTechnique.id} · {selectedTechnique.technique_name || selectedTechnique.name}</h3><p>{selectedTechnique.tactic || selectedTechnique.tactic_name || "Unspecified tactic"} · {selectedTechnique.data_components?.join(" · ") || "Network evidence"}</p></div><button className="icon-button" onClick={() => setSelectedTechnique(null)} aria-label="Close technique details"><X size={18} /></button></div><div className="technique-detail-grid"><div><strong>Supporting evidence</strong><ul>{(selectedTechnique.evidence || ["No supporting evidence text was recorded."]).map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></div><div><strong>Limitations</strong><ul>{(selectedTechnique.limitations || ["No limitations were recorded."]).map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></div></div>{selectedTechnique.references?.length > 0 && <div className="technique-references"><strong>References</strong>{selectedTechnique.references.map((item) => <a href={item} target="_blank" rel="noreferrer" key={item}>{item}</a>)}</div>}</div>}</section>}{view === "coverage" && <section className="panel"><div className="panel-title"><div><h2>Capture profile & detector coverage</h2><p>Unavailable stages are shown as visibility gaps, never clean results.</p></div></div><div className="coverage-list">{stageCoverage.map((item) => <div key={item.key} className={`coverage-${item.status}`}><span>{item.status === "available" ? <CheckCircle size={17} weight="fill" /> : <WarningCircle size={17} />}{item.label}</span><strong>{STAGE_COVERAGE_LABELS[item.status]}</strong></div>)}</div></section>}{view === "export" && <ExportCards items={exportActions} />}</div>;
-}
-
-function ThreatIntelWorkspace({ data, config, lookupWhois }) {
-  const [domainView, setDomainView] = useState(false);
-  const [selected, setSelected] = useState(null);
-  const providerKeys = config.configured_providers || {};
-  const providers = [["VirusTotal", "cfg_vt_key"], ["AbuseIPDB", "cfg_abuseipdb_key"], ["GreyNoise", "cfg_greynoise_key"], ["OTX", "cfg_otx_key"], ["Shodan", "cfg_shodan_key"]];
-  const domainRows = (data.evidence || []).filter((item) => item.type === "Domain");
-  const ipRows = data.osint_rows?.length ? data.osint_rows : (data.evidence || []).filter((item) => item.type === "IP").map((item) => ({ value: item.value, hostname: item.hostname, kind: "IP", verdict: item.status, organization: item.context, score: 0 }));
-  const rows = domainView ? domainRows.map((item) => ({ value: item.value, kind: "Domain", verdict: item.status, organization: item.context, score: 0 })) : ipRows;
-  return <div className="workspace-stack"><div className="provider-strip">{providers.map(([name, key]) => { const connected = Boolean(providerKeys[key]); return <span className={connected ? "connected" : ""} key={name}>{connected ? <CheckCircle size={15} weight="fill" /> : <WarningCircle size={15} />}{name}<small>{connected ? "Connected" : "Not configured"}</small></span>; })}</div><div className="section-heading"><div><h2>IOC triage</h2><p>Provider coverage and verdicts are kept distinct from “no data.” Click any indicator for WHOIS.</p></div><div className="button-group"><button className={`button ${!domainView ? "primary" : "secondary"}`} onClick={() => setDomainView(false)}>IPs</button><button className={`button ${domainView ? "primary" : "secondary"}`} onClick={() => setDomainView(true)}>Domains</button></div></div><section className="panel table-panel"><div className="data-table intel-table"><div className="table-row table-head"><span>Verdict</span><span>{domainView ? "Domain" : "IP address"}</span><span>{domainView ? "Context" : "ASN / organization"}</span><span>Score</span><span>Coverage</span></div>{rows.length ? rows.map((row) => <button className="table-row" key={row.value} onClick={() => setSelected({ ...row, type: row.kind || (domainView ? "Domain" : "IP") })}><span>{row.verdict || "Observed"}</span><IndicatorValue row={row} /><span>{row.organization || "No enrichment data"}</span><span>{row.score ? Number(row.score).toFixed(2) : "—"}</span><span>{data.osint_rows?.length ? "Enriched" : "Observed only"}</span></button>) : <div className="empty-state-note"><WarningCircle size={17} /><span>No {domainView ? "domain" : "IP"} indicators are available in the active analysis.</span></div>}</div></section>{selected && <WhoisDialog indicator={selected} lookupWhois={lookupWhois} onClose={() => setSelected(null)} />}</div>;
-}
 
 function Reports({ workbench }) {
   const [exportError, setExportError] = useState("");
@@ -573,7 +392,7 @@ export function App() {
   const renderScreen = () => {
     if (screen === "analyze") return <AnalyzeScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "dashboard") return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "investigate") return <Investigate workbench={workbench} onOpenTrafficView={openTrafficView} />;
+    if (screen === "investigate") return <InvestigateScreen workbench={workbench} onOpenTrafficView={openTrafficView} />;
     if (screen === "reports") return <Reports workbench={workbench} />;
     if (screen === "cases") return <Cases onNavigate={navigate} workbench={workbench} />;
     if (screen === "settings") return <Settings workbench={workbench} />;

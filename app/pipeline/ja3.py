@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
+
+if TYPE_CHECKING:
+    from app.contracts.analysis import Ja3Evidence
 
 logger = logging.getLogger(__name__)
 
@@ -467,6 +471,39 @@ def analyze_ja3_results(df: pd.DataFrame) -> dict[str, Any]:
         "unknown_ja3": unknown_count,
         "top_clients": top_clients,
     }
+
+
+def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
+    """Materialize complete JA3 rows before a per-run Zeek directory can be pruned.
+
+    Args:
+        zeek_log_paths: Paths emitted by the current Zeek run.
+
+    Returns:
+        Full JSON-safe rows and summary, with explicit extraction coverage.
+    """
+    from app.contracts.analysis import Ja3Evidence
+
+    ssl_log = zeek_log_paths.get("ssl.log")
+    if not ssl_log:
+        return Ja3Evidence(records=[], summary={}, coverage="not_run")
+    if not Path(ssl_log).is_file():
+        return Ja3Evidence(records=[], summary={}, coverage="unavailable")
+
+    frame = extract_ja3_from_zeek(ssl_log)
+    records = json.loads(frame.to_json(orient="records", date_format="iso"))
+    summary = analyze_ja3_results(pd.DataFrame.from_records(records))
+    # ``nunique`` and ``value_counts`` can return NumPy integer scalars. The
+    # result crosses a bounded JSON spool and is then stored as strict JSON.
+    summary = {
+        "total_tls_sessions": int(summary["total_tls_sessions"]),
+        "unique_ja3": int(summary["unique_ja3"]),
+        "malware_detected": bool(summary["malware_detected"]),
+        "malware_ja3": summary["malware_ja3"],
+        "unknown_ja3": int(summary["unknown_ja3"]),
+        "top_clients": {str(name): int(count) for name, count in summary["top_clients"].items()},
+    }
+    return Ja3Evidence(records=records, summary=summary, coverage="complete")
 
 
 def extract_ja3_from_multiple_runs(paths_list: list[dict[str, str]]) -> tuple[pd.DataFrame, dict[str, Any]]:

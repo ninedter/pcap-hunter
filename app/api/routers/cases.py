@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.api.deps import get_repo, require_full_scope
 from app.api.queue import cancel_queued_job
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +25,7 @@ router = APIRouter(prefix="/api/v1/cases", tags=["ingress"])
 
 
 def _reports_dir() -> pathlib.Path:
-    return pathlib.Path(
-        os.environ.get("PCAP_HUNTER_API_REPORTS_DIR") or os.environ.get("PCAP_HUNTER_REPORTS_DIR", "data/reports")
-    )
+    return DataPaths.resolve().reports
 
 
 @router.get("/{case_id}")
@@ -241,7 +240,8 @@ def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(g
     # dirs. The DB delete above is the source of truth — file errors must
     # never turn the 204 into a failure.
     try:
-        uploads_dir = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", "data/api_uploads"))
+        paths = DataPaths.resolve()
+        uploads_dir = paths.uploads
         upload_name = re.compile(rf"{re.escape(case_id)}_\d+\.(?:pcap|pcapng)")
         if uploads_dir.is_dir():
             for path in uploads_dir.iterdir():
@@ -249,18 +249,15 @@ def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(g
                     path.is_file() or path.is_symlink()
                 ):
                     path.unlink(missing_ok=True)
-        (_reports_dir() / f"{case_id}.pdf").unlink(missing_ok=True)
-        (_reports_dir() / f"{case_id}.pdf.findings").unlink(missing_ok=True)
-
-        # Config constants resolved at call time (module-level import would work too).
-        from app import config as C
+        (paths.reports / f"{case_id}.pdf").unlink(missing_ok=True)
+        (paths.reports / f"{case_id}.pdf.findings").unlink(missing_ok=True)
 
         # Only an unchanged case ID maps unambiguously to this run-dir prefix.
         # Sanitized or truncated IDs can collide with another case's prefix.
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", case_id)[:40].lstrip(".")
         if safe and safe == case_id:
             run_name = re.compile(rf"{re.escape(safe)}_[a-f0-9]{{8}}")
-            for base in (C.ZEEK_DIR, C.CARVE_DIR):
+            for base in (paths.zeek, paths.carved):
                 if base.is_dir():
                     for path in base.iterdir():
                         if run_name.fullmatch(path.name) and path.is_dir() and not path.is_symlink():

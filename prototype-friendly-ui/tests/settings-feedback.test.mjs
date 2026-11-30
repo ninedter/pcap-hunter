@@ -116,3 +116,13 @@ test("subscription authentication and model fields have labels in the LLM sectio
   assert.deepEqual(SETTINGS_FIELDS.cfg_openai_subscription_model, { label: "OpenAI subscription model", section: "llm" });
   assert.deepEqual(SETTINGS_FIELDS.cfg_anthropic_subscription_model, { label: "Anthropic subscription model", section: "llm" });
 });
+
+test("network egress policy errors map to the Threat intelligence section", () => {
+  assert.deepEqual(SETTINGS_FIELDS.cfg_egress_policy, { label: "Default network egress policy", section: "intel" });
+  const mapped = mapSettingsErrors({
+    detail: "Settings were not saved.",
+    errors: [{ field: "cfg_egress_policy", message: "must be offline, enrichment_only, or full" }],
+  });
+  assert.deepEqual(mapped.sections, ["intel"]);
+  assert.equal(mapped.items[0].label, "Default network egress policy");
+});

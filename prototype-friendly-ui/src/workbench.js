@@ -87,6 +87,7 @@ const emptyDashboard = {
 };
 
 const emptyState = {
+  version: "",
   capture_count: 0,
   analysis_complete: false,
   active_case_id: null,
@@ -99,7 +100,7 @@ const emptyState = {
   system: { healthy: false, tools: [] },
 };
 
-async function responseJson(response) {
+export async function responseJson(response) {
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = typeof payload.detail === "string" ? payload.detail : "The workbench could not complete that request.";

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Generator
 
 from app.database.connection import connect_sqlite
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,6 @@ def get_rdns_cache(db_path: str | Path | None = None, ttl_hours: int = _DEFAULT_
     global _cache
     if _cache is None:
         if db_path is None:
-            db_path = Path("data") / "rdns_cache.db"
+            db_path = DataPaths.resolve().rdns_cache_db
         _cache = RDNSCache(db_path, ttl_hours)
     return _cache

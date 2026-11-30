@@ -38,6 +38,30 @@ def _columns(conn: sqlite3.Connection, table: str, declarations: dict[str, str])
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
+def _reject_future_profile(conn: sqlite3.Connection, requested: str) -> None:
+    """Check the existing file's version before any migration DDL runs."""
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    marker = None
+    if "schema_profile" in names:
+        row = conn.execute("SELECT profile FROM schema_profile WHERE singleton=1").fetchone()
+        marker = row[0] if row else None
+        if marker is not None and marker not in {"cases", "keys", "combined"}:
+            raise MigrationError(f"Invalid schema profile: {marker}")
+    if "api_keys" in names and "cases" in names:
+        profile = "combined"
+    elif marker is not None:
+        profile = marker
+    elif "api_keys" in names:
+        profile = "keys"
+    elif "cases" in names:
+        profile = "cases"
+    else:
+        profile = requested
+    latest = LATEST_KEYS_VERSION if profile == "keys" else LATEST_CASES_VERSION
+    if _version(conn) > latest:
+        raise UnsupportedSchemaVersion(f"Unsupported {profile} database version")
+
+
 def _profile(conn: sqlite3.Connection, component: str) -> str:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_profile (singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
@@ -212,19 +236,16 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
         "findings_json",
         "detector_versions_json",
         "detection_profile_hash",
-    } <= _table_columns(conn, "analyses") and ("kind" in _table_columns(conn, "jobs"))
+    } <= _table_columns(conn, "analyses") and {"kind", "owner_token"} <= _table_columns(conn, "jobs")
 
 
 def prepare_cases_db(conn: sqlite3.Connection) -> int:
     """Install missing legacy core structures before the version-1 redaction."""
-    if _version(conn) > LATEST_CASES_VERSION:
-        raise UnsupportedSchemaVersion("Unsupported cases database version")
     if _cases_current(conn):
         return LATEST_CASES_VERSION
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if _version(conn) > LATEST_CASES_VERSION:
-            raise UnsupportedSchemaVersion("Unsupported cases database version")
+        _reject_future_profile(conn, "cases")
         _profile(conn, "cases")
         _core_cases(conn)
         if _version(conn) == LATEST_CASES_VERSION:
@@ -413,10 +434,9 @@ def _core_keys(conn: sqlite3.Connection) -> None:
 
 def migrate_keys_db(conn: sqlite3.Connection) -> int:
     """Upgrade a key database, promoting a case file to combined if needed."""
-    if _version(conn) > LATEST_CASES_VERSION:
-        raise UnsupportedSchemaVersion("Unsupported key database version")
     try:
         conn.execute("BEGIN IMMEDIATE")
+        _reject_future_profile(conn, "keys")
         profile = _profile(conn, "keys")
         _core_keys(conn)
         if profile == "keys" and _version(conn) < LATEST_KEYS_VERSION:
@@ -447,8 +467,7 @@ def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[],
             redact_legacy()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if _version(conn) > LATEST_CASES_VERSION:
-            raise UnsupportedSchemaVersion("Unsupported combined database version")
+        _reject_future_profile(conn, "combined")
         _profile(conn, "cases")
         _profile(conn, "keys")
         _core_keys(conn)

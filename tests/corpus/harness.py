@@ -16,6 +16,7 @@ from app.analysis.correlation import correlate_indicators
 from app.analysis.flow_analysis import detect_flow_asymmetry
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.dns_analysis import analyze_dns
+from app.pipeline.ja3 import derive_ja3_evidence, populate_ja3_artifacts
 from app.pipeline.runner import ZEEK_ANALYZED_LOGS
 from app.pipeline.tls_certs import analyze_certificates, certificate_alerts_from_analysis
 from app.pipeline.zeek import extract_ja3_from_zeek_tables, load_zeek_any, merge_zeek_dns
@@ -44,6 +45,7 @@ class CaseResult:
     observed: dict[str, frozenset[tuple[str, ...]]]
     correlations: int
     attack_techniques: int
+    ja3_corroboration: frozenset[tuple[str, str]] = frozenset()
 
     def confusion(self, detector: str) -> tuple[int, int, int]:
         """Return TP, FP, FN at the detector's finding-identity level."""
@@ -186,6 +188,7 @@ def evaluate_case(labels_path: Path) -> CaseResult:
         tls_analysis=tls_analysis,
         asymmetry_results=asymmetry,
     )
+    populate_ja3_artifacts(features, derive_ja3_evidence(log_paths).records)
     attack = ATTACKMapper().map_analysis(
         features=features,
         dns_analysis=dns_analysis,
@@ -199,6 +202,12 @@ def evaluate_case(labels_path: Path) -> CaseResult:
         observed=observed,
         correlations=len(correlations),
         attack_techniques=len(attack.techniques),
+        ja3_corroboration=frozenset(
+            (match.technique_id, evidence.removeprefix("Ambiguous Windows socket JA3 corroborated by JA3S as "))
+            for match in attack.techniques
+            for evidence in match.evidence
+            if evidence.startswith("Ambiguous Windows socket JA3 corroborated by JA3S as ")
+        ),
     )
 
 

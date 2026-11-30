@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +63,7 @@ class DetectionProfile:
 
 def load_detection_profile(name: str = "default", *, path: Path | None = None) -> DetectionProfile:
     """Read a named YAML profile, reject unknown or unsafe values, and hash it."""
+    named_profile = path is None
     if path is None:
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name):
             raise ValueError("Invalid detection profile name")
@@ -74,6 +76,8 @@ def load_detection_profile(name: str = "default", *, path: Path | None = None) -
         raise ValueError("Detection profile schema_version must be 1")
     if set(loaded) != {"schema_version", "name", "thresholds"} or not isinstance(loaded["name"], str):
         raise ValueError("Detection profile must contain only schema_version, name, thresholds")
+    if named_profile and loaded["name"] != name:
+        raise ValueError(f"Detection profile name must match {name}")
     thresholds = loaded["thresholds"]
     if not isinstance(thresholds, dict):
         raise ValueError("Detection profile thresholds must be a mapping")
@@ -84,13 +88,13 @@ def load_detection_profile(name: str = "default", *, path: Path | None = None) -
     for field, expected in _FIELDS.items():
         if field not in thresholds:
             continue
-        if field not in thresholds:
-            raise ValueError(f"Missing detection threshold: {field}")
         value = thresholds[field]
         if expected is float:
             if type(value) not in {int, float}:
                 raise ValueError(f"{field} must be numeric")
             value = float(value)
+            if not math.isfinite(value):
+                raise ValueError(f"{field} must be finite")
             if not 0 <= value <= 1 and field in _PROPORTIONS:
                 raise ValueError(f"{field} must be between 0 and 1")
             if value <= 0 and field not in _PROPORTIONS:
@@ -104,8 +108,9 @@ def load_detection_profile(name: str = "default", *, path: Path | None = None) -
             if len(value) != len(set(value)):
                 raise ValueError(f"{field} contains duplicate ports")
         thresholds[field] = value
-    if set(thresholds) != set(_FIELDS):
-        raise ValueError(f"Missing detection threshold: {sorted(set(_FIELDS) - set(thresholds))[0]}")
+    missing = set(_FIELDS) - thresholds.keys()
+    if missing:
+        raise ValueError(f"Missing detection threshold: {min(missing)}")
     canonical = json.dumps(loaded, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return DetectionProfile(
         name=loaded["name"], thresholds=thresholds, sha256=hashlib.sha256(canonical).hexdigest(), path=path

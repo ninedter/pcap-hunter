@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from contextlib import closing
+from dataclasses import replace
+
 import pytest
 
-from app.database.models import Case
+from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
 
 
@@ -139,3 +145,61 @@ def test_ja3_pair_from_saved_evidence_reaches_attack_mapping(tmp_path):
     assert {"ja3": row["ja3"], "ja3s": row["ja3s"]} in saved.features["artifacts"]["ja3"]
     assert any(f.detector == "ja3" and "Cobalt Strike" in f.summary for f in saved.findings)
     assert any(t.get("technique_id") == "T1071.001" for t in saved.attack_mapping.get("techniques", []))
+
+    from app.web.state import _evidence_rows
+
+    for analysis in (saved, replace(saved, id="without-iocs", iocs=[])):
+        repo.save_analysis(analysis)
+        with repo._get_conn() as conn:
+            records = conn.execute(
+                "SELECT record FROM evidence_records WHERE analysis_id=? AND type='ja3'",
+                (analysis.id,),
+            ).fetchall()
+        evidence = [json.loads(record[0]) for record in records]
+        assert len(evidence) == 1
+        assert evidence[0]["value"] == row["ja3"]
+        assert row["ja3s"] in evidence[0]["context"]
+        preview = [item for item in _evidence_rows(analysis) if item["type"] == "JA3"]
+        assert len(preview) == 1
+        assert preview[0]["value"] == row["ja3"]
+        assert row["ja3s"] in preview[0]["context"]
+
+
+def test_ja3_database_evidence_imports_leave_pipeline_unloaded():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import app.database.analysis_store; import app.database.evidence_store; "
+            "assert 'app.pipeline.ja3' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_empty_finding_metadata_does_not_add_bootstrap_blob_reads(tmp_path, monkeypatch):
+    from app.database import analysis_store
+    from app.web.state import build_workbench_state
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Capture without findings"))
+    analysis = Analysis(case_id=case_id, pcap_path="sample.pcap", features={"flows": [], "artifacts": {}})
+    repo.save_analysis(analysis)
+    with closing(repo._get_conn()) as conn:
+        row = conn.execute(
+            "SELECT findings_json, detector_versions_json FROM analyses WHERE id=?", (analysis.id,)
+        ).fetchone()
+    assert tuple(row) == (None, None)
+
+    decode = analysis_store.decode_blob
+
+    def check_decode(kind, value):
+        if kind in {"findings", "detector_versions"}:
+            assert value is None
+        return decode(kind, value)
+
+    monkeypatch.setattr(analysis_store, "decode_blob", check_decode)
+    assert build_workbench_state(repo)["active_analysis_id"] == analysis.id

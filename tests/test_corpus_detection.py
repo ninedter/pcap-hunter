@@ -66,6 +66,7 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
         "polling_heartbeat",
         "backup_upload",
         "windows_update_tls",
+        "windows_ja3_c2",
         "noisy_cdn_dns",
         "ipv6_traffic",
         "jittered_c2_beacon",
@@ -96,6 +97,7 @@ def test_shared_windows_ja3_with_ordinary_ja3s_is_benign():
     assert summary["malware_detected"] is False
     result = evaluate_case(case / "labels.yaml")
     assert result.kind == "benign"
+    assert not result.ja3_corroboration
     assert result.expected["ja3_malware"] == result.observed["ja3_malware"] == frozenset()
 
 
@@ -127,3 +129,10 @@ def test_detector_precision_recall_and_benign_fp_do_not_regress():
             old = baseline["case_counts"][case.case_id][detector]
             tp, fp, fn = case.confusion(detector)
             assert tp >= old["tp"] and fp <= old["fp"] and fn <= old["fn"]
+
+
+def test_shared_windows_ja3_with_c2_ja3s_maps_to_web_protocols():
+    case = CORPUS_ROOT / "malicious" / "windows_ja3_c2"
+    result = evaluate_case(case / "labels.yaml")
+    assert result.expected["ja3_malware"] == result.observed["ja3_malware"] == frozenset()
+    assert result.ja3_corroboration == frozenset({("T1071.001", "Cobalt Strike")})

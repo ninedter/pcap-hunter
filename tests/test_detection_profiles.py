@@ -30,3 +30,37 @@ def test_invalid_profile_reports_exact_field(tmp_path):
     path.write_text("schema_version: 1\nname: bad\nthresholds:\n  flow_asymmetry_min_bytes: -1\n")
     with pytest.raises(ValueError, match="flow_asymmetry_min_bytes"):
         load_detection_profile(path=path)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("  beacon_min_samples: 4\n", "", "Missing detection threshold: beacon_min_samples"),
+        ("flow_asymmetry_ratio: 10.0", "flow_asymmetry_ratio: .inf", "flow_asymmetry_ratio must be finite"),
+    ],
+)
+def test_invalid_profile_names_the_missing_or_nonfinite_threshold(tmp_path, old, new, message):
+    from app.detectors.profiles import load_detection_profile
+
+    path = tmp_path / "invalid.yaml"
+    path.write_text(load_detection_profile().path.read_text().replace(old, new))
+    with pytest.raises(ValueError, match=message):
+        load_detection_profile(path=path)
+
+
+def test_named_profile_cannot_resolve_as_a_different_worker_profile(tmp_path, monkeypatch):
+    from app.detectors import profiles
+    from app.services.settings import RunSettings, effective_option_snapshot, run_profile
+
+    default = profiles.load_detection_profile()
+    monkeypatch.setattr(profiles, "_ROOT", tmp_path)
+    path = tmp_path / "triage.yaml"
+    path.write_text(default.path.read_text())
+    with pytest.raises(ValueError, match="Detection profile name must match triage"):
+        RunSettings.resolve(explicit={"detection_profile": "triage"}, saved={}, environ={})
+
+    path.write_text(default.path.read_text().replace("name: default", "name: triage"))
+    settings = RunSettings.resolve(explicit={"detection_profile": "triage"}, saved={}, environ={})
+    assert effective_option_snapshot(settings)["detection_profile"] == "triage"
+    receipt = run_profile(settings, tool_versions={}, rules_sha256=None)
+    assert receipt["detection_profile_hash"] == profiles.load_detection_profile("triage").sha256

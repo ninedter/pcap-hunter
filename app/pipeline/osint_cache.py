@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 import threading
@@ -13,6 +12,7 @@ from typing import Any, Generator
 
 from app.contracts.blobs import decode_blob, encode_blob
 from app.database.connection import connect_sqlite
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +195,12 @@ class OSINTCache:
             if row:
                 try:
                     return decode_blob("osint_cache", row[0])
-                except json.JSONDecodeError:
+                except (TypeError, ValueError):
+                    conn.execute(
+                        "DELETE FROM osint_cache WHERE indicator=? AND provider=? AND data=?",
+                        (indicator.lower(), provider.lower(), row[0]),
+                    )
+                    conn.commit()
                     return None
 
         return None
@@ -343,6 +348,6 @@ def get_osint_cache(db_path: str | Path | None = None, ttl_hours: int = 24) -> O
     global _cache
     if _cache is None:
         if db_path is None:
-            db_path = Path("data") / "osint_cache.db"
+            db_path = DataPaths.resolve().osint_cache_db
         _cache = OSINTCache(db_path, ttl_hours)
     return _cache

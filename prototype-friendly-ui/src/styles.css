@@ -45,7 +45,8 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
 }
 
@@ -55,9 +56,32 @@ button {
 
 button:focus-visible,
 input:focus-visible,
-select:focus-visible {
-  outline: 3px solid rgba(43, 141, 224, 0.25);
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--blue);
   outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(24, 103, 181, 0.2);
+}
+
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 200;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--navy);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  top: 16px;
 }
 
 .app-shell {
@@ -685,7 +709,6 @@ select:focus-visible {
 .legend > button:focus-visible {
   border-color: #b8d8f2;
   background: #f1f8fe;
-  outline: none;
 }
 
 .legend > button.active {
@@ -2288,3 +2311,149 @@ button.table-row:hover { background: #f8fafc; }
 .provider-config-list small.field-feedback,
 .binary-row small.field-feedback { font-size: 11px; }
 .provider-choice.auth-choice { grid-template-columns: repeat(2, 1fr); }
+
+/* Accessibility, native <dialog>, and reduced motion */
+.path-input:focus-within,
+.investigation-search:focus-within,
+.dashboard-search:focus-within {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px rgba(24, 103, 181, 0.16);
+}
+
+.flow-inspector button:focus-visible {
+  outline: 2px solid #7cc4ff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(124, 196, 255, 0.24);
+}
+
+.native-modal {
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.native-modal::backdrop {
+  background: rgba(8, 23, 49, 0.45);
+}
+
+.native-modal .settings-modal:focus {
+  outline: none;
+}
+
+.native-modal .settings-modal:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.choice-group {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.choice-group > legend {
+  display: block;
+  margin-bottom: 8px;
+  padding: 0;
+  color: #34496b;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.retention-windows {
+  display: flex;
+  flex-direction: column;
+}
+
+.retention-windows > div {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--soft-line);
+}
+
+.retention-windows > div:first-child {
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.retention-windows > div > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.retention-windows strong {
+  color: #263b5e;
+  font-size: 12px;
+}
+
+.retention-windows small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.retention-windows > div > span {
+  flex: 0 0 auto;
+  color: #183057;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.map-loading-fallback {
+  display: grid;
+  place-items: center;
+  min-height: 360px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .button:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+.detector-findings { padding: 18px; }
+.detector-findings-head,
+.detector-finding { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.detector-findings-head h2,
+.detector-finding h3 { margin: 0; }
+.detector-findings-head label { display: flex; align-items: center; gap: 8px; }
+.detector-finding { border-top: 1px solid var(--line); padding: 12px 0; }
+.detector-finding > div { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+.detector-finding p { margin: 4px 0 0; }
+.detector-finding-meta { color: var(--muted); }
+.finding-disposition-form { display: grid; gap: 14px; }
+.finding-disposition-form label { display: grid; gap: 6px; font-weight: 700; }
+.finding-disposition-form input,
+.finding-disposition-form textarea,
+.detector-findings-head select {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--surface);
+  color: inherit;
+}
+.finding-disposition-form textarea { resize: vertical; }
+.finding-disposition-form .modal-actions { margin-top: 0; }

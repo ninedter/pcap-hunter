@@ -12,8 +12,16 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
-from app.contracts.blobs import UnsupportedBlobVersion, decode_blob, encode_blob, normalize_json, redact_stored_osint
+from app.contracts.blobs import (
+    MAX_STORED_JSON_BYTES,
+    UnsupportedBlobVersion,
+    decode_blob,
+    encode_blob,
+    normalize_json,
+    redact_stored_osint,
+)
 from app.contracts.findings import Finding
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.database.evidence_store import EvidenceStore
 from app.database.models import (
     IOC,
@@ -117,15 +125,23 @@ class AnalysisStore:
                 if analysis.session_artifacts is not None
                 else None
             )
-            findings_json = encode_blob(
-                "findings",
-                [
-                    finding.to_dict() | {"suppressed": False, "suppression_reason": None}
-                    for finding in analysis.findings
-                ],
-                gzip_bytes=True,
+            findings_json = (
+                encode_blob(
+                    "findings",
+                    [
+                        finding.to_dict() | {"suppressed": False, "suppression_reason": None}
+                        for finding in analysis.findings
+                    ],
+                    gzip_bytes=True,
+                )
+                if analysis.findings
+                else None
             )
-            detector_versions_json = encode_blob("detector_versions", analysis.detector_versions, gzip_bytes=True)
+            detector_versions_json = (
+                encode_blob("detector_versions", analysis.detector_versions, gzip_bytes=True)
+                if analysis.detector_versions
+                else None
+            )
 
             params = (
                 analysis.id,
@@ -266,9 +282,8 @@ class AnalysisStore:
             IOC(ioc_type=IOCType.HASH, value=value, context="Carved file hash") for value in artifacts.get("hashes", [])
         )
         iocs.extend(
-            IOC(ioc_type=IOCType.JA3, value=value, context="TLS fingerprint")
-            for item in artifacts.get("ja3", [])
-            if (value := item if isinstance(item, str) else item.get("ja3") if isinstance(item, dict) else None)
+            IOC(ioc_type=IOCType.JA3, value=value, context=context)
+            for value, context in ja3_artifact_contexts(artifacts).items()
         )
 
         return iocs
@@ -431,10 +446,10 @@ class AnalysisStore:
                 import io
 
                 with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-                    raw = stream.read(32 * 1024 * 1024 + 1)
+                    raw = stream.read(MAX_STORED_JSON_BYTES + 1)
             else:
                 raw = data
-            if len(raw) > 32 * 1024 * 1024:
+            if len(raw) > MAX_STORED_JSON_BYTES:
                 raise ValueError("JSON blob size limit exceeded")
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and "schema_version" in parsed:

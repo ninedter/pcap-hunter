@@ -480,6 +480,43 @@
         "fp": 0,
         "tp": 0
       }
+    },
+    "malicious/windows_ja3_c2": {
+      "beacon": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dga": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dns_tunnel": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "exfil": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "fast_flux": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "ja3_malware": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "tls_cert_alerts": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      }
     }
   },
   "cases": [
@@ -495,9 +532,10 @@
     "malicious/high_volume_exfil",
     "malicious/jittered_c2_beacon",
     "malicious/late_critical_ioc",
-    "malicious/low_and_slow_beacon"
+    "malicious/low_and_slow_beacon",
+    "malicious/windows_ja3_c2"
   ],
-  "fixture_sha256": "747783196ca0ca44d4fdf7fef612ee9aab65d6522f7fc8495df962cfa43c2169",
+  "fixture_sha256": "60801f89779611d50030495e030fbbbc5cd7dd74b1af1a4716668d15514bf9b3",
   "metrics": {
     "beacon": {
       "benign_fp": 2,
@@ -765,6 +803,15 @@
       "tls_cert_alerts": []
     },
     "malicious/low_and_slow_beacon": {
+      "beacon": [],
+      "dga": [],
+      "dns_tunnel": [],
+      "exfil": [],
+      "fast_flux": [],
+      "ja3_malware": [],
+      "tls_cert_alerts": []
+    },
+    "malicious/windows_ja3_c2": {
       "beacon": [],
       "dga": [],
       "dns_tunnel": [],

@@ -7,6 +7,7 @@ import io
 import json
 import math
 import re
+import zlib
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from typing import Literal, TypeAlias
@@ -37,8 +38,29 @@ BlobKind: TypeAlias = Literal[
 ]
 
 _VERSION = 1
-_MAX_DECODED_BYTES = 32 * 1024 * 1024
+# A default-limit capture may produce 200,000 distinct flows and over 50 MiB
+# of JSON before compression. Keep a finite ceiling for corrupt/restored rows.
+MAX_STORED_JSON_BYTES = 512 * 1024 * 1024
+_MAX_DECODED_BYTES = MAX_STORED_JSON_BYTES
+_SMALL_DECODED_BYTES = 8 * 1024 * 1024
+_EVIDENCE_DECODED_BYTES = 32 * 1024 * 1024
 _MAX_NESTING = 100
+_LARGE_KINDS = frozenset(
+    {
+        "features",
+        "osint",
+        "yara",
+        "dns",
+        "tls",
+        "attack_mapping",
+        "capture_metrics",
+        "session_artifacts",
+        "correlations",
+        "attack_timeline",
+        "job_result",
+    }
+)
+_EVIDENCE_KINDS = frozenset({"evidence_manifest", "evidence_record"})
 _FLAT = frozenset({"job_options", "job_result", "evidence_manifest", "evidence_record", "agent_retry", "saved_config"})
 _LIST = frozenset({"correlations", "findings", "attack_timeline", "agent_permissions", "agent_cases"})
 _DICT = frozenset(
@@ -122,6 +144,15 @@ def _check_shape(kind: BlobKind, payload: JsonValue) -> JsonValue:
     return payload
 
 
+def _decoded_limit(kind: BlobKind) -> int:
+    """Bound each data class before JSON parsing or storage."""
+    if kind in _LARGE_KINDS:
+        return _MAX_DECODED_BYTES
+    if kind in _EVIDENCE_KINDS:
+        return min(_MAX_DECODED_BYTES, _EVIDENCE_DECODED_BYTES)
+    return min(_MAX_DECODED_BYTES, _SMALL_DECODED_BYTES)
+
+
 def encode_blob(kind: BlobKind, payload: JsonValue, *, gzip_bytes: bool = False) -> bytes:
     """Encode a current-version payload, preserving its historical wire layout."""
     data = _check_shape(kind, _clean(payload))
@@ -133,23 +164,24 @@ def encode_blob(kind: BlobKind, payload: JsonValue, *, gzip_bytes: bool = False)
     else:
         envelope = {"schema_version": _VERSION, "kind": kind, "data": data}
     raw = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-    if len(raw) > _MAX_DECODED_BYTES:
+    if len(raw) > _decoded_limit(kind):
         raise ValueError("JSON blob size limit exceeded")
     return gzip.compress(raw, compresslevel=6, mtime=0) if gzip_bytes else raw
 
 
-def _read_limited(raw: bytes | str, compressed: bool) -> bytes:
+def _read_limited(kind: BlobKind, raw: bytes | str, compressed: bool) -> bytes:
+    limit = _decoded_limit(kind)
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
-    if len(raw) > _MAX_DECODED_BYTES:
+    if len(raw) > limit:
         raise ValueError("JSON blob size limit exceeded")
     if compressed or raw.startswith(b"\x1f\x8b"):
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-                content = stream.read(_MAX_DECODED_BYTES + 1)
-        except (OSError, EOFError) as exc:
+                content = stream.read(limit + 1)
+        except (OSError, EOFError, zlib.error) as exc:
             raise ValueError("Invalid compressed JSON blob") from exc
-        if len(content) > _MAX_DECODED_BYTES:
+        if len(content) > limit:
             raise ValueError("JSON blob size limit exceeded")
         return content
     return raw
@@ -190,7 +222,7 @@ def decode_blob(kind: BlobKind, raw: bytes | str | None, *, compressed: bool = F
     """Read old raw/gzip JSON and current envelopes with explicit safety bounds."""
     if raw is None:
         return None
-    content = _read_limited(raw, compressed)
+    content = _read_limited(kind, raw, compressed)
     _check_nesting(content)
     try:
         data = json.loads(content)

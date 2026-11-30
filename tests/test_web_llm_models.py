@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.database.repository import CaseRepository
@@ -16,6 +17,9 @@ class _Config:
     def load(self):
         return self.values
 
+    def load_saved_value(self, key):
+        return self.values.get(key)
+
 
 def _client(monkeypatch, tmp_path, config=None):
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
@@ -23,8 +27,49 @@ def _client(monkeypatch, tmp_path, config=None):
     for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LMSTUDIO_API_KEY", "OPENAI_BASE_URL", "LMSTUDIO_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(web_app, "get_repo", lambda: repo)
-    monkeypatch.setattr(web_app, "get_config_manager", lambda: _Config(config or {}))
+    config = {"cfg_egress_policy": "full", **(config or {})}
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: _Config(config))
     return TestClient(web_app.create_app(), base_url="http://localhost")
+
+
+@pytest.mark.parametrize(
+    ("policy", "provider", "base_url"),
+    [
+        ("offline", "lmstudio", "http://localhost:1234/v1"),
+        ("offline", "lmstudio", "[URL 01]"),
+        ("intel-only", "lmstudio", "https://models.example/v1"),
+        ("intel-only", "openai", "https://api.openai.com/v1"),
+        ("intel-only", "anthropic", ""),
+        ("invalid", "anthropic", ""),
+    ],
+)
+def test_model_discovery_enforces_saved_egress_policy(monkeypatch, tmp_path, policy, provider, base_url):
+    client = _client(monkeypatch, tmp_path, {"cfg_egress_policy": policy})
+    monkeypatch.setenv("PCAP_HUNTER_EGRESS_POLICY", "full")
+    discover = MagicMock(return_value=["model"])
+    monkeypatch.setattr(web_app, "_discover_llm_models", discover)
+
+    response = client.post(
+        "/api/ui/llm/models",
+        json={"provider": provider, "base_url": base_url, "api_key": "draft-key", "egress_policy": "full"},
+    )
+
+    assert response.status_code == 403
+    assert "egress policy" in response.json()["detail"]
+    discover.assert_not_called()
+
+
+def test_intel_only_allows_local_model_discovery(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path, {"cfg_egress_policy": None})
+    monkeypatch.setenv("PCAP_HUNTER_EGRESS_POLICY", "intel-only")
+    discover = MagicMock(return_value=["local-model"])
+    monkeypatch.setattr(web_app, "_discover_llm_models", discover)
+
+    response = client.post("/api/ui/llm/models", json={"provider": "lmstudio", "base_url": "http://localhost:1234/v1"})
+
+    assert response.status_code == 200
+    assert response.json()["models"] == ["local-model"]
+    discover.assert_called_once()
 
 
 def test_model_discovery_uses_draft_openai_values_and_returns_sorted_models(monkeypatch, tmp_path):

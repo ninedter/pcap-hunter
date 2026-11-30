@@ -956,7 +956,9 @@ def probe_providers(keys: dict[str, str], timeout: float = 12.0) -> list[dict]:
         }
 
         try:
-            resp = session.get(url, headers=headers or None, params=params or None, timeout=timeout)
+            resp = session.get(
+                url, headers=headers or None, params=params or None, timeout=timeout, allow_redirects=False
+            )
         except Exception as e:
             detail = redact_secrets(str(e), _credential_values(headers, params, extra=[api_key]))[:300]
             results.append({"provider": provider, "status": PROBE_RESULT_UNREACHABLE, "detail": detail})

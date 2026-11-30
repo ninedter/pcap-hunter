@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -541,7 +542,8 @@ def test_flag_shaped_subscription_model_is_rejected(client, manager, key):
     assert manager.load() == before
 
 
-def test_status_route_returns_exactly_the_public_keys(client, monkeypatch):
+def test_status_route_returns_exactly_the_public_keys(client, manager, monkeypatch):
+    manager.set("cfg_egress_policy", "full")
     monkeypatch.setattr("app.llm.subscription.status", lambda cli: _status(cli=cli))
 
     anthropic = client.post("/api/ui/llm/subscription-status", json={"provider": "anthropic"})
@@ -557,7 +559,8 @@ def test_status_route_returns_exactly_the_public_keys(client, monkeypatch):
     assert anthropic.json()["message"] == "Signed in with a subscription."
 
 
-def test_status_route_ready_requires_all_three_flags(client, monkeypatch):
+def test_status_route_ready_requires_all_three_flags(client, manager, monkeypatch):
+    manager.set("cfg_egress_policy", "full")
     monkeypatch.setattr("app.llm.subscription.status", lambda cli: _status(subscription=False))
 
     body = client.post("/api/ui/llm/subscription-status", json={"provider": "openai"}).json()
@@ -565,7 +568,8 @@ def test_status_route_ready_requires_all_three_flags(client, monkeypatch):
     assert body["ready"] is False
 
 
-def test_status_route_never_leaks_extra_fields(client, monkeypatch):
+def test_status_route_never_leaks_extra_fields(client, manager, monkeypatch):
+    manager.set("cfg_egress_policy", "full")
     monkeypatch.setattr(
         "app.llm.subscription.status", lambda cli: _status(email="analyst@example.com", org="Acme", token="t")
     )
@@ -574,6 +578,19 @@ def test_status_route_never_leaks_extra_fields(client, monkeypatch):
 
     assert set(response.json()) == STATUS_KEYS
     assert "analyst@example.com" not in response.text and "Acme" not in response.text
+
+
+@pytest.mark.parametrize("policy", ["offline", "intel-only"])
+def test_status_route_requires_full_egress_before_checking_subscription(client, manager, monkeypatch, policy):
+    manager.set("cfg_egress_policy", policy)
+    status = MagicMock(return_value=_status())
+    monkeypatch.setattr("app.llm.subscription.status", status)
+
+    response = client.post("/api/ui/llm/subscription-status", json={"provider": "anthropic"})
+
+    assert response.status_code == 403
+    assert "egress policy" in response.json()["detail"]
+    status.assert_not_called()
 
 
 @pytest.mark.parametrize("payload", [{"provider": "lmstudio"}, {"provider": "evil"}, {"provider": 3}, {}])

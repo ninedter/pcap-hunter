@@ -979,28 +979,23 @@ def synthesize_report(
 # ---------------------------------------------------------------------------
 
 
-def _probe_anthropic(*, api_key: str, model: str) -> tuple[bool, str]:
+def _probe_anthropic(*, api_key: str, model: str, egress_policy: EgressPolicy) -> tuple[bool, str]:
     """Tiny non-streaming Anthropic ping (16 tokens) to validate key + model."""
     if not api_key:
         return False, "Missing Anthropic API key."
     import anthropic
 
     try:
-        cli = anthropic.Anthropic(api_key=api_key, timeout=C.LLM_PROBE_TIMEOUT_SECONDS)
-        cli.messages.create(
-            model=model,
-            max_tokens=16,
-            messages=[{"role": "user", "content": "ping"}],
-        )
+        with policy_http_client(egress_policy) as transport:
+            cli = anthropic.Anthropic(api_key=api_key, timeout=C.LLM_PROBE_TIMEOUT_SECONDS, http_client=transport)
+            cli.messages.create(
+                model=model,
+                max_tokens=16,
+                messages=[{"role": "user", "content": "ping"}],
+            )
         return True, "Anthropic connection OK."
-    except anthropic.AuthenticationError as e:
-        return False, f"Authentication failed: {e}"
-    except anthropic.RateLimitError as e:
-        return False, f"Rate limited: {e}"
-    except (anthropic.APIStatusError, anthropic.APIError) as e:
-        return False, f"API error: {e}"
     except Exception as e:
-        return False, str(e)
+        return False, _client._probe_error_message(e)
 
 
 def probe_provider(
@@ -1010,6 +1005,7 @@ def probe_provider(
     api_key: str,
     model: str,
     auth_mode: str = AUTH_API_KEY,
+    egress_policy: EgressPolicy = EgressPolicy.FULL,
 ) -> tuple[bool, str]:
     """Connection-test the active provider.
 
@@ -1021,7 +1017,7 @@ def probe_provider(
         info = subscription.status(CLI_FOR_PROVIDER[provider])
         return bool(info["installed"] and info["logged_in"] and info["subscription"]), str(info["detail"])
     if provider == PROVIDER_ANTHROPIC:
-        return _probe_anthropic(api_key=api_key, model=model)
+        return _probe_anthropic(api_key=api_key, model=model, egress_policy=egress_policy)
 
     # OpenAI cloud: base_url may be blank → fall back to the SDK default so the
     # probe still hits the real endpoint instead of erroring on a missing URL.
@@ -1037,6 +1033,7 @@ def probe_provider(
         api_key,
         model,
         local_compatible=provider == PROVIDER_LMSTUDIO,
+        egress_policy=egress_policy,
     )
     if err:
         return False, err

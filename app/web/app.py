@@ -64,7 +64,7 @@ from app.contracts.ui import (
 )
 from app.database.models import Case, CaseStatus, Severity
 from app.llm import subscription
-from app.llm.providers import AUTH_MODES
+from app.llm.providers import AUTH_MODES, AUTH_SUBSCRIPTION
 from app.llm.subscription_cli import (
     CLAUDE_MODEL_ALIASES,
     CLI_FOR_PROVIDER,
@@ -72,10 +72,10 @@ from app.llm.subscription_cli import (
     SubscriptionCliError,
     validate_model,
 )
-from app.security.egress import EgressPolicy
+from app.security.egress import EgressDenied, EgressPolicy, require_intel_egress, require_llm_probe_egress
 from app.services.jobs import jobs_lifespan
 from app.services.paths import DataPaths
-from app.services.settings import RunSettings, effective_option_snapshot
+from app.services.settings import RunSettings, effective_option_snapshot, read_trusted_egress_policy
 from app.utils.config_manager import (
     MIN_PROVIDER_KEY_LENGTH,
     SENSITIVE_KEYS,
@@ -438,6 +438,15 @@ def _discover_llm_models(provider: str, *, base_url: str, api_key: str) -> list[
         client.close()
 
 
+def _enforce_llm_probe_egress(
+    policy: EgressPolicy, provider: str, base_url: str, *, auth_mode: str = "api_key"
+) -> None:
+    try:
+        require_llm_probe_egress(policy, provider, base_url, auth_mode)
+    except EgressDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if app.state.generated_ui_token:
@@ -611,6 +620,11 @@ def create_app() -> FastAPI:
         kind = "IP" if parsed_ip is not None else "Domain"
         if kind == "Domain" and not _validate_domain(normalized):
             raise HTTPException(status_code=422, detail="Enter a public IP address or valid domain name.")
+
+        try:
+            require_intel_egress(read_trusted_egress_policy(get_config_manager), "WHOIS/RDAP lookups")
+        except EgressDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         info = get_whois_info(normalized)
         if isinstance(info, str):
@@ -850,6 +864,8 @@ def create_app() -> FastAPI:
         if not isinstance(provider, str) or provider not in CLI_FOR_PROVIDER:
             raise HTTPException(status_code=422, detail="unsupported_llm_provider")
 
+        policy = read_trusted_egress_policy(get_config_manager)
+        _enforce_llm_probe_egress(policy, provider, "", auth_mode=AUTH_SUBSCRIPTION)
         cli = CLI_FOR_PROVIDER[provider]
         info = await run_in_threadpool(subscription.status, cli)
         installed = bool(info.get("installed"))
@@ -889,6 +905,9 @@ def create_app() -> FastAPI:
         if not isinstance(raw_provider, str) or raw_provider not in _LLM_PROVIDERS:
             raise HTTPException(status_code=422, detail="unsupported_llm_provider")
         provider = raw_provider
+        policy = read_trusted_egress_policy(get_config_manager)
+        if policy is EgressPolicy.OFFLINE:
+            _enforce_llm_probe_egress(policy, provider, "")
         saved = get_config_manager().load()
 
         if provider == "lmstudio":
@@ -918,8 +937,6 @@ def create_app() -> FastAPI:
             if not api_key:
                 # Environment key only for the deployment's own origin, exactly as the worker does.
                 api_key = resolve_llm_api_key(provider, base_url, None)[0]
-            if not api_key:
-                raise HTTPException(status_code=422, detail="openai_api_key_required")
         else:
             # Anthropic's official SDK does not accept a user supplied base URL.
             base_url = ""
@@ -929,8 +946,10 @@ def create_app() -> FastAPI:
                 usable_stored_provider_key("cfg_anthropic_key", saved.get("cfg_anthropic_key")),
             )
             api_key = resolve_llm_api_key(provider, base_url, api_key)[0]
-            if not api_key:
-                raise HTTPException(status_code=422, detail="anthropic_api_key_required")
+
+        _enforce_llm_probe_egress(policy, provider, base_url)
+        if provider != "lmstudio" and not api_key:
+            raise HTTPException(status_code=422, detail=f"{provider}_api_key_required")
 
         try:
             models = _model_ids(

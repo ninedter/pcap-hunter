@@ -7,8 +7,11 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from app.security.egress import EgressDenied, require_intel_egress
+from app.services.settings import read_trusted_egress_policy
 from app.ui.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.common import is_public_ipv4
+from app.utils.config_manager import get_config_manager
 from app.utils.export import (
     export_dataframe_to_csv,
     export_dataframe_to_json,
@@ -420,12 +423,21 @@ def render_carved(result_col, carved):
 def show_whois_dialog(target: str):
     from app.utils.common import get_whois_info, is_public_ipv4
 
+    try:
+        require_intel_egress(read_trusted_egress_policy(get_config_manager), "WHOIS/RDAP lookups")
+    except EgressDenied as exc:
+        st.error(str(exc))
+        return
+
     with st.spinner(f"Fetching WHOIS for {target}..."):
         info = get_whois_info(target)
 
     if not isinstance(info, dict):
         st.error(str(info))
         return
+
+    if info.get("registrar_lookup_status") == "failed":
+        st.warning("Registrar lookup failed. Showing the registry record.")
 
     # Helper to safely get string or first item of list
     def _s(val):

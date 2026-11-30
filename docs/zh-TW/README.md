@@ -101,7 +101,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 8. Raw data — 檢視底層證據
 
-流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。啟用已儲存資料保留時，原始 Zeek log 會繼續保留以重建 JA3；每次執行產生的提取檔則依下方說明，在超過 7 天後清除。
+流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。啟用已儲存資料保留時，原始 Zeek log 會繼續保留以重建 JA3；每次執行產生的提取檔則依下方說明，在超過 30 天後清除。
 
 ![PCAP Hunter v3 的 Raw data 工作區](../images/workbench-v3/08-raw-data.png)
 
@@ -170,7 +170,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 ### 並行管道執行
 - **TShark 欄位解析 + Zeek 平行執行** — 兩個最重的階段透過 ThreadPoolExecutor 同時執行。
 - **四路分析扇出** — 解析合流後，DNS、TLS、信標偵測與 HTTP 酬載提取全部同時執行。
-- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 7 天的提取目錄會在下次執行提取時清除；Zeek 目錄只在未啟用已儲存案件保留時，於下次執行 Zeek 時清除。
+- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次執行提取時清除；Zeek 目錄只在未啟用已儲存案件保留時，於下次執行 Zeek 時清除。
 - **子行程逾時保護** — 每個外部工具呼叫（zeek、tshark 計數/提取/TLS 萃取）都有明確的逾時上限。
 - **Tshark `-c` 最佳化** — 封包上限直接在 tshark 層強制執行，I/O 零浪費。
 
@@ -313,7 +313,7 @@ prototype-friendly-ui/
 9. **OSINT 豐富化** — 多供應商信譽查詢
 10. **LLM 報告產生** — AI 驅動的威脅綜整
 
-階段 2–3（TShark 欄位解析、Zeek）平行執行；解析合流後，階段 4–7（DNS、TLS、信標偵測、酬載提取）同時執行。Zeek 與酬載提取會寫入每次執行專屬的輸出目錄（`data/zeek|carved/<case>_<uuid8>/`），因此同時執行的分析不會互相覆寫。超過 7 天的提取目錄會在下次提取時清除；未設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時，Zeek 目錄也會在下次執行 Zeek 時清除。
+階段 2–3（TShark 欄位解析、Zeek）平行執行；解析合流後，階段 4–7（DNS、TLS、信標偵測、酬載提取）同時執行。Zeek 與酬載提取會寫入每次執行專屬的輸出目錄（`data/zeek|carved/<case>_<uuid8>/`），因此同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次提取時清除；未設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時，Zeek 目錄也會在下次執行 Zeek 時清除。
 
 ---
 
@@ -335,7 +335,7 @@ Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - UI 與 API 會把大型 multipart 上傳檔暫存到磁碟型具名 volume `pcap-hunter-upload-tmp`，掛載位置為 `/app/upload-tmp`。映像檔先建立僅供 uid 1000 使用的目錄；此 volume 與 `./data` 綁定掛載目錄分開。上傳期間須預留暫存檔及正式儲存檔所需空間。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
-- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存擷取檔與案件資料的自動清理。已儲存的分析與重新產生的報告仍需讀取 Zeek 的 `ssl.log` 來重建 JA3，因此此設定也會保留每次執行產生的 Zeek log。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 7 天的執行目錄；即使啟用此設定也會清除。未啟用此設定時，過期的 Zeek 目錄也會於下次執行 Zeek 時清除。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。Phase 2 持久化衍生 JA3 資料後，才會恢復清理 Zeek 目錄。
+- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存案件的自動清理；原始擷取檔與提取檔仍依各自期限清理。已儲存的分析與重新產生的報告仍需讀取 Zeek 的 `ssl.log` 來重建 JA3，因此此設定也會保留每次執行產生的 Zeek log。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 30 天的執行目錄；即使啟用此設定也會清除。未啟用此設定時，過期的 Zeek 目錄也會於下次執行 Zeek 時清除。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。Phase 2 持久化衍生 JA3 資料後，才會恢復清理 Zeek 目錄。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
@@ -441,6 +441,24 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 使用 **Settings → Data & retention** 分別管理 PCAP 資料、OSINT 快取與案件資料庫。
 
+API 每小時執行一次清理，三類資料可分別設定保存期限：已儲存案件預設永久保留
+（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天
+（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天
+（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。
+`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 會保留已儲存案件，但原始封包檔與提取檔案
+仍依各自的期限清理。若未設定新的封包檔或提取檔案期限，原有的
+`PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為
+預設值。快取 PDF 與已完成工作維持原有預設 30 天。
+同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的預設值；
+設為 `0` 時不清理。
+
+在共用主機或跳板主機上，可取消 `docker-compose.yml` 的
+`PCAP_HUNTER_UI_AUTH: token` 註解並重新啟動 UI 服務。啟動日誌會列出一次性的
+`http://localhost:8501/?token=...` 網址；請透過本機連接埠轉送開啟。網址中的
+token 會交換成 HttpOnly、SameSite=Strict 的瀏覽器 Cookie，並從網址列移除。
+此後 `/api/ui` 請求都需要該 Cookie。也可在 UI 服務設定自選的
+`PCAP_HUNTER_UI_TOKEN`，再開啟 `/?token=<自選密鑰>` 一次。預設不啟用。
+
 ---
 
 ## 設定
@@ -492,7 +510,8 @@ pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀�
 | C2 常見 Port | 4444、5555、6666、7777、8888、9999、1337、31337 | Port 異常比對清單 |
 | TShark 欄位解析上限 | 200,000 個封包 | 深度解析上限 |
 | 流量取樣上限 | 每條流量 5,000 筆 | 取樣的時間戳記/封包長度（真實總計維持精確） |
-| 執行目錄保留 | 7 天 | `data/carved/` 的逾期目錄於下次提取時清除；`data/zeek/` 的逾期目錄僅在未啟用已儲存案件保留時，於下次執行 Zeek 時清除 |
+| 提取檔執行目錄保留 | 30 天 | `data/carved/` 的逾期目錄於下次提取時清除；`PCAP_HUNTER_CARVED_TTL_DAYS` 可覆寫舊版 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`（`0` 為永久保留） |
+| Zeek 執行目錄保留 | 7 天 | `data/zeek/` 的逾期目錄僅在未啟用已儲存案件保留時，於下次執行 Zeek 時清除 |
 | 子行程逾時 | zeek 600 秒；計數 120 秒；酬載提取 / TLS 萃取 300 秒 | 外部工具呼叫皆有逾時上限 |
 
 ---

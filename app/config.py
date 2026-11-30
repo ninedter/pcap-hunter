@@ -12,8 +12,16 @@ ZEEK_DIR = DATA_DIR / "zeek"
 
 # Each pipeline run writes Zeek logs and carved payloads into its own subdirectory
 # (CARVE_DIR/<run_id>, ZEEK_DIR/<run_id>) so concurrent jobs never clobber each other.
-# Run dirs older than this window are pruned at the start of the next run.
+# Zeek run dirs use this window when saved data is not preserved. Carved run
+# dirs use the shared carved TTL (new variable, then legacy API artifact TTL).
 RUN_DIR_RETENTION_SECONDS = 7 * 24 * 3600  # 7 days
+
+# Hourly API garbage collection. Saved cases default to unlimited retention;
+# raw captures and carved payloads have independent expiry windows. A zero
+# value for any window disables that category's expiry.
+CASE_TTL_DAYS_DEFAULT = 0
+CAPTURE_TTL_DAYS_DEFAULT = 7
+CARVED_TTL_DAYS_DEFAULT = 30
 
 # LM Studio defaults
 LM_BASE_URL = os.getenv("LM_BASE_URL", "http://localhost:1234/v1")

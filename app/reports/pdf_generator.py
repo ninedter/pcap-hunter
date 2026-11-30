@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -84,11 +85,39 @@ else:
 
 try:
     import markdown
+    from markdown.extensions import Extension
+    from markdown.treeprocessors import Treeprocessor
 
     MARKDOWN_AVAILABLE = True
 except ImportError:
     MARKDOWN_AVAILABLE = False
     logger.warning("markdown not installed. Using basic markdown conversion.")
+
+
+if MARKDOWN_AVAILABLE:
+
+    class _SafeReportLinks(Treeprocessor):
+        """Allow navigable links only when Markdown produced a safe target."""
+
+        def run(self, root):
+            for link in root.iter("a"):
+                target = html.unescape(link.get("href", ""))
+                if not target or any(ord(char) <= 32 or ord(char) == 127 for char in target) or target.startswith("//"):
+                    link.set("href", "#")
+                    continue
+                try:
+                    parsed = urlsplit(target)
+                except ValueError:
+                    link.set("href", "#")
+                    continue
+                if parsed.scheme and parsed.scheme.lower() not in {"http", "https", "mailto"}:
+                    link.set("href", "#")
+
+    class _SafeReportLinksExtension(Extension):
+        """Register link validation after Markdown's inline link parser."""
+
+        def extendMarkdown(self, md):
+            md.treeprocessors.register(_SafeReportLinks(md), "safe_report_links", 1)
 
 
 @dataclass
@@ -1117,27 +1146,12 @@ class PDFReportGenerator:
 """
 
     def _markdown_to_html(self, md_text: str) -> str:
-        """Convert markdown to HTML with basic sanitization."""
+        """Render Markdown while treating source HTML as report text."""
+        escaped = html.escape(md_text, quote=True)
         if MARKDOWN_AVAILABLE:
-            html_output = markdown.markdown(md_text, extensions=["tables", "fenced_code"])
+            return markdown.markdown(escaped, extensions=["tables", "fenced_code", _SafeReportLinksExtension()])
         else:
-            html_output = self._basic_markdown_convert(md_text)
-
-        # Sanitize potentially dangerous HTML tags (defense in depth)
-        # Remove script, style, iframe, object, embed, form tags
-        dangerous_tags = ["script", "style", "iframe", "object", "embed", "form", "input", "button"]
-        for tag in dangerous_tags:
-            html_output = re.sub(rf"<{tag}[^>]*>.*?</{tag}>", "", html_output, flags=re.IGNORECASE | re.DOTALL)
-            html_output = re.sub(rf"<{tag}[^>]*/?>", "", html_output, flags=re.IGNORECASE)
-
-        # Remove on* event handlers (onclick, onerror, etc.)
-        html_output = re.sub(r'\s+on\w+\s*=\s*["\'][^"\']*["\']', "", html_output, flags=re.IGNORECASE)
-        html_output = re.sub(r"\s+on\w+\s*=\s*[^\s>]+", "", html_output, flags=re.IGNORECASE)
-
-        # Remove javascript: URLs
-        html_output = re.sub(r'href\s*=\s*["\']javascript:[^"\']*["\']', 'href="#"', html_output, flags=re.IGNORECASE)
-
-        return html_output
+            return self._basic_markdown_convert(escaped)
 
     def _basic_markdown_convert(self, md_text: str) -> str:
         """Basic markdown to HTML conversion (fallback)."""

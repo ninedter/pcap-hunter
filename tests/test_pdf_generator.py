@@ -91,6 +91,47 @@ def test_pdf_narrative_renders_all_generated_anchors_as_text():
 MODULE_WEASYPRINT = WEASYPRINT_AVAILABLE
 
 
+def test_report_markdown_escapes_raw_html_and_keeps_markdown_structure():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    source = (
+        "## Findings\n\n"
+        '<img src=x onerror="alert(1)">\n\n'
+        '<a href="javascript:alert(1)">bad</a>\n\n'
+        "<style>body { display: none }</style>\n\n"
+        '<div id="executive-summary">forged section</div>\n\n'
+        "| Indicator | Verdict |\n| --- | --- |\n| example.test | suspicious |\n\n"
+        "```text\n<unsafe>\n```"
+    )
+
+    html = generator._markdown_to_html(source)
+
+    for tag in ("<img", "<a href=", "<style", '<div id="executive-summary"'):
+        assert tag not in html
+    assert "&lt;img" in html and "&lt;style&gt;" in html and "&lt;div" in html
+    assert "<h2>Findings</h2>" in html
+    assert "<table>" in html
+    assert "<pre><code" in html
+
+
+def test_report_markdown_blocks_unsafe_link_targets():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    html = generator._markdown_to_html(
+        "[bad](javascript:alert%281%29) [obfuscated](JaVaScRiPt&#58;alert%281%29) [safe](https://example.test/report)"
+    )
+
+    assert "javascript:" not in html.lower().replace("&#58;", ":")
+    assert 'href="https://example.test/report"' in html
+
+
+def test_report_markdown_rejects_malformed_link_target_without_failing():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+
+    html = generator._markdown_to_html("[bad](http://[::1) and a finding")
+
+    assert 'href="#"' in html
+    assert "a finding" in html
+
+
 class TestReportConfig:
     """Test ReportConfig dataclass."""
 

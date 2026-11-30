@@ -2,9 +2,9 @@
 
 > **目前的 v3 React 工作台：**[閱讀工作台使用手冊](workbench-manual.md)。
 
-> ⚠️ **本手冊說明的是舊版 Streamlit 介面**（`make run`、分頁式版面），尚未針對 `make docker-up` 所提供的第 3 版 React 工作台改寫。目前的工作台請參閱 README 的[視覺導覽](README.md#視覺導覽)與[使用指南](README.md#使用指南)。以下所述的分析管道、偵測邏輯、門檻值與匯出格式在兩種介面中相同；畫面、分頁名稱與操作動線則不同。
+> ⚠️ **本手冊說明的是選用的舊版 Streamlit 介面**（`make run`、分頁式版面；需另行安裝選用的 `legacy` 套件組 `pip install -e '.[legacy]'`），尚未針對 `make docker-up` 所提供的第 3 版 React 工作台改寫。目前的工作台請閱讀 [v3 工作台使用手冊](workbench-manual.md)或參閱 README 的[視覺導覽](README.md#視覺導覽)與[使用指南](README.md#使用指南)。以下所述的分析管道、偵測邏輯、門檻值與匯出格式在兩種介面中相同；畫面、分頁名稱與操作動線則不同。
 
-**PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它結合業界標準工具（**Zeek**、**Tshark**、**PyShark**）與 **LLM** 及 **OSINT** 威脅情資，從網路流量中快速攝取、分析並提取可執行的情資。
+**PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它結合業界標準工具（**Zeek**、**TShark**）與 **LLM** 及 **OSINT** 威脅情資，從網路流量中快速攝取、分析並提取可執行的情資。
 
 本手冊以一位新進 SOC 分析師的視角逐步走過整個應用程式：安裝、載入擷取檔、觀察管道執行，然後逐個分頁處理分析結果。
 
@@ -45,8 +45,9 @@ make docker-down      # 結束時停止服務
 
 注意事項：
 
-- **`./data` 會掛載進容器** — PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上，容器重啟後依然存在。YARA 規則請放在 `./data/yara_rules`。
-- **在 UI 中儲存的 API 金鑰會持久保存**在 `pcap-hunter-home` Docker volume 中。compose 檔固定了容器的 `hostname:`，確保機器衍生的設定加密金鑰在容器重建後維持穩定。
+- **`./data` 會掛載進容器** — PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上，容器重啟後依然存在。YARA 規則請放在 `./data/yara_rules`。在 Linux 主機上，請確保 `./data` 可由 `uid 1000` 寫入（`chown -R 1000:1000 ./data`）。
+- **在 UI 中儲存的 API 金鑰會持久保存**在 `pcap-hunter-home` Docker volume 中，並以獨立的 `pcap-hunter-config-keys` volume 內的隨機金鑰檔加密（請將兩個 volume 一併備份）。compose 檔仍固定 `hostname:`，僅供較舊版本的機器衍生設定在首次啟動時自動遷移。
+- **想使用預先建置的映像檔？** 可從 GHCR 拉取已簽署的多架構發佈映像檔：請見[預先建置映像檔安裝指南](install-prebuilt-image.md)。
 - **主機上執行的 LM Studio 從容器內即可連線** — `LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
 
@@ -93,8 +94,8 @@ PCAP Hunter 執行 10 階段管道：
 | # | 階段 | 功能 |
 |---|------|------|
 | 1 | 封包計數 | 透過 tshark 快速初步計數 |
-| 2 | 封包解析 | PyShark 深度檢測（預設上限 200,000 個封包） |
-| 3 | Zeek 處理 | 自動執行 Zeek 並解析 `conn`/`dns`/`http`/`ssl` log |
+| 2 | 封包解析 | TShark 欄位解析（預設上限 200,000 個封包；不再需要 `pyshark`） |
+| 3 | Zeek 處理 | 自動執行 Zeek 並解析 `conn`/`dns`/`http`/`ssl`（以及 `files`/`notice`/`weird`/`x509`）log |
 | 4 | DNS 分析 | DGA、通道偵測、Fast Flux、NXDOMAIN、查詢頻率 |
 | 5 | TLS 憑證分析 | 憑證鏈驗證、自簽 / 過期偵測 |
 | 6 | 信標偵測排名 | 統計式 C2 週期性 / 抖動 / 傳輸量評分 |
@@ -103,7 +104,7 @@ PCAP Hunter 執行 10 階段管道：
 | 9 | OSINT 豐富化 | 多供應商信譽查詢 |
 | 10 | LLM 報告產生 | AI 威脅綜整 |
 
-**執行形態：** 階段 2–3（PyShark、Zeek）**平行執行**；兩者完成後，階段 4–7（DNS、TLS、信標偵測、酬載提取）**同時**展開。Progress 分頁會監看可復原的背景工作：
+**執行形態：** 階段 2–3（TShark 欄位解析、Zeek）**平行執行**；兩者完成後，階段 4–7（DNS、TLS、信標偵測、酬載提取）**同時**展開。Progress 分頁會監看可復原的背景工作：
 
 - 整體進度條與逐檔案列會顯示目前階段及工作狀態。
 - Streamlit 右上角的 **Stop** 只會暫停頁面顯示，不會取消工作行程或刪除已完成階段。
@@ -266,7 +267,7 @@ PCAP Hunter 執行 10 階段管道：
 
 ## 設定
 
-所有設定都在 **Config** 分頁；設定會持久化至 `~/.pcap_hunter_config.json`，API 金鑰以 PBKDF2 加密儲存。
+所有設定都在 **Config** 分頁；設定會持久化至 `~/.pcap_hunter_config.json`，API 金鑰以受保護的隨機金鑰檔加密儲存（較舊版本的機器衍生金鑰會在首次啟動時自動遷移）。
 
 ### LLM Integration
 
@@ -291,7 +292,7 @@ PCAP Hunter 執行 10 階段管道：
 
 - **執行檔路徑** — 覆寫自動偵測到的 `zeek` / `tshark` 位置；System Health 區塊顯示偵測結果。
 - **自家位置** — 洲 → 國家 → 城市；作為世界地圖連線弧線的起點。
-- **Extraction / Analysis** — 切換管道階段（Zeek、酬載提取、YARA、預先計數、OSINT 快取）與 PyShark 封包上限（預設 200,000）。
+- **Extraction / Analysis** — 切換管道階段（Zeek、酬載提取、YARA、預先計數、OSINT 快取）與封包解析上限（預設 200,000）。
 - **資料管理** — 各自獨立的 **Clear** 按鈕，分別清除 PCAP 資料、OSINT 快取與案件資料庫。
 
 ### API Keys 分頁
@@ -302,8 +303,14 @@ PCAP Hunter 執行 10 階段管道：
 
 ## 資料保留
 
-- 每次執行都會把 Zeek 與提取檔案的輸出寫入**每次執行專屬的目錄**：`data/zeek/<case>_<uuid8>/` 與 `data/carved/<case>_<uuid8>/`——同時執行的分析絕不互相覆寫。
-- 過期的執行目錄會在 **7 天後自動清除**（於下次執行時觸發）。**請及早匯出需要保留的證據**——提取的酬載、Zeek log——避免到期被清掉。
+- 每次執行都會把 Zeek 與提取檔案的輸出寫入**每次執行專屬的目錄**：`data/zeek/<case>_<uuid8>/` 與 `data/carved/<case>_<uuid8>/`——同時執行的分析絕不互相覆寫。提取的酬載會以 `.carved.gz`（`0600`、不可執行）封裝儲存，並依 SHA256 去重。
+- 清理作業採用**分類保存期限**，而非單一 7 天計時器：
+  - **Zeek 執行目錄：** 超過 **7 天**後於下次執行 Zeek 時清除（即使啟用 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 亦同）。已保存的 JA3 證據持久化於 SQLite，重新開啟分析時不需依賴過期的 Zeek `ssl.log`。
+  - **提取檔執行目錄：** 預設保留 **30 天**（`PCAP_HUNTER_CARVED_TTL_DAYS=30`，未設定時沿用舊版 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`；設為 `0` 即永久保留），於下次執行酬載提取及 API 每小時清理時一併清除。
+  - **上傳的原始擷取檔（API／工作器）：** 預設保留 **7 天**（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`，未設定時沿用 `PCAP_HUNTER_API_PCAP_TTL_DAYS`；`0` 為永久保留）。
+  - **已儲存案件：** 預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`），且設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時會免受 API 自動清理。
+  - **快取 PDF 與已完成工作：** 維持預設 30 天。
+- **請及早匯出需要保留的原始證據**（例如提取酬載或原始 Zeek log），避免到期後被清除。
 - OSINT 回應與反向 DNS 結果快取於 SQLite（rDNS TTL：7 天）以節省 API 配額；需要全新查詢時可在 Config 清除。
 
 ---

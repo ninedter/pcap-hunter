@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:8501/healthz
 
 開啟 <http://127.0.0.1:8501>。Compose 的 UI、API 與代理工作程序都使用 `PCAP_HUNTER_IMAGE`；之後執行 `docker compose` 時也要保留此環境變數。`--no-build` 可避免在本機編譯 Zeek 與 TShark。案件資料存放於 `./data`，已保存的設定存放於 `pcap-hunter-home` volume，加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume。備份或還原前請先停止 UI 與 API，並一併保存兩個 volume。
 
-在 Linux 上，代理工作程序需要 Docker socket 的群組 ID。若 socket 的群組不是 `0`，請在執行 `docker compose up` 前設定 `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)`。不使用代理工作程序時，仍可使用 UI。
+在 Linux 上，容器以非特權身分 `uid 1000`（`gid 1000`）執行，啟動 Compose 前請先確認 `./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）已存在且可由 `uid 1000` 寫入（例如 `mkdir -p ./data && chown -R 1000:1000 ./data`）。代理工作程序也需要 Docker socket 的群組 ID：若 socket 的群組不是 `0`，請在執行 `docker compose up` 前設定 `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)`。不使用代理工作程序時，仍可使用 UI。
 
 ## 驗證已發布的映像檔
 

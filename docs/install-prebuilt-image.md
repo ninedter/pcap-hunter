@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:8501/healthz
 
 Open <http://127.0.0.1:8501>. Compose uses `PCAP_HUNTER_IMAGE` for the UI, API, and agent worker. Keep that variable set for subsequent `docker compose` commands; `--no-build` ensures Compose does not compile Zeek or TShark locally. Case data lives in `./data`; saved settings live in `pcap-hunter-home`, with their encryption key in the separate `pcap-hunter-config-keys` volume. Stop the UI and API before backing up or restoring, and preserve both volumes together.
 
-On Linux, the agent worker needs the Docker socket's group ID. Before `docker compose up`, set `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` if the socket does not belong to group `0`. The UI can run without using the agent worker.
+On Linux, the container runs as unprivileged `uid 1000` (`gid 1000`), so make sure `./data` (or `PCAP_HUNTER_DATA_BIND`) exists and is writable by `uid 1000` (for example `mkdir -p ./data && chown -R 1000:1000 ./data`) before starting Compose. The agent worker also needs the Docker socket's group ID: before `docker compose up`, set `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` if the socket does not belong to group `0`. The UI can run without using the agent worker.
 
 ## Verify the published image
 

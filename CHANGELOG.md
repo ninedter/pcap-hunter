@@ -4,77 +4,75 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Added
+### Upgrade Notes
 
-- **LLM subscription authentication.** OpenAI and Anthropic gain an **Authentication** choice: *API key* (default) or *Subscription*, which writes the report through the analyst's own signed-in `codex` or `claude` CLI. In Docker, run `make subscription-bridge` on the host; the helper listens on `127.0.0.1:28765`, requires a bearer token and rejects browser requests. pcap-hunter never reads or stores subscription credentials.
-- **Connection-level beacon detection.** Beaconing is now also scored across the separate connections one host makes to the same destination and port, so a beacon that reconnects for every check-in is found. Rows carry `aggregation` (`flow` or `connection`) and `connections`.
-- Zeek `files.log`, `notice.log`, `weird.log` and `x509.log` are collected when Zeek produces them.
-- Analyses report partial coverage instead of hiding it: new warnings `pyshark_timeout`, `pyshark_lines_skipped`, `zeek_rows_capped` and `zeek_bad_lines`, per-log Zeek row accounting, and OSINT `limits` / `provider_health` / `warnings`.
-- OSINT retries `429` and `5xx` answers with backoff (honouring `Retry-After`), stops querying a provider that keeps failing for the rest of the run, and queries at most 100 domains per run with DNS-flagged domains first.
-- IOC feed errors `invalid_since` and `invalid_cursor` (422), and agent job error codes `agent_job_deadline_exceeded` and `agent_launcher_failed`.
-- Workbench: `GET /api/ui/jobs` for lightweight progress polling, drag-and-drop capture upload with client-side checks (extension, 50 files, 1 GB per file, 5 GB total), and run-queue rows that show failed and cancelled jobs.
-- `make run-web` / `make web-build` to build and serve the v3 workbench on the host for development, mirroring the Dockerfile's frontend build and `uvicorn` command.
-- `make lock` and `make lock-check` to recompile the three `uv` lock files and detect drift from their inputs.
-- A committed synthetic capture (`tests/fixtures/e2e_small.pcap`, with its deterministic generator) so the end-to-end pipeline tests run by default instead of skipping; real captures can still be supplied through `PCAP_HUNTER_E2E_PCAP`.
-- Grouped weekly Dependabot updates for GitHub Actions, Docker base images, Python inputs and the frontend.
+- **Offline egress is now the default.** New analyses default to `offline` (no rDNS, no OSINT lookups, no cloud LLM calls; local LM Studio endpoints remain allowed). Existing saved configurations see a one-time upgrade notice in the workbench; opt into `intel-only` or `full` per run or in **Settings** when outbound lookups or cloud LLMs are desired.
+- **New `pcap-hunter-config-keys` Docker volume.** The random key that encrypts saved UI/API credentials now lives in its own named volume separate from `pcap-hunter-home`. On first start after upgrading, PCAP Hunter copies the existing key, verifies it can decrypt saved credentials, and removes the old copy. **Stop both UI and API and back up `pcap-hunter-home` and `pcap-hunter-config-keys` together**; restore both before starting either service.
+- **Linux `./data` bind-mount ownership.** The container runs as unprivileged `uid 1000` (`gid 1000`). On Linux hosts, ensure `./data` (or `PCAP_HUNTER_DATA_BIND`) exists and is writable by `uid 1000` (for example `mkdir -p ./data && chown -R 1000:1000 ./data`) before starting Compose.
+- **Database, blob, and OSINT redaction migrations are automatic — back up `./data` first.** SQLite schema migrations now run automatically via `PRAGMA user_version` (verified against historical v2.0.0 and v3.1.0 schemas), persisted JSON blobs carry version envelopes, and legacy stored OSINT blobs are scrubbed for redaction on upgrade. Back up `./data` before upgrading so rollback remains possible.
+- **Removed runtime dependencies & optional legacy Streamlit extra.** Unused runtime packages (`matplotlib`, `pyshark`, `scapy`) are removed from runtime dependencies (packet parsing invokes `tshark` directly), and the legacy Streamlit UI (`make run`, `app/main.py` + `app/ui/`) moves to an optional `legacy` extra (`pip install -e '.[legacy]'`). Core PDF/chart modules live in `app/reports/` and no longer require Streamlit.
+- **API & configuration behavior changes.**
+  - Omitting `pyshark_packet_limit` now applies the documented 200,000-packet default (previously uncapped); pass `0` for unlimited parsing.
+  - Separate retention windows replace the single 7-day assumption: `PCAP_HUNTER_CASE_TTL_DAYS=0` (forever), `PCAP_HUNTER_CAPTURE_TTL_DAYS=7`, and `PCAP_HUNTER_CARVED_TTL_DAYS=30`. Existing `PCAP_HUNTER_API_PCAP_TTL_DAYS` and `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` remain fallbacks when the new variables are unset.
+  - The v3 settings API rejects `cfg_zeek_bin` and `cfg_tshark_bin` with HTTP 422 (parser binaries are discovered by the runtime; the legacy Streamlit UI still supports them).
 
-### Changed
+### Security & Isolation
 
-- **More periodic web traffic is now listed as beaconing.** The score multiplier for ports 80 and 443 changed from 0.3 / 0.15 to 0.8, so a strongly periodic HTTP(S) flow is no longer suppressed below the reporting thresholds. Expect more web beacon candidates, including benign keep-alives, to review.
-- DNS and TLS analysis read the whole Zeek log (up to 200,000 rows each for `dns.log` and `ssl.log`) instead of the first 2,000 rows; only the stored and displayed copy is limited to 2,000 rows. Findings late in a long capture are no longer missed.
-- DGA scoring is reworked around pronounceability (common letter pairs, vowel and consonant runs), digit mixing and length-normalised entropy, with subdomain labels weighted lower. Brand names with one odd property are no longer flagged; scores differ from earlier releases.
-- DNS tunneling and per-domain grouping use the registrable domain, including multi-part suffixes such as `co.uk` and `com.tw`; fast flux counts only responses that introduce a new address, and query rates are measured over at least five seconds.
-- Exfiltration findings are directional: every row has the sender as `src` and a `direction`, both orientations of a host pair are checked, and a download from a public server to an internal host is no longer reported.
-- C2-suspect ports support an ATT&CK mapping only with sustained use, and with lower confidence when nothing else corroborates them; reply traffic from well-known services is ignored.
-- `pyshark_packet_limit`: omitting it now applies the 200,000-packet default (previously no cap was applied, despite the documentation), and `0` means unlimited. API callers that relied on omitting the field to parse everything must now send `0`.
-- Packet parsing has a 900-second time limit; when it is reached the flows parsed so far are kept and the run is marked partial.
-- The OSINT response cache setting is honoured by the API and worker paths (it was only effective inside the legacy Streamlit interface), and IPv6 addresses are included in OSINT enrichment and top-N selection.
-- Key `expires_at` and feed `since` accept a trailing `Z` or a UTC offset; an unparseable `expires_at` now returns 422 instead of 400 (code `invalid_expires_at` unchanged).
-- STIX feed timestamps are UTC with a `Z` suffix.
-- Workbench Findings shows a verdict derived from the analysis's actual risk, with loading, error and empty states; fixed sample text that did not come from the analysis is removed, and indicator counts show the saved total when only part is loaded.
-- Agent job status no longer exposes parser-reported stages; a running job shows one fixed stage. Agent ingest receipts are schema version `"2"`.
-- The workbench loads faster with many cases: listing cases no longer decompresses each analysis's evidence, and progress polling fetches only the job list.
-- CI reports Ruff (now including `scripts/`) and frontend unit-test failures from a fast `quick` job that does not wait for the native image build, compiles Zeek with all runner cores, and rebuilds and rescans `main` twice a week. The required `test` check now also requires `quick`.
-- Documentation states that Docker is the supported way to run the v3 workbench, that `make run` starts the legacy Streamlit interface, and that Python 3.13 is the supported version; the user manuals are marked as describing the legacy interface. The Traditional Chinese README and agent guide are brought up to date.
+- **Egress policy & parser boundary.** Added `offline` (default), `intel-only`, and `full` egress policies with per-run provenance receipts, no-redirect/no-proxy LLM HTTP clients, parser environment allowlisting and rlimit enforcement, `tshark -n`, and `ZEEK_DNS_FAKE=1`.
+- **Separate credential key volume.** Isolated the random config encryption key into `pcap-hunter-config-keys` with verified one-time migration from `pcap-hunter-home`.
+- **Optional UI launch token.** Set `PCAP_HUNTER_UI_AUTH=token` (or a chosen `PCAP_HUNTER_UI_TOKEN`) on shared/jump hosts to require a one-time `/?token=...` URL exchanged for an `HttpOnly`, `SameSite=Strict` cookie guarding `/api/ui`.
+- **OSINT redaction & output hardening.** Added write-side and migration-time redaction for stored OSINT data, defanged links in reports/exports, strict CSP headers forbidding framing and remote loads, `[image omitted]` report image stripping, STIX backslash/quote escaping, and base-URL host-change key clearing.
+- **Hardened LLM & API boundaries.** Environment-supplied LLM keys (`OPENAI_API_KEY`, `LMSTUDIO_API_KEY`) are withheld with `llm_env_key_withheld_base_url_changed` if the saved base URL points to a different host; bare integer, hex, and IPv4-mapped IPv6 LLM hosts are rejected; API key `expires_at` is bounded to 1971–8999 (422 otherwise) and unreadable expiries fail closed as expired.
+- **Agent isolation & audit hardening.** Agent ingest receipts are built from broker-held facts (untrusted parser metadata is quarantined under `parser_asserted`, schema version `"2"`), agent auditing fails closed with HTTP 503 `agent_audit_unavailable`, running agent jobs hide parser-reported stages, failed parser containers are not retried after start, and `_agent_id` selection uses parsed options rather than filename matching.
+- **API lockout & error hygiene.** Unhandled workbench errors return JSON 500 with security headers intact, and the API-key lockout warning points to the supported `PCAP_HUNTER_API_KEY` + `POST /api/v1/admin/keys` recovery flow.
+
+### Reliability, Retention & Uploads
+
+- **Streaming uploads & server-driven limits.** Multipart uploads spool through the dedicated `pcap-hunter-upload-tmp` volume and stream in bounded chunks with magic-byte validation, atomic cleanup on batch failure, and server-advertised limits (default 2 GiB/file via `PCAP_HUNTER_API_MAX_PCAP_BYTES`, 50 files, 5 GiB/batch).
+- **Job deadlines & bounded stages.** Added `JOB_DEADLINE_SECONDS` (default 1800 s) returning partial results with a `job_deadline` warning; bounded packet parsing (900 s timeout keeping partial flows), HTTP carving (file/byte caps, SHA256 deduplication, wrapped non-executable `.carved.gz` mode `0600`), YARA scan time budget, and rDNS top-N lookups + timeout circuit breaker.
+- **Split retention windows.** API hourly GC and pipeline pruning now use separate TTLs for saved cases (`0` = forever), raw captures (7 days), carved files (30 days), and Zeek run directories (7 days on next Zeek run). `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` preserves saved cases while allowing raw captures, carved directories, and expired Zeek directories to age out safely.
+- **Isolated PDF chart rendering.** Chart rendering runs in a dedicated worker process killed by process tree on timeout (60 s batch / 30 s per figure), inserting an explicit chart-omission note instead of hanging PDF export.
+- **OSINT resilience.** Added bounded retries with exponential backoff honoring `Retry-After` on `429`/`5xx`, per-provider circuit breaking, 100-domain cap (DNS-flagged domains first), and IPv6 enrichment.
+- **Durable queue recovery.** Re-dispatches interrupted queued jobs (or fails with `input_missing_after_restart`), sweeps dead workers, emits heartbeats during long OSINT/LLM stages, and never overwrites finished job states.
+
+### Architecture, Data Contracts & Storage
+
+- **Typed contracts & UI OpenAPI codegen.** Introduced `app/contracts/` for versioned persistence blobs (`schema_version`), analysis/TLS contracts, and strict Pydantic UI response models (`app/contracts/ui.py`), backed by a deterministic OpenAPI snapshot (`docs/api/ui-openapi.json`), generated TypeScript types (`prototype-friendly-ui/src/generated/ui-api.d.ts`), and `npm run typecheck:ui`.
+- **Modular SQLite stores & versioned migrations.** Split persistence into dedicated Case, Analysis, Job, and Evidence stores over a shared `connect_sqlite` helper with `PRAGMA user_version` migrations tested against historical v2.0.0 and v3.1.0 schemas, lazy job-result loading, and bounded disposable blobs with corrupt-gzip recovery.
+- **Unified services & single finalization path.** Consolidated `finalize_analysis`, `RunSettings.resolve` / `run_profile`, `DataPaths`, and `JobKind` under `app/services/`, eliminating writer drift across workbench, API, and agent paths.
+- **Persisted JA3 evidence, correlations, and timelines.** JA3/JA3S session evidence, indicator correlations, and attack timelines are persisted in SQLite so reopened cases and refreshed reports remain complete after Zeek `ssl.log` directories expire.
+- **Faster workbench loading.** Listing cases avoids decompressing analysis blobs, and `GET /api/ui/jobs` provides lightweight progress polling.
+
+### Detection, Analysis & Evidence
+
+- **LLM subscription authentication.** OpenAI and Anthropic support an **Authentication** choice between *API key* (default) and *Subscription* (via signed-in `codex` or `claude` CLI, using `make subscription-bridge` on `127.0.0.1:28765` from Docker). PCAP Hunter never reads or stores subscription credentials.
+- **Expanded Zeek coverage & detectors.** Collects `files.log`, `notice.log`, `weird.log`, and `x509.log` alongside core logs, surfacing `notice.log` alerts, `http.log` anomalies, and `files.log` file hashes in IOC exports.
+- **Connection-level beacon & web C2 detection.** Beaconing scores both flow-level and connection-level check-ins (`aggregation`, `connections`), and the HTTP(S) port 80/443 multiplier increased from 0.3 / 0.15 to 0.8 so periodic web C2 is no longer suppressed (expect more benign keep-alives to review).
+- **Refined DNS, exfiltration, and ATT&CK scoring.** DGA scoring uses pronounceability, digit mixing, and length-normalized entropy; DNS tunneling/grouping respects multi-part public suffixes (`co.uk`, `com.tw`); fast flux counts only newly introduced IPs; exfiltration is directional with both orientations checked; C2-suspect ports require sustained use for ATT&CK mapping; DNS/TLS analyzers read up to 200,000 Zeek rows while keeping display copies at 2,000 rows.
+- **Honest partial-coverage reporting.** Added `pyshark_timeout`, `pyshark_lines_skipped`, `zeek_rows_capped`, `zeek_bad_lines`, per-log Zeek row accounting, and OSINT `limits` / `provider_health` / `warnings`, plus verdict derivation and real totals in Workbench Findings.
+- **Known-answer corpus & benchmark harness.** Added a known-answer detection corpus and ratchet (`tests/corpus/`), a committed synthetic E2E fixture (`tests/fixtures/e2e_small.pcap`), and a seeded benchmark harness with detection digest (`scripts/bench_pipeline.py`).
+
+### Documentation, Packaging & CI
+
+- **OpenAPI-generated Integrations API docs.** Added `scripts/export_api_openapi.py` to generate `docs/api/openapi.json` and the marked endpoint/schema reference in `docs/API.md`, guarded by drift tests (`tests/test_api_openapi.py`).
+- **Bilingual v3 manuals & prebuilt image guides.** Added `docs/en/workbench-manual.md`, `docs/zh-TW/workbench-manual.md`, `docs/install-prebuilt-image.md`, and `docs/zh-TW/install-prebuilt-image.md`; refreshed EN and Traditional Chinese READMEs and legacy manuals; added `scripts/check_doc_links.py` and `tests/test_doc_links.py` to catch broken relative links and anchors.
+- **Prebuilt GHCR multi-arch release pipeline.** Added a release workflow publishing signed `linux/amd64` and `linux/arm64` images to GHCR with SLSA provenance, CycloneDX SBOM attestations, and serialized tag/alias promotion.
+- **Faster CI & lock tooling.** Added the fast `quick` CI job (Ruff including `scripts/`, `make lock-check`, release workflow tests, doc link & rendered API-doc checks, frontend build/tests/typecheck), `make run-web` / `make web-build`, `make lock` / `make lock-check`, full-core Zeek builds, twice-weekly `main` rescans, and grouped weekly Dependabot updates.
+- **API error codes.** Added IOC feed validation errors `invalid_since` and `invalid_cursor` (422) and agent job codes `agent_job_deadline_exceeded` and `agent_launcher_failed`; key `expires_at` and feed `since` accept trailing `Z` or UTC offsets; STIX timestamps emit UTC `Z`.
 
 ### Fixed
 
-- **Analyses started from the workbench or API could not read saved settings in v3.1.0, and could fail outright.** The saved-configuration file lock was created in the server process and then inherited by the forked analysis worker, which the lock library refuses to use. Workers silently fell back to environment-only API keys and default YARA rules, and jobs failed with "Evidence persistence did not complete". The lock is now created per process.
-- **Agent capture submissions failed with `offline_worker_failed` whenever a beacon row had an unmeasured metric.** Pandas stored the missing `jitter_pct` / `dominant_interval` as `NaN`, which the strict result encoder rejects. Unmeasured metrics are now `null`, and the worker replaces any non-finite number before writing its result.
-- TLS certificate extraction returned no certificates from real captures because tshark's quoted, comma-joined field output was not parsed. Certificates are now extracted, expiry is judged at capture time rather than today, and the server endpoint is reported correctly whichever direction the certificate travelled.
-- TLS alerts, YARA matches and DNS tunneling findings now reach correlation, the timeline and ATT&CK mapping; mismatched stage output shapes had silently dropped them. Carved files record their source and destination addresses so a YARA match can be tied to a host.
-- Timeline and narrative events use the time each event was observed in the capture; events without an observed time are no longer given an invented one. Timeline buckets no longer merge the same clock minute from different days.
-- A perfectly regular flow (zero variation between intervals) scored as the least periodic instead of the most.
-- One malformed packet line or Zeek log line no longer discards the rest of the capture or the whole log; skipped lines are counted and reported.
-- The analysis pipeline can be imported and run where Streamlit is not installed; reverse-DNS lookups no longer change the process-wide socket timeout.
-- Jobs interrupted by a restart are recovered reliably: queued jobs are re-dispatched (or failed with `input_missing_after_restart` when the upload is gone), a periodic sweep fails jobs whose worker died, a heartbeat runs through long OSINT and LLM stages, and a finished job's state is never overwritten. A killed worker no longer breaks all later submissions.
-- API keys with an offset-aware expiry no longer cause errors when used or listed; an unreadable stored expiry is treated as expired.
-- The IOC feed compared `since` as text, which mis-ordered timestamps with different offsets, and silently restarted at the first page on a malformed cursor.
-- The cached PDF report is regenerated after the LLM narrative is rewritten, not only after a new analysis.
-- Workbench settings are validated before saving (a rejected save changes nothing and names each field), concurrent saves no longer drop each other's changes, and malformed JSON bodies return 400 `invalid_json` instead of a server error.
-- Agent jobs no longer wait forever when the launcher or Docker is down (they fail with `agent_job_deadline_exceeded`); the launcher survives Docker outages and retries a refused job before reporting `agent_launcher_failed`; cancelled and closed jobs have their temporary input removed, and a cancelled job can no longer gain an analysis.
-- Workbench privacy mode uses the same replacement label for a host on every screen and export, hides map coordinates, and replaces whole capture filenames; a slow background refresh can no longer overwrite a newer one; a low score is shown as assessed only when a reputation provider actually answered.
-- The standalone installer and README no longer claim that kaleido bundles its own browser; they explain how to provide Chrome/Chromium for PDF chart images when the render check fails.
-
-### Security
-
-- The workbench sends a Content-Security-Policy on every response that restricts scripts, styles, images, fonts and connections to its own origin and forbids framing.
-- Rendered AI reports no longer load images; an `[image omitted]` placeholder is shown, so report text cannot make the analyst's browser contact a remote host.
-- Changing a provider's API URL to a different host without entering a new key clears the stored key instead of sending it to the new host.
-- Agent ingest receipts are built from broker-held facts. Tool versions, rule hashes and timestamps reported by the untrusted parser are kept only under `parser_asserted`, and `analyzed_at` is stamped by the broker.
-- Agent auditing fails closed: if an audit record cannot be written the response is withheld and the agent receives 503 `agent_audit_unavailable` with `Retry-After`.
-- STIX patterns escape backslashes as well as single quotes, so an indicator value cannot break out of its string literal.
-- The API-key lockout warning points to the supported recovery path (bootstrap `PCAP_HUNTER_API_KEY`, then `POST /api/v1/admin/keys`) instead of a screen the v3 workbench does not have.
-- LLM keys supplied through environment variables (`OPENAI_API_KEY`, `LMSTUDIO_API_KEY`) are only sent to the provider's default or environment-configured base URL. If the saved base URL points elsewhere the key is withheld and the job records `llm_env_key_withheld_base_url_changed`.
-- API key `expires_at` must fall between 1971-01-01 and 8999-12-31 (422 otherwise); an unreadable stored expiry counts as expired and no longer breaks key listing or API start-up.
-- The agent broker selects jobs by the parsed `_agent_id` option, so a workbench upload whose filename merely contains that text is never handed to the agent parser.
-- Unhandled workbench errors return a JSON 500 that still carries the security headers; LLM base URLs given as bare integer, hex or IPv4-mapped IPv6 hosts are rejected.
-- A parser container that fails after it has started is failed once instead of being retried.
-- The Docker image fetches Wireshark 4.6.9 from wireshark.org's all-versions archive; the previous download URL now returns 404.
+- **Saved settings in forked workers.** Created the saved-config file lock per process so workbench and API workers no longer fell back to env-only keys or failed with "Evidence persistence did not complete".
+- **Non-finite beacon metrics in strict JSON.** Replaced Pandas `NaN` values for unmeasured `jitter_pct` / `dominant_interval` with `null` so agent submissions no longer fail with `offline_worker_failed`.
+- **TLS certificate extraction & stage wiring.** Parsed `tshark` quoted/comma-joined fields, evaluated certificate expiry at capture time, fixed server endpoint direction, wired TLS alerts / YARA matches / DNS tunneling into correlation, timeline, and ATT&CK mapping, and attached `src_ip`/`dst_ip` to carved files.
+- **Timeline accuracy & periodicity scoring.** Used observed capture timestamps without inventing times, prevented cross-day bucket collisions, and fixed perfectly regular flows scoring as least periodic.
+- **Parser & runtime resilience.** Isolated malformed packet/Zeek lines with skip counts, removed Streamlit import requirements from the pipeline, prevented rDNS from mutating the global socket timeout, honored the OSINT cache setting in headless API/worker runs, and fetched Wireshark 4.6.9 from wireshark.org's archive URL.
+- **Workbench, API, and agent reliability.** Fixed offset-aware key expiry handling, chronological `since` comparison and cursor validation on IOC feeds, cached PDF invalidation after report rewrites, transactional settings validation + `400 invalid_json`, agent launcher Docker-outage retries and cancellation cleanup, privacy-mode label consistency and race-free refreshes, and accurate kaleido Chrome/Chromium setup docs.
 
 ### Removed
 
-- The empty, unused `pcaps/__init__.py` package marker.
+- Unused runtime dependencies (`matplotlib`, `pyshark`, `scapy`) and the empty `pcaps/__init__.py` package marker.
+- Stale `IOCScorer` references in documentation in favor of Cross-Indicator Correlation & Risk Scoring.
 
 ## [3.1.0] - 2026-10-31
 

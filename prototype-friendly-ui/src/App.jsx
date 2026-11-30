@@ -24,7 +24,6 @@ import {
   FileText,
   FolderSimple,
   Funnel,
-  GearSix,
   GlobeHemisphereWest,
   HardDrives,
   Key,
@@ -47,15 +46,10 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
-  Pie,
-  PieChart,
-  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -79,24 +73,29 @@ const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
 import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, jobOutcomeMessage, normalizeJobProgress, summarizeRunQueue, summarizeStageCoverage } from "./progress.js";
 import { formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "./uploads.js";
-import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
+import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
 import { aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLabel, getMapAggregationLevel, getNextMapZoom } from "./mapAggregation.js";
-import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, formatTimelineTick, formatTrafficBytes, isCurrentRoute, isMultiDayTimeline } from "./dashboardFilters.js";
+import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, isCurrentRoute } from "./dashboardFilters.js";
 import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
 import { getDashboardViewForTarget, getTrafficViewTool, trafficViewTools } from "./trafficViews.js";
 import { buildAttackNavigatorLayer, buildIocCsv, getDashboardChartExport } from "./uiActions.js";
 import { acceptsLlmDiscoveryResponse, describeSubscriptionStatus, getLlmConnectionSignature, getLlmFieldKeys, getLlmModelPickerState, nextLlmDiscoveryGeneration, normalizeEgressPolicy, shouldResetLlmDiscoveryForConfigSync, shouldSyncSettingsDraft, useWorkbench } from "./workbench.js";
 import TrafficReplay from "./TrafficReplay.jsx";
 import { summarizeTrafficReplayEvents } from "./trafficReplay.js";
-
-const navigation = [
-  { id: "analyze", label: "Analyze", icon: UploadSimple },
-  { id: "dashboard", label: "Dashboard", icon: ChartPieSlice },
-  { id: "findings", label: "Findings", icon: Target },
-  { id: "investigate", label: "Investigate", icon: MagnifyingGlass },
-  { id: "reports", label: "Reports", icon: FileText },
-  { id: "cases", label: "Cases", icon: FolderSimple },
-];
+import { downloadText } from "./lib/download.js";
+import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
+import { getScrollBehavior } from "./lib/motion.js";
+import { Header, Sidebar } from "./components/AppShell.jsx";
+import { PageHeading } from "./components/PageHeading.jsx";
+import { SegmentedTabs } from "./components/SegmentedTabs.jsx";
+import { Toggle } from "./components/Toggle.jsx";
+import { Notice } from "./components/Notice.jsx";
+import { EgressPolicyControl, EgressReceipt } from "./components/EgressControls.jsx";
+import { ChartEmptyState } from "./components/ChartEmptyState.jsx";
+import { ExportCards } from "./components/ExportCards.jsx";
+import { CaptureMetricCards, CaptureScope, EndpointRanking } from "./components/CaptureMetrics.jsx";
+import { ProtocolByteDistribution } from "./components/ProtocolByteDistribution.jsx";
+import { TrafficOverview } from "./components/TrafficOverview.jsx";
 
 const investigateTabs = [
   { id: "evidence", label: "Evidence", icon: MagnifyingGlass },
@@ -119,102 +118,6 @@ const settingsNavigation = [
 ];
 
 const verdictIcons = { high: ShieldWarning, medium: Warning, low: CheckCircle, neutral: Pulse, error: WarningCircle };
-
-function Brand() {
-  return (
-    <div className="brand" aria-label="PCAP Threat Hunting Workbench">
-      <img src="/assets/pcap-hunter-logo.svg" alt="PCAP Hunter magnifying-glass logo" />
-      <span>PCAP Threat Hunting Workbench</span>
-    </div>
-  );
-}
-
-function Header({ onNavigate, workbench }) {
-  const captureCount = workbench.capture_count || 0;
-  const status = deriveHeaderStatus({ loading: workbench.loading, loaded: workbench.loaded, error: workbench.error, analysisComplete: Boolean(workbench.analysis_complete) });
-  const StatusIcon = status.state === "complete" ? CheckCircle : status.state === "error" ? WarningCircle : Pulse;
-  return (
-    <header className="app-header">
-      <Brand />
-      <div className="capture-status">
-        <button className="capture-switcher" onClick={() => onNavigate("cases")}><File size={19} /> {captureCount} {captureCount === 1 ? "capture" : "captures"} <ArrowRight size={15} /></button>
-        <span className="status-divider" />
-        <span className={status.state === "complete" ? "complete-status" : `ready-status ${status.state}`} role="status" aria-busy={status.state === "loading"}><StatusIcon size={19} weight={status.state === "complete" ? "fill" : "regular"} aria-hidden="true" /> {status.label}</span>
-        <button className="icon-button" aria-label="Open settings" onClick={() => onNavigate("settings")}><GearSix size={21} /></button>
-      </div>
-    </header>
-  );
-}
-
-function Sidebar({ active, onChange, system, version }) {
-  const readyTools = (system?.tools || []).filter((tool) => tool.ready).map((tool) => tool.name);
-  return (
-    <aside className="sidebar">
-      <nav aria-label="Primary navigation">
-        {navigation.map(({ id, label, icon: Icon }) => (
-          <button key={id} className={`nav-item ${active === id ? "active" : ""}`} onClick={() => onChange(id)} aria-current={active === id ? "page" : undefined}>
-            <Icon size={24} weight={active === id ? "duotone" : "regular"} /><span>{label}</span>
-          </button>
-        ))}
-      </nav>
-      <div className="sidebar-foot">
-        <button className={`nav-item ${active === "settings" ? "active" : ""}`} onClick={() => onChange("settings")} aria-current={active === "settings" ? "page" : undefined}>
-          <GearSix size={24} /><span>Settings</span>
-        </button>
-        <div className={`system-health ${system?.healthy ? "" : "degraded"}`}><span /><div><strong>{system?.healthy ? "System healthy" : "Tool check needed"}</strong><small>{version ? `v${version} · ` : ""}{readyTools.join(" · ") || "worker starting"}</small></div></div>
-      </div>
-    </aside>
-  );
-}
-
-function PageHeading({ title, description, actions }) {
-  return <div className="page-heading"><div><h1>{title}</h1><p>{description}</p></div>{actions && <div className="page-actions">{actions}</div>}</div>;
-}
-
-function SegmentedTabs({ items, active, onChange, label = "View" }) {
-  return (
-    <div className="segmented-tabs" role="tablist" aria-label={label}>
-      {items.map(({ id, label: itemLabel, icon: Icon }) => (
-        <button key={id} role="tab" aria-selected={active === id} className={active === id ? "active" : ""} onClick={() => onChange(id)}>
-          {Icon && <Icon size={18} />}{itemLabel}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function Toggle({ checked, onChange, label, hint }) {
-  return (
-    <label className="toggle-row">
-      <span><strong>{label}</strong>{hint && <small>{hint}</small>}</span>
-      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
-    </label>
-  );
-}
-
-function Notice({ children, onClose, tone = "success" }) {
-  const warning = tone === "warning";
-  return <div className={warning ? "notice warning" : "notice"} role={warning ? "alert" : "status"}>{warning ? <Warning size={20} weight="fill" aria-hidden="true" /> : <CheckCircle size={20} weight="fill" aria-hidden="true" />}<span>{children}</span>{onClose && <button type="button" onClick={onClose} aria-label="Dismiss notice"><X size={17} aria-hidden="true" /></button>}</div>;
-}
-
-const EGRESS_CHOICES = [
-  { value: "offline", label: "Offline", hint: "No PTR, threat intel, or cloud AI requests. Local AI is allowed." },
-  { value: "intel-only", label: "Intel only", hint: "PTR and threat intel requests; cloud AI stays blocked." },
-  { value: "full", label: "Full", hint: "PTR, threat intel, and cloud AI requests are allowed." },
-];
-const EGRESS_POLICY_NOTICE_KEY = "pcap-hunter-egress-policy-upgrade-v1";
-
-function EgressReceipt({ egress }) {
-  if (!egress?.policy) return <p>Network egress was not recorded for this analysis.</p>;
-  const label = EGRESS_CHOICES.find((choice) => choice.value === egress.policy)?.label || egress.policy;
-  const requests = Object.entries(egress.osint_requests || {}).map(([provider, count]) => `${provider}: ${count}`).join(", ") || "None";
-  const llmDestination = egress.llm?.blocked ? "Blocked by policy" : egress.llm?.attempted ? `${egress.llm.endpoint_class} (${egress.llm.provider})` : "None";
-  return <div className="setup-summary"><div><span>Effective policy</span><strong>{label}</strong></div><div><span>PTR lookups</span><strong>{egress.rdns?.lookups ?? 0}</strong></div><div><span>OSINT requests</span><strong>{requests}</strong></div><div><span>LLM attempt</span><strong>{llmDestination}</strong></div></div>;
-}
-
-function EgressPolicyControl({ value, onChange, name, legend }) {
-  return <fieldset className="egress-choice"><legend>{legend}</legend>{EGRESS_CHOICES.map((choice) => <label key={choice.value}><input type="radio" name={name} value={choice.value} checked={value === choice.value} onChange={() => onChange(choice.value)} /><span><strong>{choice.label}</strong><small>{choice.hint}</small></span></label>)}</fieldset>;
-}
 
 function Analyze({ onNavigate, workbench }) {
   const inputRef = useRef(null);
@@ -391,35 +294,6 @@ function Findings({ onNavigate, workbench }) {
       </div></section>
       <TrafficOverview data={dashboard} />
     </div>
-  );
-}
-
-function ChartTooltip({ active, payload, label }) {
-  if (!active || !payload?.length) return null;
-  return <div className="chart-tooltip"><strong>{label}</strong><span>{payload[0].value} flows</span></div>;
-}
-
-function TrafficOverview({ expanded = false, data, activeProtocol = "All", activeTime = "", onProtocolSelect, onTimeSelect, onClearFilters, filterTarget = "overview", contextMode = "linked" }) {
-  const [showAllProtocols, setShowAllProtocols] = useState(false);
-  const protocols = data?.protocols ?? [];
-  const talkers = data?.top_talkers ?? [];
-  const timeline = data?.traffic ?? [];
-  const totalFlows = data?.flows ?? protocols.reduce((sum, row) => sum + row.value, 0);
-  const selectedProtocol = protocols.find((item) => item.name === activeProtocol);
-  const hasLinkedFilter = Boolean(selectedProtocol || activeTime);
-  const selectProtocol = (name) => onProtocolSelect?.(activeProtocol === name ? "All" : name);
-  const interactiveCopy = contextMode === "workspace" ? "All-capture flow context; replay filters are applied above." : filterTarget === "map" ? "Click a protocol or time point to filter the world map" : "Click a protocol or time point to filter this traffic overview";
-  const summaryLabel = contextMode === "workspace" ? "Replay widgets filtered; all-capture overview marker" : filterTarget === "map" ? "Map" : "Traffic overview";
-  const compactProtocols = protocols.slice(0, 6);
-  const visibleProtocols = showAllProtocols || !selectedProtocol || compactProtocols.some((item) => item.name === selectedProtocol.name)
-    ? (showAllProtocols ? protocols : compactProtocols)
-    : [...compactProtocols, selectedProtocol];
-  return (
-    <section className={`traffic-section ${expanded ? "expanded" : ""}`}><div className="section-heading"><div><h2>Traffic overview</h2><p>{onProtocolSelect || onTimeSelect ? interactiveCopy : "Protocol distribution, top talkers, and traffic volume over time."}</p></div>{expanded && <div className={`linked-filter-summary ${hasLinkedFilter ? "active" : ""}`} aria-live="polite"><Funnel size={16} />{contextMode === "workspace" ? <><span>{selectedProtocol ? `Replay widgets filtered by ${selectedProtocol.name}; protocol counts remain all-capture.` : activeTime ? `All-capture overview point marked at ${activeTime} UTC; replay range is unchanged.` : "All-capture protocol counts; replay filters and overview markers are controlled separately."}</span>{hasLinkedFilter && <button type="button" onClick={onClearFilters}>Clear</button>}</> : hasLinkedFilter ? <><span>{summaryLabel} filtered by {[selectedProtocol?.name, activeTime && `${activeTime} UTC`].filter(Boolean).join(" · ")}</span><button type="button" onClick={onClearFilters}>Clear</button></> : <span>{filterTarget === "map" ? "Visualizations linked to map" : "Filters ready"}</span>}</div>}</div><div className="traffic-card">
-      <div className="protocol-panel">{protocols.length ? <><div className="donut-wrap" aria-label={contextMode === "workspace" ? "All-capture protocol counts; selecting a protocol filters replay widgets above" : onProtocolSelect ? "Interactive protocol distribution" : "Protocol distribution"}><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={protocols} dataKey="value" innerRadius={expanded ? 49 : 42} outerRadius={expanded ? 64 : 58} paddingAngle={1} stroke="#fff" strokeWidth={2} onClick={(entry) => entry?.name && selectProtocol(entry.name)} className={onProtocolSelect ? "interactive-donut" : undefined}>{protocols.map((entry) => <Cell key={entry.name} fill={entry.color} opacity={selectedProtocol && selectedProtocol.name !== entry.name ? 0.28 : 1} />)}</Pie></PieChart></ResponsiveContainer><span className="donut-total"><strong>{selectedProtocol?.value ?? totalFlows}</strong>{selectedProtocol?.name ?? "Flows"}</span></div><div className="legend-wrap"><div className="legend" id="traffic-protocol-flow-counts" aria-label="Protocol flow counts">{visibleProtocols.map((item) => onProtocolSelect ? <button type="button" className={activeProtocol === item.name ? "active" : ""} aria-pressed={activeProtocol === item.name} onClick={() => selectProtocol(item.name)} key={item.name} title={contextMode === "workspace" ? `Filter replay widgets to ${item.name}; counts remain all-capture` : `Filter the ${filterTarget === "map" ? "map" : "traffic overview"} to ${item.name}`}><span className="legend-dot" style={{ background: item.color }} /><span className="legend-name">{item.name}</span><b>{item.value}</b></button> : <div key={item.name} title={`${item.name}: ${item.value} flows`}><span className="legend-dot" style={{ background: item.color }} /><span className="legend-name">{item.name}</span><b>{item.value}</b></div>)}</div>{protocols.length > 6 && <button type="button" className="protocol-disclosure compact" onClick={() => setShowAllProtocols((current) => !current)} aria-expanded={showAllProtocols} aria-controls="traffic-protocol-flow-counts">{showAllProtocols ? "Show fewer flow protocols" : `Show all ${protocols.length} flow protocols`}</button>}</div></> : <ChartEmptyState label="No protocol flow counts are available for this capture." />}</div>
-      <div className="chart-panel"><div className="chart-heading"><strong>Top talkers</strong><span>By total bytes</span></div><ResponsiveContainer width="100%" height={expanded ? 190 : 126}><BarChart data={talkers} layout="vertical" margin={{ left: 8, right: 28, top: 4, bottom: 4 }}><XAxis type="number" hide /><YAxis type="category" dataKey="name" width={104} tick={{ fill: "#66728a", fontSize: 11 }} axisLine={false} tickLine={false} /><Tooltip /><Bar dataKey="bytes" fill="#3d9bea" radius={[0, 5, 5, 0]} barSize={7} /></BarChart></ResponsiveContainer></div>
-      <div className={`chart-panel timeline-panel ${onTimeSelect ? "interactive-chart-panel" : ""}`} data-testid={onTimeSelect ? "traffic-timeline-chart" : undefined} role={onTimeSelect ? "group" : undefined} aria-label={onTimeSelect ? contextMode === "workspace" ? "All-capture traffic timeline with an overview-only time marker" : `Traffic timeline ${filterTarget === "map" ? "map" : "workspace"} filter` : undefined}><div className="chart-heading"><strong>Traffic over time</strong><span>{contextMode === "workspace" ? activeTime ? `All-capture overview point marked at ${activeTime} UTC; replay range is unchanged · click again to clear` : "All-capture flows per minute · click a point to mark it without changing replay range" : activeTime ? `${summaryLabel} filtered to ${activeTime} UTC · click again to clear` : onTimeSelect ? `Flows per minute · click a point to filter the ${filterTarget === "map" ? "map" : "traffic overview"}` : "Flows per minute"}</span></div><ResponsiveContainer width="100%" height={expanded ? 195 : 132}><AreaChart data={timeline} margin={{ left: 4, right: 8, top: 10, bottom: 0 }} onClick={(state) => state?.activeLabel && onTimeSelect?.(activeTime === state.activeLabel ? "" : state.activeLabel)}><CartesianGrid stroke="#eef1f6" vertical={false} /><XAxis dataKey="time" tickFormatter={formatTimelineTick} tick={{ fill: "#77839a", fontSize: 10 }} axisLine={{ stroke: "#dce2eb" }} tickLine={false} interval={isMultiDayTimeline(timeline) ? "preserveStartEnd" : 2} minTickGap={14} /><YAxis allowDecimals={false} tick={{ fill: "#77839a", fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip content={<ChartTooltip />} />{activeTime && <ReferenceLine x={activeTime} stroke="#ff3942" strokeWidth={2} strokeDasharray="4 3" />}<Area type="monotone" dataKey="flows" stroke="#3d9bea" strokeWidth={2.3} fill="#e9f4fe" activeDot={{ r: 5, fill: "#ff3942", stroke: "#fff", strokeWidth: 2 }} /></AreaChart></ResponsiveContainer></div>
-    </div></section>
   );
 }
 
@@ -601,70 +475,6 @@ function FamiliarVisualizations({ data, focusTarget = "" }) {
   );
 }
 
-function ChartEmptyState({ label, detail = "The visualization remains available when matching evidence is present." }) {
-  return <div className="chart-empty-state"><ChartLine size={30} weight="duotone" /><strong>{label}</strong><span>{detail}</span></div>;
-}
-
-function CaptureScope({ summary = {}, replay = {} }) {
-  const selectedBytes = Number(summary.capture_file_bytes) || 0;
-  const parsedBytes = Number(summary.parsed_traffic_bytes) || 0;
-  const parsedPackets = Number(summary.parsed_packet_count) || 0;
-  const returnedEvents = Math.max(0, Number(replay.returned_event_count) || 0);
-  const sampledEvents = Math.max(0, Number(replay.sampled_event_count) || 0);
-  const byteCoverage = String(summary.byte_coverage || "unknown").toLowerCase();
-  const replayCoverage = String(replay.coverage || "unavailable").toLowerCase();
-  const incomplete = ["partial", "unknown"].includes(byteCoverage) || ["sampled", "unavailable"].includes(replayCoverage) || Boolean(replay.truncated);
-  const selectedLabel = selectedBytes ? formatTrafficBytes(selectedBytes) : "Capture file size unavailable";
-  const parsedLabel = parsedBytes ? formatTrafficBytes(parsedBytes) : parsedPackets ? `Parsed byte total unavailable · ${parsedPackets.toLocaleString()} parsed packets` : "No parsed flow traffic";
-  const sampleLabel = returnedEvents || sampledEvents ? `${returnedEvents.toLocaleString()} returned replay events from ${sampledEvents.toLocaleString()} sampled events` : "No replay sample events";
-  const asDate = (value) => new Date(typeof value === "number" ? value * 1000 : value);
-  const hasTimeRange = summary.first_seen !== null && summary.first_seen !== undefined && summary.last_seen !== null && summary.last_seen !== undefined;
-  const durationSeconds = Number(summary.duration_seconds);
-  const timeRange = hasTimeRange ? `${asDate(summary.first_seen).toLocaleString()} – ${asDate(summary.last_seen).toLocaleString()}` : "Time range unavailable";
-  const duration = Number.isFinite(durationSeconds) ? `${durationSeconds.toLocaleString(undefined, { maximumFractionDigits: 1 })} seconds` : "Duration unavailable";
-  return <section className="capture-scope panel" aria-label="Current capture scope"><div className="capture-scope-head"><span className="eyebrow">Current capture scope</span><strong>{incomplete ? "Capture file / parsed flow traffic / replay sample" : "Capture file coverage"}</strong><small>{timeRange} · {duration}</small></div><p><b>Capture file</b> {selectedLabel} <span>·</span> <b>Parsed flow traffic</b> {parsedLabel} <span>·</span> <b>Returned / sampled replay events</b> {sampleLabel}{incomplete && <em>Coverage is incomplete</em>} <i>Byte coverage: {byteCoverage}</i></p></section>;
-}
-
-function ProtocolByteDistribution({ protocols = [], activeProtocol = "All", onProtocolSelect, description = "Parsed byte volume by protocol.", showDonut = false, defaultVisibleCount = 10, expandByDefault = false, onOpenTraffic, title = "Protocol distribution", sectionId }) {
-  const [showAll, setShowAll] = useState(expandByDefault);
-  const rows = useMemo(() => (Array.isArray(protocols) ? [...protocols] : []).sort((left, right) => (Number(right.bytes) || 0) - (Number(left.bytes) || 0)), [protocols]);
-  const total = rows.reduce((sum, row) => sum + (Number(row.bytes) || 0), 0);
-  const colors = ["#18a9bd", "#5e82c5", "#9b83d1", "#d6a74d"];
-  const initialRows = rows.slice(0, defaultVisibleCount);
-  const selectedRow = rows.find((row) => row.name === activeProtocol);
-  const visibleRows = showAll || rows.length <= initialRows.length
-    ? rows
-    : selectedRow && !initialRows.some((row) => row.name === selectedRow.name)
-      ? [...initialRows, selectedRow]
-      : initialRows;
-  const remainingRows = rows.slice(initialRows.length);
-  const remainingBytes = remainingRows.reduce((sum, row) => sum + (Number(row.bytes) || 0), 0);
-  const pieData = [
-    ...initialRows.map((row, index) => ({ name: row.name, value: Math.max(0, Number(row.bytes) || 0), color: colors[index % colors.length] })),
-    ...(remainingBytes > 0 ? [{ name: "Other protocols", value: remainingBytes, color: "#cbd5e1" }] : []),
-  ].filter((row) => row.value > 0);
-  const listId = `${sectionId || "protocol-byte-distribution"}-list`;
-  const canDisclose = !onOpenTraffic && !expandByDefault && rows.length > initialRows.length;
-  return <section className={`protocol-byte-distribution panel ${showDonut ? "with-donut" : ""}`} id={sectionId} tabIndex={sectionId ? -1 : undefined}><div className="panel-title compact"><div><h2>{title}</h2><p>{description}</p></div><strong>{formatTrafficBytes(total)}</strong></div>{rows.length ? <><div className="protocol-byte-body">{showDonut && pieData.length > 0 && <div className="protocol-byte-donut" aria-label={`Protocol byte distribution totaling ${formatTrafficBytes(total)}`}><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pieData} dataKey="value" innerRadius={58} outerRadius={82} paddingAngle={1} stroke="#fff" strokeWidth={1}>{pieData.map((row) => <Cell key={row.name} fill={row.color} />)}</Pie></PieChart></ResponsiveContainer><div className="protocol-byte-donut-total"><strong>{formatTrafficBytes(total)}</strong><span>All protocols</span></div></div>}<div className="protocol-byte-list-wrap"><p className="protocol-byte-summary" aria-live="polite">{showAll || rows.length <= initialRows.length ? `${rows.length} protocols ranked by parsed bytes` : `Top ${initialRows.length} protocols by parsed bytes · ${rows.length - initialRows.length} smaller protocols available`}</p><div className="protocol-byte-list" id={listId}>{visibleRows.map((row) => { const index = rows.findIndex((item) => item.name === row.name); const bytes = Number(row.bytes) || 0; const percent = Number(row.percent); const width = Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : (total ? bytes / total * 100 : 0); const content = <><span style={{ background: colors[index % colors.length] }} /><strong>{row.name}</strong><i><b style={{ width: `${width}%`, background: colors[index % colors.length] }} /></i><em>{formatTrafficBytes(bytes)} <small>{width.toFixed(1)}%</small></em></>; return onProtocolSelect ? <button key={row.name} type="button" className={activeProtocol === row.name ? "active" : ""} onClick={() => onProtocolSelect(activeProtocol === row.name ? "All" : row.name)} aria-pressed={activeProtocol === row.name}>{content}</button> : <div key={row.name}>{content}</div>; })}</div>{canDisclose && <button type="button" className="protocol-disclosure" onClick={() => setShowAll((current) => !current)} aria-expanded={showAll} aria-controls={listId}>{showAll ? "Show fewer protocols" : `Show all ${rows.length} protocols`}</button>}{onOpenTraffic && <div className="protocol-detail-action"><span>Dashboard values use parsed all-capture bytes.</span><button type="button" className="text-button" onClick={onOpenTraffic}>Open all-capture detail in Traffic <ArrowRight size={15} /></button></div>}</div></div></> : <ChartEmptyState label="No protocol byte distribution is available for this capture." />}</section>;
-}
-
-function CaptureMetricCards({ summary = {}, fallback = {}, replayScope }) {
-  const scoped = replayScope && typeof replayScope === "object";
-  const metrics = [
-    { label: scoped ? "Replay sample events" : "Packets", value: Number(scoped ? replayScope.event_count : (summary.packet_count ?? fallback.packets ?? 0)).toLocaleString(), icon: Copy },
-    { label: scoped ? "Replay sample bytes" : "Parsed traffic", value: formatTrafficBytes(scoped ? replayScope.bytes : (summary.parsed_traffic_bytes ?? 0)), hint: scoped ? "Known returned-event lengths only" : `${String(summary.byte_coverage || "unknown")} coverage`, icon: ChartLine },
-    { label: scoped ? "Replay sample flows" : "Flows", value: Number(scoped ? replayScope.flow_count : (summary.flow_count ?? fallback.flows ?? 0)).toLocaleString(), icon: ArrowsLeftRight },
-    { label: scoped ? "Replay endpoints" : "IP hosts", value: Number(scoped ? replayScope.endpoint_count : (summary.endpoint_count ?? 0)).toLocaleString(), icon: GlobeHemisphereWest },
-  ];
-  return <section className="dashboard-summary capture-metric-cards">{metrics.map(({ label, value, hint, icon: Icon }) => <article key={label}><span><Icon size={22} weight="duotone" /></span><div><small>{label}</small><strong>{value}</strong>{hint && <small>{hint}</small>}</div></article>)}</section>;
-}
-
-function EndpointRanking({ endpoints = [], onOpen, description = "Combined bytes as source and destination. Open an IP in Traffic to inspect matching replay events." }) {
-  const largest = Math.max(0, ...endpoints.map((row) => Number(row.bytes) || 0));
-  const rankedEndpoints = endpoints.slice(0, 10);
-  return <section className="endpoint-ranking panel"><div className="panel-title compact"><div><h2>Endpoint volume ranking</h2><p>{description}</p></div><span className="eyebrow">Bytes</span></div>{endpoints.length ? <div className="endpoint-ranking-list" id="endpoint-volume-ranking">{rankedEndpoints.map((row) => { const bytes = Number(row.bytes) || 0; const packets = Number(row.packets) || 0; const flows = Number(row.flow_count) || 0; const width = largest ? Math.max(2, bytes / largest * 100) : 0; return <button key={row.ip} onClick={() => onOpen(row.ip)} aria-label={`Open ${row.ip} in Investigate Traffic`}><span className="endpoint-ip">{row.ip}</span><span className="endpoint-bytes">{formatTrafficBytes(bytes)}</span><span className="endpoint-meter" aria-hidden="true"><i style={{ width: `${width}%` }} /></span><small>{packets.toLocaleString()} packet{packets === 1 ? "" : "s"} · {flows.toLocaleString()} flow{flows === 1 ? "" : "s"}</small></button>; })}</div> : <ChartEmptyState label="No endpoint byte ranking is available for this capture." />}</section>;
-}
-
 function Dashboard({ workbench, onNavigate }) {
   const [query, setQuery] = useState("");
   const [protocol, setProtocol] = useState("All");
@@ -689,7 +499,7 @@ function Dashboard({ workbench, onNavigate }) {
     const frame = window.requestAnimationFrame(() => {
       const target = document.getElementById(focusTarget);
       if (!target) return;
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
       target.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
@@ -825,7 +635,7 @@ function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab }) {
     if (window.history.state?.trafficChart !== "all-capture-protocol-distribution") return undefined;
     const frame = window.requestAnimationFrame(() => {
       const target = document.getElementById("all-capture-protocol-distribution");
-      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      target?.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
       target?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
@@ -881,17 +691,6 @@ function ThreatIntelWorkspace({ data, config, lookupWhois }) {
   return <div className="workspace-stack"><div className="provider-strip">{providers.map(([name, key]) => { const connected = Boolean(providerKeys[key]); return <span className={connected ? "connected" : ""} key={name}>{connected ? <CheckCircle size={15} weight="fill" /> : <WarningCircle size={15} />}{name}<small>{connected ? "Connected" : "Not configured"}</small></span>; })}</div><div className="section-heading"><div><h2>IOC triage</h2><p>Provider coverage and verdicts are kept distinct from “no data.” Click any indicator for WHOIS.</p></div><div className="button-group"><button className={`button ${!domainView ? "primary" : "secondary"}`} onClick={() => setDomainView(false)}>IPs</button><button className={`button ${domainView ? "primary" : "secondary"}`} onClick={() => setDomainView(true)}>Domains</button></div></div><section className="panel table-panel"><div className="data-table intel-table"><div className="table-row table-head"><span>Verdict</span><span>{domainView ? "Domain" : "IP address"}</span><span>{domainView ? "Context" : "ASN / organization"}</span><span>Score</span><span>Coverage</span></div>{rows.length ? rows.map((row) => <button className="table-row" key={row.value} onClick={() => setSelected({ ...row, type: row.kind || (domainView ? "Domain" : "IP") })}><span>{row.verdict || "Observed"}</span><IndicatorValue row={row} /><span>{row.organization || "No enrichment data"}</span><span>{row.score ? Number(row.score).toFixed(2) : "—"}</span><span>{data.osint_rows?.length ? "Enriched" : "Observed only"}</span></button>) : <div className="empty-state-note"><WarningCircle size={17} /><span>No {domainView ? "domain" : "IP"} indicators are available in the active analysis.</span></div>}</div></section>{selected && <WhoisDialog indicator={selected} lookupWhois={lookupWhois} onClose={() => setSelected(null)} />}</div>;
 }
 
-function downloadText(filename, content, type = "text/plain") {
-  const url = URL.createObjectURL(new Blob([content], { type }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
 function Reports({ workbench }) {
   const [exportError, setExportError] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
@@ -930,10 +729,6 @@ function Reports({ workbench }) {
     ["IOC inventory · CSV", "Export the active evidence inventory for triage and handoff.", () => exportSaved("csv")],
   ];
   return <div className="screen">{exportError && <div className="error-notice" role="alert">{exportError}</div>}{exportBusy && <div role="status">Preparing the complete saved evidence export…</div>}<PageHeading title="Reports" description="Turn deterministic evidence into a narrative or machine-readable handoff." actions={<span className="provider-summary"><Sparkle size={17} /> {providerText} · {model || "default model"} · {config.cfg_llm_language || "US English"}</span>} /><SegmentedTabs items={[{ id: "report", label: "AI threat report", icon: Brain }, { id: "exports", label: "Exports", icon: DownloadSimple }]} active={tab} onChange={setTab} label="Report workspace" />{tab === "report" ? <div className="report-layout"><article className="panel report-document"><div className="report-head"><div><span className="eyebrow">Saved with the active analysis</span><h2>PCAP analysis report</h2><p>{workbench.capture_count} captures · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators{indicators.capped ? ` (${indicators.loaded.toLocaleString()} loaded in the workbench)` : ""}</p></div><div className="report-actions"><button className="button secondary" onClick={workbench.refresh}><ClockCounterClockwise size={17} /> Refresh</button><button className="button primary" disabled={!workbench.active_case_id} onClick={downloadPdf}><FileArrowDown size={17} /> Download PDF</button></div></div><div className="report-body actual-report">{skippedByPolicy.length > 0 && <div className="egress-skip-note" role="status"><strong>Stages skipped by network policy</strong><ul>{skippedByPolicy.map((item) => <li key={item}>{item}</li>)}</ul></div>}<ReportMarkdown>{report}</ReportMarkdown></div></article><aside className="report-sidebar"><section className="panel"><h2>Evidence coverage</h2><div className="coverage-list">{coverage.map(({ label, status, note }) => <div key={label}><span>{status === "included" ? <CheckCircle size={16} weight="fill" /> : <WarningCircle size={16} />}{label}</span><strong>{COVERAGE_STATUS_LABELS[status]}{note ? ` · ${note}` : ""}</strong></div>)}</div></section><section className="panel"><h2>Network egress</h2><EgressReceipt egress={dashboard.egress} /></section>{dashboard.report_egress && <section className="panel"><h2>Report regeneration egress</h2><EgressReceipt egress={dashboard.report_egress} /></section>}<section className="panel"><h2>Report configuration</h2><div className="setup-summary"><div><span>Provider</span><strong>{providerText}</strong></div><div><span>Model</span><strong>{model || "Default"}</strong></div><div><span>Language</span><strong>{config.cfg_llm_language || "US English"}</strong></div><div><span>Context</span><strong>{config.cfg_llm_unlimited_context ? "Unlimited" : `${config.cfg_llm_context_window || 32000} tokens`}</strong></div></div></section></aside></div> : <div className="export-grid">{exportItems.map(([title, copy, action]) => <article className="panel export-card" key={title}><span><FileArrowDown size={25} weight="duotone" /></span><div><h2>{title}</h2><p>{copy}</p></div><button className="button secondary" onClick={action}>Download<DownloadSimple size={16} /></button></article>)}</div>}</div>;
-}
-
-function ExportCards({ items }) {
-  return <div className="export-grid">{items.map((item) => <article className="panel export-card" key={item.title}><span><FileArrowDown size={25} weight="duotone" /></span><div><h2>{item.title}</h2><p>{item.copy}</p></div><button className="button secondary" onClick={item.action}>{item.label || "Download"}<DownloadSimple size={16} /></button></article>)}</div>;
 }
 
 function Cases({ workbench, onNavigate }) {
@@ -1235,5 +1030,5 @@ export function App() {
     if (screen === "settings") return <Settings workbench={workbench} />;
     return <Findings onNavigate={navigate} workbench={workbench} />;
   };
-  return <div className="app-shell"><Header onNavigate={navigate} workbench={workbench} /><Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} /><main className="main-content">{workbench.error && <div className="global-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><span>{workbench.error}</span><button onClick={workbench.refresh}>Retry</button></div>}{shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && <Notice tone="warning" onClose={dismissEgressNotice}>Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS, and cloud AI reports will be skipped. <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>Choose a policy in Settings</button></Notice>}<Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>{renderScreen()}</Suspense></main></div>;
+  return <div className="app-shell"><a className="skip-link" href="#main-content">Skip to main content</a><Header onNavigate={navigate} workbench={workbench} /><Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} /><main className="main-content" id="main-content" tabIndex={-1}>{workbench.error && <div className="global-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><span>{workbench.error}</span><button type="button" onClick={workbench.refresh}>Retry</button></div>}{shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && <Notice tone="warning" onClose={dismissEgressNotice}>Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS (PTR), and cloud AI reports will be skipped. <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>Choose a policy in Settings</button></Notice>}<Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>{renderScreen()}</Suspense></main></div>;
 }

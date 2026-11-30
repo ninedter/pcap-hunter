@@ -1,0 +1,255 @@
+// @ts-check
+import { useState } from "react";
+import { Funnel } from "@phosphor-icons/react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { formatTimelineTick, isMultiDayTimeline } from "../dashboardFilters.js";
+import { ChartEmptyState } from "./ChartEmptyState.jsx";
+
+function ChartTooltip({ active = false, payload = [], label = "" } = {}) {
+  if (!active || !payload?.length) return null;
+  return (
+    <div className="chart-tooltip">
+      <strong>{label}</strong>
+      <span>{payload[0].value} flows</span>
+    </div>
+  );
+}
+
+export function TrafficOverview({
+  expanded = false,
+  data,
+  activeProtocol = "All",
+  activeTime = "",
+  onProtocolSelect,
+  onTimeSelect,
+  onClearFilters,
+  filterTarget = "overview",
+  contextMode = "linked",
+}) {
+  const [showAllProtocols, setShowAllProtocols] = useState(false);
+  const protocols = data?.protocols ?? [];
+  const talkers = data?.top_talkers ?? [];
+  const timeline = data?.traffic ?? [];
+  const totalFlows = data?.flows ?? protocols.reduce((sum, row) => sum + row.value, 0);
+  const selectedProtocol = protocols.find((item) => item.name === activeProtocol);
+  const hasLinkedFilter = Boolean(selectedProtocol || activeTime);
+  const selectProtocol = (name) => onProtocolSelect?.(activeProtocol === name ? "All" : name);
+  const interactiveCopy = contextMode === "workspace"
+    ? "All-capture flow context; replay filters are applied above."
+    : filterTarget === "map"
+      ? "Click a protocol or time point to filter the world map"
+      : "Click a protocol or time point to filter this traffic overview";
+  const summaryLabel = contextMode === "workspace"
+    ? "Replay widgets filtered; all-capture overview marker"
+    : filterTarget === "map"
+      ? "Map"
+      : "Traffic overview";
+  const compactProtocols = protocols.slice(0, 6);
+  const visibleProtocols = showAllProtocols || !selectedProtocol || compactProtocols.some((item) => item.name === selectedProtocol.name)
+    ? (showAllProtocols ? protocols : compactProtocols)
+    : [...compactProtocols, selectedProtocol];
+
+  return (
+    <section className={`traffic-section ${expanded ? "expanded" : ""}`}>
+      <div className="section-heading">
+        <div>
+          <h2>Traffic overview</h2>
+          <p>{onProtocolSelect || onTimeSelect ? interactiveCopy : "Protocol distribution, top talkers, and traffic volume over time."}</p>
+        </div>
+        {expanded && (
+          <div className={`linked-filter-summary ${hasLinkedFilter ? "active" : ""}`} aria-live="polite">
+            <Funnel size={16} aria-hidden="true" />
+            {contextMode === "workspace" ? (
+              <>
+                <span>
+                  {selectedProtocol
+                    ? `Replay widgets filtered by ${selectedProtocol.name}; protocol counts remain all-capture.`
+                    : activeTime
+                      ? `All-capture overview point marked at ${activeTime} UTC; replay range is unchanged.`
+                      : "All-capture protocol counts; replay filters and overview markers are controlled separately."}
+                </span>
+                {hasLinkedFilter && <button type="button" onClick={onClearFilters}>Clear</button>}
+              </>
+            ) : hasLinkedFilter ? (
+              <>
+                <span>{summaryLabel} filtered by {[selectedProtocol?.name, activeTime && `${activeTime} UTC`].filter(Boolean).join(" · ")}</span>
+                <button type="button" onClick={onClearFilters}>Clear</button>
+              </>
+            ) : (
+              <span>{filterTarget === "map" ? "Visualizations linked to map" : "Filters ready"}</span>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="traffic-card">
+        <div className="protocol-panel">
+          {protocols.length ? (
+            <>
+              <div
+                className="donut-wrap"
+                aria-label={
+                  contextMode === "workspace"
+                    ? "All-capture protocol counts; selecting a protocol filters replay widgets above"
+                    : onProtocolSelect
+                      ? "Interactive protocol distribution"
+                      : "Protocol distribution"
+                }
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={protocols}
+                      dataKey="value"
+                      innerRadius={expanded ? 49 : 42}
+                      outerRadius={expanded ? 64 : 58}
+                      paddingAngle={1}
+                      stroke="#fff"
+                      strokeWidth={2}
+                      onClick={(entry) => entry?.name && selectProtocol(entry.name)}
+                      className={onProtocolSelect ? "interactive-donut" : undefined}
+                    >
+                      {protocols.map((entry) => (
+                        <Cell key={entry.name} fill={entry.color} opacity={selectedProtocol && selectedProtocol.name !== entry.name ? 0.28 : 1} />
+                      ))}
+                    </Pie>
+                  </PieChart>
+                </ResponsiveContainer>
+                <span className="donut-total">
+                  <strong>{selectedProtocol?.value ?? totalFlows}</strong>
+                  {selectedProtocol?.name ?? "Flows"}
+                </span>
+              </div>
+              <div className="legend-wrap">
+                <div className="legend" id="traffic-protocol-flow-counts" aria-label="Protocol flow counts">
+                  {visibleProtocols.map((item) => (
+                    onProtocolSelect ? (
+                      <button
+                        type="button"
+                        className={activeProtocol === item.name ? "active" : ""}
+                        aria-pressed={activeProtocol === item.name}
+                        onClick={() => selectProtocol(item.name)}
+                        key={item.name}
+                        title={
+                          contextMode === "workspace"
+                            ? `Filter replay widgets to ${item.name}; counts remain all-capture`
+                            : `Filter the ${filterTarget === "map" ? "map" : "traffic overview"} to ${item.name}`
+                        }
+                      >
+                        <span className="legend-dot" style={{ background: item.color }} />
+                        <span className="legend-name">{item.name}</span>
+                        <b>{item.value}</b>
+                      </button>
+                    ) : (
+                      <div key={item.name} title={`${item.name}: ${item.value} flows`}>
+                        <span className="legend-dot" style={{ background: item.color }} />
+                        <span className="legend-name">{item.name}</span>
+                        <b>{item.value}</b>
+                      </div>
+                    )
+                  ))}
+                </div>
+                {protocols.length > 6 && (
+                  <button
+                    type="button"
+                    className="protocol-disclosure compact"
+                    onClick={() => setShowAllProtocols((current) => !current)}
+                    aria-expanded={showAllProtocols}
+                    aria-controls="traffic-protocol-flow-counts"
+                  >
+                    {showAllProtocols ? "Show fewer flow protocols" : `Show all ${protocols.length} flow protocols`}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <ChartEmptyState label="No protocol flow counts are available for this capture." />
+          )}
+        </div>
+        <div className="chart-panel">
+          <div className="chart-heading">
+            <strong>Top talkers</strong>
+            <span>By total bytes</span>
+          </div>
+          <ResponsiveContainer width="100%" height={expanded ? 190 : 126}>
+            <BarChart data={talkers} layout="vertical" margin={{ left: 8, right: 28, top: 4, bottom: 4 }}>
+              <XAxis type="number" hide />
+              <YAxis type="category" dataKey="name" width={104} tick={{ fill: "#66728a", fontSize: 11 }} axisLine={false} tickLine={false} />
+              <Tooltip />
+              <Bar dataKey="bytes" fill="#3d9bea" radius={[0, 5, 5, 0]} barSize={7} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+        <div
+          className={`chart-panel timeline-panel ${onTimeSelect ? "interactive-chart-panel" : ""}`}
+          data-testid={onTimeSelect ? "traffic-timeline-chart" : undefined}
+          role={onTimeSelect ? "group" : undefined}
+          aria-label={
+            onTimeSelect
+              ? contextMode === "workspace"
+                ? "All-capture traffic timeline with an overview-only time marker"
+                : `Traffic timeline ${filterTarget === "map" ? "map" : "workspace"} filter`
+              : undefined
+          }
+        >
+          <div className="chart-heading">
+            <strong>Traffic over time</strong>
+            <span>
+              {contextMode === "workspace"
+                ? activeTime
+                  ? `All-capture overview point marked at ${activeTime} UTC; replay range is unchanged · click again to clear`
+                  : "All-capture flows per minute · click a point to mark it without changing replay range"
+                : activeTime
+                  ? `${summaryLabel} filtered to ${activeTime} UTC · click again to clear`
+                  : onTimeSelect
+                    ? `Flows per minute · click a point to filter the ${filterTarget === "map" ? "map" : "traffic overview"}`
+                    : "Flows per minute"}
+            </span>
+          </div>
+          <ResponsiveContainer width="100%" height={expanded ? 195 : 132}>
+            <AreaChart
+              data={timeline}
+              margin={{ left: 4, right: 8, top: 10, bottom: 0 }}
+              onClick={(state) => state?.activeLabel && onTimeSelect?.(activeTime === state.activeLabel ? "" : state.activeLabel)}
+            >
+              <CartesianGrid stroke="#eef1f6" vertical={false} />
+              <XAxis
+                dataKey="time"
+                tickFormatter={formatTimelineTick}
+                tick={{ fill: "#77839a", fontSize: 10 }}
+                axisLine={{ stroke: "#dce2eb" }}
+                tickLine={false}
+                interval={isMultiDayTimeline(timeline) ? "preserveStartEnd" : 2}
+                minTickGap={14}
+              />
+              <YAxis allowDecimals={false} tick={{ fill: "#77839a", fontSize: 10 }} axisLine={false} tickLine={false} />
+              <Tooltip content={<ChartTooltip />} />
+              {activeTime && <ReferenceLine x={activeTime} stroke="#ff3942" strokeWidth={2} strokeDasharray="4 3" />}
+              <Area
+                type="monotone"
+                dataKey="flows"
+                stroke="#3d9bea"
+                strokeWidth={2.3}
+                fill="#e9f4fe"
+                activeDot={{ r: 5, fill: "#ff3942", stroke: "#fff", strokeWidth: 2 }}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+    </section>
+  );
+}

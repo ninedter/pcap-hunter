@@ -13,6 +13,8 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
+from app.contracts.blobs import decode_blob, encode_blob
+
 PERMISSIONS = frozenset({"cases:read", "evidence:read", "jobs:read", "captures:submit", "notes:append", "reports:read"})
 
 
@@ -86,38 +88,12 @@ class AgentRegistry:
         return row is not None and row[0] == cursor_key.hex()
 
     def _initialise(self):
-        """Create the agent tables and return the persisted cursor-signing key."""
+        """Read the cursor key installed atomically by the case migration."""
         with self.connection() as conn:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS agent_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS agent_keys (
-                    id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
-                    permissions TEXT NOT NULL, cases TEXT NOT NULL, expires_at TEXT NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0, rpm INTEGER NOT NULL,
-                    daily_requests INTEGER NOT NULL, daily_submissions INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS agent_usage (
-                    actor TEXT NOT NULL, bucket TEXT NOT NULL, count INTEGER NOT NULL,
-                    PRIMARY KEY(actor,bucket)
-                );
-                CREATE TABLE IF NOT EXISTS agent_audit (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
-                    case_id TEXT, outcome INTEGER NOT NULL, request_id TEXT NOT NULL, at TEXT NOT NULL
-                );
-                CREATE TRIGGER IF NOT EXISTS agent_audit_no_update BEFORE UPDATE ON agent_audit
-                    BEGIN SELECT RAISE(ABORT,'audit_is_append_only'); END;
-                CREATE TRIGGER IF NOT EXISTS agent_audit_no_delete BEFORE DELETE ON agent_audit
-                    BEGIN SELECT RAISE(ABORT,'audit_is_append_only'); END;
-                CREATE TABLE IF NOT EXISTS agent_retries (
-                    actor TEXT NOT NULL, key TEXT NOT NULL, operation TEXT NOT NULL,
-                    digest TEXT NOT NULL, response TEXT NOT NULL, at TEXT NOT NULL,
-                    PRIMARY KEY(actor,key)
-                );
-                CREATE INDEX IF NOT EXISTS idx_agent_audit_actor ON agent_audit(actor,id);
-            """)
-            conn.execute("INSERT OR IGNORE INTO agent_state VALUES ('cursor_key',?)", (secrets.token_hex(32),))
-            return bytes.fromhex(conn.execute("SELECT value FROM agent_state WHERE name='cursor_key'").fetchone()[0])
+            row = conn.execute("SELECT value FROM agent_state WHERE name='cursor_key'").fetchone()
+        if row is None:
+            raise sqlite3.DatabaseError("Agent schema is not migrated")
+        return bytes.fromhex(row[0])
 
     @contextmanager
     def connection(self, write=False):
@@ -232,11 +208,18 @@ class AgentRegistry:
         if row:
             if row["digest"] != fingerprint or row["operation"] != operation:
                 raise HTTPException(409, "idempotency_key_conflict")
-            return json.loads(row["response"])
+            return decode_blob("agent_retry", row["response"])
         return None
 
     def remember(self, conn, actor, key, operation, fingerprint, response):
         conn.execute(
             "INSERT INTO agent_retries VALUES (?,?,?,?,?,?)",
-            (actor, key, operation, fingerprint, canonical(response), utcnow().isoformat()),
+            (
+                actor,
+                key,
+                operation,
+                fingerprint,
+                encode_blob("agent_retry", response).decode("utf-8"),
+                utcnow().isoformat(),
+            ),
         )

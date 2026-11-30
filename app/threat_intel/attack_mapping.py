@@ -9,8 +9,8 @@ from pathlib import PurePath
 
 from app import config as C
 from app.analysis.flow_analysis import DIRECTION_OUTBOUND, classify_direction
+from app.contracts.tls import certificate_alerts_from_analysis
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
-from app.pipeline.tls_certs import certificate_alerts_from_analysis
 
 logger = logging.getLogger(__name__)
 

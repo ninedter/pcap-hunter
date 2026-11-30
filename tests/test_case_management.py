@@ -204,8 +204,8 @@ class TestAnalysis:
 
         upgraded = CaseRepository(db_path=str(db))
         loaded = upgraded.get_analysis("old-analysis")
-        assert loaded.correlations == []
-        assert loaded.attack_timeline == []
+        assert loaded.correlations is None
+        assert loaded.attack_timeline is None
 
         loaded.correlations = [{"indicator": "8.8.8.8", "signals": [{"name": "beacon_score", "score": 0.9}]}]
         loaded.attack_timeline = [{"event_type": "c2_beacon", "timestamp": "2026-01-01T00:00:00+00:00"}]

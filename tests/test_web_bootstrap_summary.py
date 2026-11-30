@@ -201,8 +201,13 @@ def test_bootstrap_loads_each_case_once_and_decompresses_only_what_it_shows(tmp_
         repo, "get_analysis", lambda analysis_id: full_loads.append(analysis_id) or original_get_analysis(analysis_id)
     )
     calls: list[int] = []
-    original_decompress = gzip.decompress
-    monkeypatch.setattr(gzip, "decompress", lambda data: calls.append(len(data)) or original_decompress(data))
+    original_read = gzip.GzipFile.read
+
+    def count_bounded_read(stream, size=-1):
+        calls.append(size)
+        return original_read(stream, size)
+
+    monkeypatch.setattr(gzip.GzipFile, "read", count_bounded_read)
 
     build_workbench_state(repo)
     first = len(calls)

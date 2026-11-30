@@ -24,6 +24,7 @@ failures (corrupt PCAP, disk full) raise ``RuntimeError``.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
 import pathlib
@@ -36,6 +37,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from threading import Barrier
 from typing import Callable
 
 import pandas as pd
@@ -52,7 +54,13 @@ from app.pipeline.pcap_count import count_packets_fast
 from app.pipeline.perf import PerfCollector, file_size, sum_file_sizes
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
-from app.pipeline.tls_certs import analyze_certificates
+from app.pipeline.tls_certs import analyze_certificates, deep_certificate_extraction_reason
+from app.pipeline.tshark_fused import (
+    FusedSession,
+    activate_fused_session,
+    current_fused_session,
+    reset_fused_session,
+)
 from app.pipeline.zeek import (
     ATTR_BAD_LINES,
     ATTR_TOTAL_ROWS,
@@ -255,7 +263,7 @@ def resolve_packet_limit(value: int | None) -> int:
 # read dns.log, ``analyze_certificates`` reads ssl.log, and the http/notice/files
 # detectors read those three logs. Every other log is only stored and displayed,
 # so it is loaded at display size and never held in memory in full.
-ZEEK_ANALYZED_LOGS = frozenset({"dns.log", "ssl.log", "http.log", "notice.log", "files.log"})
+ZEEK_ANALYZED_LOGS = frozenset({"dns.log", "ssl.log", "x509.log", "http.log", "notice.log", "files.log"})
 
 
 def _run_detector(frame: pd.DataFrame | None, fn: Callable) -> tuple[dict | None, Exception | None]:
@@ -574,6 +582,8 @@ def run_pipeline(
 
     def _run_tls(h) -> None:
         with perf.stage("tls_certs") as sample:
+            if fused_timers_ready is not None:
+                fused_timers_ready.wait()
             if (zeek_coverage.get("ssl.log") or {}).get("analysis_truncated"):
                 sample.mark_partial()
             try:
@@ -626,6 +636,8 @@ def run_pipeline(
 
     def _run_carve(h) -> None:
         with perf.stage("carve") as sample:
+            if fused_timers_ready is not None:
+                fused_timers_ready.wait()
             if options.deadline is not None and options.deadline.expired():
                 sample.mark_partial()
                 sample.set_bytes(read=0, written=0)
@@ -636,8 +648,14 @@ def run_pipeline(
 
     def _run_carve_body(h, sample) -> None:
         try:
-            carve_warnings: list[str] = []
-            carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
+            session = current_fused_session()
+            # The fused read records truncation and deadline warnings on the session.
+            # Standalone carving appends to the list this call passes in.
+            carve_warnings = session.warnings if session is not None else []
+            if session is not None and session.carve_phase is not None:
+                carve_phase = session.carve_phase
+            else:
+                carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
             carve_options = {"deadline": options.deadline} if options.deadline is not None else {}
             carved_out = carve_http_payloads(
                 pcap_path, str(carve_run_dir), phase=carve_phase, warnings=carve_warnings, **carve_options
@@ -679,13 +697,42 @@ def run_pipeline(
             h.done("HTTP carving failed.")
 
     jobs = []
+    tls_phase = None
+    carve_phase = None
     if options.do_zeek and zeek_tables:
         jobs.append((_run_dns, progress.start_phase("DNS Analysis")))
-        jobs.append((_run_tls, progress.start_phase("TLS Certificate Analysis")))
+        tls_phase = progress.start_phase("TLS Certificate Analysis")
+        jobs.append((_run_tls, tls_phase))
     if features.get("flows"):
         jobs.append((_run_beacon, progress.start_phase("Beaconing ranking")))
     if options.do_carve:
-        jobs.append((_run_carve, progress.start_phase("HTTP carving (tshark)")))
+        carve_phase = progress.start_phase("HTTP carving (tshark)")
+        jobs.append((_run_carve, carve_phase))
+
+    # One capture read when both stages would otherwise start tshark. Zeek-covered
+    # TLS and an already-expired deadline leave the standalone paths in place.
+    fused_token = None
+    fused_timers_ready = None
+    deadline_open = options.deadline is None or not options.deadline.expired()
+    if (
+        tls_phase is not None
+        and carve_phase is not None
+        and deadline_open
+        and not tls_phase.should_skip()
+        and not carve_phase.should_skip()
+        and deep_certificate_extraction_reason(zeek_full) is not None
+    ):
+        # Either worker may launch the child. Start both timers before that read.
+        fused_timers_ready = Barrier(2)
+        fused_token = activate_fused_session(
+            FusedSession(
+                str(pcap_path),
+                str(carve_run_dir),
+                deadline=options.deadline,
+                tls_phase=tls_phase,
+                carve_phase=carve_phase,
+            )
+        )
 
     # Detector outputs are plain dicts. The frames themselves must not be named
     # here: the coverage test weakrefs the full tables and expects them gone
@@ -700,10 +747,19 @@ def run_pipeline(
         parallel = perf.parallel("post_parse") if len(jobs) > 1 else nullcontext()
         try:
             with parallel, ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
-                futures = [pool.submit(fn, h) for fn, h in jobs]
+                # ThreadPoolExecutor does not copy contextvars. Both stages must see the session.
+                try:
+                    futures = [pool.submit(contextvars.copy_context().run, fn, h) for fn, h in jobs]
+                except BaseException:
+                    # Do not leave one worker waiting if its peer could not be submitted.
+                    if fused_timers_ready is not None:
+                        fused_timers_ready.abort()
+                    raise
                 for fut in as_completed(futures):
                     fut.result()
         finally:
+            if fused_token is not None:
+                reset_fused_session(fused_token)
             # Copy what the detectors need, then drop the full tables before
             # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
             # Do not name the frames here. The coverage test weakrefs the full

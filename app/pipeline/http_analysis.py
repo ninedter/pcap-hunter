@@ -37,6 +37,7 @@ POST_MIN_SAMPLES = 4
 
 # Retained findings are what correlation and the saved analysis keep. Caps
 # stop a 200k-row log from storing one finding per destination or agent.
+WARNING_HTTP_ANALYSIS_TRUNCATED = "http_analysis_truncated"
 MAX_HTTP_FINDINGS = 200
 MAX_POST_GROUPS = 4096
 MAX_POST_TIMESTAMPS = 256
@@ -143,59 +144,19 @@ def _username_present(value: Any) -> bool:
     return value.strip() != "-"
 
 
-class _Cap:
-    """Bound a finding list without hiding how many identities were seen.
+class _CappedFindings:
+    """Keep a bounded list and count distinct identities across the input rows."""
 
-    While the population fits, records stay in arrival order. Past ``cap``,
-    the retained set is the highest severity and then the most recent.
-    ``track_all`` remembers every identity so a repeat is not a new item.
-    Leave it off when one row can be its own identity (unique User-Agents):
-    storing every key would undo the memory bound.
-    """
+    def __init__(self) -> None:
+        self.identities: set[tuple[str, str, str]] = set()
+        self.rows: list[dict[str, Any]] = []
 
-    def __init__(self, cap: int, *, track_all: bool) -> None:
-        self.cap = cap
-        self.track_all = track_all
-        self.seen: set[Any] = set()
-        self.order: list[Any] = []
-        self.rows: dict[Any, dict] = {}
-        self.rank: dict[Any, tuple[int, float]] = {}
-        self.population = 0
-        self.overflowed = False
-
-    def _evict_worst(self) -> None:
-        worst = min(self.rows, key=lambda key: self.rank[key])
-        del self.rows[worst]
-        del self.rank[worst]
-
-    def add(self, identity: Any, record: dict, *, severity: int, ts: float) -> None:
-        rank = (severity, ts)
-        known = (self.track_all and identity in self.seen) or (not self.track_all and identity in self.rows)
-        if known:
-            if identity in self.rank and rank > self.rank[identity]:
-                self.rank[identity] = rank
-            elif identity not in self.rows and self.rows and rank > min(self.rank.values()):
-                self._evict_worst()
-                self.rows[identity] = record
-                self.rank[identity] = rank
+    def add(self, identity: tuple[str, str, str], record: dict[str, Any]) -> None:
+        if identity in self.identities:
             return
-        if self.track_all:
-            self.seen.add(identity)
-        elif identity in self.rows:
-            return
-        self.population += 1
-        self.rows[identity] = record
-        self.rank[identity] = rank
-        self.order.append(identity)
-        if len(self.rows) > self.cap:
-            self.overflowed = True
-            self._evict_worst()
-
-    def records(self) -> list[dict]:
-        if not self.overflowed:
-            return [self.rows[key] for key in self.order if key in self.rows]
-        ranked = sorted(self.rows, key=lambda key: self.rank[key], reverse=True)
-        return [self.rows[key] for key in ranked]
+        self.identities.add(identity)
+        if len(self.rows) < MAX_HTTP_FINDINGS:
+            self.rows.append(record)
 
 
 def _cap_record(dimension: str, cap: int, population: int, retained: int) -> dict[str, Any] | None:
@@ -221,54 +182,6 @@ def _ua_reason(user_agent: str, *, rare: bool) -> str:
     return ""
 
 
-def _remember_post(
-    group: tuple[str, str, str, str],
-    stamp: float,
-    host: str,
-    *,
-    seen: set[tuple[str, str, str, str]],
-    heaps: dict[tuple[str, str, str, str], list[float]],
-    counts: dict[tuple[str, str, str, str], int],
-    hosts: dict[tuple[str, str, str, str], str],
-    last: dict[tuple[str, str, str, str], float],
-) -> None:
-    """Keep the most recent post groups and the newest timestamps in each."""
-
-    def drop_oldest() -> None:
-        oldest = min(heaps, key=lambda key: last[key])
-        del heaps[oldest]
-        del counts[oldest]
-        del hosts[oldest]
-        del last[oldest]
-
-    if group not in seen:
-        seen.add(group)
-        if len(heaps) >= MAX_POST_GROUPS:
-            if stamp < last[min(heaps, key=lambda key: last[key])]:
-                return
-            drop_oldest()
-        heaps[group] = []
-        counts[group] = 0
-        hosts[group] = host
-        last[group] = stamp
-    elif group not in heaps:
-        if not heaps or stamp < last[min(heaps, key=lambda key: last[key])]:
-            return
-        drop_oldest()
-        heaps[group] = []
-        counts[group] = 0
-        hosts[group] = host
-        last[group] = stamp
-    counts[group] += 1
-    if stamp > last[group]:
-        last[group] = stamp
-    bucket = heaps[group]
-    if len(bucket) < MAX_POST_TIMESTAMPS:
-        heapq.heappush(bucket, stamp)
-    elif stamp > bucket[0]:
-        heapq.heapreplace(bucket, stamp)
-
-
 def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | None = None) -> dict[str, Any]:
     """Run the four http.log detectors.
 
@@ -279,33 +192,27 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
     Returns:
         Finding lists (``ip_literal_hosts``, ``suspicious_user_agents``,
         ``periodic_posts``, ``basic_auth``) and an ``alerts`` count dict.
-        Alert counts are the populations before capping. When a cap drops
-        items, ``caps`` records the dimension, the limit, and how many were
-        dropped. Each retained list is de-duplicated on its corpus identity.
+        Alert counts include detected identities omitted from the finding lists.
+        POST series and rare UA detection can themselves be partial. ``truncated``
+        and ``caps`` record any omissions, including timestamp loss within kept
+        groups and UA observations beyond the number of tracked distinct agents.
     """
-    ip_hosts = _Cap(MAX_HTTP_FINDINGS, track_all=True)
-    basic = _Cap(MAX_HTTP_FINDINGS, track_all=True)
-    # Unique tooling agents can be one per row. Do not store every identity.
-    suspicious = _Cap(MAX_HTTP_FINDINGS, track_all=False)
+    ip_hosts = _CappedFindings()
+    basic = _CappedFindings()
+    suspicious = _CappedFindings()
     ua_counts: dict[str, int] = {}
-    ua_endpoints: dict[str, tuple[str, str]] = {}
-    ua_requests: dict[str, dict[str, str]] = {}
-    ua_last: dict[str, float] = {}
-    untracked_user_agents = 0
+    ua_examples: dict[str, dict[str, str]] = {}
+    untracked_ua_observations = 0
     total_requests = 0
-    post_seen: set[tuple[str, str, str, str]] = set()
-    post_heaps: dict[tuple[str, str, str, str], list[float]] = {}
+    post_groups: dict[tuple[str, str, str, str], tuple[str, list[float]]] = {}
     post_counts: dict[tuple[str, str, str, str], int] = {}
-    post_hosts: dict[tuple[str, str, str, str], str] = {}
-    post_last: dict[tuple[str, str, str, str], float] = {}
-    timestamp_population = 0
+    omitted_post_groups: set[tuple[str, str, str, str]] = set()
 
     for row in _iter_rows(http_log):
         src = _endpoint(row, "id.orig_h")
         dst = _endpoint(row, "id.resp_h")
         host = _text(row.get("host"))
         stamp = parse_zeek_timestamp(row.get("ts"))
-        seen_at = stamp if stamp is not None else float("-inf")
         request_ref = {"uid": _text(row.get("uid")), "host": host, "uri": _text(row.get("uri"))}
         total_requests += 1
         if host_is_ip_literal(host):
@@ -319,8 +226,6 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
                     "method": _text(row.get("method")).upper(),
                     "uri": _text(row.get("uri")),
                 },
-                severity=0,
-                ts=seen_at,
             )
 
         # Key presence, not truthiness: an empty parsed username is still Basic.
@@ -337,56 +242,43 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
                     # Presence only. The secret is not copied out of the log.
                     "password_present": not _blank(row.get("password")),
                 },
-                severity=1,
-                ts=seen_at,
             )
 
         agent = _text(row.get("user_agent"))
         if agent in ua_counts:
             ua_counts[agent] += 1
-            if seen_at >= ua_last.get(agent, float("-inf")):
-                ua_last[agent] = seen_at
         elif len(ua_counts) < MAX_TRACKED_USER_AGENTS:
             ua_counts[agent] = 1
-            ua_endpoints[agent] = (src, dst)
-            ua_requests[agent] = request_ref
-            ua_last[agent] = seen_at
+            ua_examples[agent] = {"src": src, "dst": dst, **request_ref}
         else:
-            untracked_user_agents += 1
+            untracked_ua_observations += 1
         tool_reason = _ua_reason(agent, rare=False)
         if tool_reason:
             suspicious.add(
                 (src, dst, agent.lower()),
-                {
-                    "src": src,
-                    "dst": dst,
-                    "user_agent": agent,
-                    "reason": tool_reason,
-                    "count": 0,
-                    **request_ref,
-                },
-                severity=2,
-                ts=seen_at,
+                {"src": src, "dst": dst, "user_agent": agent, "reason": tool_reason, **request_ref},
             )
 
         if _text(row.get("method")).upper() == "POST" and stamp is not None:
             uri = _text(row.get("uri")) or "/"
-            # Virtual hosts on one IP are different series. A missing Host stays
-            # an explicit empty key so it is not merged into a named host.
-            timestamp_population += 1
-            _remember_post(
-                (src, dst, host.lower(), uri),
-                stamp,
-                host,
-                seen=post_seen,
-                heaps=post_heaps,
-                counts=post_counts,
-                hosts=post_hosts,
-                last=post_last,
-            )
+            # Virtual hosts on the same IP are separate series. Keep the
+            # first groups and the newest timestamps within each group.
+            group = (src, dst, host.lower(), uri)
+            if group not in post_groups:
+                if len(post_groups) >= MAX_POST_GROUPS:
+                    omitted_post_groups.add(group)
+                    continue
+                post_groups[group] = (host, [])
+                post_counts[group] = 0
+            post_counts[group] += 1
+            stamps = post_groups[group][1]
+            if len(stamps) < MAX_POST_TIMESTAMPS:
+                heapq.heappush(stamps, stamp)
+            elif stamp > stamps[0]:
+                heapq.heapreplace(stamps, stamp)
 
-    for record in suspicious.rows.values():
-        record["count"] = ua_counts.get(record["user_agent"], record["count"])
+    for record in suspicious.rows:
+        record["count"] = ua_counts.get(record["user_agent"])  # Unknown if UA frequency tracking was capped.
 
     dominant = max(ua_counts.values()) if ua_counts else 0
     population = total_requests >= RARE_UA_MIN_REQUESTS and dominant >= RARE_UA_DOMINANT_COUNT
@@ -395,23 +287,15 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
         for agent, count in ua_counts.items():
             if not agent or count > rare_max_uses or _ua_reason(agent, rare=False):
                 continue
-            src, dst = ua_endpoints.get(agent, ("", ""))
+            example = ua_examples[agent]
             suspicious.add(
-                (src, dst, agent.lower()),
-                {
-                    "src": src,
-                    "dst": dst,
-                    "user_agent": agent,
-                    "reason": "rare",
-                    "count": count,
-                    **ua_requests[agent],
-                },
-                severity=1,
-                ts=ua_last.get(agent, float("-inf")),
+                (example["src"], example["dst"], agent.lower()),
+                {**example, "user_agent": agent, "reason": "rare", "count": count},
             )
 
     periodic: list[dict[str, Any]] = []
-    for (src, dst, host_key, uri), stamps in post_heaps.items():
+    for group, (host, stamps) in post_groups.items():
+        src, dst, _, uri = group
         ordered = sorted(stamps)
         if len(ordered) < POST_MIN_SAMPLES:
             continue
@@ -420,61 +304,52 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
         score = max(float(stats["score"]), float(jitter["jitter_score"]))
         if score <= POST_PERIOD_THRESHOLD:
             continue
-        periodic.append(
-            {
-                "src": src,
-                "dst": dst,
-                "host": post_hosts.get((src, dst, host_key, uri), host_key),
-                "uri": uri,
-                "score": round(score, 4),
-                "count": post_counts.get((src, dst, host_key, uri), len(ordered)),
-                "mean_gap": stats["mean_gap"],
-                "uid": "",
-                "_last_ts": post_last.get((src, dst, host_key, uri), ordered[-1]),
-            }
-        )
-    periodic_population = len(periodic)
-    if periodic_population > MAX_HTTP_FINDINGS:
-        periodic.sort(key=lambda item: (item["score"], item["_last_ts"]), reverse=True)
-        del periodic[MAX_HTTP_FINDINGS:]
-    else:
-        periodic.sort(key=lambda item: item["score"], reverse=True)
-    for item in periodic:
-        item.pop("_last_ts", None)
-
-    ip_records = ip_hosts.records()
-    basic_records = basic.records()
-    suspicious_records = suspicious.records()
-    retained_timestamps = sum(len(bucket) for bucket in post_heaps.values())
+        finding = {
+            "src": src,
+            "dst": dst,
+            "host": host,
+            "uri": uri,
+            "score": round(score, 4),
+            "count": post_counts[group],
+            "mean_gap": stats["mean_gap"],
+            "uid": "",
+        }
+        if len(ordered) < post_counts[group]:
+            finding["sample_count"] = len(ordered)
+        periodic.append(finding)
+    periodic.sort(key=lambda item: item["score"], reverse=True)
+    timestamp_population = sum(post_counts.values())
+    retained_timestamps = sum(len(stamps) for _, stamps in post_groups.values())
     caps = [
         record
         for record in (
-            _cap_record("ip_literal_hosts", MAX_HTTP_FINDINGS, ip_hosts.population, len(ip_records)),
-            _cap_record("basic_auth", MAX_HTTP_FINDINGS, basic.population, len(basic_records)),
-            _cap_record("suspicious_user_agents", MAX_HTTP_FINDINGS, suspicious.population, len(suspicious_records)),
-            _cap_record("periodic_posts", MAX_HTTP_FINDINGS, periodic_population, len(periodic)),
-            _cap_record("post_groups", MAX_POST_GROUPS, len(post_seen), len(post_heaps)),
+            _cap_record("ip_literal_hosts", MAX_HTTP_FINDINGS, len(ip_hosts.identities), len(ip_hosts.rows)),
+            _cap_record("basic_auth", MAX_HTTP_FINDINGS, len(basic.identities), len(basic.rows)),
+            _cap_record("suspicious_user_agents", MAX_HTTP_FINDINGS, len(suspicious.identities), len(suspicious.rows)),
+            _cap_record("periodic_posts", MAX_HTTP_FINDINGS, len(periodic), min(len(periodic), MAX_HTTP_FINDINGS)),
+            _cap_record("post_groups", MAX_POST_GROUPS, len(post_groups) + len(omitted_post_groups), len(post_groups)),
             _cap_record("post_timestamps", MAX_POST_TIMESTAMPS, timestamp_population, retained_timestamps),
             _cap_record(
-                "tracked_user_agents",
+                "untracked_user_agent_observations",
                 MAX_TRACKED_USER_AGENTS,
-                len(ua_counts) + untracked_user_agents,
-                len(ua_counts),
+                total_requests,
+                total_requests - untracked_ua_observations,
             ),
         )
         if record is not None
     ]
     result = {
-        "ip_literal_hosts": ip_records,
-        "suspicious_user_agents": suspicious_records,
-        "periodic_posts": periodic,
-        "basic_auth": basic_records,
+        "ip_literal_hosts": ip_hosts.rows,
+        "suspicious_user_agents": suspicious.rows,
+        "periodic_posts": periodic[:MAX_HTTP_FINDINGS],
+        "basic_auth": basic.rows,
         "alerts": {
-            "ip_literal_host_count": ip_hosts.population,
-            "suspicious_ua_count": suspicious.population,
-            "periodic_post_count": periodic_population,
-            "basic_auth_count": basic.population,
+            "ip_literal_host_count": len(ip_hosts.identities),
+            "suspicious_ua_count": len(suspicious.identities),
+            "periodic_post_count": len(periodic),
+            "basic_auth_count": len(basic.identities),
         },
+        "truncated": bool(caps),
     }
     if caps:
         result["caps"] = caps

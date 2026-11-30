@@ -6,6 +6,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -164,7 +165,7 @@ def test_finalization_persists_findings_even_without_an_llm(tmp_path):
     assert saved.iocs
 
 
-def _finalize(tmp_path, name: str, flows: list[dict], features: dict):
+def _finalize(tmp_path, name: str, flows: list[dict], features: dict, *, profile: str = "default"):
     from app.contracts.analysis import FinalizationInput, Ja3Evidence
     from app.database.models import Case
     from app.database.repository import CaseRepository
@@ -193,6 +194,7 @@ def _finalize(tmp_path, name: str, flows: list[dict], features: dict):
         report="",
         provenance=None,
         rdns_map={},
+        detection_profile=profile,
     )
     analysis = finalize_analysis(source, repo=repo)
     return repo.get_analysis(analysis.id)
@@ -208,7 +210,15 @@ def _asymmetry(saved, destination: str) -> list[dict]:
     ]
 
 
-def test_saved_named_upload_discount_does_not_hide_a_large_theft(tmp_path):
+def test_saved_approved_upload_discount_does_not_hide_theft(tmp_path, monkeypatch):
+    from app.detectors import profiles
+
+    default = profiles.load_detection_profile().path.read_text()
+    approved = (Path(__file__).parent / "corpus" / "detection-profile.yaml").read_text()
+    (tmp_path / "default.yaml").write_text(default)
+    (tmp_path / "corpus.yaml").write_text(approved)
+    monkeypatch.setattr(profiles, "_ROOT", tmp_path)
+
     """The corpus harness is not the saved path. Finalization has to see the HTTP rows."""
     client = "10.17.0.5"
     backup = "93.184.216.34"
@@ -231,7 +241,9 @@ def test_saved_named_upload_discount_does_not_hide_a_large_theft(tmp_path):
     huge = dict(named, **{"id.resp_h": theft, "host": "drop.unknown.test", "uri": "/put"})
     artifacts = {"artifacts": {"ips": [backup, theft], "domains": []}}
 
-    saved_backup = _finalize(tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]})
+    saved_backup = _finalize(
+        tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]}, profile="corpus"
+    )
     assert _asymmetry(saved_backup, backup) == []
 
     saved_raw = _finalize(tmp_path, "raw", pair(backup, 48_000_000), dict(artifacts))
@@ -243,6 +255,11 @@ def test_saved_named_upload_discount_does_not_hide_a_large_theft(tmp_path):
     theft_signals = _asymmetry(saved_theft, theft)
     assert len(theft_signals) == 1
     assert theft_signals[0]["score"] > 0.5
+
+    mid_size_theft = _finalize(
+        tmp_path, "mid-size-theft", pair(theft, 48_000_000), artifacts | {"http_exfil_rows": [huge]}, profile="corpus"
+    )
+    assert len(_asymmetry(mid_size_theft, theft)) == 1
 
 
 def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
@@ -373,6 +390,7 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
     monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
     monkeypatch.setattr(web_app, "get_config_manager", lambda: Config())
+
     monkeypatch.setattr(
         runner_mod,
         "run_pipeline",
@@ -503,6 +521,16 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
 
         rendered_html = []
 
+        class ReportClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                fixed = cls(2026, 11, 30, 12, tzinfo=timezone.utc)
+                return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+        # The appendix includes generated_at at second precision. Compare
+        # evidence across adapters at one report time, even on a loaded host.
+        monkeypatch.setattr(pdf_generator, "datetime", ReportClock)
+
         def capture_html(*, string, **_kwargs):
             rendered_html.append(string)
             document = SimpleNamespace(pages=[], write_pdf=lambda buffer: buffer.write(b"%PDF-test"))
@@ -529,7 +557,8 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         assert "8.8.8.8" in sections[0]["beacons"]
         if populated_osint:
             assert "vt_detections" in sections[0]["correlations"]
-        assert all(section == sections[0] for section in sections[1:])
+        for section in sections[1:]:
+            assert section == sections[0]
     finally:
         st.session_state.clear()
         queue.shutdown(wait=False)
@@ -648,3 +677,30 @@ def test_legacy_single_capture_respects_saved_and_requested_ceiling(
         assert result.osint["ips"]["8.8.8.8"]["ptr"] == "dns.google"
     else:
         assert result.rdns_map == {}
+
+
+def test_saved_case_and_snapshot_agree_with_exported_zeek_hash_provenance(tmp_path):
+    from app.pipeline.zeek_files import extract_file_hashes
+    from app.utils.ioc_export import IOCExporter
+
+    md5, sha1, shared, carved = "a" * 32, "b" * 40, "c" * 64, "d" * 64
+    files = pd.DataFrame.from_records(
+        [{"fuid": "F1", "md5": md5, "sha1": sha1, "sha256": shared, "conn_uids": ["C1"], "tx_hosts": ["10.0.0.1"]}]
+    )
+    features = {
+        "artifacts": {"hashes": [md5, sha1, shared, carved]},
+        "zeek_file_hashes": extract_file_hashes(files)["files"],
+    }
+    saved = _finalize(tmp_path, "hashes", [], features)
+    assert {row.value for row in saved.iocs if row.ioc_type.value == "hash"} == {md5, sha1, shared, carved}
+    contexts = {row.value: row.context for row in saved.iocs if row.ioc_type.value == "hash"}
+    exported = {row.value: row.context for row in IOCExporter(features).extract_iocs() if row.ioc_type == "hash"}
+    assert contexts == exported
+    assert all(contexts[value].startswith("Zeek files.log fuid=F1 conn_uids=C1") for value in (md5, sha1, shared))
+    assert contexts[carved] == "Carved file"
+    repo = CaseRepository(str(tmp_path / "hashes.db"))
+    with repo._get_conn() as conn:
+        records = conn.execute("SELECT record FROM evidence_records WHERE analysis_id=?", (saved.id,)).fetchall()
+    assert {
+        row["value"]: row["context"] for (record,) in records if (row := json.loads(record))["type"] == "hash"
+    } == contexts

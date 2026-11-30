@@ -8,13 +8,19 @@ are left in place.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pandas as pd
+
 from app.analysis.flow_analysis import detect_flow_asymmetry
+from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.dns_analysis import DNSRecord, detect_fast_flux
 
 CLIENT = "10.17.0.5"
 EXAMPLE_IP = "93.184.216.34"
 EPOCH = 1_700_000_000.0
+CORPUS_PROFILE = Path(__file__).parent / "corpus" / "detection-profile.yaml"
 
 
 def _score(flows: list[dict]) -> float:
@@ -64,11 +70,8 @@ def test_perfect_web_timer_stays_above_the_attack_gate():
 def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
     """Late novelty is context. The penalty also requires the pool to be reused.
 
-    The malicious shape was fixed before the penalty change: 16 addresses
-    introduced in the first half, TTL 30, about 28 address changes per minute.
-    That series shows each address once, so it stays fast flux. The benign
-    shapes are a six-address TTL 120 rotation and a 16-address pool repeated
-    across 40 answers. Neither uses a CDN name.
+    A higher-TTL small pool or a consistent CDN alias corroborates reuse.
+    The low-TTL bare address pool requires an alert.
     """
 
     def records(domain: str, rows: list[tuple[float, list[str], int]]) -> list[DNSRecord]:
@@ -92,7 +95,7 @@ def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
     assert stable.is_fast_flux is False
     assert "address pool reused" in stable.reason
 
-    cdn_rows = [(float(i), [f"198.51.100.{(i % 16) + 1}"], 30) for i in range(40)]
+    cdn_rows = [(float(i), ["assets.edgekey.net", f"198.51.100.{(i % 16) + 1}"], 30) for i in range(40)]
     cdn = detect_fast_flux(records("assets.cdn.test", cdn_rows), "assets.cdn.test")
     assert cdn.is_fast_flux is False
     assert "address pool reused" in cdn.reason
@@ -105,7 +108,8 @@ def _pair(dst: str, outbound: int) -> list[dict]:
     ]
 
 
-def test_one_named_host_upload_is_not_suspicious_and_a_raw_upload_is():
+def test_one_approved_upload_is_not_suspicious_and_a_raw_upload_is():
+    profile = load_detection_profile(path=CORPUS_PROFILE)
     http = [
         {
             "id.orig_h": CLIENT,
@@ -117,18 +121,25 @@ def test_one_named_host_upload_is_not_suspicious_and_a_raw_upload_is():
             "user_agent": "SyntheticBackup/1.0",
         }
     ]
-    named = detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=http)
+    assert detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=http)[0].is_suspicious
+    named = detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=http, profile=profile)
     assert named[0].is_suspicious is False
-    assert "single named-host upload" in named[0].reason
+    assert "single approved upload" in named[0].reason
 
     raw = detect_flow_asymmetry(_pair("93.184.216.35", 8_000_000))
     assert raw[0].is_suspicious is True
 
     repeated = http + [dict(http[0], uri="/again")]
-    assert detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=repeated)[0].is_suspicious is True
+    assert (
+        detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=repeated, profile=profile)[0].is_suspicious
+        is True
+    )
 
     literal = [dict(http[0], host=EXAMPLE_IP)]
-    assert detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=literal)[0].is_suspicious is True
+    assert (
+        detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=literal, profile=profile)[0].is_suspicious
+        is True
+    )
 
     huge = [
         {
@@ -140,6 +151,53 @@ def test_one_named_host_upload_is_not_suspicious_and_a_raw_upload_is():
             "uri": "/put",
         }
     ]
-    theft = detect_flow_asymmetry(_pair("93.184.216.36", 180_000_000), http_rows=huge)
+    for host in ("drop.unknown.test", "backup.service.test"):
+        spoofed = [dict(huge[0], host=host)]
+        theft = detect_flow_asymmetry(_pair("93.184.216.36", 48_000_000), http_rows=spoofed, profile=profile)
+        assert theft[0].is_suspicious
+    theft = detect_flow_asymmetry(_pair(EXAMPLE_IP, 180_000_000), http_rows=http, profile=profile)
     assert theft[0].is_suspicious is True
-    assert "single named-host upload" not in theft[0].reason
+    assert "single approved upload" not in theft[0].reason
+
+
+def test_reused_low_ttl_fixed_pools_remain_fast_flux_without_cdn_evidence():
+    for address_count in (8, 16):
+        pool = [f"203.0.113.{i + 1}" for i in range(address_count)]
+        for responses in (32, 40):
+            records = [
+                DNSRecord(
+                    ts=float(i),
+                    src=CLIENT,
+                    dst="10.17.0.1",
+                    query="pool.fixed.test",
+                    qtype="A",
+                    answers=pool[(i * 2) % address_count : (i * 2) % address_count + 2],
+                    ttls=[30, 30],
+                )
+                for i in range(responses)
+            ]
+            assert detect_fast_flux(records, "pool.fixed.test").is_fast_flux
+
+
+def test_zeek_truncated_frame_disables_approved_upload_discount():
+    from app.analysis.flow_analysis import project_http_exfil_rows
+    from app.pipeline.zeek import ATTR_TOTAL_ROWS, ATTR_TRUNCATED
+
+    frame = pd.DataFrame.from_records(
+        [
+            {
+                "id.orig_h": CLIENT,
+                "id.resp_h": EXAMPLE_IP,
+                "method": "POST",
+                "host": "backup.service.test",
+                "status_code": 200,
+            }
+        ]
+    )
+    frame.attrs.update({ATTR_TRUNCATED: True, ATTR_TOTAL_ROWS: 4000})
+    rows = project_http_exfil_rows(frame)
+    assert rows == [{"_http_rows_truncated": 4000}]
+    outcome = detect_flow_asymmetry(
+        _pair(EXAMPLE_IP, 48_000_000), http_rows=rows, profile=load_detection_profile(path=CORPUS_PROFILE)
+    )
+    assert outcome[0].is_suspicious

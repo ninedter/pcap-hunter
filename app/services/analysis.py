@@ -15,7 +15,7 @@ from app.database.models import Analysis
 from app.detectors.profiles import load_detection_profile
 from app.detectors.registry import DetectionContext, run_detectors
 from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, populate_ja3_artifacts
-from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
+from app.pipeline.zeek import WARNING_ZEEK_LOG_SCRUB_FAILED, redact_zeek_tables, scrub_password_logs
 from app.threat_intel.attack_mapping import ATTACKMapper
 
 if TYPE_CHECKING:
@@ -56,8 +56,11 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     flows = features.get("flows") or []
     zeek_tables = redact_zeek_tables(source.zeek_tables)
     zeek_log_paths = dict(source.zeek_log_paths or {})
-    for failed_log in scrub_password_logs(zeek_log_paths):
-        zeek_log_paths.pop(failed_log, None)
+    failed_logs = scrub_password_logs(zeek_log_paths)
+    if failed_logs:
+        warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
+        for name in failed_logs:
+            zeek_log_paths.pop(name)
     if isinstance(features.get("http_exfil_rows"), list):
         features["http_exfil_rows"] = redact_zeek_tables({"http.log": features["http_exfil_rows"]})["http.log"]
 

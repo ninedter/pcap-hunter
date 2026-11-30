@@ -476,9 +476,8 @@ def _http_domain_signals(domain_norm: str, indexes: dict[str, dict]) -> list[Cor
 def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
     """Map each attributed public endpoint to its scored notices.
 
-    The finding's ``subject`` field names the scored endpoint. Actor and
-    victim are not implied by which side of the connection it is. Contextual
-    notices stay on the finding and add no threat score.
+    Use current notice types when re-reading saved rows, including those
+    produced before exact attribution was available.
     """
     by_ip: dict[str, list[tuple[str, float]]] = {}
     seen: dict[str, set[str]] = {}
@@ -489,12 +488,8 @@ def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
         score = _NOTICE_SCORES.get(str(row.get("severity") or ""), 0.0)
         if not note or score <= 0:
             continue
-        # Role does not imply a field. Unknown types store an empty subject
-        # and must not be scored on either endpoint.
-        subject = row.get("subject")
+        subject = notice_subject(note)
         if not subject:
-            subject = notice_subject(note)
-        if subject not in {"src", "dst"}:
             continue
         ip = str(row.get(subject) or "")
         if not ip or note in seen.setdefault(ip, set()):

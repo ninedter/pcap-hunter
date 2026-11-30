@@ -64,3 +64,20 @@ def test_named_profile_cannot_resolve_as_a_different_worker_profile(tmp_path, mo
     assert effective_option_snapshot(settings)["detection_profile"] == "triage"
     receipt = run_profile(settings, tool_versions={}, rules_sha256=None)
     assert receipt["detection_profile_hash"] == profiles.load_detection_profile("triage").sha256
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        "  '*.service.test': [192.0.2.1]\n",
+        "  backup.service.test: []\n",
+        "  backup.service.test: [bad-address]\n",
+    ],
+)
+def test_approved_upload_inventory_rejects_wildcards_and_invalid_addresses(tmp_path, entries):
+    from app.detectors.profiles import load_detection_profile
+
+    path = tmp_path / "invalid.yaml"
+    path.write_text(load_detection_profile().path.read_text() + "approved_uploads:\n" + entries)
+    with pytest.raises(ValueError):
+        load_detection_profile(path=path)

@@ -175,15 +175,11 @@ TUNNELING_CONFIRMED_THRESHOLD = 0.5
 TUNNELING_MIN_SUBDOMAINS = 5
 FAST_FLUX_SCORE_THRESHOLD = 0.2
 FAST_FLUX_CONFIRMED_THRESHOLD = 0.5
-# A quiet second half is not proof of a CDN. Malware can introduce a fixed
-# proxy set and then stop, and a large pool that keeps being answered makes
-# the novelty *ratio* fall just because the denominator grew. The discount
-# needs all three: the second half stopped introducing addresses, the pool
-# is bounded by the many-IP threshold (default 10, not a 16-address
-# rotation), and those addresses were visited again (unique <= half the
-# responses). Eight responses put four in the second half. 0.25 pulls a mild
-# 0.55 score under the 0.5 gate. A single pass keeps its full score. The
-# name whitelist still multiplies on its own when it matches.
+# A quiet second half can be a fixed proxy pool. Downrank a reused pool
+# only with corroboration: a consistent alias into known CDN infrastructure
+# or a TTL outside the low-TTL band with fewer than the many-address limit.
+# 0.25 takes a mild 0.55 stable-pool score below the 0.5 alert gate.
+FAST_FLUX_LOW_TTL = 60
 STABLE_POOL_MIN_RESPONSES = 8
 STABLE_POOL_LATE_NOVELTY = 0.25
 STABLE_POOL_PENALTY = 0.25
@@ -720,6 +716,24 @@ def _late_address_novelty(response_sets: list[frozenset[str]]) -> float | None:
     return novel / len(late)
 
 
+def _has_consistent_cdn_alias(records: list[DNSRecord]) -> bool:
+    """Read CNAME context from Zeek answers without resolving on the network."""
+    aliases = None
+    for record in records:
+        if not record.answers:
+            continue
+        answers = {answer.lower().rstrip(".") for answer in record.answers}
+        if aliases is None:
+            aliases = {
+                answer for answer in answers if any(answer.endswith("." + suffix) for suffix in ENTROPY_WHITELIST_TLDS)
+            }
+        else:
+            aliases &= answers
+        if not aliases:
+            return False
+    return bool(aliases)
+
+
 def detect_fast_flux(
     dns_records: list[DNSRecord],
     domain: str,
@@ -809,7 +823,7 @@ def detect_fast_flux(
         score += 0.1
 
     # Low TTL
-    if min_ttl > 0 and min_ttl < 60:
+    if 0 < min_ttl < FAST_FLUX_LOW_TTL:
         score += 0.25
         reasons.append(f"low TTL ({min_ttl}s)")
     elif min_ttl > 0 and min_ttl < 300:
@@ -824,18 +838,17 @@ def detect_fast_flux(
         elif changes_per_minute > 0.5:
             score += 0.1
 
-    # Late novelty is context. A falling ratio is not benign evidence: the
-    # pool also has to be bounded by the many-IP threshold and actually
-    # revisited. A 16-address low-TTL rotation that continues to 32 or 40
-    # answers stays fast flux. TTL is not that evidence.
     late_novelty = _late_address_novelty(response_sets)
-    bounded = unique_ips <= many_ip_limit
     reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
     if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
         reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
-        if bounded and reused:
-            score *= STABLE_POOL_PENALTY
+        if reused:
             reasons.append("address pool reused")
+            # Zeek records CNAME targets alongside address answers. A shared
+            # CDN alias across responses corroborates the CDN interpretation.
+            moderate_pool = min_ttl >= FAST_FLUX_LOW_TTL and unique_ips <= many_ip_limit
+            if moderate_pool or _has_consistent_cdn_alias(relevant):
+                score *= STABLE_POOL_PENALTY
 
     # CDNs and cloud load balancers rotate large low-TTL pools by design
     if is_whitelisted_domain(domain):

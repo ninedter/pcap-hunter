@@ -100,7 +100,7 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
     assert SECRET not in blob
 
 
-def _saved(tmp_path, *, zeek_tables, zeek_log_paths, features):
+def _saved(tmp_path, *, zeek_tables, zeek_log_paths, features, warnings=()):
     from app.contracts.analysis import FinalizationInput, Ja3Evidence
     from app.database.models import Case
     from app.database.repository import CaseRepository
@@ -124,7 +124,7 @@ def _saved(tmp_path, *, zeek_tables, zeek_log_paths, features):
         ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
         carved_items=[],
         stages_run=["zeek"],
-        warnings=[],
+        warnings=list(warnings),
         duration_seconds=1.0,
         report="",
         provenance=None,
@@ -269,3 +269,88 @@ def test_tsv_timestamps_drive_periodic_posts_and_notice_order(tmp_path):
     assert findings[0]["ts"] == 1_700_000_000.5
     assert findings[0]["uid"] == "Nearly"
     assert findings[0]["count"] == 4
+
+
+def test_raw_scrub_drops_qualified_escaped_and_malformed_secrets(tmp_path):
+    log = tmp_path / "http.log"
+    log.write_text(
+        '{"uid":"kept","uri":"/password-reset"}\n'
+        '{"uid":"redacted","http.password":"one","\\u0070assword":"two","http":{"password":"three"}}\n'
+        '{"uid":"broken","http.password":"four"\n',
+        encoding="utf-8",
+    )
+    scrub_password_log(str(log))
+
+    assert log.read_text().splitlines() == [
+        '{"uid":"kept","uri":"/password-reset"}',
+        '{"uid":"redacted","http":{}}',
+        "{",
+    ]
+    assert load_zeek_any(str(log)).attrs["zeek_bad_lines"] == 1
+
+
+def test_raw_tsv_scrub_uses_each_header_and_redacts_qualified_columns(tmp_path):
+    log = tmp_path / "http.log"
+    log.write_bytes(b"#fields\tuid\thttp.password\r\nC1\tfirst\r\n#fields\tpassword\tuid\r\nsecond\tC2\r\n")
+    scrub_password_log(str(log))
+
+    assert log.read_bytes() == (b"#fields\tuid\thttp.password\r\nC1\t-\r\n#fields\tpassword\tuid\r\n-\tC2\r\n")
+
+
+def test_scrub_io_failure_excludes_raw_log_from_saved_case(monkeypatch, tmp_path):
+    import app.pipeline.zeek as zeek
+
+    log = tmp_path / "http.log"
+    log.write_text(json.dumps(_http_row(username="guest", **{"http.password": SECRET})) + "\n")
+
+    def fail_replace(*args):
+        raise PermissionError("simulated scrub I/O failure")
+
+    monkeypatch.setattr(zeek.os, "replace", fail_replace)
+    saved = _saved(
+        tmp_path,
+        zeek_tables={"http.log": [_http_row(username="guest", **{"http.password": SECRET})]},
+        zeek_log_paths={"http.log": str(log)},
+        features={"flows": [], "artifacts": {"ips": [], "domains": []}},
+    )
+    assert saved.session_artifacts["zeek_log_paths"] == {}
+    assert not log.exists()
+    assert "zeek_log_scrub_failed" in saved.session_artifacts["pipeline_warnings"]
+
+
+def test_http_cap_warning_survives_pipeline_and_saved_analysis(monkeypatch, tmp_path):
+    from app.pipeline import runner
+    from app.pipeline.http_analysis import MAX_HTTP_FINDINGS, WARNING_HTTP_ANALYSIS_TRUNCATED
+    from app.pipeline.progress import CallbackProgress
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "data"))
+    capture = tmp_path / "capture.pcap"
+    capture.write_bytes(b"")
+    log = tmp_path / "http.log"
+    log.write_text(
+        "".join(
+            json.dumps(_http_row(username="guest", host=f"host-{i}.test")) + "\n" for i in range(MAX_HTTP_FINDINGS + 1)
+        )
+    )
+    monkeypatch.setattr(runner, "run_zeek", lambda *_args, **_kwargs: {"http.log": str(log)})
+
+    result = runner.run_pipeline(
+        str(capture),
+        "cap-warning",
+        runner.PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=True, do_carve=False),
+        CallbackProgress(lambda _event: None, total_phases=0),
+    )
+    assert result.features["coverage"]["zeek"]["http.log"]["analysis_truncated"] is False
+    assert WARNING_HTTP_ANALYSIS_TRUNCATED in result.warnings
+    assert result.http_analysis["alerts"]["basic_auth_count"] == MAX_HTTP_FINDINGS + 1
+    assert len(result.http_analysis["basic_auth"]) == MAX_HTTP_FINDINGS
+
+    saved = _saved(
+        tmp_path,
+        zeek_tables={},
+        zeek_log_paths=result.zeek_log_paths,
+        features=result.features,
+        warnings=result.warnings,
+    )
+    assert saved.features["http_analysis"]["caps"] == result.http_analysis["caps"]
+    assert WARNING_HTTP_ANALYSIS_TRUNCATED in saved.session_artifacts["pipeline_warnings"]

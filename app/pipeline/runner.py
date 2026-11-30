@@ -44,7 +44,7 @@ from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.carve import CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
-from app.pipeline.http_analysis import analyze_http
+from app.pipeline.http_analysis import WARNING_HTTP_ANALYSIS_TRUNCATED, analyze_http
 from app.pipeline.pcap_count import count_packets_fast
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
@@ -53,6 +53,7 @@ from app.pipeline.zeek import (
     ATTR_BAD_LINES,
     ATTR_TOTAL_ROWS,
     ATTR_TRUNCATED,
+    WARNING_ZEEK_LOG_SCRUB_FAILED,
     drop_password_columns,
     load_zeek_any,
     merge_zeek_dns,
@@ -432,10 +433,11 @@ def run_pipeline(
                     zeek_full[name] = df
                 zeek_coverage[name] = _zeek_row_accounting(df, zeek_tables[name], analyzed_log=analyzed_log)
                 del df
-            for failed_log in scrub_password_logs(zeek_log_paths):
-                # An unscrubbed file must not stay on the result. The analyzer
-                # already ran against the in-memory frame.
-                zeek_log_paths.pop(failed_log, None)
+            failed_logs = scrub_password_logs(zeek_log_paths)
+            if failed_logs:
+                warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
+                for name in failed_logs:
+                    zeek_log_paths.pop(name)
             if any(entry["analysis_truncated"] for entry in zeek_coverage.values()):
                 warnings.append(WARNING_ZEEK_ROWS_CAPPED)
             if any(entry["bad_lines"] for entry in zeek_coverage.values()):
@@ -653,6 +655,8 @@ def run_pipeline(
         stages_run.append("http_analysis")
         http_analysis = http_out
         features["http_analysis"] = http_out
+        if http_out.get("truncated"):
+            warnings.append(WARNING_HTTP_ANALYSIS_TRUNCATED)
     # Always stash the projection, including [] when the log was absent, so
     # later exfil callers do not fall back to an unbounded display table.
     if http_out is not None or http_exfil_rows:
@@ -674,19 +678,11 @@ def run_pipeline(
 
     # Carve hash-backfill (moved out of the worker so no thread mutates `features`).
     if carved:
-        carved_digests: list[str] = []
         for item in carved:
             sha = item.get("sha256")
             if sha:
                 features["artifacts"]["hashes"].append(sha)
-                text = str(sha).strip().lower()
-                if text:
-                    carved_digests.append(text)
         features["artifacts"]["hashes"] = uniq_sorted(features["artifacts"]["hashes"])
-        if carved_digests:
-            # Separate from the union list so a Zeek md5 in ``hashes`` is not
-            # treated as a carved body.
-            features["artifacts"]["carved_sha256"] = uniq_sorted(carved_digests)
     if zeek_file_hashes:
         artifacts = features.setdefault("artifacts", {})
         hashes = list(artifacts.get("hashes") or [])

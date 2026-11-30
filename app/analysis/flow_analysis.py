@@ -14,9 +14,8 @@ if TYPE_CHECKING:
 
 import pandas as pd
 
-from app.pipeline.dns_analysis import is_whitelisted_domain
 from app.pipeline.http_analysis import host_is_ip_literal
-from app.pipeline.zeek import ATTR_TRUNCATED
+from app.pipeline.zeek import ATTR_BAD_LINES, ATTR_TOTAL_ROWS, ATTR_TRUNCATED
 
 logger = logging.getLogger(__name__)
 
@@ -48,14 +47,10 @@ C2_COMMON_PORTS = {4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337}
 # Thresholds
 ASYMMETRY_MIN_BYTES = 1_000_000  # 1 MB minimum to flag
 ASYMMETRY_RATIO_THRESHOLD = 10.0  # 10:1 outbound:inbound
-# A single successful POST or PUT to one DNS hostname is weak by itself.
-# 0.25 pulls a ratio-only 0.5 score under the 0.4 gate. It does not explain
-# a transfer that already earned the notable-volume term (>10MB) unless the
-# Host is an existing benign suffix (``is_whitelisted_domain``). A truncated
-# HTTP sample is not evidence of "exactly one" upload. The 100MB ceiling
-# remains: above it the discount never applies.
+# Only an operator-approved Host and destination address can explain a
+# one-shot upload. 0.25 takes a score of 0.65 below the 0.4 gate. Transfers
+# earning the large-volume bonus still warrant review even for that endpoint.
 NAMED_UPLOAD_PENALTY = 0.25
-NAMED_UPLOAD_MAX_BYTES = 100_000_000
 NOTABLE_VOLUME_BYTES = 10_000_000
 LARGE_VOLUME_BYTES = 100_000_000
 # Rows kept for the named-upload check. Past this, uniqueness is not knowable
@@ -206,12 +201,12 @@ def project_http_exfil_rows(frame: Any) -> list[dict[str, Any]]:
         rows returns one marker dict so the caller does not pretend it saw a
         single upload.
     """
-    if isinstance(frame, pd.DataFrame) and bool(frame.attrs.get(ATTR_TRUNCATED)):
-        # One visible POST in a partial load is not a single upload.
-        return [{"_http_rows_truncated": int(frame.attrs.get("zeek_total_rows") or 1)}]
+    if isinstance(frame, pd.DataFrame) and (frame.attrs.get(ATTR_TRUNCATED) or frame.attrs.get(ATTR_BAD_LINES)):
+        # One visible POST in a partial load is not evidence of a single upload.
+        return [{"_http_rows_truncated": int(frame.attrs.get(ATTR_TOTAL_ROWS) or 1)}]
     if not isinstance(frame, pd.DataFrame) or frame.empty or "method" not in frame.columns:
         return []
-    method = frame["method"].astype(str).str.upper()
+    method = frame["method"].astype(str).str.strip().str.upper()
     posts = frame.loc[method.isin(["POST", "PUT"])]
     if len(posts) > HTTP_EXFIL_MAX_ROWS:
         return [{"_http_rows_truncated": int(len(posts))}]
@@ -250,8 +245,12 @@ def http_rows_for_asymmetry(features: dict | None, zeek_tables: Any = None) -> l
     Returns:
         Row dicts, a one-element truncation marker, or None when no HTTP log exists.
     """
-    if isinstance(features, dict) and isinstance(features.get("http_exfil_rows"), list):
-        return features["http_exfil_rows"]
+    if isinstance(features, dict):
+        if isinstance(features.get("http_exfil_rows"), list):
+            return features["http_exfil_rows"]
+        coverage = ((features.get("coverage") or {}).get("zeek") or {}).get("http.log") or {}
+        if coverage.get("display_truncated") or coverage.get("analysis_truncated") or coverage.get("bad_lines"):
+            return [{"_http_rows_truncated": coverage.get("total_rows") or 1}]
     table = zeek_tables.get("http.log") if isinstance(zeek_tables, dict) else None
     if isinstance(table, pd.DataFrame):
         return project_http_exfil_rows(table)
@@ -260,44 +259,32 @@ def http_rows_for_asymmetry(features: dict | None, zeek_tables: Any = None) -> l
     return None
 
 
-def _single_named_host_row(src: str, dst: str, http_rows: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    """The one successful POST/PUT to a DNS hostname, or None.
-
-    Repeated transactions, an IP-literal Host, a non-2xx status, a truncated
-    HTTP sample, or no HTTP row are not this shape. The User-Agent and URI
-    are not consulted.
-    """
+def _approved_single_upload(
+    src: str, dst: str, http_rows: list[dict[str, Any]] | None, approved_uploads: dict[str, frozenset[str]]
+) -> bool:
+    """Check one successful POST/PUT against the operator's endpoint inventory."""
     if not http_rows or _http_rows_truncated(http_rows):
-        return None
+        return False
     matches = [
         row
         for row in http_rows
         if isinstance(row, dict) and _http_endpoint(row, "id.orig_h") == src and _http_endpoint(row, "id.resp_h") == dst
     ]
     if len(matches) != 1:
-        return None
+        return False
     row = matches[0]
-    method = str(row.get("method") or "").strip().upper()
-    if method not in {"POST", "PUT"}:
-        return None
-    status = row.get("status_code")
-    if _http_missing(status):
-        return None
+    if str(row.get("method") or "").strip().upper() not in {"POST", "PUT"}:
+        return False
     try:
-        code = int(status)
-    except (TypeError, ValueError):
-        return None
-    if not 200 <= code < 300:
-        return None
-    host = "" if _http_missing(row.get("host")) else str(row.get("host") or "").strip()
-    if not host or host in {"-", "(empty)"} or host_is_ip_literal(host):
-        return None
-    return row
-
-
-def _single_named_host_upload(src: str, dst: str, http_rows: list[dict[str, Any]] | None) -> bool:
-    """True when this pair is exactly one successful POST/PUT to a DNS hostname."""
-    return _single_named_host_row(src, dst, http_rows) is not None
+        status = int(row.get("status_code"))
+        endpoint = str(ipaddress.ip_address(dst))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    host = str(row.get("host") or "").strip().lower()
+    if host_is_ip_literal(host):
+        return False
+    host = host.partition(":")[0].rstrip(".")
+    return 200 <= status < 300 and endpoint in approved_uploads.get(host, ())
 
 
 def detect_flow_asymmetry(
@@ -318,13 +305,10 @@ def detect_flow_asymmetry(
 
     Args:
         flows: List of flow dicts from pyshark_pass
-        http_rows: Optional bounded http.log records. A pair that is exactly
-            one successful POST or PUT to a non-IP hostname can be scaled by
-            ``NAMED_UPLOAD_PENALTY`` when the transfer is at or below
-            ``NOTABLE_VOLUME_BYTES``, or when the Host is a known-benign
-            suffix. A truncated sample and a larger upload to an arbitrary
-            host are not discounted. The discount never applies above
-            ``NAMED_UPLOAD_MAX_BYTES``.
+        http_rows: Optional bounded http.log records. One successful POST
+            or PUT at or below the large-volume cutoff can be discounted
+            when both Host and destination address are approved in the
+            detection profile and the HTTP sample is complete.
 
     Returns:
         List of FlowAsymmetryResult sorted by score descending
@@ -357,6 +341,7 @@ def detect_flow_asymmetry(
         pair_stats[(src, dst)]["total_packets"] += count
 
     results: list[FlowAsymmetryResult] = []
+    approved_uploads = profile.approved_uploads if profile else {}
 
     # Evaluate BOTH orientations of each pair. The heavy direction is whichever
     # one carries the bytes; only one orientation can clear the ratio threshold.
@@ -401,17 +386,13 @@ def detect_flow_asymmetry(
             reasons.append(f"notable volume ({outbound / 1_000_000:.1f} MB)")
 
         score = min(score, 1.0)
-        # The hostname is not the only signal. Notable volume stays unless the
-        # destination is already on the benign-suffix list. Truncation is
-        # refused inside ``_single_named_host_row``.
-        named = _single_named_host_row(src, dst, http_rows)
-        if named is not None and outbound <= NAMED_UPLOAD_MAX_BYTES:
-            host = "" if _http_missing(named.get("host")) else str(named.get("host") or "").strip()
-            if outbound > NOTABLE_VOLUME_BYTES and not is_whitelisted_domain(host):
-                pass
-            else:
-                score *= NAMED_UPLOAD_PENALTY
-                reasons.append("single named-host upload")
+        if (
+            approved_uploads
+            and outbound <= LARGE_VOLUME_BYTES
+            and _approved_single_upload(src, dst, http_rows, approved_uploads)
+        ):
+            score *= NAMED_UPLOAD_PENALTY
+            reasons.append("single approved upload")
         is_suspicious = score >= 0.4
 
         results.append(

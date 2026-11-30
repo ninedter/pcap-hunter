@@ -52,8 +52,6 @@ _NOTICE_ATTRIBUTION: dict[str, tuple[str, str]] = {
     "Scan::Port_Scan": ("actor", "src"),
     "HTTP::SQL_Injection_Attacker": ("actor", "src"),
     "SSH::Password_Guessing": ("actor", "src"),
-    "Heartbleed::SSL_Heartbeat_Attack": ("actor", "src"),
-    "Heartbleed::SSL_Heartbeat_Attack_Success": ("actor", "src"),
     # Zeek's own header: attacker is always ``src``, victim is always ``dst``.
     "HTTP::SQL_Injection_Victim": ("victim", "dst"),
     "SSL::Invalid_Server_Cert": ("victim", "dst"),
@@ -181,11 +179,12 @@ def analyze_notices(notice_log: pd.DataFrame | None) -> dict[str, Any]:
         ts_value = parse_zeek_timestamp(row.get("ts"))
         current = grouped.get(key)
         if current is None:
+            role, subject = notice_attribution(note)
             grouped[key] = {
                 "note": note,
                 "severity": notice_severity(note),
-                "role": notice_role(note),
-                "subject": notice_subject(note),
+                "role": role,
+                "subject": subject,
                 "src": src,
                 "dst": dst,
                 "uid": _text(row.get("uid")),

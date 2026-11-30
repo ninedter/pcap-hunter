@@ -5,7 +5,6 @@ import logging
 import math
 import os
 import pathlib
-import re
 import subprocess
 import tempfile
 from typing import Any, Mapping
@@ -83,24 +82,21 @@ def parse_zeek_timestamp(value: Any) -> float | None:
     return number
 
 
-# A Zeek JSON key is ``"name":``. Qualified names such as ``http.password`` are
-# the same secret as ``password``. A value that merely contains the word
-# (``/password-reset``) is not a field.
-_JSON_KEY = re.compile(r'"((?:\\.|[^"\\])*)"\s*:')
+WARNING_ZEEK_LOG_SCRUB_FAILED = "zeek_log_scrub_failed"
 
 
 def is_password_field(name: object) -> bool:
-    """True for Zeek's password column, including a qualified ``*.password`` name.
-
-    The table redactor and the raw-log scrubber both use this. A second copy of
-    the rule is how ``http.password`` survived in the file.
-    """
-    text = str(name)
+    """Identify Zeek's Basic password field, including qualified names."""
+    text = str(name).lower()
     return text == "password" or text.endswith(".password")
 
 
-def _json_line_has_password_field(text: str) -> bool:
-    return any(is_password_field(match.group(1)) for match in _JSON_KEY.finditer(text))
+def _redact_password_fields(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _redact_password_fields(item) for key, item in value.items() if not is_password_field(key)}
+    if isinstance(value, list):
+        return [_redact_password_fields(item) for item in value]
+    return value
 
 
 def drop_password_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -120,9 +116,7 @@ def drop_password_columns(frame: pd.DataFrame) -> pd.DataFrame:
 
 def redact_zeek_record(row: dict) -> dict:
     """Drop password keys from one JSON-safe Zeek row."""
-    if not any(is_password_field(key) for key in row):
-        return row
-    return {key: value for key, value in row.items() if not is_password_field(key)}
+    return _redact_password_fields(row)
 
 
 def redact_zeek_tables(tables: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -132,7 +126,7 @@ def redact_zeek_tables(tables: Mapping[str, Any] | None) -> dict[str, Any]:
         tables: Log name to DataFrame or list of row dicts.
 
     Returns:
-        A new mapping. Nested rows are copied only when a password key is present.
+        A new mapping with password fields stripped from record lists and tables.
     """
     cleaned: dict[str, Any] = {}
     for name, table in (tables or {}).items():
@@ -146,120 +140,95 @@ def redact_zeek_tables(tables: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def scrub_password_logs(paths: Mapping[str, str] | None) -> set[str]:
-    """Remove Basic password values from Zeek logs retained on disk.
-
-    Args:
-        paths: Log name to filesystem path. Missing files are ignored.
-
-    Returns:
-        Log names whose scrub raised ``OSError``. Callers must drop those paths.
-        Logging the error and keeping the original path is how an unscrubbed
-        file stayed eligible for the saved analysis.
-    """
+    """Scrub raw logs and return names the caller must exclude from artifacts."""
     failed: set[str] = set()
     for name, path in (paths or {}).items():
         if not path:
             continue
         try:
             scrub_password_log(str(path))
-        except OSError as exc:
-            logger.warning("Could not scrub Zeek log %s: %s", path, exc)
-            failed.add(str(name))
+        except (OSError, ValueError, RecursionError) as exc:
+            # Error text from a parser may itself contain the sensitive value.
+            logger.warning("Could not scrub Zeek log %s (%s)", name, type(exc).__name__)
+            failed.add(name)
+            try:
+                pathlib.Path(path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove excluded Zeek log %s", name)
     return failed
 
 
 def scrub_password_log(path: str) -> None:
-    """Blank a password column in one Zeek JSON or TSV log, in place.
-
-    JSON objects lose the key. TSV cells become Zeek's unset marker ``-``.
-    Files with no password field are left byte-for-byte alone. A password-bearing
-    JSON row that does not parse is omitted: keeping the original bytes would
-    leave the secret in the file. ``OSError`` propagates so the caller can
-    disqualify the path.
-
-    Args:
-        path: Log file written by Zeek or supplied by an alternate wrapper.
-    """
+    """Atomically scrub a Zeek JSON-lines or TSV log before retaining its path."""
     file_path = pathlib.Path(path)
-    if not file_path.is_file():
-        return
-    if _looks_like_json_log(path):
-        _scrub_json_passwords(file_path)
+    with file_path.open(encoding="utf-8", newline="") as handle:
+        original = handle.readlines()
+    first = next((line for line in original if line.strip()), "")
+    if first.startswith(("#separator ", "#fields\t")):
+        cleaned = _scrub_tsv_passwords(original)
     else:
-        _scrub_tsv_passwords(file_path)
+        cleaned = _scrub_json_passwords(original)
+    if original != cleaned:
+        _rewrite(file_path, "".join(cleaned))
 
 
 def _rewrite(path: pathlib.Path, text: str) -> None:
-    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    # Replace only with a complete redacted file on the same filesystem.
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, prefix=".zeek-scrub-", delete=False
+    )
+    temporary = pathlib.Path(handle.name)
     try:
-        handle.write(text)
-        handle.close()
-        os.replace(handle.name, path)
-    except Exception:
-        handle.close()
-        pathlib.Path(handle.name).unlink(missing_ok=True)
-        raise
+        with handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
-def _scrub_json_passwords(path: pathlib.Path) -> None:
-    original = path.read_text(encoding="utf-8", errors="replace")
-    if not any(_json_line_has_password_field(line) for line in original.splitlines()):
-        return
-    rewritten: list[str] = []
-    changed = False
-    for line in original.splitlines(keepends=True):
-        stripped = line.strip()
-        if not stripped or not _json_line_has_password_field(stripped):
+def _scrub_json_passwords(lines: list[str]) -> list[str]:
+    rewritten = []
+    for line in lines:
+        if not line.strip():
             rewritten.append(line)
             continue
+        newline = line[len(line.rstrip("\r\n")) :]
         try:
-            obj = json.loads(stripped)
+            row = json.loads(line)
         except ValueError:
-            # Fail closed. The original line still contains the secret.
-            changed = True
+            row = None
+        if not isinstance(row, dict):
+            # Preserve the downstream bad-row count without retaining any
+            # contents of a row whose fields cannot be verified.
+            rewritten.append("{" + newline)
             continue
-        if not isinstance(obj, dict) or not any(is_password_field(key) for key in obj):
-            changed = True
-            continue
-        cleaned = {key: value for key, value in obj.items() if not is_password_field(key)}
-        newline = "\n" if line.endswith("\n") else ""
-        rewritten.append(json.dumps(cleaned, separators=(",", ":")) + newline)
-        changed = True
-    if changed:
-        _rewrite(path, "".join(rewritten))
+        cleaned = _redact_password_fields(row)
+        rewritten.append(json.dumps(cleaned, separators=(",", ":")) + newline if cleaned != row else line)
+    return rewritten
 
 
-def _scrub_tsv_passwords(path: pathlib.Path) -> None:
-    original = path.read_text(encoding="utf-8", errors="replace")
-    lines = original.splitlines(keepends=True)
+def _scrub_tsv_passwords(lines: list[str]) -> list[str]:
+    rewritten = []
+    fields: list[str] = []
     indexes: list[int] = []
     for line in lines:
-        if line.startswith("#fields"):
-            fields = line.rstrip("\n").split("\t")[1:]
+        text = line.rstrip("\r\n")
+        if text.startswith("#separator ") and text != r"#separator \x09":
+            raise ValueError("Unsupported Zeek field separator")
+        if text.startswith("#fields\t"):
+            fields = text.split("\t")[1:]
             indexes = [index for index, name in enumerate(fields) if is_password_field(name)]
-            break
-    if not indexes:
-        return
-    rewritten: list[str] = []
-    changed = False
-    for line in lines:
-        if not line.strip() or line.startswith("#"):
-            rewritten.append(line)
-            continue
-        newline = "\n" if line.endswith("\n") else ""
-        parts = line.rstrip("\n").split("\t")
-        blanked = False
-        for index in indexes:
-            if len(parts) > index and parts[index] not in {"", "-"}:
-                parts[index] = "-"
-                blanked = True
-        if blanked:
-            changed = True
-            rewritten.append("\t".join(parts) + newline)
-        else:
-            rewritten.append(line)
-    if changed:
-        _rewrite(path, "".join(rewritten))
+        elif text and not text.startswith("#"):
+            values = text.split("\t")
+            if len(values) != len(fields):
+                # Keep a bad row recognizable to subsequent Zeek readers.
+                values = ["-"] if len(fields) != 1 else ["-", "-"]
+            for index in indexes:
+                if index < len(values):
+                    values[index] = "-"
+            line = "\t".join(values) + line[len(text) :]
+        rewritten.append(line)
+    return rewritten
 
 
 def run_zeek(pcap_path: str, out_dir: str, phase: PhaseHandle | None = None) -> dict[str, str]:

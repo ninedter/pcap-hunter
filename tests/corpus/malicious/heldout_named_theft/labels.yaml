@@ -17,5 +17,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- The hostname would clear a 48MB backup. It does not clear a transfer in the large-volume
-  tier. The name is not an authorization list.
+- The destination is unapproved. Even an approved endpoint would be reviewed above
+  100 MB.

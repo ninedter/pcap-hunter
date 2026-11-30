@@ -635,7 +635,9 @@ def test_run_pipeline_records_zeek_log_paths(monkeypatch, tmp_path):
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineResult, run_pipeline
 
-    log_path = str(tmp_path / "d.log")
+    log = tmp_path / "d.log"
+    log.write_text('{"query":"example.test"}\n')
+    log_path = str(log)
     captured = _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs={"dns.log": log_path})
     assert captured is not None
     pcap = tmp_path / "fake.pcap"

@@ -7,7 +7,7 @@ import os
 import pathlib
 import shutil
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app import config as C
 from app.api.feed import parse_feed_timestamp
@@ -87,7 +87,7 @@ def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
     """Delete expired saved cases after excluding recently active work."""
     if ttl_days == 0:
         return 0
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=ttl_days)).timestamp()
+    cutoff = (datetime.now(UTC) - timedelta(days=ttl_days)).timestamp()
     conn = repo._get_conn()
     try:
         conn.create_function("ph_gc_epoch", 1, _stored_epoch, deterministic=True)

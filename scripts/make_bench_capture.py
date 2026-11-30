@@ -194,15 +194,17 @@ def _prefix_packets(seed: int) -> tuple[list[tuple[float, bytes]], int]:
         )
     for index in range(128):
         _tcp_session(packets, 200.0 + index, f"203.0.113.{index % 250 + 1}", 43000 + index, 8080, [])
-    for index in range(12):
-        packets.append((600.0 + index * 60, _udp("10.30.0.5", "203.0.113.200", 53000, 8443, b"beacon-ping", index)))
-    for index in range(32):
-        packets.append(
-            (
-                1350.0 + index,
-                _udp(f"fd00::{index + 1}", f"2001:db8::{index + 1}", 54000 + index, 9000, rng.randbytes(80)),
-            )
+    packets.extend(
+        (600.0 + index * 60, _udp("10.30.0.5", "203.0.113.200", 53000, 8443, b"beacon-ping", index))
+        for index in range(12)
+    )
+    packets.extend(
+        (
+            1350.0 + index,
+            _udp(f"fd00::{index + 1}", f"2001:db8::{index + 1}", 54000 + index, 9000, rng.randbytes(80)),
         )
+        for index in range(32)
+    )
     return sorted(packets, key=lambda item: item[0]), 80 + 12 + 12 + 128 + 1 + 32
 
 

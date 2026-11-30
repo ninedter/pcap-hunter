@@ -11,7 +11,7 @@ import struct
 import subprocess
 import sys
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -255,18 +255,18 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
 
     dga = "www.xkqjzvbnmwpl.com"
     rows = []
-    for i in range(25):
-        rows.append(
-            {
-                "ts": CAPTURE_TS + i,
-                "uid": f"D{i:02d}",
-                "id.orig_h": CLIENT,
-                "id.resp_h": "10.0.0.1",
-                "query": dga,
-                "qtype_name": "A",
-                "rcode_name": "NOERROR",
-            }
-        )
+    rows.extend(
+        {
+            "ts": CAPTURE_TS + i,
+            "uid": f"D{i:02d}",
+            "id.orig_h": CLIENT,
+            "id.resp_h": "10.0.0.1",
+            "query": dga,
+            "qtype_name": "A",
+            "rcode_name": "NOERROR",
+        }
+        for i in range(25)
+    )
     rows.append(
         {
             "ts": CAPTURE_TS + 30,
@@ -288,32 +288,32 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
             "rcode_name": "NXDOMAIN",
         }
     )
-    for i in range(6):
-        rows.append(
-            {
-                "ts": CAPTURE_TS + 40 + i,
-                "uid": f"T{i}",
-                "id.orig_h": CLIENT,
-                "id.resp_h": "10.0.0.1",
-                "query": f"{'a' * 40}{i}.tunnel.example",
-                "qtype_name": "TXT",
-                "rcode_name": "NOERROR",
-            }
-        )
-    for i in range(12):
-        rows.append(
-            {
-                "ts": CAPTURE_TS + 50 + i,
-                "uid": f"F{i:02d}",
-                "id.orig_h": CLIENT,
-                "id.resp_h": "10.0.0.1",
-                "query": "flux.example",
-                "qtype_name": "A",
-                "rcode_name": "NOERROR",
-                "answers": f"198.51.100.{i + 1}",
-                "TTLs": "30",
-            }
-        )
+    rows.extend(
+        {
+            "ts": CAPTURE_TS + 40 + i,
+            "uid": f"T{i}",
+            "id.orig_h": CLIENT,
+            "id.resp_h": "10.0.0.1",
+            "query": f"{'a' * 40}{i}.tunnel.example",
+            "qtype_name": "TXT",
+            "rcode_name": "NOERROR",
+        }
+        for i in range(6)
+    )
+    rows.extend(
+        {
+            "ts": CAPTURE_TS + 50 + i,
+            "uid": f"F{i:02d}",
+            "id.orig_h": CLIENT,
+            "id.resp_h": "10.0.0.1",
+            "query": "flux.example",
+            "qtype_name": "A",
+            "rcode_name": "NOERROR",
+            "answers": f"198.51.100.{i + 1}",
+            "TTLs": "30",
+        }
+        for i in range(12)
+    )
     dns = analyze_dns({"dns.log": pd.DataFrame(rows)})
     dga_hit = next(item for item in dns["dga_detections"] if item["domain"] == dga)
     assert len(dga_hit["evidence"]) == 20
@@ -396,7 +396,7 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
     assert tls["certificate_alerts"][0]["evidence"][0]["uid"] == "Cssluid"
     assert tls["certificate_alerts"][0]["evidence"][0]["t0"] == CAPTURE_TS
 
-    observed = datetime.fromtimestamp(CAPTURE_TS, tz=timezone.utc)
+    observed = datetime.fromtimestamp(CAPTURE_TS, tz=UTC)
     cert = Certificate(
         serial="1",
         subject_cn="evil.example",
@@ -1191,10 +1191,7 @@ def _install_export_fake(
 
     def _spawn(argv, env, *, pass_fds=()):
         calls.append((list(argv), env, pass_fds))
-        if "-w" in argv:
-            proc = _FakeProcess(written, write_code)
-        else:
-            proc = _FakeProcess(counted, verify_code)
+        proc = _FakeProcess(written, write_code) if "-w" in argv else _FakeProcess(counted, verify_code)
         procs.append(proc)
         return proc
 

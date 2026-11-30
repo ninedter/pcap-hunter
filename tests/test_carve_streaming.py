@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import tracemalloc
+from datetime import UTC
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -124,7 +125,7 @@ class FakePhase:
 
 def _make_der_cert(common_name="evil.example"):
     """Generate a real self-signed DER certificate (production-shape data)."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -133,7 +134,7 @@ def _make_der_cert(common_name="evil.example"):
 
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -191,7 +192,7 @@ class TestDecodeTsharkFileData:
             ("68\x0b65", b"68\x0b65"),
             ("68\x0c65", b"68\x0c65"),
             # Non-ASCII characters fall back to UTF-8
-            ("café", "café".encode("utf-8")),
+            ("café", "café".encode()),
         ],
     )
     def test_decode_semantics(self, raw, expected):
@@ -617,17 +618,17 @@ class TestCarveStreaming:
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
             patch("subprocess.Popen", side_effect=OSError("no such binary")),
+            pytest.raises(CarveError, match="tshark exec failed"),
         ):
-            with pytest.raises(CarveError, match="tshark exec failed"):
-                carve_http_payloads("dummy.pcap", str(tmp_path))
+            carve_http_payloads("dummy.pcap", str(tmp_path))
 
     def test_carve_nonzero_exit_without_payloads_fails_but_keeps_valid_partial_payloads(self, tmp_path):
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
             patch("subprocess.Popen", return_value=FakePopen([], exit_code=2)),
+            pytest.raises(CarveError, match="tshark exited with code 2"),
         ):
-            with pytest.raises(CarveError, match="tshark exited with code 2"):
-                carve_http_payloads("dummy.pcap", str(tmp_path / "empty"))
+            carve_http_payloads("dummy.pcap", str(tmp_path / "empty"))
 
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),

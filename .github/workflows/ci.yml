@@ -26,13 +26,17 @@ jobs:
   # ==========================================================================
 
   quick:
-    name: Fast lint, locks, docs and frontend
+    name: Fast lint, types, locks, docs and frontend
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Set up Python 3.13
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
       - name: Set up Node 22 with npm cache
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -62,6 +66,14 @@ jobs:
           "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
           "$RUNNER_TEMP/uv-venv/bin/uv" --version
           make lock-check UV="$RUNNER_TEMP/uv-venv/bin/uv"
+      - name: Pipeline and API type check
+        run: |
+          uv="$RUNNER_TEMP/uv-venv/bin/uv"
+          python3 -m venv "$RUNNER_TEMP/typecheck-venv"
+          python="$RUNNER_TEMP/typecheck-venv/bin/python"
+          "$uv" pip install --python "$python" --no-deps --require-hashes -r requirements.lock
+          "$uv" tool run --isolated --python "$python" --from mypy==2.3.0 \
+            mypy --python-executable "$python" app/pipeline app/api
       - name: Check CI workflow, release workflow, and tag promotion
         run: |
           # Install only PyYAML from the reviewed test lock; the tests use stdlib assertions.

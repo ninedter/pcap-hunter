@@ -670,10 +670,7 @@ def _logical_dockerfile_lines(text: str) -> list[str]:
     logical: list[str] = []
     buffer = ""
     for line in text.splitlines():
-        if buffer:
-            buffer = buffer + " " + line.strip()
-        else:
-            buffer = line.strip()
+        buffer = buffer + " " + line.strip() if buffer else line.strip()
         if buffer.endswith("\\"):
             buffer = buffer[:-1].rstrip()
             continue

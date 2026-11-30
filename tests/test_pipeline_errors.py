@@ -1,3 +1,4 @@
+import contextlib
 import subprocess
 from unittest.mock import patch
 
@@ -13,20 +14,21 @@ def test_parse_pcap_missing_file():
 def test_parse_pcap_invalid_limit():
     # Should handle invalid limit gracefully (log error and continue with None)
     # We need to mock os.path.exists to pass the first check
-    with patch("os.path.exists", return_value=True):
-        # And mock find_bin to avoid actual tshark call or failure
-        with patch("app.pipeline.pyshark_pass.find_bin", return_value=None):
-            result = parse_pcap_pyshark("test.pcap", "invalid", None, None)
-            # It should return empty result because tshark is not found (mocked None)
-            # But importantly, it shouldn't crash on "invalid" limit
-            assert result["flows"] == []
+    # And mock find_bin to avoid actual tshark call or failure
+    with (
+        patch("os.path.exists", return_value=True),
+        patch("app.pipeline.pyshark_pass.find_bin", return_value=None),
+    ):
+        result = parse_pcap_pyshark("test.pcap", "invalid", None, None)
+        # It should return empty result because tshark is not found (mocked None)
+        # But importantly, it shouldn't crash on "invalid" limit
+        assert result["flows"] == []
 
 
 def test_parse_pcap_tshark_missing():
-    with patch("os.path.exists", return_value=True):
-        with patch("app.pipeline.pyshark_pass.find_bin", return_value=None):
-            result = parse_pcap_pyshark("test.pcap", 100, None, None)
-            assert result["flows"] == []
+    with patch("os.path.exists", return_value=True), patch("app.pipeline.pyshark_pass.find_bin", return_value=None):
+        result = parse_pcap_pyshark("test.pcap", 100, None, None)
+        assert result["flows"] == []
 
 
 class TestSubprocessTimeouts:
@@ -42,11 +44,9 @@ class TestSubprocessTimeouts:
         with (
             patch.object(zeek_mod, "find_bin", return_value="/usr/bin/zeek"),
             patch.object(zeek_mod.subprocess, "run", side_effect=fake_run),
+            contextlib.suppress(subprocess.CalledProcessError),
         ):
-            try:
-                zeek_mod.run_zeek("dummy.pcap", str(tmp_path))
-            except subprocess.CalledProcessError:
-                pass
+            zeek_mod.run_zeek("dummy.pcap", str(tmp_path))
         assert len(captured) == 2
         assert all(k.get("timeout") == 600 for k in captured)
 
@@ -61,9 +61,9 @@ class TestSubprocessTimeouts:
         with (
             patch.object(zeek_mod, "find_bin", return_value="/usr/bin/zeek"),
             patch.object(zeek_mod.subprocess, "run", side_effect=fake_run),
+            pytest.raises(subprocess.TimeoutExpired),
         ):
-            with pytest.raises(subprocess.TimeoutExpired):
-                zeek_mod.run_zeek("dummy.pcap", str(tmp_path))
+            zeek_mod.run_zeek("dummy.pcap", str(tmp_path))
         # runner.py converts any exception from run_zeek into WARNING_ZEEK_FAILED, so
         # raising TimeoutExpired is the correct contract.
 

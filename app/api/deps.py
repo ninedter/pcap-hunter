@@ -74,15 +74,15 @@ def _do_auth(request: Request, authorization: str | None, required: Scope) -> Sc
         return result.scope
     except ValueError as exc:
         # RFC 6750 §3: Bearer-auth APIs must advertise the scheme on 401.
-        raise HTTPException(status_code=401, detail=str(exc), headers={"WWW-Authenticate": "Bearer"})
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="insufficient_scope")
+        raise HTTPException(status_code=401, detail=str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="insufficient_scope") from exc
     except RateLimitError as exc:
         raise HTTPException(
             status_code=429,
             detail={"code": "rate_limit_exceeded", "title": "Too Many Requests", "detail": str(exc)},
             headers={"Retry-After": str(exc.retry_after)},
-        )
+        ) from exc
 
 
 def require_full_scope(

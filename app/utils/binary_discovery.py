@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import shutil
 import sys
@@ -21,8 +22,10 @@ def _which_cached(name: str) -> str | None:
 
 def _windows_common_paths(name: str) -> list[str]:
     """Return likely Windows install locations for *name*."""
-    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    # Preserve the OS key spelling for case-sensitive environments and test doubles.
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")  # noqa: SIM112
+    # Preserve the OS key spelling for case-sensitive environments and test doubles.
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")  # noqa: SIM112
     localappdata = os.environ.get("LOCALAPPDATA", "")
 
     candidates: list[str] = []
@@ -79,7 +82,7 @@ def find_bin(name: str, env_key: str = "", cfg_key: str = "") -> str | None:
             if val and Path(val).is_file():
                 return val
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Could not read the binary path from the Streamlit session")
 
     # 2. Env var
     if env_key:

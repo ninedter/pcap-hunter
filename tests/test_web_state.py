@@ -1,3 +1,5 @@
+from datetime import UTC
+
 import pytest
 
 from app.database.models import Analysis, Case, CaseStatus, Job, JobStatus, Severity
@@ -574,11 +576,11 @@ def test_critical_ioc_after_preview_boundary_affects_full_dashboard_risk():
 
 
 def test_saved_timeline_uses_numeric_workbench_chart_contract(tmp_path):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from app.analysis.narrator import TimelineEvent
 
-    capture_start = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    capture_start = datetime(2026, 1, 2, tzinfo=UTC)
     events = [
         TimelineEvent(capture_start + timedelta(minutes=2), "c2_beacon", "Beacon", "critical"),
         TimelineEvent(capture_start + timedelta(minutes=1), "dns_query", "Query", "info"),

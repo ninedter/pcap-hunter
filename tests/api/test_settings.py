@@ -94,7 +94,7 @@ class TestDefaultWorkerCount:
         from app import config as C
         from app.services import job_capacity as settings_mod
 
-        assert C.WORKER_MEMORY_BUDGET_BYTES == int(1.5 * 1024**3)
+        assert int(1.5 * 1024**3) == C.WORKER_MEMORY_BUDGET_BYTES
         (tmp_path / "cpu.max").write_text("800000 100000\n", encoding="utf-8")  # 8 CPUs -> 4 by CPU
         (tmp_path / "memory.max").write_text(f"{4 * 1024**3}\n", encoding="utf-8")  # 4 GiB // 1.5 GiB -> 2
         monkeypatch.setattr(settings_mod, "_available_host_cpus", lambda: 16)

@@ -317,28 +317,28 @@ class TestNXDOMAINAnalysis:
 
     def test_high_nxdomain(self):
         records = []
-        for i in range(70):
-            records.append(
-                DNSRecord(
-                    ts=float(i),
-                    src="10.0.0.1",
-                    dst="8.8.8.8",
-                    query=f"random{i}.com",
-                    qtype="A",
-                    rcode="NXDOMAIN",
-                )
+        records.extend(
+            DNSRecord(
+                ts=float(i),
+                src="10.0.0.1",
+                dst="8.8.8.8",
+                query=f"random{i}.com",
+                qtype="A",
+                rcode="NXDOMAIN",
             )
-        for i in range(30):
-            records.append(
-                DNSRecord(
-                    ts=float(i + 70),
-                    src="10.0.0.1",
-                    dst="8.8.8.8",
-                    query="google.com",
-                    qtype="A",
-                    rcode="NOERROR",
-                )
+            for i in range(70)
+        )
+        records.extend(
+            DNSRecord(
+                ts=float(i + 70),
+                src="10.0.0.1",
+                dst="8.8.8.8",
+                query="google.com",
+                qtype="A",
+                rcode="NOERROR",
             )
+            for i in range(30)
+        )
         result = analyze_nxdomain(records)
         assert result["nxdomain_count"] == 70
         assert result["nxdomain_ratio"] == 0.7

@@ -5,16 +5,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from typing import TypeVar
-
-T = TypeVar("T")
 
 
 class ReportFailure(str):
     """Displayable model error that must not be saved as generated report content."""
 
 
-def call_until_deadline(
+def call_until_deadline[T](
     call: Callable[[], T],
     deadline_monotonic: float | None,
     *,

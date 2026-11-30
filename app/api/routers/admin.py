@@ -162,7 +162,7 @@ def update_key(
         # naive and offset-aware datetimes. No offset means server-local time.
         try:
             updates["expires_at"] = parse_key_timestamp(body.expires_at)
-        except (ValueError, OverflowError, OSError):
+        except (ValueError, OverflowError, OSError) as exc:
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -173,7 +173,7 @@ def update_key(
                         "8999-12-31, for example 2027-01-01T00:00:00Z."
                     ),
                 },
-            )
+            ) from exc
 
     updated = repo.update_key(key_id, **updates)
     if updated is None:

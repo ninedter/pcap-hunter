@@ -192,12 +192,11 @@ def _collect_domain_signals(
     # Tunneling: detections are keyed by the registrable base domain, while the
     # indicators here are the queried FQDNs - match on a label-boundary suffix.
     tunnel = _matching_tunnel(domain_norm, dns_analysis)
-    if tunnel is not None:
-        # A base-domain row always carries the signal. A name *under* the base
-        # only repeats it when something else already implicates that name;
-        # otherwise every encoded query label would become its own result row.
-        if _normalise_domain(tunnel.get("domain")) == domain_norm or signals:
-            signals.append(CorrelationSignal("dns_tunneling", tunnel.get("score", 0), tunnel.get("score", 0), "dns"))
+    # A base-domain row always carries the signal. A name *under* the base
+    # only repeats it when something else already implicates that name;
+    # otherwise every encoded query label would become its own result row.
+    if tunnel is not None and (_normalise_domain(tunnel.get("domain")) == domain_norm or signals):
+        signals.append(CorrelationSignal("dns_tunneling", tunnel.get("score", 0), tunnel.get("score", 0), "dns"))
 
     return signals
 

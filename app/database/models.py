@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 
 from app.contracts.blobs import UnsupportedBlobVersion, decode_blob
 from app.contracts.findings import Finding
 
 
-class JobStatus(str, Enum):
+# Preserve str() and formatting of these enum members.
+class JobStatus(str, Enum):  # noqa: UP042
     """Job lifecycle states."""
 
     QUEUED = "queued"
@@ -21,14 +22,15 @@ class JobStatus(str, Enum):
     CANCELLED = "cancelled"
 
     @classmethod
-    def from_str(cls, value: str) -> "JobStatus":
+    def from_str(cls, value: str) -> JobStatus:
         try:
             return cls(value.lower())
         except ValueError:
             return cls.QUEUED
 
 
-class JobKind(str, Enum):
+# Preserve str() and formatting of these enum members.
+class JobKind(str, Enum):  # noqa: UP042
     """Persisted job execution category; unknown legacy options cannot dispatch."""
 
     ANALYSIS = "analysis"
@@ -37,14 +39,15 @@ class JobKind(str, Enum):
     UNKNOWN = "unknown"
 
     @classmethod
-    def from_str(cls, value: str) -> "JobKind":
+    def from_str(cls, value: str) -> JobKind:
         try:
             return cls(value.lower())
         except (AttributeError, ValueError):
             return cls.UNKNOWN
 
 
-class CaseStatus(str, Enum):
+# Preserve str() and formatting of these enum members.
+class CaseStatus(str, Enum):  # noqa: UP042
     """Case status enumeration."""
 
     OPEN = "open"
@@ -52,7 +55,7 @@ class CaseStatus(str, Enum):
     CLOSED = "closed"
 
     @classmethod
-    def from_str(cls, value: str) -> "CaseStatus":
+    def from_str(cls, value: str) -> CaseStatus:
         """Convert string to CaseStatus."""
         try:
             return cls(value.lower())
@@ -60,7 +63,8 @@ class CaseStatus(str, Enum):
             return cls.OPEN
 
 
-class Severity(str, Enum):
+# Preserve str() and formatting of these enum members.
+class Severity(str, Enum):  # noqa: UP042
     """Severity level enumeration."""
 
     LOW = "low"
@@ -69,7 +73,7 @@ class Severity(str, Enum):
     CRITICAL = "critical"
 
     @classmethod
-    def from_str(cls, value: str) -> "Severity":
+    def from_str(cls, value: str) -> Severity:
         """Convert string to Severity."""
         try:
             return cls(value.lower())
@@ -77,7 +81,8 @@ class Severity(str, Enum):
             return cls.MEDIUM
 
 
-class IOCType(str, Enum):
+# Preserve str() and formatting of these enum members.
+class IOCType(str, Enum):  # noqa: UP042
     """IOC type enumeration."""
 
     IP = "ip"
@@ -87,7 +92,7 @@ class IOCType(str, Enum):
     URL = "url"
 
     @classmethod
-    def from_str(cls, value: str) -> "IOCType":
+    def from_str(cls, value: str) -> IOCType:
         """Convert string to IOCType."""
         try:
             return cls(value.lower())
@@ -115,7 +120,7 @@ class IOC:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "IOC":
+    def from_dict(cls, data: dict) -> IOC:
         return cls(
             id=data.get("id"),
             ioc_type=IOCType.from_str(data.get("ioc_type", "ip")),
@@ -143,7 +148,7 @@ class Note:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Note":
+    def from_dict(cls, data: dict) -> Note:
         created_at = data.get("created_at")
         updated_at = data.get("updated_at")
 
@@ -169,7 +174,7 @@ class Analysis:
     pcap_path: str = ""
     pcap_hash: str = ""
     packet_count: int = 0
-    analyzed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    analyzed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     features: dict = field(default_factory=dict)
     osint: dict = field(default_factory=dict)
     report: str = ""
@@ -201,7 +206,7 @@ class Analysis:
         if self.analyzed_at is None:
             return float("-inf")
         value = self.analyzed_at
-        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+        return (value if value.tzinfo else value.replace(tzinfo=UTC)).timestamp()
 
     def to_dict(self) -> dict:
         return {
@@ -230,7 +235,7 @@ class Analysis:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Analysis":
+    def from_dict(cls, data: dict) -> Analysis:
         analyzed_at = data.get("analyzed_at")
         if isinstance(analyzed_at, str):
             analyzed_at = datetime.fromisoformat(analyzed_at)
@@ -246,7 +251,7 @@ class Analysis:
             pcap_path=data.get("pcap_path", ""),
             pcap_hash=data.get("pcap_hash", ""),
             packet_count=data.get("packet_count", 0),
-            analyzed_at=analyzed_at or datetime.now(timezone.utc),
+            analyzed_at=analyzed_at or datetime.now(UTC),
             features=data.get("features", {}),
             osint=data.get("osint", {}),
             report=data.get("report", ""),
@@ -274,7 +279,7 @@ class AnalysisSummary:
     case_id: str = ""
     pcap_path: str = ""
     packet_count: int = 0
-    analyzed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    analyzed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     flow_count: int = 0
     ioc_count: int = 0
 
@@ -282,7 +287,7 @@ class AnalysisSummary:
     def sort_timestamp(self) -> float:
         """Same ordering rule as ``Analysis.sort_timestamp``."""
         value = self.analyzed_at
-        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+        return (value if value.tzinfo else value.replace(tzinfo=UTC)).timestamp()
 
 
 @dataclass
@@ -318,7 +323,7 @@ class Case:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Case":
+    def from_dict(cls, data: dict) -> Case:
         created_at = data.get("created_at")
         updated_at = data.get("updated_at")
         closed_at = data.get("closed_at")
@@ -432,7 +437,7 @@ class Job:
         }
 
     @classmethod
-    def from_dict(cls, data: dict, *, decode_result: bool = False) -> "Job":
+    def from_dict(cls, data: dict, *, decode_result: bool = False) -> Job:
         options_json = data.get("options_json")
         invalid_options = False
         if options_json:

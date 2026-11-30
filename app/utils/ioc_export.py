@@ -8,7 +8,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.contracts.ja3 import ja3_artifact_contexts
 from app.utils.export import _sanitize_csv_value
@@ -166,15 +166,15 @@ class IOCExporter:
             )
 
         # Extract URLs if present
-        for url in artifacts.get("urls", []):
-            iocs.append(
-                IOCRecord(
-                    ioc_type="url",
-                    value=url,
-                    context="HTTP request",
-                    priority_score=self.scores.get(url, 0.0),
-                )
+        iocs.extend(
+            IOCRecord(
+                ioc_type="url",
+                value=url,
+                context="HTTP request",
+                priority_score=self.scores.get(url, 0.0),
             )
+            for url in artifacts.get("urls", [])
+        )
 
         self._iocs = iocs
         return iocs
@@ -302,7 +302,7 @@ class IOCExporter:
         iocs = self.filter_iocs(iocs, ioc_types, min_score)
 
         data = {
-            "exported_at": datetime.now(tz=timezone.utc).isoformat(),
+            "exported_at": datetime.now(tz=UTC).isoformat(),
             "total_count": len(iocs),
             "iocs": [ioc.to_dict() for ioc in iocs],
         }
@@ -380,7 +380,7 @@ class IOCExporter:
                     "name": f"{ioc.ioc_type.upper()}: {ioc.value}",
                     "pattern": pattern,
                     "pattern_type": "stix",
-                    "valid_from": datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "valid_from": datetime.now(tz=UTC).isoformat().replace("+00:00", "Z"),
                     "labels": ioc.tags or ["network-activity"],
                     "confidence": int(ioc.priority_score * 100),
                     "created_by_ref": identity["id"],

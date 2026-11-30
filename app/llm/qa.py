@@ -241,9 +241,11 @@ class AnalysisQA:
         beacon = self.context.get("beacon_results", [])
         if beacon:
             parts.append("=== BEACON CANDIDATES ===")
-            for b in beacon[:5]:
-                if isinstance(b, dict):
-                    parts.append(f"- {b.get('dst', 'unknown')}:{b.get('dport', '')} (score: {b.get('score', 0):.2f})")
+            parts.extend(
+                f"- {b.get('dst', 'unknown')}:{b.get('dport', '')} (score: {b.get('score', 0):.2f})"
+                for b in beacon[:5]
+                if isinstance(b, dict)
+            )
             parts.append("")
 
         # YARA matches
@@ -264,16 +266,17 @@ class AnalysisQA:
             dga = dns.get("dga_detections", [])
             if dga:
                 parts.append("=== DGA DETECTIONS ===")
-                for d in dga[:5]:
-                    parts.append(f"- {d.get('domain', 'unknown')} (score: {d.get('score', 0):.2f})")
+                parts.extend(f"- {d.get('domain', 'unknown')} (score: {d.get('score', 0):.2f})" for d in dga[:5])
                 parts.append("")
 
         # ATT&CK techniques
         attack = self.context.get("attack_mapping")
         if attack and attack.techniques:
             parts.append("=== ATT&CK TECHNIQUES ===")
-            for t in attack.techniques[:10]:
-                parts.append(f"- {t.technique_id}: {t.technique_name} (confidence: {t.confidence:.0%})")
+            parts.extend(
+                f"- {t.technique_id}: {t.technique_name} (confidence: {t.confidence:.0%})"
+                for t in attack.techniques[:10]
+            )
             parts.append("")
 
         return "\n".join(parts)

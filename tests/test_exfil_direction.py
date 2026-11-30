@@ -134,7 +134,7 @@ class TestAttackMappingDataTransfer:
     def test_upload_to_public_destination_maps_exfiltration(self):
         mapping = ATTACKMapper().map_analysis(features={"flows": _upload()})
         techniques = {t.technique_id: t for t in mapping.techniques}
-        assert EXFIL_TECHNIQUES <= set(techniques)
+        assert set(techniques) >= EXFIL_TECHNIQUES
         evidence = techniques["T1048"].evidence[0]
         assert SERVER in evidence and CLIENT in evidence and "12.0 MB" in evidence
         assert "192.168" not in evidence.split(" from ")[0]  # destination named is the public one
@@ -147,7 +147,7 @@ class TestAttackMappingDataTransfer:
     def test_outbound_bytes_are_summed_across_connections_to_one_destination(self):
         flows = [_flow(CLIENT, SERVER, 50500 + i, 443, 3_000, 4_000_000) for i in range(3)]
         mapping = ATTACKMapper().map_analysis(features={"flows": flows})
-        assert EXFIL_TECHNIQUES <= {t.technique_id for t in mapping.techniques}
+        assert {t.technique_id for t in mapping.techniques} >= EXFIL_TECHNIQUES
 
 
 class TestSuspectPorts:

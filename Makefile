@@ -45,6 +45,7 @@ test-pdf:
 
 lint:
 	ruff check .
+	mypy app/pipeline app/api
 
 format:
 	ruff format .
@@ -56,8 +57,8 @@ verify:
 	@echo "=== 1/3: ruff format check ==="
 	@ruff format --check .
 	@echo ""
-	@echo "=== 2/3: ruff lint ==="
-	@ruff check .
+	@echo "=== 2/3: ruff lint and mypy ==="
+	@$(MAKE) lint
 	@echo ""
 	@echo "=== 3/3: full test suite ==="
 	@PYTHONPATH=. pytest tests/ -q --cov=app --cov-fail-under=$(COVERAGE_FLOOR)
@@ -205,7 +206,7 @@ help:
 	@echo "  make test             Run the test suite with coverage"
 	@echo "  make test-pdf         Focused PDF + charts test suite"
 	@echo "  make verify           Pre-commit gate: format + lint + full tests"
-	@echo "  make lint             Run ruff check"
+	@echo "  make lint             Run Ruff and mypy"
 	@echo "  make format           Run ruff format"
 	@echo "  make clean            Remove caches"
 	@echo "  make docker-build     Build the runtime image (pcap-hunter:latest)"

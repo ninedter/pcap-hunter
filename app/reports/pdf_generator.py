@@ -8,7 +8,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -229,7 +229,7 @@ class PDFReportGenerator:
         dns_analysis: dict | None = None,
         tls_analysis: dict | None = None,
         case_info: dict | None = None,
-        beacon_df: "pd.DataFrame | None" = None,
+        beacon_df: pd.DataFrame | None = None,
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
@@ -310,7 +310,7 @@ class PDFReportGenerator:
         dns_analysis: dict | None,
         tls_analysis: dict | None,
         case_info: dict | None,
-        beacon_df: "pd.DataFrame | None" = None,
+        beacon_df: pd.DataFrame | None = None,
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
@@ -406,7 +406,7 @@ class PDFReportGenerator:
         """Render the cover page."""
         # Use an explicit UTC abbreviation rather than platform-dependent
         # numeric offsets such as ``+07`` returned by macOS ``%Z``.
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        date_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
         case_section = ""
         if case_info:
@@ -674,12 +674,16 @@ class PDFReportGenerator:
             rows.append(f"<tr><td>IP Address</td><td>{self._escape(ip)}</td><td>{osint_info}</td></tr>")
 
         # Domains
-        for domain in artifacts.get("domains", [])[:20]:
-            rows.append(f"<tr><td>Domain</td><td>{self._escape(domain)}</td><td></td></tr>")
+        rows.extend(
+            f"<tr><td>Domain</td><td>{self._escape(domain)}</td><td></td></tr>"
+            for domain in artifacts.get("domains", [])[:20]
+        )
 
         # Hashes
-        for h in artifacts.get("hashes", [])[:10]:
-            rows.append(f"<tr><td>Hash (SHA256)</td><td class='hash'>{self._escape(h)}</td><td></td></tr>")
+        rows.extend(
+            f"<tr><td>Hash (SHA256)</td><td class='hash'>{self._escape(h)}</td><td></td></tr>"
+            for h in artifacts.get("hashes", [])[:10]
+        )
 
         # JA3
         for ja3, context in list(ja3_artifact_contexts(artifacts).items())[:10]:
@@ -802,12 +806,12 @@ class PDFReportGenerator:
 
         # DGA detections table
         dga_rows = []
-        for d in dns_analysis.get("dga_detections", [])[:10]:
-            dga_rows.append(
-                f"<tr><td>{self._escape(d.get('domain', ''))}</td>"
-                f"<td>{d.get('score', 0):.2f}</td>"
-                f"<td>{self._escape(d.get('reason', ''))}</td></tr>"
-            )
+        dga_rows.extend(
+            f"<tr><td>{self._escape(d.get('domain', ''))}</td>"
+            f"<td>{d.get('score', 0):.2f}</td>"
+            f"<td>{self._escape(d.get('reason', ''))}</td></tr>"
+            for d in dns_analysis.get("dga_detections", [])[:10]
+        )
         dga_table = (
             f"""
         <h3>DGA Detection Results</h3>
@@ -1038,7 +1042,7 @@ class PDFReportGenerator:
 <div class="page-break"></div>
 """
 
-    def _render_beacon_section(self, beacon_df: "pd.DataFrame") -> str:
+    def _render_beacon_section(self, beacon_df: pd.DataFrame) -> str:
         """Render C2 beacon analysis section.
 
         The empty and populated paths share the single section shell at the
@@ -1110,17 +1114,17 @@ class PDFReportGenerator:
         flows = features.get("flows", [])[:50]
 
         flow_rows = []
-        for f in flows:
-            flow_rows.append(
-                f"<tr>"
-                f"<td>{self._escape(f.get('src', 'N/A'))}</td>"
-                f"<td>{self._escape(str(f.get('sport', 'N/A')))}</td>"
-                f"<td>{self._escape(f.get('dst', 'N/A'))}</td>"
-                f"<td>{self._escape(str(f.get('dport', 'N/A')))}</td>"
-                f"<td>{self._escape(f.get('proto', 'N/A'))}</td>"
-                f"<td>{f.get('count', 0)}</td>"
-                f"</tr>"
-            )
+        flow_rows.extend(
+            f"<tr>"
+            f"<td>{self._escape(f.get('src', 'N/A'))}</td>"
+            f"<td>{self._escape(str(f.get('sport', 'N/A')))}</td>"
+            f"<td>{self._escape(f.get('dst', 'N/A'))}</td>"
+            f"<td>{self._escape(str(f.get('dport', 'N/A')))}</td>"
+            f"<td>{self._escape(f.get('proto', 'N/A'))}</td>"
+            f"<td>{f.get('count', 0)}</td>"
+            f"</tr>"
+            for f in flows
+        )
 
         return f"""
 <section id="flows">
@@ -1164,7 +1168,7 @@ class PDFReportGenerator:
 
     <h3>Report Generation</h3>
     <ul>
-        <li>Generated: {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}</li>
+        <li>Generated: {datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")}</li>
         <li>Classification: {self._escape(self.config.classification)}</li>
         <li>Tool: PCAP Hunter</li>
     </ul>
@@ -1470,7 +1474,7 @@ def generate_pdf_report(
     dns_analysis: dict | None = None,
     tls_analysis: dict | None = None,
     config: ReportConfig | None = None,
-    beacon_df: "pd.DataFrame | None" = None,
+    beacon_df: pd.DataFrame | None = None,
     correlations: list | None = None,
     geoip_data: list | None = None,
     attack_timeline: list | None = None,

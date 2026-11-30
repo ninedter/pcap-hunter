@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
 import pandas as pd
@@ -85,7 +85,37 @@ LONG_WINDOW_MAX_CV = 0.15
 LONG_WINDOW_SAMPLE_DIVISOR = 8
 
 
-def periodicity_score(ts: list[float]) -> dict[str, object]:
+class PeriodicityStats(TypedDict):
+    count: int
+    mean_gap: float | None
+    std_gap: float | None
+    cv: float | None
+    entropy: float | None
+    score: float
+
+
+class JitterStats(TypedDict):
+    jitter_score: float
+    dominant_interval: float | None
+    jitter_pct: float | None
+    consistent_ratio: float | None
+
+
+class _BeaconFlow(TypedDict, total=False):
+    src: str
+    dst: str
+    proto: str | None
+    sport: int | str | None
+    dport: int | str | None
+    pkt_times: list[float]
+    pkt_lens: list[int]
+    first_ts: float | None
+    last_ts: float | None
+    count: int | str | None
+    evidence: object
+
+
+def periodicity_score(ts: list[float]) -> PeriodicityStats:
     """Score timestamp periodicity for beaconing detection.
 
     Args:
@@ -125,7 +155,7 @@ def periodicity_score(ts: list[float]) -> dict[str, object]:
     }
 
 
-def jitter_score(ts: list[float]) -> dict[str, object]:
+def jitter_score(ts: list[float]) -> JitterStats:
     """Score beaconing with jitter tolerance via modal interval analysis.
 
     Finds the dominant inter-packet interval and scores based on what
@@ -179,10 +209,7 @@ def jitter_score(ts: list[float]) -> dict[str, object]:
 
     # Jitter percentage
     consistent_gaps = gaps[(gaps >= lo) & (gaps <= hi)]
-    if len(consistent_gaps) > 1:
-        jitter_pct = float(np.std(consistent_gaps) / dominant_interval * 100)
-    else:
-        jitter_pct = 0.0
+    jitter_pct = float(np.std(consistent_gaps) / dominant_interval * 100) if len(consistent_gaps) > 1 else 0.0
 
     score = consistent_ratio * 0.7 + (1.0 - min(jitter_pct / 30, 1.0)) * 0.3
 
@@ -254,7 +281,7 @@ def _apply_fp_penalties(
     return score
 
 
-def _lineage_evidence(members: list[dict[str, object]]) -> list[dict[str, object]] | None:
+def _lineage_evidence(members: list[_BeaconFlow]) -> list[dict[str, object]] | None:
     """Copy evidence already stamped on member flows. Cap and dedupe; omit when absent."""
     refs: list[dict[str, object]] = []
     seen: set[tuple[str, str, tuple]] = set()
@@ -280,7 +307,7 @@ def _lineage_evidence(members: list[dict[str, object]]) -> list[dict[str, object
     return refs or None
 
 
-def _flow_start(flow: dict[str, object]) -> float | None:
+def _flow_start(flow: _BeaconFlow) -> float | None:
     """Start time of a flow: ``first_ts`` when present, else its earliest sampled packet."""
     first_ts = flow.get("first_ts")
     if isinstance(first_ts, (int, float)) and not isinstance(first_ts, bool):
@@ -290,7 +317,7 @@ def _flow_start(flow: dict[str, object]) -> float | None:
 
 
 def _connection_series_rows(
-    flows: list[dict[str, object]], *, profile: DetectionProfile | None = None
+    flows: list[_BeaconFlow], *, profile: DetectionProfile | None = None
 ) -> list[dict[str, object]]:
     """Score connection-to-connection intervals per ``(src, dst, dport)``.
 
@@ -306,7 +333,7 @@ def _connection_series_rows(
     Returns:
         Result rows in the rank_beaconing shape with ``aggregation="connection"``.
     """
-    groups: dict[tuple[object, object, str], list[dict[str, object]]] = defaultdict(list)
+    groups: dict[tuple[object, object, str], list[_BeaconFlow]] = defaultdict(list)
     for f in flows:
         dport = str(f.get("dport", ""))
         if not f.get("src") or not f.get("dst") or not dport:
@@ -339,7 +366,7 @@ def _connection_series_rows(
             profile=profile,
         )
 
-        last_seen = [m.get("last_ts") for m in members if isinstance(m.get("last_ts"), (int, float))]
+        last_seen = [cast(float, m.get("last_ts")) for m in members if isinstance(m.get("last_ts"), (int, float))]
         row: dict[str, object] = {
             "src": src,
             "dst": dst,
@@ -387,8 +414,10 @@ def rank_beaconing(
     Returns:
         DataFrame of top beaconing candidates sorted by score descending.
     """
-    rows = []
-    for f in flows:
+    rows: list[dict[str, object]] = []
+    # Capture parsers and legacy persisted results expose flow rows as dictionaries.
+    beacon_flows = cast("list[_BeaconFlow]", flows)
+    for f in beacon_flows:
         # Sort timestamps once; both scoring functions accept pre-sorted input.
         ts = sorted(f.get("pkt_times", []))
         if len(ts) < 2:
@@ -422,7 +451,7 @@ def rank_beaconing(
             if avg_pkt_size > 500:
                 final_score *= 0.25
 
-        row = {
+        row: dict[str, object] = {
             "src": f.get("src"),
             "dst": dst,
             "sport": f.get("sport"),
@@ -448,7 +477,7 @@ def rank_beaconing(
             row["evidence"] = evidence
         rows.append(row)
 
-    rows.extend(_connection_series_rows(flows, profile=profile))
+    rows.extend(_connection_series_rows(beacon_flows, profile=profile))
     df = pd.DataFrame(rows)
     if df.empty:
         return df

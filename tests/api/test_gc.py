@@ -7,7 +7,7 @@ import asyncio
 import os
 import sqlite3
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -393,7 +393,7 @@ def test_gc_keeps_old_case_with_recent_analysis_or_active_job(tmp_path, monkeypa
 
 def test_gc_compares_recent_utc_analysis_against_utc_cutoff(tmp_path, monkeypatch):
     """An UTC+8 server must not expire a case with a 19-hour-old UTC analysis."""
-    utc_now = datetime.now(timezone.utc)
+    utc_now = datetime.now(UTC)
 
     class UTCPlusEightClock(datetime):
         @classmethod
@@ -420,7 +420,7 @@ def test_gc_compares_recent_utc_analysis_against_utc_cutoff(tmp_path, monkeypatc
 def test_gc_keeps_case_after_report_rewrite(tmp_path, monkeypatch):
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     case_id = repo.create_case(Case(title="rewritten report"))
-    old = datetime.now(timezone.utc) - timedelta(days=10)
+    old = datetime.now(UTC) - timedelta(days=10)
     analysis = Analysis(id="report-rewrite", case_id=case_id, pcap_path="capture.pcap", analyzed_at=old, report="old")
     repo.save_analysis(analysis)
     with repo._get_conn() as conn:
@@ -440,8 +440,8 @@ def test_gc_keeps_case_after_report_rewrite(tmp_path, monkeypatch):
 def test_gc_rechecks_case_after_second_connection_writes(tmp_path, monkeypatch, fresh_activity):
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     case_id = repo.create_case(Case(title="concurrent work"))
-    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
-    now = datetime.now(timezone.utc).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+    now = datetime.now(UTC).isoformat()
     with repo._get_conn() as conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old, case_id))
         if fresh_activity == "report":
@@ -503,7 +503,7 @@ def test_gc_checks_and_deletes_under_one_writer_lock(tmp_path, monkeypatch):
     db_path = tmp_path / "t.db"
     repo = CaseRepository(db_path=str(db_path))
     case_id = repo.create_case(Case(title="expired"))
-    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
     with repo._get_conn() as conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old, case_id))
     original_delete_rows = repo._delete_case_rows
@@ -524,7 +524,7 @@ def test_gc_checks_and_deletes_under_one_writer_lock(tmp_path, monkeypatch):
 
 
 def test_gc_normalizes_utc_report_rewrite_on_utc_plus_eight_host(tmp_path, monkeypatch):
-    utc_now = datetime.now(timezone.utc)
+    utc_now = datetime.now(UTC)
 
     class UTCPlusEightClock(datetime):
         @classmethod
@@ -557,7 +557,7 @@ def test_gc_legacy_artifact_ttl_matches_runner_pruning(tmp_path, monkeypatch):
     carved.mkdir()
     old_run = carved / "old-run"
     old_run.mkdir()
-    old = (datetime.now(timezone.utc) - timedelta(days=31)).timestamp()
+    old = (datetime.now(UTC) - timedelta(days=31)).timestamp()
     os.utime(old_run, (old, old))
     monkeypatch.delenv("PCAP_HUNTER_CARVED_TTL_DAYS", raising=False)
     monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "0")

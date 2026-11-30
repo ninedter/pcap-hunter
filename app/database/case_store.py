@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.database.models import (
@@ -233,7 +233,7 @@ class CaseStore:
                         case_id=row["case_id"] or "",
                         pcap_path=row["pcap_path"] or "",
                         packet_count=row["packet_count"] or 0,
-                        analyzed_at=analyzed_at or datetime.now(timezone.utc),
+                        analyzed_at=analyzed_at or datetime.now(UTC),
                         flow_count=self._flow_count(conn, row),
                         ioc_count=int(row["ioc_count"] or 0),
                     )

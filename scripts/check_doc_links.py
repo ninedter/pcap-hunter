@@ -347,16 +347,20 @@ def check_repository(repo_root: Path = REPO_ROOT, *, include_reviews: bool = Fal
                 broken.append(BrokenLink(source, line_no, raw_target, "target path does not exist"))
                 continue
 
-            if anchor and resolved_target.is_file() and resolved_target.suffix.lower() == ".md":
-                if anchor not in _anchors_for(resolved_target):
-                    broken.append(
-                        BrokenLink(
-                            source,
-                            line_no,
-                            raw_target,
-                            f"missing anchor #{anchor} in {resolved_target.relative_to(root)}",
-                        )
+            if (
+                anchor
+                and resolved_target.is_file()
+                and resolved_target.suffix.lower() == ".md"
+                and anchor not in _anchors_for(resolved_target)
+            ):
+                broken.append(
+                    BrokenLink(
+                        source,
+                        line_no,
+                        raw_target,
+                        f"missing anchor #{anchor} in {resolved_target.relative_to(root)}",
                     )
+                )
 
     return broken
 

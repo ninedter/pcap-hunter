@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import gzip
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -44,7 +44,7 @@ def _flows(count: int, start: float = 1_780_000_000.0) -> list[dict]:
 
 def _seed(repo: CaseRepository) -> None:
     """Several cases with production-shape analyses, notes, tags and mixed timestamp forms."""
-    base = datetime(2026, 9, 1, 8, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
     for case_index in range(4):
         case_id = f"case{case_index}"
         repo.create_case(
@@ -259,7 +259,7 @@ def _flow_at(moment: datetime, dst: str = "8.8.8.8", proto: str = "TCP") -> dict
 
 
 def test_single_day_timeline_keeps_short_labels_and_gains_ts():
-    day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    day = datetime(2026, 9, 1, tzinfo=UTC)
     flows = [_flow_at(day.replace(hour=10, minute=5)), _flow_at(day.replace(hour=10, minute=5, second=40))]
     flows.append(_flow_at(day.replace(hour=9, minute=59)))
 
@@ -270,8 +270,8 @@ def test_single_day_timeline_keeps_short_labels_and_gains_ts():
 
 
 def test_timeline_crossing_midnight_is_chronological_and_unambiguous():
-    before = datetime(2026, 9, 1, 23, 59, tzinfo=timezone.utc)
-    after = datetime(2026, 9, 2, 0, 1, tzinfo=timezone.utc)
+    before = datetime(2026, 9, 1, 23, 59, tzinfo=UTC)
+    after = datetime(2026, 9, 2, 0, 1, tzinfo=UTC)
 
     rows = _traffic_rows([_flow_at(after), _flow_at(before)])
 
@@ -280,7 +280,7 @@ def test_timeline_crossing_midnight_is_chronological_and_unambiguous():
 
 
 def test_same_clock_minute_on_different_days_is_not_merged():
-    first = datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc)
+    first = datetime(2026, 9, 1, 10, 5, tzinfo=UTC)
     flows = [_flow_at(first), _flow_at(first + timedelta(days=1)), _flow_at(first + timedelta(days=2, seconds=20))]
 
     rows = _traffic_rows(flows)
@@ -291,7 +291,7 @@ def test_same_clock_minute_on_different_days_is_not_merged():
 
 
 def test_timeline_ignores_unusable_timestamps():
-    good = _flow_at(datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
+    good = _flow_at(datetime(2026, 9, 1, 10, 5, tzinfo=UTC))
     bad = [{"first_ts": value, "src": "a", "dst": "b"} for value in ("x", float("nan"), float("inf"), 1e30, None)]
     assert [row["flows"] for row in _traffic_rows([good, *bad])] == [1]
 
@@ -306,7 +306,7 @@ def test_map_time_filter_labels_match_timeline_labels_across_days(monkeypatch):
         "app.web.state.GeoIP.lookup",
         lambda ip: {"city": "X", "country": "Y", "continent": "Z", "lat": 1.0, "lon": 2.0},
     )
-    day_one = datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc)
+    day_one = datetime(2026, 9, 1, 10, 5, tzinfo=UTC)
     flows = [
         _flow_at(day_one, dst="8.8.8.8"),
         _flow_at(day_one + timedelta(days=1), dst="1.1.1.1", proto="UDP"),
@@ -333,7 +333,7 @@ def test_map_marks_unenriched_destinations_as_not_assessed(monkeypatch):
         "app.web.state.GeoIP.lookup",
         lambda ip: {"city": "X", "country": "Y", "continent": "Z", "lat": 1.0, "lon": 2.0},
     )
-    moment = datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc)
+    moment = datetime(2026, 9, 1, 10, 5, tzinfo=UTC)
     flows = [_flow_at(moment, dst=ip) for ip in ("8.8.8.8", "1.1.1.1", "9.9.9.9", "4.4.4.4", "5.5.5.5")]
     osint = {
         "ips": {

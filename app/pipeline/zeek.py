@@ -7,9 +7,9 @@ import os
 import pathlib
 import subprocess
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import islice
-from typing import Any, Mapping
+from typing import Any
 
 import pandas as pd
 
@@ -214,6 +214,8 @@ def _reject_json_constant(_value: str) -> None:
 
 
 def _scrub_json_passwords(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
+    contains_password: bool
+
     def clean_object(fields: list[tuple[str, Any]]) -> dict[str, Any]:
         nonlocal contains_password
         cleaned = {}
@@ -288,8 +290,7 @@ def run_zeek(pcap_path: str, out_dir: str, phase: PhaseHandle | None = None) -> 
             env=env,
             cwd=out_dir,
             check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=C.ZEEK_TIMEOUT_SECONDS,
         )
@@ -306,8 +307,7 @@ def run_zeek(pcap_path: str, out_dir: str, phase: PhaseHandle | None = None) -> 
                 env=env,
                 cwd=out_dir,
                 check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 timeout=C.ZEEK_TIMEOUT_SECONDS,
             )
@@ -342,7 +342,7 @@ def _load_json_lines(path: str, max_rows: int | None = None) -> tuple[list[dict]
     records: list[dict] = []
     total = 0
     bad = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for ln in f:
             s = ln.strip()
             if not s or s.startswith("#"):
@@ -365,10 +365,10 @@ def _load_json_lines(path: str, max_rows: int | None = None) -> tuple[list[dict]
 def _load_ascii(path: str, max_rows: int | None = None) -> pd.DataFrame:
     """Parse a Zeek TSV (ASCII) log; rows whose column count is wrong are skipped and counted."""
     cols = None
-    records = []
+    records: list[dict[str, str]] = []
     total = 0
     bad = 0
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    with open(path, encoding="utf-8", errors="ignore") as f:
         for ln in f:
             if not ln.strip():
                 continue
@@ -382,7 +382,7 @@ def _load_ascii(path: str, max_rows: int | None = None) -> pd.DataFrame:
                 continue  # over the cap: count only
             parts = ln.rstrip("\n").split("\t")
             if cols and len(parts) == len(cols):
-                records.append(dict(zip(cols, parts)))
+                records.append(dict(zip(cols, parts, strict=False)))
             else:
                 bad += 1
     df = pd.DataFrame(records)
@@ -405,7 +405,7 @@ def _looks_like_json_log(path: str) -> bool:
     keeps a JSON log with a corrupt first line on the JSON path.
     """
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for ln in f:
                 s = ln.strip()
                 if s:

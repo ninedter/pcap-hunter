@@ -12,8 +12,10 @@ from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from typing import Literal, TypeAlias
 
-JsonValue: TypeAlias = "None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]"
-BlobKind: TypeAlias = Literal[
+# Keep the exported alias in its existing runtime representation.
+JsonValue: TypeAlias = "None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]"  # noqa: UP040
+# Keep the exported alias in its existing runtime representation.
+BlobKind: TypeAlias = Literal[  # noqa: UP040
     "features",
     "osint",
     "yara",

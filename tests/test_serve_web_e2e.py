@@ -218,7 +218,7 @@ def test_isolated_copy_does_not_use_or_replace_worktree_data(tmp_path: Path, mon
 
     serve.install_isolated_app(repo, runtime)
 
-    assert serve._DIST_INDEX == _REPO / bundle_path
+    assert _REPO / bundle_path == serve._DIST_INDEX
     assert (runtime / "app" / "web" / "static" / "index.html").read_text(encoding="utf-8") == "<html>bundle</html>"
     assert not (runtime / "app" / "web" / "static" / "old.js").exists()
     assert (runtime / "config" / "detection-profiles" / "default.yaml").read_text(encoding="utf-8") == "name: default\n"

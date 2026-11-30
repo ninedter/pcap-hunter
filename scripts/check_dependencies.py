@@ -52,8 +52,10 @@ def _unix_common_paths() -> list[str]:
 
 
 def _windows_common_paths() -> list[str]:
-    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    # Preserve the OS key spelling for case-sensitive environments and test doubles.
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")  # noqa: SIM112
+    # Preserve the OS key spelling for case-sensitive environments and test doubles.
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")  # noqa: SIM112
     localappdata = os.environ.get("LOCALAPPDATA", "")
     userprofile = os.environ.get("USERPROFILE", "")
     dirs = [

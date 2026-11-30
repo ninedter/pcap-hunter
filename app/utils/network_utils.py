@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import urllib.parse
+from contextlib import suppress
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ def bulk_resolve_ips(
 
             get_rdns_cache().set_batch(new_entries)
         except Exception:
-            pass
+            logger.debug("Could not save reverse DNS cache entries")
 
     logger.info("rDNS resolved %d/%d IPs (%d cached)", len(result), len(unique_ips), len(unique_ips) - len(uncached))
     return result
@@ -159,9 +160,7 @@ def _validate_domain(domain: str) -> bool:
         return False
     # Only allow valid domain characters
     pattern = r"^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$"
-    if not re.match(pattern, domain):
-        return False
-    return True
+    return bool(re.match(pattern, domain))
 
 
 def _lookup_rdap(url: str):
@@ -202,11 +201,9 @@ def _lookup_domain_whois(target: str) -> dict:
     registrar_host = client.findwhois_server(registry_text, registry_host, domain)
     registrar_text = ""
     if registrar_host:
-        try:
+        # A registrar outage should leave the registry response available.
+        with suppress(OSError):
             registrar_text = client.whois(domain, registrar_host, 0, **lookup_options)
-        except OSError:
-            # A registrar outage should leave the registry response available.
-            pass
 
     record = WhoisEntry.load(domain, registry_text + registrar_text)
     if registrar_host and not registrar_text:

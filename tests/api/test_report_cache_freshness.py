@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -62,7 +62,7 @@ def test_report_stamp_moves_only_when_the_narrative_changes(tmp_path):
 
     rewritten = repo.get_analysis("a1")
     rewritten.report = "second"
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     repo.save_analysis(rewritten)
     stamped = repo.get_analysis("a1")
     assert stamped.analyzed_at == analysis.analyzed_at, "analyzed_at alone cannot reveal the rewrite"

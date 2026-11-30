@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import pathlib
 import time
+from datetime import UTC
 from types import SimpleNamespace
 
 import pytest
@@ -165,7 +166,7 @@ def test_report_pdf_404_when_no_analysis(client, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("aware", [False, True])
 def test_report_cache_uses_utc_for_legacy_and_new_timestamps(client, tmp_path, monkeypatch, aware):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from app.api.deps import get_repo
     from app.reports.pdf_generator import PDFReportGenerator
@@ -173,7 +174,7 @@ def test_report_cache_uses_utc_for_legacy_and_new_timestamps(client, tmp_path, m
     case_id = _seed_case_with_analysis("pdf-timezone")
     repo = get_repo()
     analysis = repo.get_case(case_id).analyses[0]
-    analysis.analyzed_at = datetime(2026, 1, 1, tzinfo=timezone.utc if aware else None)
+    analysis.analyzed_at = datetime(2026, 1, 1, tzinfo=UTC if aware else None)
     repo.save_analysis(analysis)
     reports = tmp_path / "reports"
     reports.mkdir()

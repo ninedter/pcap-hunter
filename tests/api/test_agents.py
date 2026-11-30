@@ -113,9 +113,8 @@ def test_snapshot_is_immutable_and_cursor_does_not_drift(environment):
     current = client.get(url, headers=headers(key)).json()
     assert old["total_matching"] == 101 and current["total_matching"] == 102
     assert old["snapshot_id"] != current["snapshot_id"]
-    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        with registry.connection(write=True) as conn:
-            conn.execute("DELETE FROM evidence_records")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"), registry.connection(write=True) as conn:
+        conn.execute("DELETE FROM evidence_records")
 
 
 def test_trusted_case_deletion_purges_only_its_saved_evidence(environment):
@@ -270,9 +269,8 @@ def test_audit_is_append_only_and_contains_no_tokens_or_payloads(environment):
         rows = [dict(row) for row in conn.execute("SELECT * FROM agent_audit WHERE actor=?", (key["id"],))]
     assert rows[-1]["outcome"] == 404
     assert key["key"] not in json.dumps(rows)
-    with pytest.raises(sqlite3.IntegrityError, match="append_only"):
-        with registry.connection(write=True) as conn:
-            conn.execute("UPDATE agent_audit SET outcome=200")
+    with pytest.raises(sqlite3.IntegrityError, match="append_only"), registry.connection(write=True) as conn:
+        conn.execute("UPDATE agent_audit SET outcome=200")
 
 
 def test_large_json_is_rejected_before_deserialization(environment):

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pandas as pd
@@ -30,7 +30,7 @@ from app.pipeline.tls_certs import (
 pytestmark = pytest.mark.skipif(not tls_mod.HAS_CRYPTOGRAPHY, reason="cryptography not installed")
 
 CAPTURE_EPOCH = 1568538830.860627  # 2019-09-15, the "old capture"
-CAPTURE_TIME = datetime.fromtimestamp(CAPTURE_EPOCH, tz=timezone.utc)
+CAPTURE_TIME = datetime.fromtimestamp(CAPTURE_EPOCH, tz=UTC)
 SERVER_IP = "203.0.113.10"
 CLIENT_IP = "192.168.1.50"
 
@@ -243,7 +243,7 @@ class TestValidityReference:
         """Valid at capture time (2019), long expired by the wall clock."""
         leaf = make_der_cert("portal.example.net", issuer_name="Example Trust R3")
         cert = run_extract([tshark_line([leaf])], tmp_path)[0]
-        assert cert.not_after < datetime.now(timezone.utc)
+        assert cert.not_after < datetime.now(UTC)
         assert cert.is_expired is False
         assert cert.validity_reference == "capture"
         assert cert.days_until_expiry == 274
@@ -539,7 +539,7 @@ class TestCertificateAlerts:
             (item["dst_ip"], item["dst_port"], item["timestamp"], item["evidence"][0]["frames"]) for item in alerts
         ] == [
             (SERVER_IP, 443, CAPTURE_TIME.isoformat(), [20]),
-            ("203.0.113.12", 8443, datetime.fromtimestamp(later, timezone.utc).isoformat(), [40]),
+            ("203.0.113.12", 8443, datetime.fromtimestamp(later, UTC).isoformat(), [40]),
         ]
 
     def test_valid_observation_at_another_server_does_not_inherit_expiry(self, tmp_path):

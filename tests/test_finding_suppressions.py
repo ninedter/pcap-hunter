@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -37,7 +37,7 @@ def test_entity_suppression_applies_to_future_findings_and_expires(tmp_path):
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case_id = repo.create_case(Case(title="suppress"))
     first = _analysis(repo, case_id, "noise.test")
-    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    expiry = datetime.now(UTC) + timedelta(hours=1)
     entry = repo.mark_finding_benign(
         analysis_id=first.id,
         finding_id=first.findings[0].id,
@@ -90,7 +90,7 @@ def test_detector_entity_scope_requires_both_matches_and_audit_is_immutable(tmp_
 
     with pytest.raises(ValueError, match="entity must belong to the finding"):
         repo.mark_finding_benign(**rule, entity_value="unrelated.test")
-    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    expiry = datetime.now(UTC) + timedelta(hours=1)
     entry = repo.mark_finding_benign(**rule, entity_value="noise.test", expires_at=expiry)
     same_target = _analysis(repo, case_id, "noise.test")
     different_detector = _analysis(repo, case_id, "noise.test", detector="dns_tunnel")

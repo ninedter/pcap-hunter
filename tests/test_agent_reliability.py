@@ -6,7 +6,7 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -640,12 +640,12 @@ def test_forged_future_completed_at_cannot_become_the_latest_analysis(broker):
         "unexpected": "x" * 100,
     }
     success(root, source, job.id, provenance=forged)
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     collect(repo)
     result = json.loads(repo.get_job(job.id).result_json)
     analysis = repo.get_analysis(result["analysis_id"])
     assert analysis.analyzed_at.utcoffset() == timedelta(0)
-    assert before - timedelta(seconds=5) <= analysis.analyzed_at <= datetime.now(timezone.utc)
+    assert before - timedelta(seconds=5) <= analysis.analyzed_at <= datetime.now(UTC)
     stored = count(repo, "SELECT analyzed_at FROM analyses WHERE id=?", analysis.id)
     assert stored.endswith("+00:00") and not stored.startswith("2999")
     receipt = analysis.session_artifacts["evidence_provenance"]

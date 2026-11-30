@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.api.auth import Scope
@@ -261,10 +261,7 @@ class KeyRepository:
             key_id: The key ID.
             timestamp: Unix timestamp. If None, uses current time.
         """
-        if timestamp is not None:
-            dt = datetime.fromtimestamp(timestamp)
-        else:
-            dt = datetime.now()
+        dt = datetime.fromtimestamp(timestamp) if timestamp is not None else datetime.now()
 
         conn = self._get_conn()
         try:
@@ -363,7 +360,7 @@ class KeyRepository:
         Returns:
             List of APIKey objects expiring soon.
         """
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         deadline = now + timedelta(days=within_days)
         conn = self._get_conn()
         try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import suppress
 from unittest.mock import MagicMock
 
 import pytest
@@ -278,10 +279,9 @@ def test_concurrent_saves_do_not_lose_each_others_fields(client, manager):
 
     def slow_load():
         config = original_load()
-        try:
-            barrier.wait(timeout=0.3)  # without one lock both requests would load before either saved
-        except threading.BrokenBarrierError:
-            pass
+        # Without the lock both requests would load before either saved.
+        with suppress(threading.BrokenBarrierError):
+            barrier.wait(timeout=0.3)
         return config
 
     manager.load = slow_load

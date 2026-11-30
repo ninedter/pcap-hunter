@@ -63,12 +63,10 @@ def compute_flow_aggregates(
         dport = str(f.get("dport", "N/A"))
         proto = f.get("proto", "Unknown")
 
-        if s:
-            if not exclude_private or is_public_ipv4(str(s)):
-                src[str(s)] += n
-        if d:
-            if not exclude_private or is_public_ipv4(str(d)):
-                dst[str(d)] += n
+        if s and (not exclude_private or is_public_ipv4(str(s))):
+            src[str(s)] += n
+        if d and (not exclude_private or is_public_ipv4(str(d))):
+            dst[str(d)] += n
         if dport:
             ports[dport] += n
         if proto:

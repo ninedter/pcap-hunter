@@ -6,7 +6,7 @@ import base64
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -46,8 +46,8 @@ def parse_feed_timestamp(value: Any, *, naive_is_local: bool = True) -> datetime
     try:
         parsed = datetime.fromisoformat(value.strip())
         if parsed.tzinfo is None:
-            parsed = parsed.astimezone() if naive_is_local else parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+            parsed = parsed.astimezone() if naive_is_local else parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
     except (ValueError, OverflowError, OSError):
         return None
 

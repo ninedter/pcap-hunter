@@ -108,7 +108,7 @@ def _time(value):
 
 
 def _pairs(xs, ys, convert=_number):
-    for x, y in zip(xs if xs is not None else (), ys if ys is not None else ()):
+    for x, y in zip(xs if xs is not None else (), ys if ys is not None else (), strict=False):
         x, y = convert(x), _number(y)
         yield (x, y) if x is not None and y is not None else None
 
@@ -129,7 +129,7 @@ def _pie(canvas, trace, layout):
     explicit_colors = trace.marker.colors or ()
     items = [
         (label, value, explicit_colors[index] if index < len(explicit_colors) else None)
-        for index, (label, raw) in enumerate(zip(trace.labels, trace.values))
+        for index, (label, raw) in enumerate(zip(trace.labels, trace.values, strict=False))
         if (value := _number(raw)) is not None and value > 0
     ]
     items.sort(key=lambda item: item[1], reverse=True)
@@ -151,7 +151,7 @@ def _pie(canvas, trace, layout):
     radius = (outer + inner) / 2
     circumference = 2 * math.pi * radius
     offset = 0
-    for label, value, color in items:
+    for _label, value, color in items:
         fraction = value / total
         length = fraction * circumference
         canvas.add(
@@ -186,7 +186,9 @@ def _pie(canvas, trace, layout):
 
 
 def _bar(canvas, trace, layout):
-    items = [(str(label), value) for label, raw in zip(trace.y, trace.x) if (value := _number(raw)) is not None]
+    items = [
+        (str(label), value) for label, raw in zip(trace.y, trace.x, strict=False) if (value := _number(raw)) is not None
+    ]
     if not items:
         return False
     left = min(canvas.width * 0.44, max(70, max(len(label) for label, _ in items) * 8 + 20))
@@ -262,7 +264,7 @@ def _timeline(canvas, fig):
     legend = [(trace.name, trace.fillcolor if trace.fill else trace.marker.color) for trace, _ in traces]
     legend_rows = max(1, math.ceil(sum(30 + 7 * len(str(label)) for label, _ in legend) / (right - left)))
     bottom = max(top + 35, canvas.height - 70 - 18 * legend_rows)
-    times, _ = zip(*points)
+    times, _ = zip(*points, strict=False)
     first, last = min(times), max(times)
     x_pos = _scale(left + 8, right - 8, first, last)
     for i in range(5 if first != last else 1):
@@ -301,7 +303,7 @@ def _timeline(canvas, fig):
         y_pos = _scale(bottom, top, low, high)
         primary = axis == "y"
         color = _NAVY if primary else "#537cab"
-        for tick, label in zip(ticks, labels):
+        for tick, label in zip(ticks, labels, strict=False):
             y = y_pos(tick)
             if primary:
                 canvas.line(left, y, right, y, _GRID)

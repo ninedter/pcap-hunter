@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from app.utils.ioc_export import IOCRecord
 
 logger = logging.getLogger(__name__)
+_HASH_TYPES = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}
 
 
 def _escape_stix_value(value: str) -> str:
@@ -73,14 +74,14 @@ class STIXExporter:
                 "type": "identity",
                 "spec_version": "2.1",
                 "id": self._identity_id,
-                "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "modified": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "modified": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 "name": self.identity_name,
                 "identity_class": "system",
                 "description": "Automated PCAP analysis tool for threat hunting",
             }
 
-    def _ioc_to_pattern(self, ioc: "IOCRecord") -> str | None:
+    def _ioc_to_pattern(self, ioc: IOCRecord) -> str | None:
         """Convert IOC to STIX pattern."""
         escaped = _escape_stix_value(ioc.value)
         if ioc.ioc_type == "ip":
@@ -91,16 +92,10 @@ class STIXExporter:
         elif ioc.ioc_type == "domain":
             return f"[domain-name:value = '{escaped}']"
         elif ioc.ioc_type == "hash":
-            # Determine hash type by length
-            hash_len = len(ioc.value)
-            if hash_len == 32:
-                return f"[file:hashes.MD5 = '{escaped}']"
-            elif hash_len == 40:
-                return f"[file:hashes.'SHA-1' = '{escaped}']"
-            elif hash_len == 64:
-                return f"[file:hashes.'SHA-256' = '{escaped}']"
-            elif hash_len == 128:
-                return f"[file:hashes.'SHA-512' = '{escaped}']"
+            hash_type = _HASH_TYPES.get(len(ioc.value))
+            if hash_type is not None:
+                key = "MD5" if hash_type == "MD5" else f"'{hash_type}'"
+                return f"[file:hashes.{key} = '{escaped}']"
         elif ioc.ioc_type == "url":
             return f"[url:value = '{escaped}']"
         elif ioc.ioc_type == "ja3":
@@ -109,7 +104,7 @@ class STIXExporter:
 
         return None
 
-    def _get_indicator_labels(self, ioc: "IOCRecord") -> list[str]:
+    def _get_indicator_labels(self, ioc: IOCRecord) -> list[str]:
         """Get indicator labels based on IOC data."""
         labels = []
 
@@ -130,7 +125,7 @@ class STIXExporter:
 
         return labels
 
-    def _create_indicator(self, ioc: "IOCRecord") -> dict | None:
+    def _create_indicator(self, ioc: IOCRecord) -> dict | None:
         """
         Create STIX Indicator from IOC.
 
@@ -147,7 +142,7 @@ class STIXExporter:
 
             indicator_id = generate_stix_id("indicator", ioc.value)
             labels = self._get_indicator_labels(ioc)
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
             # Determine confidence (1-100)
             confidence = min(int(ioc.priority_score * 100), 100)
@@ -207,7 +202,7 @@ class STIXExporter:
             "created_by_ref": self._identity_id,
         }
 
-    def _create_observable(self, ioc: "IOCRecord") -> dict | None:
+    def _create_observable(self, ioc: IOCRecord) -> dict | None:
         """Create STIX Cyber Observable from IOC."""
         # Create the appropriate SCO (STIX Cyber Observable)
         sco = None
@@ -256,18 +251,9 @@ class STIXExporter:
 
     def _determine_hash_type(self, hash_value: str) -> str:
         """Determine hash type from length."""
-        hash_len = len(hash_value)
-        if hash_len == 32:
-            return "MD5"
-        elif hash_len == 40:
-            return "SHA-1"
-        elif hash_len == 64:
-            return "SHA-256"
-        elif hash_len == 128:
-            return "SHA-512"
-        return "UNKNOWN"
+        return _HASH_TYPES.get(len(hash_value), "UNKNOWN")
 
-    def export_bundle(self, iocs: list["IOCRecord"]) -> bytes:
+    def export_bundle(self, iocs: list[IOCRecord]) -> bytes:
         """
         Export IOCs as STIX 2.1 Bundle.
 
@@ -323,7 +309,7 @@ class STIXExporter:
 
     def export_with_attack_patterns(
         self,
-        iocs: list["IOCRecord"],
+        iocs: list[IOCRecord],
         attack_mapping: Any | None = None,
     ) -> bytes:
         """
@@ -359,8 +345,8 @@ class STIXExporter:
                     "type": "attack-pattern",
                     "spec_version": "2.1",
                     "id": attack_pattern_id,
-                    "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                    "modified": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    "modified": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                     "name": tech.technique_name,
                     "description": f"MITRE ATT&CK Technique {tech.technique_id}",
                     "external_references": [
@@ -385,8 +371,8 @@ class STIXExporter:
                         "type": "relationship",
                         "spec_version": "2.1",
                         "id": generate_stix_id("relationship", f"{indicator_id}:{attack_pattern_id}"),
-                        "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                        "modified": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                        "modified": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                         "relationship_type": "indicates",
                         "source_ref": indicator_id,
                         "target_ref": attack_pattern_id,
@@ -407,7 +393,7 @@ class STIXExporter:
 
 def generate_stix_filename() -> str:
     """Generate timestamped filename for STIX export."""
-    timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
     return f"stix_bundle_{timestamp}.json"
 
 

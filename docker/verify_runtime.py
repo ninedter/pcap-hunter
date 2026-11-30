@@ -81,7 +81,7 @@ def verify():
         fields = dict(line.split(":", 1) for line in block.splitlines() if ":" in line)
         if "P" in fields:
             packages[fields["P"]] = fields["V"]
-    require(REQUIRED <= packages.keys(), "A required runtime library is missing")
+    require(packages.keys() >= REQUIRED, "A required runtime library is missing")
     for name, minimum in MINIMUMS.items():
         if name in packages:
             comparison = subprocess.check_output(["apk", "version", "-t", packages[name], minimum], text=True).strip()

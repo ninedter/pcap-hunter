@@ -185,7 +185,7 @@ def correlate_results(results: list[PCAPResult]) -> CorrelationResult:
     shared_ja3 = {ja3: files for ja3, files in ja3_files.items() if len(files) > 1}
 
     # Build common indicators list
-    common_indicators = []
+    common_indicators: list[dict[str, Any]] = []
 
     for ip, files in shared_ips.items():
         common_indicators.append(
@@ -275,7 +275,7 @@ def merge_osint(results: list[PCAPResult]) -> dict[str, Any]:
     Returns:
         Merged OSINT dictionary
     """
-    merged = {
+    merged: dict[str, dict[str, Any]] = {
         "ips": {},
         "domains": {},
         "ja3": {},
@@ -354,7 +354,7 @@ def aggregate_dns_analysis(results: list[PCAPResult]) -> dict[str, Any]:
     all_dga = []
     all_tunneling = []
     all_fast_flux = []
-    query_types = Counter()
+    query_types: Counter[str] = Counter()
     total_records = 0
     all_domains = set()
 

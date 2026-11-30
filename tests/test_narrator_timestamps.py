@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app.analysis.narrator import (
     NO_OBSERVED_TIME,
@@ -15,7 +15,7 @@ from app.pipeline.yara_scan import YARAMatch, YARAScanResult, _carve_context
 from app.ui.charts import plot_attack_timeline
 
 T0 = 1568538830.5  # 2019-09-15T09:13:50.5Z
-T0_UTC = datetime(2019, 9, 15, 9, 13, 50, 500000, tzinfo=timezone.utc)
+T0_UTC = datetime(2019, 9, 15, 9, 13, 50, 500000, tzinfo=UTC)
 
 
 def _flow(start: float, sport: int, dst: str = "93.184.216.34") -> dict:
@@ -102,7 +102,7 @@ class TestCaptureStart:
         narrator = AttackNarrator()
         flows = [_flow(T0 + 120, 50001), _flow(T0, 50000), _flow(T0 + 60, 50002)]
         start = narrator.capture_start({"flows": flows})
-        assert start == datetime.fromtimestamp(T0, tz=timezone.utc)
+        assert start == datetime.fromtimestamp(T0, tz=UTC)
         assert start.tzinfo is not None
 
     def test_none_when_flows_have_no_time(self):
@@ -122,12 +122,12 @@ class TestTimelineTimes:
         assert beacon_events
         event = beacon_events[0]
         assert event.time_observed is True
-        assert event.timestamp == datetime.fromtimestamp(T0, tz=timezone.utc)
+        assert event.timestamp == datetime.fromtimestamp(T0, tz=UTC)
         assert event.timestamp.utcoffset() == timedelta(0)
         assert event.to_dict()["timestamp"].endswith("+00:00")
 
     def test_events_without_a_time_are_marked_not_fabricated(self):
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         timeline = AttackNarrator().create_timeline(
             features={"flows": [_flow(T0, 50000)]},
             beacon_results=[{"src": "192.168.1.50", "dst": "93.184.216.34", "dport": "443", "score": 0.9}],
@@ -156,7 +156,7 @@ class TestTimelineTimes:
         # The clean file in ``results`` is not an event
         assert len(events) == 1
         event = events[0]
-        assert event.timestamp == datetime.fromtimestamp(T0 + 300, tz=timezone.utc)
+        assert event.timestamp == datetime.fromtimestamp(T0 + 300, tz=UTC)
         assert "stream7_0123456789.bin" in event.description
         assert "Suspicious_Dropper" in event.description
         assert "unknown" not in event.description
@@ -172,8 +172,8 @@ class TestTimelineTimes:
             "tunneling_detections": [{"domain": "t.example", "is_tunneling": True, "first_seen": T0 + 90}],
         }
         timeline = {e.event_type: e for e in AttackNarrator().create_timeline(dns_analysis=dns_analysis)}
-        assert timeline["dga_detection"].timestamp == datetime.fromtimestamp(T0 + 20, tz=timezone.utc)
-        assert timeline["dns_tunneling"].timestamp == datetime.fromtimestamp(T0 + 90, tz=timezone.utc)
+        assert timeline["dga_detection"].timestamp == datetime.fromtimestamp(T0 + 20, tz=UTC)
+        assert timeline["dns_tunneling"].timestamp == datetime.fromtimestamp(T0 + 90, tz=UTC)
         assert timeline["dns_tunneling"].iocs == ["t.example"]
 
     def test_tls_counter_dict_does_not_raise(self):
@@ -188,7 +188,7 @@ class TestTimelineTimes:
                     "cert": "c2.example.net",
                     "dst_ip": "93.184.216.34",
                     "dst_port": 443,
-                    "timestamp": datetime.fromtimestamp(T0, tz=timezone.utc).isoformat(),
+                    "timestamp": datetime.fromtimestamp(T0, tz=UTC).isoformat(),
                 }
             ],
         }
@@ -196,7 +196,7 @@ class TestTimelineTimes:
         assert len(timeline) == 1
         assert timeline[0].event_type == "tls_anomaly"
         assert timeline[0].dest_ip == "93.184.216.34"
-        assert timeline[0].timestamp == datetime.fromtimestamp(T0, tz=timezone.utc)
+        assert timeline[0].timestamp == datetime.fromtimestamp(T0, tz=UTC)
 
         legacy_only = {"alerts": {"self_signed_count": 1, "expired_count": 0, "high_risk_count": 0}}
         assert AttackNarrator().create_timeline(tls_analysis=legacy_only) == []

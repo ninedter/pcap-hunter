@@ -181,7 +181,7 @@ def test_load_config_applies_other_settings_when_profile_is_invalid(tmp_path, mo
     assert at.session_state["cfg_osint_top_ips"] == 19
     assert at.slider(key="cfg_llm_context_window").value == 16_000
     assert at.session_state["cfg_detection_profile"] == "default"
-    assert any("Config loaded!" == message.value for message in at.success)
+    assert any(message.value == "Config loaded!" for message in at.success)
     assert any("Using the default detection profile." in warning.value for warning in at.warning) is warns
 
 

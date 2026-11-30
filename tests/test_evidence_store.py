@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -27,7 +27,7 @@ def test_production_shaped_findings_round_trip_and_snapshot_is_immutable(tmp_pat
         verdict="high",
     )
     timeline = TimelineEvent(
-        timestamp=datetime(2026, 11, 30, tzinfo=timezone.utc),
+        timestamp=datetime(2026, 11, 30, tzinfo=UTC),
         event_type="beacon",
         description="Regular outbound traffic",
         severity="high",
@@ -98,7 +98,7 @@ def test_snapshot_keeps_id_and_serializes_outside_write_transaction(tmp_path, mo
         id="capture",
         case_id="case",
         pcap_hash="ab" * 32,
-        analyzed_at=datetime(2026, 4, 27, tzinfo=timezone.utc),
+        analyzed_at=datetime(2026, 4, 27, tzinfo=UTC),
         packet_count=2,
         features={"flows": [{"src": "10.0.0.1", "dst": "10.0.0.2", "proto": "TCP", "count": 2}]},
         iocs=[IOC(ioc_type=IOCType.DOMAIN, value="example.org", severity=Severity.HIGH)],

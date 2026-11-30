@@ -9,7 +9,7 @@ They intentionally distinguish an observed zero from an unavailable detector.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -36,7 +36,7 @@ def _flow_bounds(flow: Mapping[str, Any]) -> tuple[float | None, float | None]:
 def _iso_utc(timestamp: float | None) -> str | None:
     if timestamp is None:
         return None
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
 
 
 def _as_int(value: Any) -> int:

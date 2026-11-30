@@ -194,7 +194,7 @@ def read_flow_lineage(value: Any) -> dict[str, Any] | None:
 
 def clean_uid(value: Any) -> str | None:
     """Return a Zeek uid, or None when the value is missing or not a token."""
-    if value is None or isinstance(value, bool) or isinstance(value, float):
+    if value is None or isinstance(value, (bool, float)):
         return None
     text = str(value).strip()
     if not _UID_RE.fullmatch(text):
@@ -263,7 +263,7 @@ def _host(value: Any) -> str | None:
             if host:
                 return host
         return None
-    if value is None or isinstance(value, bool) or isinstance(value, float):
+    if value is None or isinstance(value, (bool, float)):
         return None
     text = str(value).strip()
     if text in {"", "-", "nan", "None"}:

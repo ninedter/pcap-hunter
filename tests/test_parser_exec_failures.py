@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -134,6 +136,53 @@ def test_capture_reports_real_launcher_exec_failure(monkeypatch, tmp_path, unava
     assert capture.list_interfaces() == []
     with pytest.raises(RuntimeError, match="parser exec failed:"):
         capture.LiveCapture("test-interface", str(tmp_path / "live.pcap")).start()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX exec replaces the launcher process")
+def test_capture_reports_exec_failure_after_slow_launcher_start(monkeypatch, tmp_path):
+    from app.pipeline import capture
+
+    target = tmp_path / "non-executable-tshark"
+    target.write_text("not an executable", encoding="utf-8")
+    target.chmod(0o644)
+    monkeypatch.setattr(capture, "find_bin", lambda *args, **kwargs: str(target))
+    monkeypatch.setattr(capture.LiveCapture, "_validate_interface", staticmethod(lambda interface: None))
+    real_parser_command = capture.parser_command
+
+    def delayed_launcher(command, **kwargs):
+        argv, env = real_parser_command(command, **kwargs)
+        delay = "import os, sys, time; time.sleep(1); os.execv(sys.argv[1], sys.argv[1:])"
+        return [sys.executable, "-I", "-c", delay, *argv], env
+
+    monkeypatch.setattr(capture, "parser_command", delayed_launcher)
+    live = capture.LiveCapture("test-interface", str(tmp_path / "live.pcap"))
+    try:
+        with pytest.raises(RuntimeError, match="parser exec failed:"):
+            live.start()
+    finally:
+        live.stop()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a POSIX shell")
+def test_capture_starts_and_stops_real_launcher_child(monkeypatch, tmp_path):
+    from app.pipeline import capture
+
+    target = tmp_path / "tshark"
+    target.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+    target.chmod(0o755)
+    monkeypatch.setattr(capture, "find_bin", lambda *args, **kwargs: str(target))
+    monkeypatch.setattr(capture.LiveCapture, "_validate_interface", staticmethod(lambda interface: None))
+
+    live = capture.LiveCapture("test-interface", str(tmp_path / "live.pcap"))
+    try:
+        live.start()
+        assert live.is_running()
+        process = live.process
+    finally:
+        live.stop()
+
+    assert process.poll() is not None
+    assert not live.is_running()
 
 
 def test_provenance_version_probe_handles_real_launcher_exec_failure(monkeypatch, tmp_path, unavailable_parser):

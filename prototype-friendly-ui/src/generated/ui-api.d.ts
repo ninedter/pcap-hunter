@@ -399,11 +399,6 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** Body_upload_pcaps_api_ui_uploads_post */
-        Body_upload_pcaps_api_ui_uploads_post: {
-            /** Files */
-            files: string[];
-        };
         /** CreateAgent */
         CreateAgent: {
             /** Case Ids */
@@ -2058,7 +2053,9 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "multipart/form-data": components["schemas"]["Body_upload_pcaps_api_ui_uploads_post"];
+                "multipart/form-data": {
+                    files: string[];
+                };
             };
         };
         responses: {

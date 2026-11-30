@@ -48,6 +48,17 @@ def test_all_workbench_json_success_operations_have_response_schemas():
             assert route.response_model is not None, route.path
 
 
+def test_streaming_upload_request_is_documented_as_multipart_files():
+    operation = web_app.create_app().openapi()["paths"]["/api/ui/uploads"]["post"]
+    body = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
+
+    assert body["required"] == ["files"]
+    assert body["properties"]["files"] == {
+        "type": "array",
+        "items": {"type": "string", "format": "binary"},
+    }
+
+
 def test_checked_in_openapi_snapshot_is_current_and_excludes_setting_secrets():
     from app.contracts.ui import PROVIDER_FLAG_KEYS
 

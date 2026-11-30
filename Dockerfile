@@ -87,6 +87,7 @@ RUN apk update && apk upgrade \
  && rm -rf /app/app
 WORKDIR /app
 COPY app/ ./app/
+COPY config/detection-profiles/ ./config/detection-profiles/
 COPY docker/verify_runtime.py docker/native-components.json /usr/share/pcap-hunter/
 COPY --from=web-builder /web/dist/client/ ./app/web/static/
 RUN ln -sf /opt/wireshark/bin/tshark /usr/bin/tshark \

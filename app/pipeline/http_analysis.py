@@ -18,12 +18,15 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
 from app.pipeline.beacon import jitter_score, periodicity_score
 from app.pipeline.zeek import parse_zeek_timestamp
+
+if TYPE_CHECKING:
+    from app.detectors.profiles import DetectionProfile
 
 # Same consumer gate as beacon correlation (score > 0.5). The web-port prior
 # is intentionally not applied: it would hide the periodic posts this detector
@@ -149,11 +152,12 @@ def _ua_reason(user_agent: str, *, rare: bool) -> str:
     return ""
 
 
-def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
+def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | None = None) -> dict[str, Any]:
     """Run the four http.log detectors.
 
     Args:
         http_log: Parsed http.log, or None when Zeek did not write one.
+        profile: Optional tuning for the upper bound on rare User-Agent observations.
 
     Returns:
         Finding lists (``ip_literal_hosts``, ``suspicious_user_agents``,
@@ -255,11 +259,12 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                 "count": ua_counts.get(agent, 0),
             }
         )
+    rare_max_uses = profile.get("http_rare_user_agent_max_uses") if profile else 1
     if population and len(suspicious) < MAX_HTTP_FINDINGS:
         for agent, count in ua_counts.items():
             if len(suspicious) >= MAX_HTTP_FINDINGS:
                 break
-            if not agent or count != 1 or _ua_reason(agent, rare=False):
+            if not agent or count > rare_max_uses or _ua_reason(agent, rare=False):
                 continue
             src, dst = ua_endpoints.get(agent, ("", ""))
             identity = (src, dst, agent.lower())

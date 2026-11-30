@@ -19,6 +19,7 @@ import { PIPELINE_STAGES as pipelineStages, summarizeStageCoverage } from "../..
 import { deriveFindingsVerdict, describeEgressSkippedStages, summarizeIndicatorCount } from "../../verdict.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
 import { TrafficOverview } from "../../components/TrafficOverview.jsx";
+import { DetectorFindings } from "./DetectorFindings.jsx";
 import { SearchPanel } from "./SearchPanel.jsx";
 
 const verdictIcons = { high: ShieldWarning, medium: Warning, low: CheckCircle, neutral: Pulse, error: WarningCircle };
@@ -27,6 +28,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
   const [query, setQuery] = useState("");
   const [evidenceType, setEvidenceType] = useState("All evidence");
   const dashboard = workbench.dashboard;
+  const analysisId = workbench.activeResourceId();
   const evidenceRows = dashboard.evidence || [];
   const indicators = summarizeIndicatorCount(evidenceRows, dashboard.evidence_total);
   const verdict = deriveFindingsVerdict({
@@ -102,6 +104,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
           </article>
         ))}
       </section>
+      {analysisId && <DetectorFindings key={analysisId} analysisId={analysisId} />}
       <section className="recommended-section">
         <h2>Recommended next steps</h2>
         <div className="recommended-list">

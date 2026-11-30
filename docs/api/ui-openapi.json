@@ -716,6 +716,66 @@
         "title": "ResolvedClaim",
         "type": "object"
       },
+      "SuppressionRequest": {
+        "description": "Mark a finding, entity, or detector+entity benign with a reason.",
+        "properties": {
+          "entity_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Type"
+          },
+          "entity_value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Value"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "finding",
+              "entity",
+              "detector_entity"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "reason"
+        ],
+        "title": "SuppressionRequest",
+        "type": "object"
+      },
       "UiAgentCreated": {
         "additionalProperties": false,
         "properties": {
@@ -915,6 +975,24 @@
             ],
             "title": "Correlations"
           },
+          "detection_profile_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detection Profile Hash"
+          },
+          "detector_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Detector Versions",
+            "type": "object"
+          },
           "dns_analysis": {
             "anyOf": [
               {
@@ -935,6 +1013,13 @@
             },
             "title": "Features",
             "type": "object"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/UiFinding"
+            },
+            "title": "Findings",
+            "type": "array"
           },
           "id": {
             "title": "Id",
@@ -1042,6 +1127,9 @@
           "correlations",
           "attack_timeline",
           "session_artifacts",
+          "findings",
+          "detector_versions",
+          "detection_profile_hash",
           "iocs",
           "report_updated_at"
         ],
@@ -1904,6 +1992,88 @@
         "title": "UiEvidencePage",
         "type": "object"
       },
+      "UiEvidenceRef": {
+        "additionalProperties": false,
+        "properties": {
+          "dst": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dst"
+          },
+          "frames": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Frames",
+            "type": "array"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "src": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Src"
+          },
+          "t0": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T0"
+          },
+          "t1": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T1"
+          },
+          "uid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uid"
+          }
+        },
+        "required": [
+          "source",
+          "uid",
+          "frames",
+          "t0",
+          "t1",
+          "src",
+          "dst"
+        ],
+        "title": "UiEvidenceRef",
+        "type": "object"
+      },
       "UiEvidenceSummaryRow": {
         "additionalProperties": false,
         "properties": {
@@ -1967,6 +2137,146 @@
           "message"
         ],
         "title": "UiFieldError",
+        "type": "object"
+      },
+      "UiFinding": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "confidence": {
+            "title": "Confidence",
+            "type": "number"
+          },
+          "detector": {
+            "title": "Detector",
+            "type": "string"
+          },
+          "detector_version": {
+            "title": "Detector Version",
+            "type": "string"
+          },
+          "entities": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Entities",
+            "type": "object"
+          },
+          "evidence_refs": {
+            "items": {
+              "$ref": "#/components/schemas/UiEvidenceRef"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "mitre_techniques": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Mitre Techniques",
+            "type": "array"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "suppressed": {
+            "title": "Suppressed",
+            "type": "boolean"
+          },
+          "suppression_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suppression Reason"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "id",
+          "detector",
+          "detector_version",
+          "category",
+          "severity",
+          "confidence",
+          "title",
+          "summary",
+          "entities",
+          "evidence_refs",
+          "mitre_techniques",
+          "suppressed",
+          "suppression_reason"
+        ],
+        "title": "UiFinding",
+        "type": "object"
+      },
+      "UiFindingsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "analysis_id": {
+            "title": "Analysis Id",
+            "type": "string"
+          },
+          "detection_profile_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detection Profile Hash"
+          },
+          "detector_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Detector Versions",
+            "type": "object"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/UiFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "analysis_id",
+          "findings",
+          "detector_versions",
+          "detection_profile_hash"
+        ],
+        "title": "UiFindingsResponse",
         "type": "object"
       },
       "UiGeoLocation": {
@@ -2908,6 +3218,10 @@
             "title": "Cfg Anthropic Subscription Model",
             "type": "string"
           },
+          "cfg_detection_profile": {
+            "title": "Cfg Detection Profile",
+            "type": "string"
+          },
           "cfg_egress_policy": {
             "title": "Cfg Egress Policy",
             "type": "string"
@@ -3055,6 +3369,7 @@
           "cfg_pyshark_limit",
           "cfg_osint_top_ips",
           "cfg_osint_cache_enabled",
+          "cfg_detection_profile",
           "cfg_yara_rules_dir"
         ],
         "title": "UiSettingsResponse",
@@ -3217,6 +3532,52 @@
           "models"
         ],
         "title": "UiSubscriptionStatus",
+        "type": "object"
+      },
+      "UiSuppressionCreated": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "actor",
+          "reason",
+          "created_at",
+          "expires_at"
+        ],
+        "title": "UiSuppressionCreated",
         "type": "object"
       },
       "UiSystem": {
@@ -3852,6 +4213,119 @@
         "tags": [
           "local agent settings"
         ]
+      }
+    },
+    "/api/ui/analyses/{analysis_id}/findings": {
+      "get": {
+        "operationId": "analysis_findings_api_ui_analyses__analysis_id__findings_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "suppressed",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Suppressed"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiFindingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Analysis Findings"
+      }
+    },
+    "/api/ui/analyses/{analysis_id}/findings/{finding_id}/suppress": {
+      "post": {
+        "operationId": "suppress_analysis_finding_api_ui_analyses__analysis_id__findings__finding_id__suppress_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "finding_id",
+            "required": true,
+            "schema": {
+              "title": "Finding Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiSuppressionCreated"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Suppress Analysis Finding"
       }
     },
     "/api/ui/analyses/{analysis_id}/lineage-filters": {

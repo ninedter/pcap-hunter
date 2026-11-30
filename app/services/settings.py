@@ -11,6 +11,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from app import config as C
+from app.detectors.profiles import load_detection_profile
 from app.pipeline.runner import PipelineOptions, resolve_packet_limit
 from app.security.egress import EgressKind, EgressPolicy, allows
 from app.utils.config_manager import usable_stored_provider_key
@@ -210,6 +211,9 @@ class RunSettings:
                 pick("osint_top_n", "cfg_osint_top_ips", "PCAP_HUNTER_OSINT_TOP_IPS", C.OSINT_TOP_IPS_DEFAULT),
                 "osint_top_n",
             ),
+            detection_profile=load_detection_profile(
+                str(pick("detection_profile", "cfg_detection_profile", "PCAP_HUNTER_DETECTION_PROFILE", "default"))
+            ).name,
         )
 
         # Disabled LLM work must not fail an offline detector run because an
@@ -374,6 +378,8 @@ def run_profile(
         },
         "tool_versions": dict(sorted(tool_versions.items())),
         "rules_sha256": rules_sha256,
+        "detection_profile_hash": load_detection_profile(options.detection_profile).sha256,
+        "detection_profile": options.detection_profile,
         "coverage_limits": {
             "zeek_analysis_max_rows": C.ZEEK_ANALYSIS_MAX_ROWS,
             "zeek_display_rows": C.ZEEK_DISPLAY_ROWS,
@@ -401,6 +407,7 @@ def effective_option_snapshot(settings: RunSettings) -> dict[str, object]:
         "pre_count": options.pre_count,
         "pyshark_packet_limit": resolve_packet_limit(options.pyshark_packet_limit),
         "osint_top_n": options.osint_top_n,
+        "detection_profile": options.detection_profile,
         "osint_cache_enabled": settings.osint_cache_enabled,
         "_llm_provider": settings.llm.provider,
         "_llm_model": settings.llm.model,

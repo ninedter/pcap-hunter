@@ -292,6 +292,8 @@ The generated OpenAPI tables below list **schema-declared** FastAPI responses on
 | Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/indicator` | case-scoped agent (`pha_`) | Indicator | `200`, `422` |
 | Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/manifest` | case-scoped agent (`pha_`) | Manifest | `200`, `422` |
 | Case-Scoped Agents | `GET` | `/api/v1/cases/{case_id}/analyses` | case-scoped agent (`pha_`) | Analyses | `200`, `422` |
+| findings | `GET` | `/api/v1/analyses/{analysis_id}/findings` | see route docs | List Findings | `200`, `422` |
+| findings | `POST` | `/api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress` | see route docs | Suppress Finding | `201`, `422` |
 
 ### OpenAPI Operations
 
@@ -388,6 +390,7 @@ Request body (required): `multipart/form-data`
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
+| `detection_profile` | string | no | `"default"` | — |
 | `egress_policy` | string | no | — | enum: `offline`, `intel-only`, `full` |
 | `name` | string | no | — | — |
 | `osint_enabled` | boolean | no | `false` | — |
@@ -740,6 +743,30 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
+#### findings (OpenAPI)
+
+**`GET /api/v1/analyses/{analysis_id}/findings`** — List Findings
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `suppressed` | `query` | boolean (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Schema-declared responses: `200` (Successful Response: `application/json` (`UiFindingsResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`** — Suppress Finding
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `finding_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `SuppressionRequest`.
+
+Schema-declared responses: `201` (Successful Response: `application/json` (`UiSuppressionCreated`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
 ### OpenAPI Component Schemas
 
 **`Body_submit_api_v1_agent_captures_post`**
@@ -854,6 +881,67 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 | `job_id` | string | yes | — | — |
 | `links` | `JobLinks` | yes | — | — |
 | `status` | string | yes | — | — |
+
+**`SuppressionRequest`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `entity_type` | string (nullable) | no | — | — |
+| `entity_value` | string (nullable) | no | — | — |
+| `expires_at` | string (date-time) (nullable) | no | — | — |
+| `reason` | string | yes | — | length: 1..2000 |
+| `scope` | string | yes | — | enum: `finding`, `entity`, `detector_entity` |
+
+**`UiEvidenceRef`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `dst` | string (nullable) | yes | — | — |
+| `frames` | array[integer] | yes | — | — |
+| `source` | string | yes | — | — |
+| `src` | string (nullable) | yes | — | — |
+| `t0` | number (nullable) | yes | — | — |
+| `t1` | number (nullable) | yes | — | — |
+| `uid` | string (nullable) | yes | — | — |
+
+**`UiFinding`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `category` | string | yes | — | — |
+| `confidence` | number | yes | — | — |
+| `detector` | string | yes | — | — |
+| `detector_version` | string | yes | — | — |
+| `entities` | object | yes | — | — |
+| `evidence_refs` | array[`UiEvidenceRef`] | yes | — | — |
+| `id` | string | yes | — | — |
+| `mitre_techniques` | array[string] | yes | — | — |
+| `schema_version` | integer | yes | — | — |
+| `severity` | string | yes | — | — |
+| `summary` | string | yes | — | — |
+| `suppressed` | boolean | yes | — | — |
+| `suppression_reason` | string (nullable) | yes | — | — |
+| `title` | string | yes | — | — |
+
+**`UiFindingsResponse`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `analysis_id` | string | yes | — | — |
+| `detection_profile_hash` | string (nullable) | yes | — | — |
+| `detector_versions` | object | yes | — | — |
+| `findings` | array[`UiFinding`] | yes | — | — |
+
+**`UiSuppressionCreated`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `actor` | string | yes | — | — |
+| `created_at` | string | yes | — | — |
+| `expires_at` | string (nullable) | yes | — | — |
+| `id` | integer | yes | — | — |
+| `reason` | string | yes | — | — |
+| `scope` | string | yes | — | — |
 
 **`UpdateKeyRequest`**
 

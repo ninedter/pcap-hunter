@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.utils.export import _sanitize_csv_value
 
 # Namespace UUID for deterministic STIX ID generation
@@ -132,7 +133,7 @@ class IOCExporter:
             )
 
         # Extract JA3 fingerprints
-        for ja3 in artifacts.get("ja3", []):
+        for ja3, context in ja3_artifact_contexts(artifacts).items():
             ja3_info = self.osint.get("ja3", {}).get(ja3, {})
             tags = []
             if ja3_info.get("malware"):
@@ -144,7 +145,7 @@ class IOCExporter:
                 IOCRecord(
                     ioc_type="ja3",
                     value=ja3,
-                    context="TLS handshake",
+                    context=context,
                     priority_score=self.scores.get(ja3, 0.0),
                     osint_summary=ja3_info,
                     tags=tags,

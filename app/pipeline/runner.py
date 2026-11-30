@@ -43,6 +43,7 @@ from app.analysis.visibility import build_capture_metrics
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.carve import CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
+from app.pipeline.http_analysis import analyze_http
 from app.pipeline.pcap_count import count_packets_fast
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
@@ -55,6 +56,8 @@ from app.pipeline.zeek import (
     merge_zeek_dns,
     run_zeek,
 )
+from app.pipeline.zeek_files import extract_file_hashes
+from app.pipeline.zeek_notice import analyze_notices
 from app.security.egress import EgressPolicy
 from app.threat_intel.attack_mapping import ATTACKMapper
 from app.utils.retention import carved_ttl_days
@@ -80,6 +83,9 @@ WARNING_DNS_ANALYSIS_FAILED = "dns_analysis_failed"
 WARNING_TLS_CERTS_FAILED = "tls_certs_failed"
 WARNING_BEACON_FAILED = "beacon_failed"
 WARNING_CARVE_FAILED = "carve_failed"
+WARNING_HTTP_ANALYSIS_FAILED = "http_analysis_failed"
+WARNING_ZEEK_NOTICE_FAILED = "zeek_notice_failed"
+WARNING_ZEEK_FILES_FAILED = "zeek_files_failed"
 
 
 def _derive_run_id(case_id: str) -> str:
@@ -155,6 +161,9 @@ class PipelineResult:
     dns_analysis: dict = field(default_factory=dict)
     tls_analysis: dict = field(default_factory=dict)
     beacon_df_records: list[dict] = field(default_factory=list)
+    http_analysis: dict = field(default_factory=dict)
+    notice_analysis: dict = field(default_factory=dict)
+    zeek_file_hashes: list = field(default_factory=list)
 
     # Intermediate state — available to callers (e.g. Streamlit) that need to run
     # further stages (YARA, OSINT, JA3) on top of the runner output.  Not serialized
@@ -182,6 +191,9 @@ class PipelineResult:
             "dns_analysis": dict(self.dns_analysis),
             "tls_analysis": dict(self.tls_analysis),
             "beacon_df_records": list(self.beacon_df_records),
+            "http_analysis": dict(self.http_analysis),
+            "notice_analysis": dict(self.notice_analysis),
+            "zeek_file_hashes": list(self.zeek_file_hashes),
         }
 
 
@@ -205,9 +217,30 @@ def resolve_packet_limit(value: int | None) -> int:
 
 
 # Zeek logs whose full tables an analyzer reads: ``analyze_dns`` and ``merge_zeek_dns``
-# read dns.log, ``analyze_certificates`` reads ssl.log. Every other log is only stored
-# and displayed, so it is loaded at display size and never held in memory in full.
-ZEEK_ANALYZED_LOGS = frozenset({"dns.log", "ssl.log"})
+# read dns.log, ``analyze_certificates`` reads ssl.log, and the http/notice/files
+# detectors read those three logs. Every other log is only stored and displayed,
+# so it is loaded at display size and never held in memory in full.
+ZEEK_ANALYZED_LOGS = frozenset({"dns.log", "ssl.log", "http.log", "notice.log", "files.log"})
+
+
+def _run_detector(frame: pd.DataFrame | None, fn: Callable) -> tuple[dict | None, Exception | None]:
+    """Call one Zeek-log detector. The frame is not retained after the call.
+
+    Args:
+        frame: Loaded log, or None when that log was not produced.
+        fn: Detector entry point. It must copy what it needs and return a dict.
+
+    Returns:
+        ``(result, None)`` on success, ``(None, None)`` when there is no log,
+        ``(None, exc)`` when the detector raised.
+    """
+    if frame is None:
+        return None, None
+    try:
+        result = fn(frame)
+    except Exception as exc:
+        return None, exc
+    return result if isinstance(result, dict) else {}, None
 
 
 def _zeek_row_accounting(full: pd.DataFrame, display: pd.DataFrame, *, analyzed_log: bool = True) -> dict:
@@ -297,6 +330,9 @@ def run_pipeline(
     tls_result: dict = {}
     beacon_records: list[dict] = []
     carved: list[dict] = []
+    http_analysis: dict = {}
+    notice_analysis: dict = {}
+    zeek_file_hashes: list[dict] = []
 
     def _emit_heartbeat() -> None:
         if heartbeat is not None:
@@ -524,6 +560,15 @@ def run_pipeline(
     if options.do_carve:
         jobs.append((_run_carve, progress.start_phase("HTTP carving (tshark)")))
 
+    # Detector outputs are plain dicts. The frames themselves must not be named
+    # here: the coverage test weakrefs the full tables and expects them gone
+    # once this block releases zeek_full.
+    http_out: dict | None = None
+    notice_out: dict | None = None
+    files_out: dict | None = None
+    http_err: Exception | None = None
+    notice_err: Exception | None = None
+    files_err: Exception | None = None
     if jobs:
         with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
             futures = [pool.submit(fn, h) for fn, h in jobs]
@@ -531,8 +576,15 @@ def run_pipeline(
                 for fut in as_completed(futures):
                     fut.result()
             finally:
-                # The analyzers are the last readers of the full tables; drop them
-                # before ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
+                # Copy what the detectors need, then drop the full tables before
+                # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
+                http_out, http_err = _run_detector(zeek_full.get("http.log") if zeek_full else None, analyze_http)
+                notice_out, notice_err = _run_detector(
+                    zeek_full.get("notice.log") if zeek_full else None, analyze_notices
+                )
+                files_out, files_err = _run_detector(
+                    zeek_full.get("files.log") if zeek_full else None, extract_file_hashes
+                )
                 zeek_full = {}
         _emit_heartbeat()
     zeek_full = {}
@@ -558,6 +610,30 @@ def run_pipeline(
         elif name == "carve":
             carved = out["result"]
 
+    # Zeek-log detectors are not part of the canonical fan-out. Record them after
+    # that order is fixed so dns→tls→beacon→carve stays stable.
+    if http_err is not None:
+        logger.warning("HTTP analysis failed: %s", http_err)
+        warnings.append(WARNING_HTTP_ANALYSIS_FAILED)
+    elif http_out is not None:
+        stages_run.append("http_analysis")
+        http_analysis = http_out
+        features["http_analysis"] = http_out
+    if notice_err is not None:
+        logger.warning("Zeek notice analysis failed: %s", notice_err)
+        warnings.append(WARNING_ZEEK_NOTICE_FAILED)
+    elif notice_out is not None:
+        stages_run.append("zeek_notice")
+        notice_analysis = notice_out
+        features["notice_analysis"] = notice_out
+    if files_err is not None:
+        logger.warning("Zeek files.log analysis failed: %s", files_err)
+        warnings.append(WARNING_ZEEK_FILES_FAILED)
+    elif files_out is not None:
+        stages_run.append("zeek_files")
+        zeek_file_hashes = list(files_out.get("files") or [])
+        features["zeek_file_hashes"] = zeek_file_hashes
+
     # Carve hash-backfill (moved out of the worker so no thread mutates `features`).
     if carved:
         for item in carved:
@@ -565,6 +641,15 @@ def run_pipeline(
             if sha:
                 features["artifacts"]["hashes"].append(sha)
         features["artifacts"]["hashes"] = uniq_sorted(features["artifacts"]["hashes"])
+    if zeek_file_hashes:
+        artifacts = features.setdefault("artifacts", {})
+        hashes = list(artifacts.get("hashes") or [])
+        for record in zeek_file_hashes:
+            for key in ("md5", "sha1", "sha256"):
+                digest = str(record.get(key) or "").strip().lower()
+                if digest:
+                    hashes.append(digest)
+        artifacts["hashes"] = uniq_sorted(hashes)
 
     partial_mapping = ATTACKMapper().map_analysis(
         features=features,
@@ -594,6 +679,9 @@ def run_pipeline(
         dns_analysis=dns_result,
         tls_analysis=tls_result,
         beacon_df_records=beacon_records,
+        http_analysis=http_analysis,
+        notice_analysis=notice_analysis,
+        zeek_file_hashes=zeek_file_hashes,
         features=features,
         zeek_tables=zeek_tables,
         zeek_log_paths=zeek_log_paths,

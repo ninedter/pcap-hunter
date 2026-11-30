@@ -89,9 +89,8 @@ fix-permissions:
 #
 # Mirrors the Dockerfile: the web-builder stage runs `npm ci` + `npm run
 # build:web` and copies dist/client/ into app/web/static/, and the runtime CMD
-# is `uvicorn app.web.app:create_app --factory --port 8501`. The only
-# difference is the bind address: loopback here, because there is no container
-# boundary in front of it.
+# is `uvicorn app.web.app:create_app --factory --port 8501`. The host binds
+# to loopback and explicitly selects socket-free in-process capture parsing.
 # -------------------------------------------------------------------------
 
 WEB_UI_DIR := web
@@ -103,10 +102,10 @@ web-build:
 	cp -R $(WEB_UI_DIR)/dist/client/. $(WEB_STATIC_DIR)/
 
 run-web: web-build
-	PYTHONPATH=. uvicorn app.web.app:create_app --factory --host 127.0.0.1 --port 8501
+	PCAP_HUNTER_CAPTURE_EXECUTION=in-process PYTHONPATH=. uvicorn app.web.app:create_app --factory --host 127.0.0.1 --port 8501
 
 run-jobs:
-	PYTHONPATH=. $(PYTHON) -m app.services.jobs
+	PCAP_HUNTER_CAPTURE_EXECUTION=in-process PYTHONPATH=. $(PYTHON) -m app.services.jobs
 
 # -------------------------------------------------------------------------
 # Dependency locks
@@ -180,10 +179,10 @@ docker-verify:
 # -------------------------------------------------------------------------
 
 run-api:
-	PYTHONPATH=. uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
+	PCAP_HUNTER_CAPTURE_EXECUTION=in-process PYTHONPATH=. uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
 
 run-api-dev:
-	PYTHONPATH=. uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000 --reload --log-level debug
+	PCAP_HUNTER_CAPTURE_EXECUTION=in-process PYTHONPATH=. uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000 --reload --log-level debug
 
 smoke-api:
 	@bash scripts/api_smoke_test.sh

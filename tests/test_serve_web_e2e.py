@@ -42,6 +42,8 @@ def test_parent_storage_overrides_stay_inside_the_runtime_root(tmp_path: Path) -
     parent = {key: str(outside / key) for key in serve.storage_override_keys(_PATHS_SOURCE)}
     parent["HOME"] = str(outside / "home")
     parent["PCAP_HUNTER_EGRESS_POLICY"] = "full"
+    parent["PCAP_HUNTER_CAPTURE_EXECUTION"] = "container"
+    parent["PCAP_HUNTER_JOBS_MODE"] = "external"
     isolated = serve.isolated_environment(runtime, _PATHS_SOURCE, parent)
 
     for key in serve.storage_override_keys(_PATHS_SOURCE):
@@ -51,6 +53,8 @@ def test_parent_storage_overrides_stay_inside_the_runtime_root(tmp_path: Path) -
             assert key not in isolated
     assert isolated["HOME"] == str(runtime / "home")
     assert isolated["PCAP_HUNTER_EGRESS_POLICY"] == "offline"
+    assert isolated["PCAP_HUNTER_CAPTURE_EXECUTION"] == "in-process"
+    assert isolated["PCAP_HUNTER_JOBS_MODE"] == "in-process"
 
     from app.services.paths import DataPaths
 
@@ -84,6 +88,8 @@ def test_apply_removes_the_parent_database_override(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACTS_DIR", str(tmp_path / "real-carved"))
     monkeypatch.setenv("PCAP_HUNTER_API_REPORTS_DIR", str(tmp_path / "real-reports"))
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "legacy-reports"))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", "external")
     pinned = ("PCAP_HUNTER_DATA_DIR", "HOME", "USERPROFILE", "PCAP_HUNTER_EGRESS_POLICY", "PCAP_HUNTER_API_WORKERS")
     previous = {key: os.environ.get(key) for key in pinned}
 
@@ -94,6 +100,8 @@ def test_apply_removes_the_parent_database_override(tmp_path: Path, monkeypatch:
         assert "PCAP_HUNTER_API_UPLOADS_DIR" not in os.environ
         assert "PCAP_HUNTER_API_ARTIFACTS_DIR" not in os.environ
         assert os.environ["PCAP_HUNTER_DATA_DIR"] == str(runtime / "data")
+        assert os.environ["PCAP_HUNTER_CAPTURE_EXECUTION"] == "in-process"
+        assert os.environ["PCAP_HUNTER_JOBS_MODE"] == "in-process"
         from app.services.paths import DataPaths
 
         resolved = DataPaths.resolve()
@@ -128,9 +136,11 @@ def test_config_manager_uses_a_fresh_key_inside_the_runtime(tmp_path: Path, monk
         changed_keys = set(serve.storage_override_keys(_PATHS_SOURCE)) | {
             "HOME",
             "PCAP_HUNTER_API_WORKERS",
+            "PCAP_HUNTER_CAPTURE_EXECUTION",
             "PCAP_HUNTER_CONFIG_KEY",
             "PCAP_HUNTER_CONFIG_KEY_FILE",
             "PCAP_HUNTER_EGRESS_POLICY",
+            "PCAP_HUNTER_JOBS_MODE",
             "USERPROFILE",
         }
         for key in changed_keys:

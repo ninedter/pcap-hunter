@@ -1286,6 +1286,7 @@ def _worker_run(
     from app.database.repository import CaseRepository as Repo
     from app.pipeline.progress import CallbackProgress, ProgressEvent
     from app.pipeline.runner import PipelineOptions, run_pipeline
+    from app.services.capture_job import CaptureConfigurationError, capture_execution, run_capture_job
 
     repo = Repo(db_path=db_path, job_lease=lease)
 
@@ -1345,7 +1346,6 @@ def _worker_run(
 
             from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
             from app.security.capture_guard import guarded_parser_commands
-            from app.services.capture_job import capture_execution, run_capture_job
 
             execution = capture_execution(capture_mode)
             yara_results = None
@@ -1439,6 +1439,8 @@ def _worker_run(
                 if isinstance(exc, JobKindError)
                 else "evidence_persistence_failed"
                 if isinstance(exc, EvidencePersistenceError)
+                else "capture_execution_unavailable"
+                if isinstance(exc, CaptureConfigurationError)
                 else "pipeline_error"
             )
             detail = str(exc)[:500]

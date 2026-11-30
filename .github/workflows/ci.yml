@@ -447,10 +447,18 @@ jobs:
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install --with-deps chromium
+      - name: Disable Docker for host capture parsing
+        run: |
+          # The hosted Ubuntu runner starts Docker, which the in-process worker rejects.
+          sudo systemctl stop docker.socket docker.service
+          sudo rm -f /run/docker.sock
+          test ! -e /var/run/docker.sock
+          test ! -L /var/run/docker.sock
       - name: Run workbench smokes
         working-directory: web
         env:
           PCAP_HUNTER_PYTHON: ${{ runner.temp }}/e2e-venv/bin/python
+          PCAP_HUNTER_CAPTURE_EXECUTION: in-process
         run: npm run test:e2e
       - name: Upload the Playwright report
         if: failure()

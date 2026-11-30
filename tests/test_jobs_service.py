@@ -234,6 +234,83 @@ def test_container_failure_does_not_execute_in_process(repo, monkeypatch):
     assert job.result_json is None
 
 
+@pytest.mark.parametrize(
+    ("setting", "value", "docker_status"),
+    [
+        ("PCAP_HUNTER_JOB_IMAGE", None, None),
+        ("PCAP_HUNTER_JOB_IMAGE", " ", None),
+        ("PCAP_HUNTER_JOB_IMAGE", "missing-parser:latest", 404),
+        ("PCAP_HUNTER_JOB_STAGING", None, None),
+        ("PCAP_HUNTER_JOB_STAGING", "missing", None),
+        ("PCAP_HUNTER_JOB_INPUT_STAGING", "missing", None),
+        ("PCAP_HUNTER_DOCKER_SOCKET", "missing.sock", None),
+        ("PCAP_HUNTER_JOB_STAGING_VOLUME", "missing-volume", 404),
+    ],
+)
+def test_container_configuration_failure_is_actionable(
+    repo, monkeypatch, tmp_path, caplog, setting, value, docker_status
+):
+    from app.pipeline import runner
+    from app.services import job_worker
+    from app.services.job_container import Docker, DockerError, DockerUnavailable
+
+    for key in (
+        "PCAP_HUNTER_JOB_INPUT_STAGING",
+        "PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME",
+        "PCAP_HUNTER_JOB_STAGING_VOLUME",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(CAPTURE.parent))
+    monkeypatch.setenv("PCAP_HUNTER_JOB_IMAGE", "pcap-hunter:latest")
+    monkeypatch.setenv("PCAP_HUNTER_JOB_STAGING", str(tmp_path))
+    if value is None:
+        monkeypatch.delenv(setting)
+    else:
+        if setting in {"PCAP_HUNTER_JOB_STAGING", "PCAP_HUNTER_JOB_INPUT_STAGING", "PCAP_HUNTER_DOCKER_SOCKET"}:
+            value = str(tmp_path / value)
+        monkeypatch.setenv(setting, value)
+
+    def docker_json(self, method, path):
+        assert method == "GET"
+        if setting == "PCAP_HUNTER_DOCKER_SOCKET":
+            raise DockerUnavailable("Docker daemon is unreachable")
+        if setting == "PCAP_HUNTER_JOB_IMAGE" and docker_status:
+            assert path == "/images/missing-parser%3Alatest/json"
+            raise DockerError(docker_status)
+        if setting == "PCAP_HUNTER_JOB_STAGING_VOLUME":
+            if path.startswith("/images/"):
+                return {"Os": "linux", "Architecture": "arm64", "Id": "sha256:" + "a" * 64}
+            if path == "/info":
+                return {"SecurityOptions": ["name=seccomp,profile=builtin"]}
+            if path.startswith("/containers/json?"):
+                return []
+            assert path == "/volumes/missing-volume"
+            raise DockerError(docker_status)
+        pytest.fail("Missing local configuration should be rejected before contacting Docker")
+
+    def unexpected_fallback(**kwargs):
+        pytest.fail("Container execution must never fall back")
+
+    monkeypatch.setattr(Docker, "json", docker_json)
+    monkeypatch.setattr(runner, "run_pipeline", unexpected_fallback)
+    job_id = enqueue(repo)
+    job = repo.get_job(job_id)
+    lease = jobs.claim_job(repo, job_id, expected_owner=job.owner_token)
+
+    job_worker._worker_run(job_id, str(repo._db_path), job.pcap_path, job_worker._job_options(job), lease=lease)
+
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.FAILED
+    assert job.error_code == "capture_execution_unavailable"
+    assert setting in job.error_detail
+    assert "PCAP_HUNTER_CAPTURE_EXECUTION=in-process" in job.error_detail
+    assert str(tmp_path) not in job.error_detail
+    assert job.error_detail in caplog.text
+    assert "KeyError" not in caplog.text
+    assert job.result_json is None
+
+
 def test_external_startup_refuses_in_process_with_docker_socket(monkeypatch, tmp_path):
     socket = tmp_path / "docker.sock"
     socket.touch()

@@ -68,8 +68,8 @@ def isolated_environment(
 ) -> dict[str, str]:
     """Copy ``base_env`` with storage and configuration key overrides removed.
 
-    ``PCAP_HUNTER_DATA_DIR`` is then set to ``runtime_root / data``. Home and
-    the egress policy are pinned so the smoke cannot use the parent shell.
+    ``PCAP_HUNTER_DATA_DIR`` is then set to ``runtime_root / data``. The smoke
+    uses a fresh home, offline egress and embedded host parsing.
 
     Args:
         runtime_root: Fresh directory used by this server.
@@ -88,6 +88,8 @@ def isolated_environment(
         env["USERPROFILE"] = env["HOME"]
     env["PCAP_HUNTER_EGRESS_POLICY"] = "offline"
     env["PCAP_HUNTER_API_WORKERS"] = "1"
+    env["PCAP_HUNTER_CAPTURE_EXECUTION"] = "in-process"
+    env["PCAP_HUNTER_JOBS_MODE"] = "in-process"
     return env
 
 
@@ -105,10 +107,7 @@ def apply_isolated_environment(runtime_root: Path, source: str | None = None) ->
     env = isolated_environment(runtime_root, text)
     for key in os.environ.keys() - env.keys():
         os.environ.pop(key, None)
-    for key in ("PCAP_HUNTER_DATA_DIR", "HOME", "PCAP_HUNTER_EGRESS_POLICY", "PCAP_HUNTER_API_WORKERS"):
-        os.environ[key] = env[key]
-    if os.name == "nt":
-        os.environ["USERPROFILE"] = env["USERPROFILE"]
+    os.environ.update(env)
     (runtime_root / "data").mkdir(parents=True, exist_ok=True)
     (runtime_root / "home").mkdir(parents=True, exist_ok=True)
     return env

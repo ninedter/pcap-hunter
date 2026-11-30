@@ -148,6 +148,43 @@
         "tp": 0
       }
     },
+    "benign/windows_update_tls": {
+      "beacon": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dga": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dns_tunnel": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "exfil": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "fast_flux": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "ja3_malware": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "tls_cert_alerts": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      }
+    },
     "malicious/bad_cert_c2": {
       "beacon": {
         "fn": 0,
@@ -450,6 +487,7 @@
     "benign/ipv6_traffic",
     "benign/noisy_cdn_dns",
     "benign/polling_heartbeat",
+    "benign/windows_update_tls",
     "malicious/bad_cert_c2",
     "malicious/dga_burst",
     "malicious/dns_tunnel",
@@ -459,7 +497,7 @@
     "malicious/late_critical_ioc",
     "malicious/low_and_slow_beacon"
   ],
-  "fixture_sha256": "5bce26a29aa1be99e8e4a527eb25a1d37cc0ad9418a9d3b8e7509051843c5812",
+  "fixture_sha256": "747783196ca0ca44d4fdf7fef612ee9aab65d6522f7fc8495df962cfa43c2169",
   "metrics": {
     "beacon": {
       "benign_fp": 2,
@@ -555,6 +593,15 @@
       "ja3_malware": [],
       "tls_cert_alerts": []
     },
+    "benign/windows_update_tls": {
+      "beacon": [],
+      "dga": [],
+      "dns_tunnel": [],
+      "exfil": [],
+      "fast_flux": [],
+      "ja3_malware": [],
+      "tls_cert_alerts": []
+    },
     "malicious/bad_cert_c2": {
       "beacon": [],
       "dga": [],
@@ -565,7 +612,7 @@
         [
           "10.17.0.5",
           "93.184.216.34",
-          "72a589da586844d7f0818ce684948eea"
+          "6734f37431670b3ab4292b8f60f29984"
         ]
       ],
       "tls_cert_alerts": [
@@ -712,7 +759,7 @@
         [
           "10.17.0.5",
           "93.184.216.34",
-          "72a589da586844d7f0818ce684948eea"
+          "6734f37431670b3ab4292b8f60f29984"
         ]
       ],
       "tls_cert_alerts": []

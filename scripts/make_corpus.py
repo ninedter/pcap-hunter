@@ -19,7 +19,9 @@ CLIENT = "10.17.0.5"
 DNS_SERVER = "10.17.0.1"
 EXAMPLE_IP = "93.184.216.34"
 BENIGN_IP = "151.101.1.69"
-C2_JA3 = "72a589da586844d7f0818ce684948eea"
+SHARED_WINDOWS_JA3 = "72a589da586844d7f0818ce684948eea"
+TRICKBOT_JA3 = "6734f37431670b3ab4292b8f60f29984"
+ORDINARY_JA3S = "3f4e5d6c7b8a9012a3b4c5d6e7f8091a"
 UNKNOWN_JA3 = "0" * 32
 FLOW_SAMPLE_CAP = 5000  # app.config.MAX_FLOW_SAMPLES at corpus creation
 DETECTORS = ("beacon", "dga", "dns_tunnel", "fast_flux", "tls_cert_alerts", "ja3_malware", "exfil")
@@ -210,6 +212,26 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         )
     )
 
+    cases.append(
+        _case(
+            "benign",
+            "windows_update_tls",
+            "Ordinary Windows update-style TLS session with a shared client JA3 and non-C2 server JA3S",
+            ssl=[
+                _ssl(
+                    0,
+                    BENIGN_IP,
+                    name="updates.service.test",
+                    ja3=SHARED_WINDOWS_JA3,
+                    ja3s=ORDINARY_JA3S,
+                )
+            ],
+            limitations=[
+                "The synthetic server JA3S represents an ordinary non-C2 response, not an observed vendor hash."
+            ],
+        )
+    )
+
     upload = [
         _flow(
             CLIENT,
@@ -340,7 +362,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         0,
         EXAMPLE_IP,
         name="control.service.test",
-        ja3=C2_JA3,
+        ja3=TRICKBOT_JA3,
         subject="CN=control.service.test",
         issuer="CN=control.service.test",
         not_valid_before="2020-01-01T00:00:00Z",
@@ -351,14 +373,14 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         _case(
             "malicious",
             "bad_cert_c2",
-            "C2 endpoint with a self-signed expired certificate and known malware JA3",
+            "C2 endpoint with a self-signed expired certificate and unambiguous Trickbot JA3",
             ssl=[bad_ssl],
             expected={
                 "tls_cert_alerts": [
                     {"dst_ip": EXAMPLE_IP, "type": "self_signed"},
                     {"dst_ip": EXAMPLE_IP, "type": "expired"},
                 ],
-                "ja3_malware": [{"src": CLIENT, "dst": EXAMPLE_IP, "ja3": C2_JA3}],
+                "ja3_malware": [{"src": CLIENT, "dst": EXAMPLE_IP, "ja3": TRICKBOT_JA3}],
             },
             limitations=["Zeek validation_status substitutes for certificate DER and does not test TShark extraction."],
         )
@@ -403,7 +425,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
     late_domain = "xkqjzvbnmwpl.test"
     late_dns.append(_dns(late_domain, 300))
     late_ssl = [_ssl(i, BENIGN_IP, name=f"node{i}.updates.test") for i in range(300)]
-    late_ssl.append(_ssl(300, EXAMPLE_IP, name="control.service.test", ja3=C2_JA3))
+    late_ssl.append(_ssl(300, EXAMPLE_IP, name="control.service.test", ja3=TRICKBOT_JA3))
     cases.append(
         _case(
             "malicious",
@@ -415,7 +437,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             expected={
                 "beacon": [{"src": CLIENT, "dst": EXAMPLE_IP, "port": 4444}],
                 "dga": [late_domain],
-                "ja3_malware": [{"src": CLIENT, "dst": EXAMPLE_IP, "ja3": C2_JA3}],
+                "ja3_malware": [{"src": CLIENT, "dst": EXAMPLE_IP, "ja3": TRICKBOT_JA3}],
             },
             limitations=[
                 "Tests detector reachability beyond early samples, not UI payload rendering or packet lineage."

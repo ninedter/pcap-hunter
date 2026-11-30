@@ -11,7 +11,8 @@ import pytest
 from app.agents.registry import AgentRegistry
 from app.analysis.correlation import CorrelationResult, CorrelationSignal
 from app.analysis.narrator import TimelineEvent
-from app.database.models import IOC, Analysis, Case, IOCType
+from app.database import evidence_store
+from app.database.models import IOC, Analysis, Case, IOCType, Severity
 from app.database.repository import CaseRepository
 
 
@@ -88,3 +89,43 @@ def test_agent_retry_response_stays_flat_and_versioned(tmp_path):
         assert json.loads(raw)["case_id"] == "case1"
         assert json.loads(raw)["schema_version"] == 1
         assert registry.retry(conn, "actor", "key", "capture", "digest") == response
+
+
+def test_snapshot_keeps_id_and_serializes_outside_write_transaction(tmp_path, monkeypatch):
+    repo = CaseRepository(str(tmp_path / "evidence.db"))
+    repo.create_case(Case(id="case", title="Evidence"))
+    analysis = Analysis(
+        id="capture",
+        case_id="case",
+        pcap_hash="ab" * 32,
+        analyzed_at=datetime(2026, 4, 27, tzinfo=timezone.utc),
+        packet_count=2,
+        features={"flows": [{"src": "10.0.0.1", "dst": "10.0.0.2", "proto": "TCP", "count": 2}]},
+        iocs=[IOC(ioc_type=IOCType.DOMAIN, value="example.org", severity=Severity.HIGH)],
+    )
+
+    original = evidence_store.canonical
+    write_lock_states = []
+
+    def observe(value):
+        # A second SQLite connection can acquire a write lock while the
+        # snapshot is built only if the first writer has not started yet.
+        with repo._get_conn() as conn:
+            conn.execute("PRAGMA busy_timeout=0")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                write_lock_states.append(True)
+            else:
+                write_lock_states.append(False)
+        return original(value)
+
+    monkeypatch.setattr(evidence_store, "canonical", observe)
+    repo.save_analysis(analysis)
+    with repo._get_conn() as conn:
+        snapshot_id = conn.execute("SELECT snapshot_id FROM evidence_snapshots").fetchone()[0]
+        records = conn.execute("SELECT kind, position FROM evidence_records ORDER BY kind, position").fetchall()
+    assert snapshot_id == "fd9fe3144b773759f1f09a52758472bd3d53f11143b8481f5cc9c457b4f45be8"
+    assert [tuple(row) for row in records] == [("evidence", 0), ("flows", 0)]
+    assert write_lock_states and not any(write_lock_states)

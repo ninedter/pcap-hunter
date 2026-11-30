@@ -171,13 +171,13 @@ def test_analysis_and_evidence_persistence_are_atomic(environment, monkeypatch):
     before = repo.get_analysis("analysis-a")
     with registry.connection() as conn:
         snapshots = conn.execute("SELECT count(*) FROM evidence_snapshots").fetchone()[0]
-    original = EvidenceStore.capture
+    original = EvidenceStore.persist
 
-    def capture_then_fail(self, analysis, **kwargs):
-        original(self, analysis, **kwargs)
+    def persist_then_fail(self, prepared_snapshot, **kwargs):
+        original(self, prepared_snapshot, **kwargs)
         raise RuntimeError("simulated snapshot persistence failure")
 
-    monkeypatch.setattr(EvidenceStore, "capture", capture_then_fail)
+    monkeypatch.setattr(EvidenceStore, "persist", persist_then_fail)
     before.packet_count += 1
     before.iocs.append(IOC(ioc_type=IOCType.DOMAIN, value="rollback.invalid"))
     with pytest.raises(RuntimeError, match="snapshot persistence"):

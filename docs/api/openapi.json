@@ -3451,6 +3451,7 @@
     },
     "/api/v1/iocs.json": {
       "get": {
+        "description": "Page with the opaque `next_cursor` from the previous response.\n\nNumeric cursor values remain supported as deprecated row offsets.",
         "operationId": "iocs_json_api_v1_iocs_json_get",
         "parameters": [
           {
@@ -3602,7 +3603,7 @@
     },
     "/api/v1/iocs.stix": {
       "get": {
-        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor``\nas the JSON/CSV feeds and shares its limitation: it is not a snapshot, so\nrows can repeat or be skipped if the feed changes between pages (see\n``_build_filter``). The bundle itself carries no cursor; request pages with\n``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.",
+        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON\nfeed with the same filters. Numeric cursor values remain supported as\ndeprecated row offsets. STIX bundles do not include a cursor.",
         "operationId": "iocs_stix_dot",
         "parameters": [
           {
@@ -3754,7 +3755,7 @@
     },
     "/api/v1/iocs/stix": {
       "get": {
-        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor``\nas the JSON/CSV feeds and shares its limitation: it is not a snapshot, so\nrows can repeat or be skipped if the feed changes between pages (see\n``_build_filter``). The bundle itself carries no cursor; request pages with\n``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.",
+        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON\nfeed with the same filters. Numeric cursor values remain supported as\ndeprecated row offsets. STIX bundles do not include a cursor.",
         "operationId": "iocs_stix_path",
         "parameters": [
           {

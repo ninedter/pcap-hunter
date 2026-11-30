@@ -1178,6 +1178,11 @@ export interface components {
             };
             /** Evidence Refs */
             evidence_refs: components["schemas"]["UiEvidenceRef"][];
+            /**
+             * Evidence Sampled
+             * @default false
+             */
+            evidence_sampled: boolean;
             /** Id */
             id: string;
             /** Mitre Techniques */

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,6 +91,7 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
             {
                 "ts": CAPTURE_TS + 1000,
                 "uid": "Ctooearly",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 50000,
                 "id.resp_h": SERVER,
@@ -98,6 +100,7 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
             {
                 "ts": CAPTURE_TS + 1,
                 "uid": "Cforward",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 50000,
                 "id.resp_h": SERVER,
@@ -106,6 +109,7 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
             {
                 "ts": CAPTURE_TS + 1,
                 "uid": "Creverse",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 40000,
                 "id.resp_h": SERVER,
@@ -461,6 +465,7 @@ def test_runner_attaches_conn_uids_without_raising_the_display_loader_cap(tmp_pa
             {
                 "ts": CAPTURE_TS + 1,
                 "uid": "Cwired",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 50000,
                 "id.resp_h": SERVER,
@@ -581,6 +586,49 @@ def test_malformed_conn_rows_do_not_drop_later_matches_or_frames(tmp_path):
     assert survivor["evidence"][0]["source"] == "tshark.flow"
     assert survivor["evidence"][0]["frames"] == [11, 12]
     assert survivor["evidence"][0]["uid"] is None
+
+
+@pytest.mark.parametrize("fields", [{"proto": "icmp"}, {"ts": "invalid"}, {"ts": None}, {"duration": "invalid"}])
+def test_ineligible_conn_rows_neither_claim_nor_conflict_with_a_flow_uid(tmp_path, fields):
+    row = {
+        "ts": CAPTURE_TS,
+        "duration": 3,
+        "proto": "tcp",
+        "id.orig_h": CLIENT,
+        "id.orig_p": 50000,
+        "id.resp_h": SERVER,
+        "id.resp_p": 4444,
+    }
+    bad = row | {"uid": "Cbad"} | fields
+    flow = _flow(transport="tcp", frames=[7])
+    log = tmp_path / "conn.log"
+    attach_conn_uids([flow], _write_conn(log, [bad]))
+    assert flow["evidence"][0]["frames"] == [7]
+    assert flow["evidence"][0]["uid"] is None
+    attach_conn_uids([flow], _write_conn(log, [bad, row | {"uid": "Cgood"}]))
+    assert flow["uid"] == "Cgood"
+
+
+def test_conn_matching_needs_a_valid_flow_interval(tmp_path):
+    conn = _write_conn(
+        tmp_path / "conn.log",
+        [
+            {
+                "ts": CAPTURE_TS,
+                "duration": 3,
+                "uid": "Cgood",
+                "proto": "tcp",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+            }
+        ],
+    )
+    flow = _flow(transport="tcp", first_ts=None, last_ts=None, frames=[7])
+    attach_conn_uids([flow], conn)
+    assert flow["evidence"][0]["uid"] is None
+    assert flow["evidence"][0]["frames"] == [7]
 
 
 def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
@@ -978,6 +1026,35 @@ def test_registry_finding_preserves_every_file_uid_across_save_and_reopen(web_cl
     ]
 
 
+def test_sample_marker_survives_in_the_saved_finding_response(web_client, monkeypatch):
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    client, repo, _ = web_client
+    monkeypatch.setattr("app.web.app.get_repo", lambda: repo)
+    analysis = repo.get_analysis("analysis1")
+    notices = pd.DataFrame(
+        [
+            {
+                "ts": CAPTURE_TS + index,
+                "uid": f"Cnotice{index}",
+                "src": CLIENT,
+                "dst": SERVER,
+                "note": "Scan::Port_Scan",
+            }
+            for index in range(25)
+        ]
+    )
+    analysis.features["notice_analysis"] = analyze_notices(notices)
+    analysis.findings, analysis.detector_versions = run_detectors(DetectionContext(features=analysis.features))
+    repo.save_analysis(analysis)
+
+    response = client.get("/api/ui/analyses/analysis1/findings")
+    assert response.status_code == 200
+    finding = next(item for item in response.json()["findings"] if item["detector"] == "notice")
+    assert len(finding["evidence_refs"]) == 20
+    assert finding["evidence_sampled"] is True
+
+
 def _analysis(repo: CaseRepository, pcap: Path, *, pcap_hash: str = "ab" * 32) -> Analysis:
     repo.create_case(Case(id="case1", title="lineage"))
     analysis = Analysis(
@@ -1010,7 +1087,7 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
     )
     assert window.filter == (
         "ip.src == 10.0.0.5 && ipv6.dst == 2001:db8::1 && tcp.dstport == 4444 "
-        "&& frame.time_epoch >= 1700000000.500000 && frame.time_epoch <= 1700000001.000000"
+        "&& frame.time_epoch >= 1700000000.499999 && frame.time_epoch <= 1700000001.000001"
     )
     with pytest.raises(LineageError):
         build_lineage_filters(analysis, LineageQuery(src="1.2.3.4 && frame"))
@@ -1076,7 +1153,6 @@ def _install_export_fake(
     verify: bytes | None = None,
     write_code: int = 0,
     verify_code: int = 0,
-    on_write=None,
 ):
     written = pcapng if pcapng is not None else _pcapng(1)
     counted = verify if verify is not None else b"1\n"
@@ -1086,8 +1162,6 @@ def _install_export_fake(
     def _spawn(argv, env, *, pass_fds=()):
         calls.append((list(argv), env, pass_fds))
         if "-w" in argv:
-            if on_write is not None:
-                on_write(argv, pass_fds)
             proc = _FakeProcess(written, write_code)
         else:
             proc = _FakeProcess(counted, verify_code)
@@ -1295,33 +1369,25 @@ def test_export_rejects_a_stored_hash_mismatch_before_reading_frames(tmp_path, m
     payload = b"original-capture-bytes"
     pcap = roots["uploads"] / "demo.pcap"
     pcap.write_bytes(payload)
-    digest = _sha256(payload)
-    seen = {}
-
-    def _on_write(argv, pass_fds):
-        fd = pass_fds[0]
-        os.lseek(fd, 0, os.SEEK_SET)
-        seen["bytes"] = os.read(fd, 4096)
-        seen["source"] = argv[argv.index("-r") + 1]
-        pcap.write_bytes(b"swapped-after-open")
-
-    calls, _procs = _install_export_fake(monkeypatch, on_write=_on_write)
+    calls, _procs = _install_export_fake(monkeypatch)
     repo = CaseRepository(str(tmp_path / "cases.db"))
-    analysis = _analysis(repo, pcap, pcap_hash=digest)
-    with pytest.raises(LineageError) as changed:
-        export_supporting_zip(analysis, LineageQuery(frames=[4]))
-    assert changed.value.detail == "capture_changed_during_export"
-    assert seen["bytes"] == payload
-    assert seen["source"].startswith("/dev/fd/")
-    assert pcap.read_bytes() == b"swapped-after-open"
-
-    calls.clear()
-    pcap.write_bytes(payload)
-    analysis.pcap_hash = "ab" * 32
+    analysis = _analysis(repo, pcap, pcap_hash="ab" * 32)
     with pytest.raises(LineageError) as mismatch:
         export_supporting_zip(analysis, LineageQuery(frames=[4]))
     assert mismatch.value.status_code == 422
     assert mismatch.value.detail == "capture_hash_mismatch"
+    assert calls == []
+
+
+def test_capture_snapshot_respects_the_capture_input_budget(tmp_path, monkeypatch):
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["uploads"] / "source.pcap"
+    pcap.write_bytes(b"capture")
+    calls, _procs = _install_export_fake(monkeypatch)
+    monkeypatch.setenv("PCAP_HUNTER_API_MAX_PCAP_BYTES", "4")
+    with pytest.raises(LineageError) as too_large:
+        export_supporting_zip(Analysis(pcap_path=str(pcap)), LineageQuery(frames=[1]))
+    assert too_large.value.status_code == 413
+    assert too_large.value.detail == "supporting_capture_source_too_large"
     assert calls == []
 
 
@@ -1388,6 +1454,62 @@ def _write_indexed_pcap(path: Path, count: int) -> None:
         for number in range(1, count + 1)
     ]
     wrpcap(str(path), packets)
+
+
+def test_export_keeps_the_verified_snapshot_when_the_source_changes(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    from app.services import lineage
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["uploads"] / "source.pcap"
+    _write_indexed_pcap(pcap, 1)
+    original = pcap.read_bytes()
+    analysis = Analysis(pcap_path=str(pcap), pcap_hash=_sha256(original))
+    export_capture = lineage._write_supporting_capture
+
+    def edit_source_then_export(*args, **kwargs):
+        assert os.fstat(args[0]).st_ino != pcap.stat().st_ino
+        pcap.write_bytes(original[:-1] + b"\x02")
+        return export_capture(*args, **kwargs)
+
+    monkeypatch.setattr(lineage, "_write_supporting_capture", edit_source_then_export)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            extracted = Path(bundle.extract("supporting.pcapng", path=zip_path.parent))
+        packet = subprocess.run(
+            ["tshark", "-n", "-r", str(extracted), "-T", "fields", "-e", "udp.payload"],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+        assert manifest["capture_sha256"] == _sha256(original)
+        assert manifest["packet_count"] == 1
+        assert packet.stdout.strip() == "0001"
+    finally:
+        shutil.rmtree(zip_path.parent)
+
+
+def test_time_filter_keeps_a_nanosecond_packet_at_a_float_boundary(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    from scapy.all import IP, UDP, Ether, wrpcap
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["uploads"] / "nano.pcap"
+    stamp = Decimal("1700000000.000001050")
+    packet = Ether() / IP(src=CLIENT, dst=SERVER) / UDP(sport=50000, dport=443) / b"fixture"
+    packet.time = stamp
+    wrpcap(str(pcap), [packet], nano=True)
+    analysis = Analysis(pcap_path=str(pcap), pcap_hash=_sha256(pcap.read_bytes()))
+    zip_path = export_supporting_zip(analysis, LineageQuery(t0=float(stamp), t1=float(stamp)))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+        assert manifest["packet_count"] == 1
+        assert manifest["incomplete_search"] is False
+    finally:
+        shutil.rmtree(zip_path.parent)
 
 
 def test_export_output_cap_keeps_a_match_past_the_old_input_cap(tmp_path, monkeypatch):

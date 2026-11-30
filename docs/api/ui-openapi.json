@@ -2270,6 +2270,11 @@
             "title": "Evidence Refs",
             "type": "array"
           },
+          "evidence_sampled": {
+            "default": false,
+            "title": "Evidence Sampled",
+            "type": "boolean"
+          },
           "id": {
             "title": "Id",
             "type": "string"

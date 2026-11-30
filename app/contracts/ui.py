@@ -462,6 +462,7 @@ class UiFinding(UiModel):
     summary: str
     entities: dict[str, list[str]]
     evidence_refs: list[UiEvidenceRef]
+    evidence_sampled: bool = False
     mitre_techniques: list[str]
     suppressed: bool
     suppression_reason: str | None

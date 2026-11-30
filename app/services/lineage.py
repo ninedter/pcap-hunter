@@ -6,6 +6,7 @@ analysis path, never a path or display filter supplied by the caller.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import ipaddress
 import json
@@ -294,40 +295,23 @@ def _flow_frames(flow: dict[str, Any]) -> list[int]:
     return []
 
 
-def _intervals_overlap(
-    flow_start: float | None,
-    flow_end: float | None,
-    conn_start: float | None,
-    conn_end: float | None,
-) -> bool:
-    """True when the two closed intervals overlap. Missing times do not exclude a row."""
-    if conn_start is None or (flow_start is None and flow_end is None):
-        return True
-    start = flow_start if flow_start is not None else flow_end
-    end = flow_end if flow_end is not None else flow_start
-    if start is None or end is None:
-        return True
-    if start > end:
-        start, end = end, start
-    finish = conn_start if conn_end is None else conn_end
-    if finish < conn_start:
-        finish = conn_start
-    return conn_start <= end and start <= finish
+ConnIndex = dict[tuple[str, str, str, str, str], list[tuple[float, float, str]]]
 
 
-def _conn_bounds(row: dict[str, Any]) -> tuple[float | None, float | None]:
+def _conn_bounds(row: dict[str, Any]) -> tuple[float, float] | None:
     start = _float_or_none(row.get("ts"))
     if start is None:
-        return None, None
-    duration = _float_or_none(row.get("duration"))
-    if duration is None or duration < 0:
+        return None
+    raw_duration = row.get("duration")
+    if raw_duration in (None, "", "-") or (isinstance(raw_duration, float) and math.isnan(raw_duration)):
         return start, start
-    return start, start + duration
+    duration = _float_or_none(raw_duration)
+    if duration is None or duration < 0 or not math.isfinite(end := start + duration):
+        return None
+    return start, end
 
 
-def _index_conn_row(
-    index: dict[tuple[str, str, str, str, str], list[tuple[float | None, float | None, str]]], row: Any
-) -> None:
+def _index_conn_row(index: ConnIndex, row: Any) -> None:
     if not isinstance(row, dict):
         return
     uid = clean_uid(row.get("uid"))
@@ -335,10 +319,11 @@ def _index_conn_row(
     dst = _normal_host(row.get("id.resp_h"))
     sport = _port_text(row.get("id.orig_p"))
     dport = _port_text(row.get("id.resp_p"))
-    if not uid or not src or not dst or sport is None or dport is None:
+    transport = _transport(row.get("proto"))
+    if not uid or not src or not dst or sport is None or dport is None or not transport:
         return
-    start, end = _conn_bounds(row)
-    index.setdefault((src, sport, dst, dport, _transport(row.get("proto"))), []).append((start, end, uid))
+    if bounds := _conn_bounds(row):
+        index.setdefault((src, sport, dst, dport, transport), []).append((*bounds, uid))
 
 
 def attach_conn_uids(flows: list[dict[str, Any]], conn_log_path: str | None) -> None:
@@ -352,7 +337,7 @@ def attach_conn_uids(flows: list[dict[str, Any]], conn_log_path: str | None) -> 
     """
     if not flows:
         return
-    index: dict[tuple[str, str, str, str, str], list[tuple[float | None, float | None, str]]] = {}
+    index: ConnIndex = {}
     if conn_log_path:
         try:
             from app.pipeline.zeek import load_zeek_any
@@ -403,10 +388,7 @@ def attach_conn_uids(flows: list[dict[str, Any]], conn_log_path: str | None) -> 
         ]
 
 
-def _matching_uids(
-    flow: dict[str, Any],
-    index: dict[tuple[str, str, str, str, str], list[tuple[float | None, float | None, str]]],
-) -> list[str]:
+def _matching_uids(flow: dict[str, Any], index: ConnIndex) -> list[str]:
     src = _normal_host(flow.get("src"))
     dst = _normal_host(flow.get("dst"))
     sport = _port_text(flow.get("sport"))
@@ -418,17 +400,16 @@ def _matching_uids(
     transport = _transport(flow.get("transport")) or _transport(flow.get("proto"))
     first = _float_or_none(flow.get("first_ts"))
     last = _float_or_none(flow.get("last_ts"))
-    found: list[str] = []
-    seen: set[str] = set()
-    protos = (transport, "") if transport else ("",)
-    for key in ((src, sport, dst, dport), (dst, dport, src, sport)):
-        for proto in protos:
-            for conn_start, conn_end, uid in index.get((*key, proto), []):
-                if uid in seen or not _intervals_overlap(first, last, conn_start, conn_end):
-                    continue
-                seen.add(uid)
-                found.append(uid)
-    return found
+    if not transport or first is None or last is None or first > last:
+        return []
+    return list(
+        dict.fromkeys(
+            uid
+            for key in ((src, sport, dst, dport), (dst, dport, src, sport))
+            for conn_start, conn_end, uid in index.get((*key, transport), [])
+            if conn_start <= last and first <= conn_end
+        )
+    )
 
 
 def evidence_from_dns_records(records: Iterable[Any], *, limit: int = _EVIDENCE_CAP) -> list[dict[str, Any]]:
@@ -514,7 +495,7 @@ def lineage_from_display_tables(zeek_tables: dict[str, Any]) -> dict[str, list[d
 
 
 _SSL_MATCH_SECONDS = 1.0
-SslSessions = dict[tuple[str, str, str], list[tuple[float, str]]]
+SslSessions = dict[tuple[str, str, str, str], list[tuple[float, str]]]
 
 
 def evidence_for_zeek_ssl(entry: dict[str, Any]) -> dict[str, Any] | None:
@@ -542,15 +523,23 @@ def index_ssl_sessions(entries: list[dict[str, Any]]) -> SslSessions:
     for entry in entries:
         src, dst = _normal_host(entry.get("src")), _normal_host(entry.get("dst"))
         port = _port_text(entry.get("port"))
+        client_port = _port_text(entry.get("client_port"))
         ts = _float_or_none(entry.get("ts"))
         uid = clean_uid(entry.get("uid"))
-        if src and dst and port is not None and ts is not None and uid:
-            result.setdefault((src, dst, port), []).append((ts, uid))
+        if src and dst and port not in (None, "0") and client_port not in (None, "0") and ts is not None and uid:
+            result.setdefault((src, client_port, dst, port), []).append((ts, uid))
     return result
 
 
 def evidence_for_certificate_server(
-    *, server: str, port: int, client: str, frame: int | None, epoch: float | None, sessions: SslSessions
+    *,
+    server: str,
+    port: int,
+    client: str,
+    client_port: int,
+    frame: int | None,
+    epoch: float | None,
+    sessions: SslSessions,
 ) -> dict[str, Any] | None:
     """Trace the exact certificate frame, adding a Zeek UID only for a unique session."""
     src, dst = _normal_host(client), _normal_host(server)
@@ -558,7 +547,7 @@ def evidence_for_certificate_server(
     if src and dst and epoch is not None:
         matches = {
             identifier
-            for ts, identifier in sessions.get((src, dst, str(port)), [])
+            for ts, identifier in sessions.get((src, str(client_port), dst, str(port)), [])
             if abs(epoch - ts) <= _SSL_MATCH_SECONDS
         }
         if len(matches) == 1:
@@ -588,10 +577,11 @@ def _ip_clause(role: str, value: str) -> str:
 
 
 def _outward_time(value: float, *, upper: bool) -> str:
-    """Format an epoch bound outward to microsecond precision."""
+    """Enclose the float's rounding interval before rounding to microseconds."""
     if not math.isfinite(value) or abs(value) >= 2**53:
         raise LineageError(422, "invalid_time")
-    number = Decimal.from_float(value)
+    uncertainty = Decimal.from_float(math.ulp(value)) / 2
+    number = Decimal.from_float(value) + (uncertainty if upper else -uncertainty)
     rounded = number.quantize(_TIME_QUANTUM, rounding=ROUND_CEILING if upper else ROUND_FLOOR)
     return format(rounded, ".6f")
 
@@ -876,6 +866,36 @@ def _capture_version(fd: int) -> tuple[int, int, int]:
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+@contextmanager
+def _open_capture_snapshot(raw: str, workspace: Path) -> Iterator[int]:
+    """Give hashing and TShark a private read-only copy of the contained capture."""
+    path = workspace / "source.capture"
+    limit = int(os.getenv("PCAP_HUNTER_API_MAX_PCAP_BYTES", str(2 * 1024**3)))
+    try:
+        with os.fdopen(_open_contained_capture(raw), "rb") as source:
+            version = _capture_version(source.fileno())
+            remaining = version[0]
+            if remaining > limit:
+                raise LineageError(413, "supporting_capture_source_too_large")
+            with path.open("xb") as target:
+                while remaining:
+                    chunk = source.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise LineageError(422, "capture_changed_during_export")
+                    target.write(chunk)
+                    remaining -= len(chunk)
+            if _capture_version(source.fileno()) != version:
+                raise LineageError(422, "capture_changed_during_export")
+        path.chmod(stat.S_IRUSR)
+        with path.open("rb") as snapshot:
+            path.unlink()
+            yield snapshot.fileno()
+    except OSError as exc:
+        if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+            raise LineageError(507, "supporting_capture_storage_unavailable") from exc
+        raise
+
+
 def _read_stream(stream: Any, size: int) -> bytes:
     chunks: list[bytes] = []
     remaining = size
@@ -1054,37 +1074,31 @@ def _verified_packet_count(output: Path, expected: int) -> int:
 def export_supporting_zip(analysis: Any, query: LineageQuery) -> Path:
     """Write a supporting pcapng and manifest into a zip, and return the zip path.
 
-    The stored capture is opened once under the configured roots. The hash and
-    tshark both use that file descriptor. Matched packets are capped while the
+    The stored capture is copied from a contained descriptor. The hash and
+    tshark both use the private snapshot. Matched packets are capped while the
     pcapng is written, and a separate scan limit is what marks an incomplete
     search. The caller deletes the returned file's parent directory.
     """
     commands = build_lineage_filters(analysis, query)
     if not commands.filter:
         raise LineageError(422, "display_filter_required")
-    capture_fd: int | None = None
     workspace: Path | None = None
     try:
-        capture_fd = _open_contained_capture(str(getattr(analysis, "pcap_path", "") or ""))
-        capture_version = _capture_version(capture_fd)
-        digest, input_packets = _hash_open_capture(capture_fd, count_packets=bool(MAX_EXPORT_SCAN_PACKETS))
-        _require_stored_hash(analysis, digest)
-        if _capture_version(capture_fd) != capture_version:
-            raise LineageError(422, "capture_changed_during_export")
-        os.lseek(capture_fd, 0, os.SEEK_SET)
         workspace = Path(tempfile.mkdtemp(prefix="pcap-hunter-lineage-"))
         output = workspace / "supporting.pcapng"
-        stats, incomplete = _write_supporting_capture(
-            capture_fd,
-            commands.filter,
-            output,
-            max_bytes=MAX_EXPORT_BYTES,
-            max_packets=MAX_EXPORT_PACKETS,
-            scan_limit=MAX_EXPORT_SCAN_PACKETS,
-            input_packets=input_packets,
-        )
-        if _capture_version(capture_fd) != capture_version:
-            raise LineageError(422, "capture_changed_during_export")
+        with _open_capture_snapshot(str(getattr(analysis, "pcap_path", "") or ""), workspace) as capture_fd:
+            digest, input_packets = _hash_open_capture(capture_fd, count_packets=bool(MAX_EXPORT_SCAN_PACKETS))
+            _require_stored_hash(analysis, digest)
+            os.lseek(capture_fd, 0, os.SEEK_SET)
+            stats, incomplete = _write_supporting_capture(
+                capture_fd,
+                commands.filter,
+                output,
+                max_bytes=MAX_EXPORT_BYTES,
+                max_packets=MAX_EXPORT_PACKETS,
+                scan_limit=MAX_EXPORT_SCAN_PACKETS,
+                input_packets=input_packets,
+            )
         if output.stat().st_size != stats.byte_count or stats.byte_count > MAX_EXPORT_BYTES:
             raise LineageError(413, "supporting_pcap_too_large")
         packet_count = _verified_packet_count(output, stats.packet_blocks)
@@ -1109,6 +1123,3 @@ def export_supporting_zip(analysis: Any, query: LineageQuery) -> Path:
         if workspace is not None:
             shutil.rmtree(workspace, ignore_errors=True)
         raise
-    finally:
-        if capture_fd is not None:
-            os.close(capture_fd)

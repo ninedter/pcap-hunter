@@ -93,6 +93,11 @@ OSINT_SLEEP_SLICE_SECONDS = 0.5  # backoff sleeps are sliced so a skip request i
 PARALLEL_PARSE_ENABLED = True  # Run PyShark + Zeek in parallel
 MAX_PARALLEL_WORKERS = 3  # Max worker threads for pipeline stages
 
+# Worker pool sizing: estimated peak memory per concurrent pipeline worker process
+# (tshark + Zeek + pandas tables + analysis), used to cap default worker counts
+# against container cgroup memory limits.
+WORKER_MEMORY_BUDGET_BYTES = int(1.5 * 1024**3)  # 1.5 GiB per worker
+
 # Subprocess wall-clock timeouts (seconds). A malformed PCAP must never hang the pipeline.
 ZEEK_TIMEOUT_SECONDS = 600
 PYSHARK_TIMEOUT_SECONDS = 900  # tshark field pass; sized for a 200K-packet parse on slow disks

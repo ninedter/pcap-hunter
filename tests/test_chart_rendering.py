@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.reports.chart_images import chart_render_session, charts_available, figure_to_data_uri
+from app.reports.chart_images import ChartSpec, charts_available, figure_to_data_uri, render_charts_batch
 from app.ui.charts import (
     plot_attack_timeline,
     plot_flow_timeline,
@@ -119,14 +119,26 @@ class TestChartRendering:
         fig = plot_attack_timeline(events)
         _assert_renders(fig, "attack timeline")
 
-    def test_chart_render_session_renders_multiple_charts(self):
-        """Real kaleido sync server renders multiple charts in one browser session."""
-        figs = [
-            ("protocol", plot_protocol_distribution({"TCP": 100, "UDP": 50})),
-            ("top_n", plot_top_n_charts({"8.8.8.8": 120, "1.1.1.1": 30}, "Top IPs")),
-            (
-                "world_map",
-                plot_world_map(
+    def test_render_charts_batch_renders_multiple_charts_in_one_private_browser(self):
+        """Real private Kaleido instance renders multiple charts in one browser session."""
+        specs = [
+            ChartSpec(
+                title="Protocol Distribution",
+                fig=plot_protocol_distribution({"TCP": 100, "UDP": 50}),
+                alt="Protocol distribution",
+                width=800,
+                height=400,
+            ),
+            ChartSpec(
+                title="Top IPs",
+                fig=plot_top_n_charts({"8.8.8.8": 120, "1.1.1.1": 30}, "Top IPs"),
+                alt="Top IPs",
+                width=800,
+                height=400,
+            ),
+            ChartSpec(
+                title="Geographic Distribution",
+                fig=plot_world_map(
                     [
                         {
                             "ip": "8.8.8.8",
@@ -137,8 +149,16 @@ class TestChartRendering:
                         }
                     ]
                 ),
+                alt="Geographic distribution",
+                width=800,
+                height=400,
             ),
         ]
-        with chart_render_session():
-            for label, fig in figs:
-                _assert_renders(fig, f"session:{label}")
+        batch = render_charts_batch(specs)
+        assert batch.omitted_count == 0
+        assert batch.error is None
+        assert len(batch.data_uris) == 3
+        for spec, uri, tag in zip(specs, batch.data_uris, batch.img_tags):
+            assert uri is not None and uri.startswith("data:image/png;base64,"), f"{spec.title} failed to render"
+            assert len(uri.split(",", 1)[1]) > 1000
+            assert "<img " in tag and uri in tag

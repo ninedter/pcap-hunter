@@ -106,6 +106,11 @@ CARVE_TIMEOUT_SECONDS = 300
 TLS_EXTRACT_TIMEOUT_SECONDS = 300
 LLM_PROBE_TIMEOUT_SECONDS = 15.0  # test_connection / fetch_models quick probes
 
+# Kaleido headless-Chrome chart rendering timeouts (seconds).
+KALEIDO_START_TIMEOUT_SECONDS = 20.0
+KALEIDO_RENDER_TIMEOUT_SECONDS = 30.0
+KALEIDO_CLOSE_TIMEOUT_SECONDS = 5.0
+
 # Per-flow cap on stored packet timestamps/lengths. Beacon statistics are stable far
 # below this; keep-first preserves true inter-arrival deltas (sampling would not).
 MAX_FLOW_SAMPLES = 5000

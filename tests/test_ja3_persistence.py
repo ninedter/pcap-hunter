@@ -21,6 +21,7 @@ def _ssl_log(path, src: str, ja3: str) -> str:
     log.write_text(
         json.dumps(
             {
+                "uid": "Cja3partial",
                 "id.orig_h": src,
                 "id.resp_h": "8.8.8.8",
                 "id.orig_p": 54321,
@@ -83,6 +84,7 @@ def test_derive_ja3_does_not_call_partly_corrupt_json_complete(tmp_path):
 
     assert evidence.coverage == "unavailable"
     assert [row["ja3"] for row in evidence.records] == ["72a589da586844d7f0818ce684948eea"]
+    assert [row["uid"] for row in evidence.records] == ["Cja3partial"]
     assert evidence.summary["total_tls_sessions"] == 1
 
 

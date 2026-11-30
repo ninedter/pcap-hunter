@@ -337,6 +337,8 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
     Returns:
         DataFrame with JA3 data and lookups.
     """
+    from app.services.lineage import clean_uid
+
     rows = []
     columns = None
     malformed = False
@@ -398,6 +400,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
                     "ja3s": ja3s,
                     "version": record.get("version", ""),
                     "cipher": record.get("cipher", ""),
+                    "uid": clean_uid(record.get("uid")) or "",
                 }
                 if ja3:
                     lookup = lookup_ja3(ja3) or {"client": "Unknown"}

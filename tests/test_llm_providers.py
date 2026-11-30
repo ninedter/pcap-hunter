@@ -18,11 +18,11 @@ class _FakeAnthropicError(Exception):
 
 
 class _FakeAuthError(_FakeAnthropicError):
-    pass
+    status_code = 401
 
 
 class _FakeRateLimitError(_FakeAnthropicError):
-    pass
+    status_code = 429
 
 
 class _FakeAPIStatusError(_FakeAnthropicError):
@@ -558,8 +558,14 @@ class TestProbeProvider(unittest.TestCase):
         _fake_anthropic.Anthropic.reset_mock()
         _fake_anthropic.Anthropic.return_value = anth_client
 
-        ok, msg = P.probe_provider(P.PROVIDER_ANTHROPIC, base_url="", api_key="ak", model="claude-opus-4-8")
+        with patch.object(P, "policy_http_client", wraps=P.policy_http_client) as make_transport:
+            ok, msg = P.probe_provider(P.PROVIDER_ANTHROPIC, base_url="", api_key="ak", model="claude-opus-4-8")
         self.assertTrue(ok)
+        make_transport.assert_called_once_with(P.EgressPolicy.FULL)
+        transport = _fake_anthropic.Anthropic.call_args.kwargs["http_client"]
+        self.assertFalse(transport.follow_redirects)
+        self.assertFalse(transport.trust_env)
+        self.assertTrue(transport.is_closed)
         # Tiny 16-token non-streaming ping
         create_kwargs = anth_client.messages.create.call_args.kwargs
         self.assertEqual(create_kwargs["max_tokens"], 16)
@@ -575,13 +581,16 @@ class TestProbeProvider(unittest.TestCase):
 
     def test_probe_anthropic_auth_failure_returns_false(self):
         anth_client = MagicMock()
-        anth_client.messages.create.side_effect = _FakeAuthError("nope")
+        anth_client.messages.create.side_effect = _FakeAuthError("provider echoed fake-anthropic-key")
         _fake_anthropic.Anthropic.reset_mock()
         _fake_anthropic.Anthropic.return_value = anth_client
 
-        ok, msg = P.probe_provider(P.PROVIDER_ANTHROPIC, base_url="", api_key="bad", model="claude-opus-4-8")
+        ok, msg = P.probe_provider(
+            P.PROVIDER_ANTHROPIC, base_url="", api_key="fake-anthropic-key", model="claude-opus-4-8"
+        )
         self.assertFalse(ok)
         self.assertIn("Authentication failed", msg)
+        self.assertNotIn("fake-anthropic-key", msg)
 
 
 class TestSubscriptionMode(unittest.TestCase):

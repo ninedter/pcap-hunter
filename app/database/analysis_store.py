@@ -31,6 +31,7 @@ from app.database.models import (
     IOCType,
     Severity,
 )
+from app.utils.ioc_export import file_hash_contexts
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +285,8 @@ class AnalysisStore:
             for domain in artifacts.get("domains", [])
         )
         iocs.extend(
-            IOC(ioc_type=IOCType.HASH, value=value, context="Carved file hash") for value in artifacts.get("hashes", [])
+            IOC(ioc_type=IOCType.HASH, value=value, context=context)
+            for value, context in file_hash_contexts(analysis.features).items()
         )
         iocs.extend(
             IOC(ioc_type=IOCType.JA3, value=value, context=context)

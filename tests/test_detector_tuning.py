@@ -1,14 +1,13 @@
-"""Corpus-driven threshold changes for beacon, fast flux, and exfil.
+"""Corpus-driven threshold changes for beacon and fast flux.
 
-The long-window beacon case, the recycled DNS pool, and the single named
-upload were specified from the pre-change scores. A fixed short HTTPS timer
+The long-window beacon case and the recycled DNS pool were specified
+from the pre-change scores. A fixed short HTTPS timer
 is asserted to stay at or above 0.7, which is why the polling false positives
 are left in place.
 """
 
 from __future__ import annotations
 
-from app.analysis.flow_analysis import detect_flow_asymmetry
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.dns_analysis import DNSRecord, detect_fast_flux
 
@@ -64,11 +63,8 @@ def test_perfect_web_timer_stays_above_the_attack_gate():
 def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
     """Late novelty is context. The penalty also requires the pool to be reused.
 
-    The malicious shape was fixed before the penalty change: 16 addresses
-    introduced in the first half, TTL 30, about 28 address changes per minute.
-    That series shows each address once, so it stays fast flux. The benign
-    shapes are a six-address TTL 120 rotation and a 16-address pool repeated
-    across 40 answers. Neither uses a CDN name.
+    A higher-TTL small pool or a consistent CDN alias corroborates reuse.
+    The low-TTL bare address pool requires an alert.
     """
 
     def records(domain: str, rows: list[tuple[float, list[str], int]]) -> list[DNSRecord]:
@@ -92,54 +88,26 @@ def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
     assert stable.is_fast_flux is False
     assert "address pool reused" in stable.reason
 
-    cdn_rows = [(float(i), [f"198.51.100.{(i % 16) + 1}"], 30) for i in range(40)]
+    cdn_rows = [(float(i), ["assets.edgekey.net", f"198.51.100.{(i % 16) + 1}"], 30) for i in range(40)]
     cdn = detect_fast_flux(records("assets.cdn.test", cdn_rows), "assets.cdn.test")
     assert cdn.is_fast_flux is False
     assert "address pool reused" in cdn.reason
 
 
-def _pair(dst: str, outbound: int) -> list[dict]:
-    return [
-        {"src": CLIENT, "dst": dst, "count": 3, "bytes": outbound, "pkt_lens": [120, 120, 120]},
-        {"src": dst, "dst": CLIENT, "count": 2, "bytes": 10_000, "pkt_lens": [80, 80]},
-    ]
-
-
-def test_one_named_host_upload_is_not_suspicious_and_a_raw_upload_is():
-    http = [
-        {
-            "id.orig_h": CLIENT,
-            "id.resp_h": EXAMPLE_IP,
-            "method": "POST",
-            "host": "backup.service.test",
-            "status_code": 200,
-            "uri": "/archive",
-            "user_agent": "SyntheticBackup/1.0",
-        }
-    ]
-    named = detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=http)
-    assert named[0].is_suspicious is False
-    assert "single named-host upload" in named[0].reason
-
-    raw = detect_flow_asymmetry(_pair("93.184.216.35", 8_000_000))
-    assert raw[0].is_suspicious is True
-
-    repeated = http + [dict(http[0], uri="/again")]
-    assert detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=repeated)[0].is_suspicious is True
-
-    literal = [dict(http[0], host=EXAMPLE_IP)]
-    assert detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=literal)[0].is_suspicious is True
-
-    huge = [
-        {
-            "id.orig_h": CLIENT,
-            "id.resp_h": "93.184.216.36",
-            "method": "POST",
-            "host": "drop.unknown.test",
-            "status_code": 200,
-            "uri": "/put",
-        }
-    ]
-    theft = detect_flow_asymmetry(_pair("93.184.216.36", 180_000_000), http_rows=huge)
-    assert theft[0].is_suspicious is True
-    assert "single named-host upload" not in theft[0].reason
+def test_reused_low_ttl_fixed_pools_remain_fast_flux_without_cdn_evidence():
+    for address_count in (8, 16):
+        pool = [f"203.0.113.{i + 1}" for i in range(address_count)]
+        for responses in (32, 40):
+            records = [
+                DNSRecord(
+                    ts=float(i),
+                    src=CLIENT,
+                    dst="10.17.0.1",
+                    query="pool.fixed.test",
+                    qtype="A",
+                    answers=pool[(i * 2) % address_count : (i * 2) % address_count + 2],
+                    ttls=[30, 30],
+                )
+                for i in range(responses)
+            ]
+            assert detect_fast_flux(records, "pool.fixed.test").is_fast_flux

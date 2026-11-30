@@ -1062,6 +1062,29 @@ def test_sample_marker_survives_in_the_saved_finding_response(web_client, monkey
     assert finding["evidence_sampled"] is True
 
 
+def test_periodic_post_lineage_tracks_the_retained_timestamp_sample(monkeypatch):
+    monkeypatch.setattr("app.pipeline.http_analysis.MAX_POST_TIMESTAMPS", 6)
+    rows = pd.DataFrame(
+        [
+            {
+                "ts": CAPTURE_TS + index * 10,
+                "uid": f"Cpost{index}",
+                "id.orig_h": CLIENT,
+                "id.resp_h": SERVER,
+                "host": "sample.example",
+                "method": "POST",
+                "uri": "/event",
+            }
+            for index in (0, 8, 2, 4, 7, 3, 6, 5, 1)
+        ]
+    )
+    result = analyze_http(rows)
+    (finding,) = result["periodic_posts"]
+    assert (finding["count"], finding["sample_count"]) == (9, 6)
+    assert [ref["uid"] for ref in finding["evidence"]] == [f"Cpost{index}" for index in range(3, 9)]
+    assert finding["evidence_sampled"] is True
+
+
 def _analysis(repo: CaseRepository, pcap: Path, *, pcap_hash: str = "ab" * 32) -> Analysis:
     repo.create_case(Case(id="case1", title="lineage"))
     analysis = Analysis(

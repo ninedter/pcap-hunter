@@ -41,14 +41,13 @@ from typing import Callable
 import pandas as pd
 
 from app import config as C
-from app.analysis.flow_analysis import project_http_exfil_rows
 from app.analysis.visibility import build_capture_metrics
 from app.contracts.perf import attach_perf
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.carve import WARNING_CARVE_TRUNCATED, CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
-from app.pipeline.http_analysis import analyze_http
+from app.pipeline.http_analysis import WARNING_HTTP_ANALYSIS_TRUNCATED, analyze_http
 from app.pipeline.pcap_count import count_packets_fast
 from app.pipeline.perf import PerfCollector, file_size, sum_file_sizes
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
@@ -58,9 +57,10 @@ from app.pipeline.zeek import (
     ATTR_BAD_LINES,
     ATTR_TOTAL_ROWS,
     ATTR_TRUNCATED,
-    drop_password_columns,
+    WARNING_ZEEK_LOG_SCRUB_FAILED,
     load_zeek_any,
     merge_zeek_dns,
+    redact_zeek_frame,
     run_zeek,
     scrub_password_logs,
 )
@@ -467,6 +467,15 @@ def run_pipeline(
             logger.error("Zeek failed for %s: %s", filename, exc)
             logs = {}
             warnings.append(WARNING_ZEEK_FAILED)
+        # Also scrub site policy logs that the loader does not normally expose,
+        # and partial output left behind by a failed Zeek invocation.
+        raw_logs = {path.name: str(path) for path in zeek_run_dir.glob("*.log")}
+        raw_logs.update(logs)
+        failed_logs = scrub_password_logs(raw_logs)
+        if failed_logs:
+            sample.mark_partial()
+            warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
+            logs = {name: path for name, path in logs.items() if name not in failed_logs}
         if logs:
             sample.set_bytes(read=pcap_bytes, written=sum_file_sizes(logs.values()))
             zeek_log_paths.update(logs)
@@ -485,14 +494,11 @@ def run_pipeline(
                     df = pd.DataFrame()
                 # Analyzers get every loaded row; only the stored/displayed copy is sampled.
                 # The sample is an independent copy so releasing the full table frees it.
-                # Basic passwords stay on the in-memory analyzer frame long enough to
-                # record presence, and are absent from the display copy and the file.
-                zeek_tables[name] = drop_password_columns(df.head(display_rows).copy())
+                zeek_tables[name] = redact_zeek_frame(df.head(display_rows))
                 if analyzed_log:
                     zeek_full[name] = df
                 zeek_coverage[name] = _zeek_row_accounting(df, zeek_tables[name], analyzed_log=analyzed_log)
                 del df
-            scrub_password_logs(zeek_log_paths)
             if any(entry["analysis_truncated"] for entry in zeek_coverage.values()):
                 sample.mark_partial()
                 warnings.append(WARNING_ZEEK_ROWS_CAPPED)
@@ -501,7 +507,7 @@ def run_pipeline(
             stages_run.append("zeek")
             h.done("Zeek logs loaded.")
         else:
-            if WARNING_ZEEK_FAILED not in warnings:
+            if not failed_logs and WARNING_ZEEK_FAILED not in warnings:
                 warnings.append(WARNING_ZEEK_NO_LOGS)
             h.done("Zeek produced no logs.")
 
@@ -690,7 +696,6 @@ def run_pipeline(
     http_err: Exception | None = None
     notice_err: Exception | None = None
     files_err: Exception | None = None
-    http_exfil_rows: list = []
     if jobs:
         parallel = perf.parallel("post_parse") if len(jobs) > 1 else nullcontext()
         try:
@@ -703,7 +708,6 @@ def run_pipeline(
             # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
             # Do not name the frames here. The coverage test weakrefs the full
             # tables and expects them gone once this block releases zeek_full.
-            http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
             http_out, http_err = _time_detector(
                 "http_analysis",
                 zeek_full.get("http.log") if zeek_full else None,
@@ -756,10 +760,8 @@ def run_pipeline(
         stages_run.append("http_analysis")
         http_analysis = http_out
         features["http_analysis"] = http_out
-    # Always stash the projection, including [] when the log was absent, so
-    # later exfil callers do not fall back to an unbounded display table.
-    if http_out is not None or http_exfil_rows:
-        features["http_exfil_rows"] = http_exfil_rows
+        if http_out.get("truncated"):
+            warnings.append(WARNING_HTTP_ANALYSIS_TRUNCATED)
     if notice_err is not None:
         logger.warning("Zeek notice analysis failed: %s", notice_err)
         warnings.append(WARNING_ZEEK_NOTICE_FAILED)

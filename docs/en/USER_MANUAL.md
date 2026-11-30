@@ -276,6 +276,7 @@ Everything lives in the **Config** tab; settings persist to `~/.pcap_hunter_conf
 
 - A **provider selector** (LM Studio / OpenAI / Anthropic) with per-provider fields: base URL, API key, and a model picker with **Fetch Models**.
 - **Test Connection** probes the selected provider and reports the result inline.
+- **Test Connection** and **Fetch Models** require **Intel only** for a local endpoint or **Full** for a cloud endpoint.
 - **Report language** — the 9-language selector described above.
 - **Model context window** — select 10K–1M tokens. PCAP Hunter uses no more than 50% for input evidence, reserving the rest for output and provider/tokenizer variance.
 - **No context window limit** — sends all available sanitized evidence in one request and disables the slider. The provider can still reject a request beyond the model's physical context limit.
@@ -284,6 +285,7 @@ Everything lives in the **Config** tab; settings persist to `~/.pcap_hunter_conf
 
 - Keys for VirusTotal, AbuseIPDB, GreyNoise, OTX, Shodan. Environment variables (`VT_KEY`, `SHODAN_KEY`, …) override saved config.
 - **Test Providers** live-checks every configured provider with a benign indicator and reports the same statuses as the OSINT pills (ok / rate limited / key rejected / …) — run it after entering new keys.
+- **Test Providers** and WHOIS/RDAP lookups require **Intel only** or **Full**. These actions use the saved workbench egress policy, with `PCAP_HUNTER_EGRESS_POLICY` as the deployment fallback and **Offline** as the default.
 
 ### YARA Rules
 

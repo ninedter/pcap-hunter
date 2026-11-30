@@ -15,6 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- Suppressed because it is one successful POST to a hostname at 48MB, under the 100MB
-  large-volume tier. The hostname is not authorization. A one-shot upload above that
-  tier stays suspicious. No password is stored in the fixture.
+- The authorized 48 MB POST is benign, but its raw byte asymmetry triggers the detector.
+  An audited analyst suppression can keep a known backup out of the findings view.

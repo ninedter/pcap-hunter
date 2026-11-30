@@ -29,7 +29,7 @@ class EgressKind(str, Enum):
 
 
 class EgressDenied(ValueError):
-    """A configured LLM endpoint is outside the run's egress policy."""
+    """A request is outside the effective egress policy."""
 
 
 def new_egress_receipt(policy: EgressPolicy | str) -> dict:
@@ -105,6 +105,23 @@ def require_llm_egress(policy: EgressPolicy | str, provider: str, base_url: str,
     if endpoint_class == "cloud" and not allows(policy, EgressKind.CLOUD_LLM):
         raise EgressDenied(f"Cloud LLM requests are blocked by the {EgressPolicy(policy).value} egress policy")
     return endpoint_class
+
+
+def require_intel_egress(policy: EgressPolicy, action: str) -> None:
+    """Require at least Intel only for an operator-initiated action."""
+    if not allows(policy, EgressKind.OSINT):
+        raise EgressDenied(
+            f"{action} are blocked by the offline egress policy. This action requires Intel only or Full egress."
+        )
+
+
+def require_llm_probe_egress(policy: EgressPolicy, provider: str, base_url: str, auth_mode: str = "api_key") -> None:
+    """Require Intel only for local connection checks and Full for cloud checks."""
+    require_intel_egress(policy, "LLM connection checks")
+    try:
+        require_llm_egress(policy, provider, base_url, auth_mode)
+    except EgressDenied as exc:
+        raise EgressDenied(f"{exc}. This action requires Full egress.") from exc
 
 
 def policy_http_client(policy: EgressPolicy | str):

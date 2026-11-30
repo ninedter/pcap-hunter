@@ -223,3 +223,21 @@ def test_explicit_kwargs_override_features_and_old_inputs_stay_unchanged():
         osint=osint,
     )
     assert {signal.name for signal in plain[0].signals} == {"greynoise_malicious"}
+
+
+def test_unknown_scan_notice_with_victim_in_src_remains_context():
+    notices = analyze_notices(
+        pd.DataFrame.from_records(
+            [
+                {"ts": 10.0, "note": "Scan::Scan_Victim", "src": EXAMPLE_IP, "msg": "scanned host"},
+                {"ts": 11.0, "note": "Local::Malware_Observation", "src": "9.9.9.9", "dst": "8.8.8.8"},
+            ]
+        )
+    )
+    assert [row["role"] for row in notices["notices"]] == ["contextual", "contextual"]
+    assert notices["notices"][0]["src"] == EXAMPLE_IP
+    assert not correlate_indicators(features={"artifacts": {}}, notice_analysis=notices)
+
+    # Saved rows from earlier inference must also remain contextual.
+    old_notice = notices["findings"][0] | {"role": "actor", "subject": "src"}
+    assert not correlate_indicators(features={"artifacts": {}}, notice_analysis={"findings": [old_notice]})

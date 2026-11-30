@@ -18,12 +18,12 @@ function normalizeRisk(value) {
 /**
  * Decide what the Findings verdict banner should say.
  *
- * @param {object} input
- * @param {boolean} input.loading - bootstrap request has not completed yet.
- * @param {boolean} input.loaded - at least one bootstrap response was applied.
- * @param {string} input.error - latest bootstrap error message, if any.
- * @param {boolean} input.hasAnalysis - a saved analysis backs the dashboard.
- * @param {object} input.dashboard - dashboard payload.
+ * @param {object} [input]
+ * @param {boolean} [input.loading] - bootstrap request has not completed yet.
+ * @param {boolean} [input.loaded] - at least one bootstrap response was applied.
+ * @param {string} [input.error] - latest bootstrap error message, if any.
+ * @param {boolean} [input.hasAnalysis] - a saved analysis backs the dashboard.
+ * @param {Record<string, any>} [input.dashboard] - dashboard payload.
  * @returns {{ state: string, tone: string, title: string, detail: string, signals: string[], stale: boolean }}
  *   state: loading | error | empty | verdict; tone: neutral | error | low | medium | high.
  */
@@ -220,6 +220,9 @@ export function shouldShowEgressPolicyNotice(config = {}, dismissed = false) {
 /**
  * Run-setup summary rows bound to the saved configuration. Rows whose value
  * cannot be derived from the config are omitted rather than guessed.
+ *
+ * @param {Record<string, any>} [config]
+ * @param {{ includeLlm?: boolean, totalStages?: number, egressPolicy?: string }} [options]
  */
 export function describeRunSetup(config = {}, { includeLlm = true, totalStages = 10, egressPolicy } = {}) {
   const rows = [];

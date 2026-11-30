@@ -9,7 +9,9 @@ from pathlib import Path
 import yaml
 
 DEFAULT_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+DEFAULT_ACCEPTANCE = Path(__file__).resolve().parents[1] / "scripts/ci_native_acceptance.sh"
 WORKFLOW = Path(os.environ.get("PCAP_HUNTER_RELEASE_WORKFLOW", DEFAULT_WORKFLOW))
+ACCEPTANCE_SCRIPT = Path(os.environ.get("PCAP_HUNTER_ACCEPTANCE_SCRIPT", DEFAULT_ACCEPTANCE))
 PINNED_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
 UNTRUSTED_EXPRESSION = re.compile(r"\$\{\{\s*(?:inputs\.|github\.event\.|github\.ref_name)")
 
@@ -19,6 +21,12 @@ def _workflow() -> dict:
         raise FileNotFoundError(f"release workflow is missing: {WORKFLOW}")
     # BaseLoader keeps the GitHub Actions "on" key a string (YAML 1.1 SafeLoader treats it as a boolean).
     return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def _acceptance_script() -> str:
+    if not ACCEPTANCE_SCRIPT.is_file():
+        raise FileNotFoundError(f"shared acceptance script is missing: {ACCEPTANCE_SCRIPT}")
+    return ACCEPTANCE_SCRIPT.read_text(encoding="utf-8")
 
 
 def test_release_workflow_triggers_and_gates_publication() -> None:
@@ -37,12 +45,22 @@ def test_release_workflow_triggers_and_gates_publication() -> None:
     names = [step.get("name") for step in steps]
     assert names.index("Scan resolved runtime and generate SBOM") < names.index("Push tested image by digest")
     assert names.index("Require complete release evidence") < names.index("Push tested image by digest")
-    assert any("worker_isolation.py" in step.get("run", "") for step in steps)
-    assert any("native_runtime.py" in step.get("run", "") for step in steps)
-    assert any("verify_runtime.py" in step.get("run", "") for step in steps)
-    assert any("--severity HIGH,CRITICAL --exit-code 1" in step.get("run", "") for step in steps)
-    assert any("--scanners secret --exit-code 1" in step.get("run", "") for step in steps)
-    assert any("--scanners misconfig" in step.get("run", "") for step in steps)
+    for subcommand in (
+        "worker-isolation",
+        "verify-runtime",
+        "native-controls",
+        "trivy-scan",
+        "require-evidence",
+    ):
+        assert any(f"scripts/ci_native_acceptance.sh {subcommand}" in step.get("run", "") for step in steps), subcommand
+
+    acceptance = _acceptance_script()
+    assert "worker_isolation.py" in acceptance
+    assert "native_runtime.py" in acceptance
+    assert "verify_runtime.py" in acceptance
+    assert "--severity HIGH,CRITICAL --exit-code 1" in acceptance
+    assert "--scanners secret --exit-code 1" in acceptance
+    assert "--scanners misconfig" in acceptance
     assert any(
         step.get("with", {}).get("cache-from") == "type=gha,scope=pcap-hunter-${{ matrix.arch }}" for step in steps
     )

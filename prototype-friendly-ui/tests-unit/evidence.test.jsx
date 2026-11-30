@@ -9,18 +9,24 @@ import { renderWorkbench } from "./render.jsx";
 const FIRST = evidenceRecord({ id: "ev-1", value: "203.0.113.10" });
 const SECOND = evidenceRecord({ id: "ev-2", value: "c2.example.test", type: "domain", severity: "medium" });
 const FLOW = flowRecord();
+const FLOW_PAGE_2 = flowRecord({ id: "flow-2", src: "10.0.0.9", dst: "198.51.100.20", count: 3 });
 
 describe("evidence pagination and export", () => {
   it("pages the saved inventory and downloads the complete evidence and flow export", async () => {
     const blobs = [];
+    const downloads = [];
     const originalCreate = URL.createObjectURL;
     const originalRevoke = URL.revokeObjectURL;
+    const originalClick = HTMLAnchorElement.prototype.click;
     URL.createObjectURL = (blob) => {
       blobs.push(blob);
       return "blob:evidence";
     };
     URL.revokeObjectURL = () => {};
-    HTMLAnchorElement.prototype.click = () => {};
+    HTMLAnchorElement.prototype.click = function recordDownload() {
+      if (this.download) downloads.push(this.download);
+      return originalClick.apply(this, arguments);
+    };
 
     try {
       const { user, calls } = await renderWorkbench(completedAnalysis(), (call) => {
@@ -29,16 +35,26 @@ describe("evidence pagination and export", () => {
         const kind = parsed.searchParams.get("kind");
         const limit = parsed.searchParams.get("limit");
         const cursor = parsed.searchParams.get("cursor");
+        const snapshot = parsed.searchParams.get("snapshot_id");
         if (kind === "evidence" && limit === "100") {
-          if (cursor === "page-2") return jsonResponse(evidencePage({ items: [SECOND] }));
+          if (cursor === "page-2") {
+            return jsonResponse(evidencePage({ items: [SECOND], totalMatching: 2 }));
+          }
           return jsonResponse(evidencePage({ items: [FIRST], nextCursor: "page-2", totalMatching: 2 }));
         }
         if (kind === "evidence" && limit === "200") {
-          return jsonResponse(evidencePage({ items: [FIRST, SECOND], totalMatching: 2 }));
+          if (cursor === "export-2") {
+            expect(snapshot).toBe(SNAPSHOT_ID);
+            return jsonResponse(evidencePage({ items: [SECOND], totalMatching: 2 }));
+          }
+          return jsonResponse(evidencePage({ items: [FIRST], nextCursor: "export-2", totalMatching: 2 }));
         }
         if (kind === "flows" && limit === "200") {
-          expect(parsed.searchParams.get("snapshot_id")).toBe(SNAPSHOT_ID);
-          return jsonResponse(evidencePage({ items: [FLOW], totalMatching: 1 }));
+          if (cursor === "flows-2") {
+            expect(snapshot).toBe(SNAPSHOT_ID);
+            return jsonResponse(evidencePage({ items: [FLOW_PAGE_2], totalMatching: 2 }));
+          }
+          return jsonResponse(evidencePage({ items: [FLOW], nextCursor: "flows-2", totalMatching: 2 }));
         }
         return undefined;
       });
@@ -55,6 +71,7 @@ describe("evidence pagination and export", () => {
       await user.click(next);
       expect(await screen.findByText("c2.example.test")).toBeVisible();
       expect(screen.queryByText("203.0.113.10")).not.toBeInTheDocument();
+      expect(screen.getByText("2 matching records · 1 on this page")).toBeVisible();
       expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled();
 
       await user.click(screen.getByRole("button", { name: "Reports" }));
@@ -63,15 +80,25 @@ describe("evidence pagination and export", () => {
       const card = heading.closest("article, section");
       await user.click(within(card).getByRole("button", { name: /Download/ }));
 
-      await waitFor(() => expect(blobs).toHaveLength(1));
+      await waitFor(() => expect(downloads).toEqual(["pcap-hunter-evidence.json"]));
+      expect(blobs).toHaveLength(1);
       const payload = JSON.parse(await blobs[0].text());
       expect(payload.items.map((item) => item.value)).toEqual(["203.0.113.10", "c2.example.test"]);
-      expect(payload.raw_flows).toEqual([expect.objectContaining({ src: "10.0.0.8", dst: "203.0.113.10" })]);
-      expect(calls.some((call) => call.url.includes("kind=flows") && call.url.includes("limit=200") && call.url.includes(`snapshot_id=${SNAPSHOT_ID}`))).toBe(true);
-      expect(calls.some((call) => call.url.includes("kind=evidence") && call.url.includes("limit=100") && call.url.includes("cursor=page-2"))).toBe(true);
+      expect(payload.raw_flows).toEqual([
+        expect.objectContaining({ src: "10.0.0.8", dst: "203.0.113.10" }),
+        expect.objectContaining({ src: "10.0.0.9", dst: "198.51.100.20" }),
+      ]);
+      expect(payload.flow_count).toBe(2);
+      const evidenceExport = calls.filter((call) => call.url.includes("kind=evidence") && call.url.includes("limit=200"));
+      const flowExport = calls.filter((call) => call.url.includes("kind=flows") && call.url.includes("limit=200"));
+      expect(evidenceExport.map((call) => new URL(call.url, "http://127.0.0.1").searchParams.get("cursor"))).toEqual([null, "export-2"]);
+      expect(new URL(evidenceExport[1].url, "http://127.0.0.1").searchParams.get("snapshot_id")).toBe(SNAPSHOT_ID);
+      expect(flowExport.map((call) => new URL(call.url, "http://127.0.0.1").searchParams.get("cursor"))).toEqual([null, "flows-2"]);
+      expect(new URL(flowExport[1].url, "http://127.0.0.1").searchParams.get("snapshot_id")).toBe(SNAPSHOT_ID);
     } finally {
       URL.createObjectURL = originalCreate;
       URL.revokeObjectURL = originalRevoke;
+      HTMLAnchorElement.prototype.click = originalClick;
     }
   });
 });

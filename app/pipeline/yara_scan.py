@@ -10,7 +10,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from app import config as C
 from app.pipeline.carve import WRAPPED_CARVE_HEADER, read_carved
@@ -274,7 +274,7 @@ class YARAScanner:
             # Retain the old C.DATA_DIR monkeypatch point for callers/tests that
             # have not moved to a per-process data-root setting yet.
             rules_dir = (
-                DataPaths.resolve(root=C.DATA_DIR).yara_rules if C.DATA_DIR != C._DATA_PATHS.root else paths.yara_rules
+                DataPaths.resolve(root=C.DATA_DIR).yara_rules if C._DATA_PATHS.root != C.DATA_DIR else paths.yara_rules
             )
             candidates = [
                 Path(__file__).parent.parent / "data" / "yara",
@@ -510,7 +510,9 @@ class YARAScanner:
         # Scan with YARA
         start_time = time.time()
         try:
-            matches = self._rules.match(data=data, timeout=timeout_seconds or self.MAX_SCAN_TIMEOUT)
+            # The availability check above guarantees that rules are loaded.
+            rules = cast("yara.Rules", self._rules)
+            matches = rules.match(data=data, timeout=timeout_seconds or self.MAX_SCAN_TIMEOUT)
             result.scan_time = time.time() - start_time
 
             # Convert matches
@@ -545,7 +547,7 @@ class YARAScanner:
         Returns:
             Dictionary with scan results and summary.
         """
-        results = {
+        results: dict[str, Any] = {
             "scanned": 0,
             "matched": 0,
             "errors": 0,

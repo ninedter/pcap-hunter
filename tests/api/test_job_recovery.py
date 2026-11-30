@@ -515,10 +515,7 @@ def test_concurrent_terminal_writers_produce_exactly_one_winner(repo):
 
     def finish(index: int) -> None:
         barrier.wait()
-        if index % 2:
-            won = repo.complete_job(job_id, b"{}")
-        else:
-            won = repo.fail_job_if_active(job_id, "pipeline_error", "x")
+        won = repo.complete_job(job_id, b"{}") if index % 2 else repo.fail_job_if_active(job_id, "pipeline_error", "x")
         if won:
             wins.append("done" if index % 2 else "failed")
 

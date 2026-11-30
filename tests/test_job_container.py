@@ -341,11 +341,14 @@ def test_lost_delete_reply_keeps_staging_until_labeled_recovery(tmp_path):
             removed.append(path)
 
     engine = Engine()
-    with pytest.raises(CleanupError), staging.attempt() as (attempt, inputs, results):
-        with job_container(
+    with (
+        pytest.raises(CleanupError),
+        staging.attempt() as (attempt, inputs, results),
+        job_container(
             engine, {"Labels": staging.labels(attempt)}, name=PREFIX + attempt, platform="linux/arm64", reconcile=True
-        ):
-            assert inputs.is_dir() and results.is_dir()
+        ),
+    ):
+        assert inputs.is_dir() and results.is_dir()
     assert inputs.is_dir() and results.is_dir()
 
     daemon_offline = False

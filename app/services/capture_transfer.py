@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -313,10 +314,9 @@ class ParserProgressWriter:
             self._sequence += 1
             self._events.pop(event.title, None)
             self._events[event.title] = asdict(event) | {"sequence": self._sequence, "message": event.message[:160]}
-            try:
+            # Progress is best effort. Evidence publication is checked separately.
+            with suppress(OSError):
                 publish(self._output, "progress.json", json.dumps(list(self._events.values())).encode())
-            except OSError:
-                pass  # Progress is best effort. Evidence publication is checked separately.
 
 
 class ParserProgressReader:

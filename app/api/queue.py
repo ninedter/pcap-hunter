@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import multiprocessing
 import os
 import socket
+import sys
 import threading
 import uuid
 from abc import ABC, abstractmethod
@@ -867,6 +869,20 @@ def _worker_run(
                 logger.warning("Job %s failed after it was already closed; keeping the earlier outcome", job_id)
 
 
+def _mp_context(platform: str | None = None) -> multiprocessing.context.BaseContext:
+    """Return an explicit multiprocessing context for worker pools.
+
+    Uses ``forkserver`` on Linux (avoids forking a multi-threaded uvicorn
+    process and matches Python 3.14's default) and ``spawn`` elsewhere.
+    """
+    target = sys.platform if platform is None else platform
+    method = "forkserver" if target.startswith("linux") else "spawn"
+    try:
+        return multiprocessing.get_context(method)
+    except ValueError:  # pragma: no cover - platform without forkserver
+        return multiprocessing.get_context("spawn")
+
+
 class InProcessJobQueue(JobQueue):
     """ProcessPoolExecutor-backed queue using SQLite for state."""
 
@@ -874,7 +890,7 @@ class InProcessJobQueue(JobQueue):
         self._repo = repo
         self._queue_depth = queue_depth
         self._max_workers = max_workers
-        self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._executor = ProcessPoolExecutor(max_workers=max_workers, mp_context=_mp_context())
         self._executor_lock = threading.Lock()
         self._redispatching = False
 
@@ -926,7 +942,7 @@ class InProcessJobQueue(JobQueue):
                 # pool; without a rebuild every later submission would fail.
                 logger.warning("Worker pool was broken; rebuilding it before dispatching job %s", job_id)
                 self._executor.shutdown(wait=False)
-                self._executor = ProcessPoolExecutor(max_workers=self._max_workers)
+                self._executor = ProcessPoolExecutor(max_workers=self._max_workers, mp_context=_mp_context())
                 self._executor.submit(*args)
                 return True
 

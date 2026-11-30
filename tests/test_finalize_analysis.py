@@ -2,8 +2,100 @@
 
 from __future__ import annotations
 
-from app.database.models import Case
+import copy
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+import streamlit as st
+from fastapi.testclient import TestClient
+
+from app.database.models import Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
+
+
+@dataclass(frozen=True)
+class _ProductionCapture:
+    path: Path
+    ssl_log: Path
+    features: dict
+    beacon_records: list[dict]
+    ja3: object
+    packet_count: int
+
+    def pipeline_result(self, case_id: str):
+        from app.pipeline.runner import PipelineResult
+
+        return PipelineResult(
+            case_id=case_id,
+            packet_count=self.packet_count,
+            features=copy.deepcopy(self.features),
+            beacon_df_records=copy.deepcopy(self.beacon_records),
+            zeek_log_paths={"ssl.log": str(self.ssl_log)},
+            stages_run=["pcap_count", "pyshark_pass", "zeek", "beacon"],
+            warnings=[],
+            duration_seconds=1.5,
+        )
+
+
+@pytest.fixture
+def production_capture(tmp_path) -> _ProductionCapture:
+    """One production-shaped capture and Zeek TLS record for every save adapter."""
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    capture = tmp_path / "shared.pcap"
+    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    ssl_log = tmp_path / "ssl.log"
+    ja3_hash = "51c64c77e60f3980eea90869b68c58a8"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "id.orig_p": 54321,
+                "id.resp_p": 443,
+                "server_name": "example.com",
+                "ja3": ja3_hash,
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "version": "TLSv12",
+                "cipher": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            }
+        )
+        + "\n"
+    )
+    flow = {
+        "src": "10.0.0.1",
+        "dst": "8.8.8.8",
+        "sport": 54321,
+        "dport": 443,
+        "proto": "TCP",
+        "count": 100,
+        "bytes": 2_000_000,
+        "first_ts": 1_700_000_000,
+        "last_ts": 1_700_000_120,
+    }
+    beacon = {
+        "src": "10.0.0.1",
+        "dst": "8.8.8.8",
+        "dport": 443,
+        "score": 0.92,
+        "cv": 0.1,
+        "pkts": 100,
+        "first_ts": 1_700_000_000,
+    }
+    return _ProductionCapture(
+        path=capture,
+        ssl_log=ssl_log,
+        features={"flows": [flow], "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"], "domains": [], "ja3": [ja3_hash]}},
+        beacon_records=[beacon],
+        ja3=derive_ja3_evidence({"ssl.log": str(ssl_log)}),
+        packet_count=100,
+    )
 
 
 def test_finalization_persists_findings_even_without_an_llm(tmp_path):
@@ -126,3 +218,347 @@ def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
             for row in conn.execute("SELECT snapshot_id FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,))
         ]
     assert after_snapshots == before_snapshots
+
+
+def test_finalizer_persists_warning_for_unavailable_ja3(tmp_path):
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.services.analysis import finalize_analysis
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="corrupt JA3"))
+    source = FinalizationInput(
+        case_id=case_id,
+        pcap_path="capture.pcap",
+        pcap_hash="a" * 64,
+        packet_count=0,
+        features={"flows": [], "artifacts": {"ips": [], "domains": []}},
+        osint={},
+        yara_results=None,
+        dns_analysis=None,
+        tls_analysis=None,
+        beacon_records=[],
+        zeek_tables={},
+        zeek_log_paths={"ssl.log": "corrupt.log"},
+        ja3=Ja3Evidence(records=[], summary={}, coverage="unavailable"),
+        carved_items=[],
+        stages_run=["zeek"],
+        warnings=[],
+        duration_seconds=1.0,
+        report="",
+        provenance=None,
+        rdns_map={},
+    )
+
+    saved = repo.get_analysis(finalize_analysis(source, repo=repo).id)
+
+    assert saved.session_artifacts["ja3_coverage"] == "unavailable"
+    assert "ja3_unavailable" in saved.session_artifacts["pipeline_warnings"]
+
+
+@pytest.mark.parametrize("populated_osint,partial_ja3", [(False, False), (True, False), (False, True)])
+def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_adapters(
+    production_capture, tmp_path, monkeypatch, populated_osint, partial_ja3
+):
+    from app.agents import spool, worker
+    from app.api import queue as queue_mod
+    from app.api.routers.cases import build_case_report_response
+    from app.pipeline import runner as runner_mod
+    from app.reports import pdf_generator
+    from app.ui import cases_tab
+    from app.web import app as web_app
+
+    class FakeExecutor:
+        def __init__(self, **_kwargs):
+            pass
+
+        def submit(self, *_args):
+            pass
+
+        def shutdown(self, **_kwargs):
+            pass
+
+    class Config:
+        def load_saved(self):
+            return {}
+
+        def load(self):
+            return {}
+
+    ja3_coverage = "unavailable" if partial_ja3 else "complete"
+    if partial_ja3:
+        with production_capture.ssl_log.open("a", encoding="utf-8") as log:
+            log.write("{broken json\n")
+
+    monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: Config())
+    monkeypatch.setattr(
+        runner_mod,
+        "run_pipeline",
+        lambda pcap_path, case_id, options, progress, **_kwargs: production_capture.pipeline_result(case_id),
+    )
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
+    osint = (
+        {
+            "ips": {
+                "8.8.8.8": {
+                    "vt": {"data": {"attributes": {"reputation": -12, "last_analysis_stats": {"malicious": 3}}}},
+                    "ptr": "dns.google",
+                }
+            },
+            "domains": {},
+            "ja3": {},
+        }
+        if populated_osint
+        else {}
+    )
+    monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "inert-test-key"})
+    monkeypatch.setattr(queue_mod, "osint_enrich", lambda *_a, **_kw: copy.deepcopy(osint))
+    monkeypatch.setattr(queue_mod, "_bounded_rdns", lambda _ips: ({}, {"skipped": 0, "timeouts": 0}))
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    queue = queue_mod.InProcessJobQueue(repo, max_workers=1)
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+    try:
+        # The actual workbench route creates the job; the fake executor holds it
+        # until this test runs the production API worker with the saved options.
+        response = TestClient(web_app.create_app(), base_url="http://localhost").post(
+            "/api/ui/uploads?include_llm=false&egress_policy=" + ("intel-only" if populated_osint else "offline"),
+            files={"files": ("shared.pcap", production_capture.path.read_bytes())},
+        )
+        assert response.status_code == 202, response.text
+        api_job = repo.get_job(response.json()["jobs"][0]["job_id"])
+        assert api_job.status == JobStatus.QUEUED
+        assert json.loads(api_job.options_json)["llm_enabled"] is False
+        queue_mod._worker_run(
+            api_job.id,
+            str(repo._db_path),
+            api_job.pcap_path,
+            json.loads(api_job.options_json),
+        )
+        assert repo.get_job(api_job.id).status == JobStatus.DONE
+        api_analysis = repo.get_analysis(json.loads(repo.get_job(api_job.id).result_json)["analysis_id"])
+
+        st.session_state.clear()
+        st.session_state.update(
+            {
+                "case_repo": repo,
+                "features": copy.deepcopy(production_capture.features),
+                "osint": copy.deepcopy(osint),
+                "beacon_df": pd.DataFrame.from_records(production_capture.beacon_records),
+                "__pcap_path": str(production_capture.path),
+                "__total_pkts": production_capture.packet_count,
+                "zeek_log_paths": {"ssl.log": str(production_capture.ssl_log)},
+                "ja3_df": pd.DataFrame.from_records(production_capture.ja3.records),
+                "ja3_analysis": production_capture.ja3.summary,
+                "ja3_coverage": ja3_coverage,
+                "pipeline_stages": ["pcap_count", "pyshark_pass", "zeek", "beacon"],
+                "pipeline_warnings": [],
+            }
+        )
+        with patch("app.ui.cases_tab.st.rerun"):
+            cases_tab._quick_save_analysis()
+        legacy_case = repo.get_case(st.session_state["selected_case_id"])
+        legacy_analysis = legacy_case.analyses[0]
+        st.session_state.clear()
+
+        spool_root = tmp_path / "spool"
+        monkeypatch.setenv("PCAP_HUNTER_AGENT_SPOOL", str(spool_root))
+        monkeypatch.delenv("PCAP_HUNTER_AGENT_INPUT", raising=False)
+        monkeypatch.delenv("PCAP_HUNTER_AGENT_OUTPUT", raising=False)
+        agent_case_id = repo.create_case(Case(id="a12345678901", title="shared agent capture"))
+        agent_job = Job(
+            id="j_aaaaaaaaaaaaaaaa",
+            case_id=agent_case_id,
+            pcap_path=str(production_capture.path),
+            kind=JobKind.AGENT_ANALYSIS,
+            options_json=json.dumps({"_agent_id": "a_parity", "osint_enabled": False, "llm_enabled": False}),
+        )
+        repo.create_job(agent_job)
+        spool.dispatch(agent_job)
+        (spool_root / "results").mkdir(parents=True, exist_ok=True)
+        spool.atomic_json(
+            spool_root / "results" / (agent_job.id + ".isolation"),
+            {
+                "job_id": agent_job.id,
+                "backend": "docker-per-job",
+                "image_id": "sha256:" + "a" * 64,
+                "container_id": "b" * 64,
+                "network": "none",
+                "input_scope": "single-read-only-job",
+                "scratch": "private-tmpfs",
+            },
+        )
+        worker.process(agent_job.id)
+        spool.collect(repo)
+        assert repo.get_job(agent_job.id).status == JobStatus.DONE
+        agent_analysis = repo.get_analysis(agent_job.id + "_analysis")
+
+        assert all(analysis is not None for analysis in [api_analysis, legacy_analysis, agent_analysis])
+        assert agent_analysis.osint == {}
+        analyses = [api_analysis, legacy_analysis]
+        if not populated_osint:
+            analyses.append(agent_analysis)
+        assert api_analysis.osint == osint
+        baseline = api_analysis
+        assert baseline.features["beacon_records"] == production_capture.beacon_records
+        assert baseline.correlations and baseline.attack_timeline
+        assert baseline.session_artifacts["ja3_coverage"] == ja3_coverage
+        assert baseline.session_artifacts["ja3_records"] == production_capture.ja3.records
+        for analysis in analyses[1:]:
+            assert analysis.features["beacon_records"] == baseline.features["beacon_records"]
+            assert analysis.osint == baseline.osint
+            assert analysis.attack_mapping == baseline.attack_mapping
+            assert analysis.correlations == baseline.correlations
+            assert analysis.attack_timeline == baseline.attack_timeline
+            assert analysis.session_artifacts["ja3_records"] == baseline.session_artifacts["ja3_records"]
+            assert analysis.session_artifacts["ja3_analysis"] == baseline.session_artifacts["ja3_analysis"]
+            assert analysis.session_artifacts["ja3_coverage"] == baseline.session_artifacts["ja3_coverage"]
+            assert {k: v for k, v in analysis.capture_metrics.items() if k != "egress"} == {
+                k: v for k, v in baseline.capture_metrics.items() if k != "egress"
+            }
+
+        rendered_html = []
+
+        def capture_html(*, string, **_kwargs):
+            rendered_html.append(string)
+            document = SimpleNamespace(pages=[], write_pdf=lambda buffer: buffer.write(b"%PDF-test"))
+            return SimpleNamespace(render=lambda **_kwargs: document)
+
+        monkeypatch.setattr(pdf_generator, "WEASYPRINT_AVAILABLE", True)
+        monkeypatch.setattr(pdf_generator, "HTML", capture_html, raising=False)
+        monkeypatch.setattr(pdf_generator, "CSS", lambda **_kwargs: None, raising=False)
+        monkeypatch.setattr(pdf_generator.PDFReportGenerator, "_render_charts_section", lambda *_a, **_kw: "")
+        for analysis in analyses:
+            response = build_case_report_response(analysis.case_id, repo)
+            assert Path(response.path).read_bytes() == b"%PDF-test"
+
+        sections = [
+            {
+                section_id: re.sub(r"\s+", " ", markup).strip()
+                for markup, section_id in re.findall(r'(<section id="([^"]+)">.*?</section>)', html, re.DOTALL)
+            }
+            for html in rendered_html
+        ]
+        assert len(sections) == len(analyses)
+        assert {"correlations", "iocs", "beacons", "flows", "appendix"} <= sections[0].keys()
+        assert "beacon_score" in sections[0]["correlations"]
+        assert "8.8.8.8" in sections[0]["beacons"]
+        if populated_osint:
+            assert "vt_detections" in sections[0]["correlations"]
+        assert all(section == sections[0] for section in sections[1:])
+    finally:
+        st.session_state.clear()
+        queue.shutdown(wait=False)
+
+
+def test_legacy_foreground_network_calls_use_current_egress_policy():
+    import ast
+    from collections import Counter
+
+    tree = ast.parse(Path("app/main.py").read_text())
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    guarded = Counter()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in {"osint_enrich", "bulk_resolve_ips"}:
+            kind = "OSINT" if node.func.id == "osint_enrich" else "RDNS"
+            ancestor = parents.get(node)
+            while ancestor is not None and not isinstance(ancestor, (ast.If, ast.IfExp)):
+                ancestor = parents.get(ancestor)
+            assert ancestor is not None
+            assert ast.unparse(ancestor.test) == f"allows(_legacy_egress_policy(), EgressKind.{kind})"
+            guarded[node.func.id] += 1
+            if kind == "OSINT":
+                assert ast.literal_eval(next(kw.value for kw in node.keywords if kw.arg == "resolve_ptr")) is False
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "synthesize_report":
+            assert ast.unparse(next(kw.value for kw in node.keywords if kw.arg == "egress_policy")) == (
+                "_legacy_egress_policy()"
+            )
+            guarded["synthesize_report"] += 1
+    assert guarded == {"osint_enrich": 1, "bulk_resolve_ips": 2, "synthesize_report": 1}
+
+
+@pytest.mark.parametrize(
+    "requested,saved,expected_calls",
+    [("full", "offline", []), ("offline", "full", []), ("full", "intel-only", ["osint", "rdns"])],
+)
+def test_legacy_single_capture_respects_saved_and_requested_ceiling(
+    production_capture, tmp_path, monkeypatch, requested, saved, expected_calls
+):
+    import ast
+    import logging
+    import pathlib
+
+    from app import config
+    from app.api.queue import _effective_egress_policy
+    from app.pipeline import runner
+    from app.pipeline.batch import PCAPResult
+    from app.pipeline.state import PhaseTracker
+    from app.security.egress import EgressKind, EgressPolicy, allows
+    from app.utils.config_manager import ConfigManager
+    from app.utils.network_utils import is_public_ip
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": saved})
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr(runner, "run_pipeline", lambda **kwargs: production_capture.pipeline_result(kwargs["case_id"]))
+    calls = []
+
+    def osint(*_args, resolve_ptr, **_kwargs):
+        assert resolve_ptr is False
+        calls.append("osint")
+        return {"ips": {"8.8.8.8": {}}}
+
+    def rdns(*_args, **_kwargs):
+        calls.append("rdns")
+        return {"8.8.8.8": "dns.google"}
+
+    monkeypatch.setattr("app.utils.network_utils.bulk_resolve_ips", rdns)
+    # Load the two entry-point functions without running the top-level Streamlit UI.
+    source = Path("app/main.py")
+    selected = [
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name in {"_legacy_egress_policy", "_run_single_pcap_pipeline"}
+    ]
+    namespace = {
+        "st": SimpleNamespace(session_state={"cfg_egress_policy": requested}),
+        "C": config,
+        "pathlib": pathlib,
+        "PhaseTracker": PhaseTracker,
+        "PCAPResult": PCAPResult,
+        "pd": pd,
+        "logger": logging.getLogger(__name__),
+        "allows": allows,
+        "EgressKind": EgressKind,
+        "EgressPolicy": EgressPolicy,
+        "_effective_egress_policy": _effective_egress_policy,
+        "is_public_ip": is_public_ip,
+        "osint_enrich": osint,
+    }
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), namespace)
+    tracker = SimpleNamespace(next_phase=lambda _title: SimpleNamespace(done=lambda _message: None))
+    result = namespace["_run_single_pcap_pipeline"](
+        str(production_capture.path),
+        tracker,
+        [],
+        None,
+        {"VT_KEY": "inert-test-key"},
+        0,
+        False,
+        False,
+        False,
+        False,
+        False,
+    )
+
+    assert result.error is None
+    assert calls == expected_calls
+    if expected_calls:
+        assert result.osint["ips"]["8.8.8.8"]["ptr"] == "dns.google"
+    else:
+        assert result.rdns_map == {}

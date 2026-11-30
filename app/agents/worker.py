@@ -36,7 +36,7 @@ def _finite(value):
 
 def process(job_id):
     from app.agents.provenance import capture_provenance
-    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from app.pipeline.yara_scan import scan_carved_files
@@ -57,8 +57,10 @@ def process(job_id):
     result = run_pipeline(str(capture), request["case_id"], PipelineOptions(**options), progress)
     result.capture_metrics = dict(result.capture_metrics or {})
     result.capture_metrics["egress"] = new_egress_receipt(EgressPolicy.OFFLINE)
-    data = result.to_dict() | {"features": result.features}
     ja3 = derive_ja3_evidence(result.zeek_log_paths)
+    if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
+        result.warnings.append(WARNING_JA3_UNAVAILABLE)
+    data = result.to_dict() | {"features": result.features}
     data["ja3"] = {"records": ja3.records, "summary": ja3.summary, "coverage": ja3.coverage}
     data["zeek_tables"] = {
         name: json.loads(table.to_json(orient="records", date_format="iso"))

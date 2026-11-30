@@ -16,6 +16,7 @@ import streamlit as st
 from app import config as C
 from app.analysis.flow_aggregates import compute_flow_aggregates
 from app.analysis.visibility import build_capture_metrics
+from app.api.queue import _effective_egress_policy
 from app.llm import providers as llm_providers
 from app.pipeline.batch import BatchProcessor, PCAPResult
 from app.pipeline.geoip import GeoIP
@@ -26,6 +27,7 @@ from app.pipeline.state import (
     end_run,
     is_run_active,
 )
+from app.security.egress import EgressKind, EgressPolicy, allows
 from app.ui.background_analysis import (
     BACKGROUND_RUN_KEY,
     find_recoverable_background_run,
@@ -124,6 +126,12 @@ def _precompute_dash_aggregates(flows: list | None) -> None:
     st.session_state["dash_aggregates"] = compute_flow_aggregates(flows, top_n=10, weight="flows")
 
 
+def _legacy_egress_policy() -> EgressPolicy:
+    return _effective_egress_policy(
+        {"_origin": "streamlit", "egress_policy": st.session_state.get("cfg_egress_policy")}
+    )
+
+
 def cfg_get(name: str, env_key: str, default):
     return st.session_state.get(name) or os.getenv(env_key, default)
 
@@ -203,15 +211,25 @@ def _run_single_pcap_pipeline(
         arts["ips"] = [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
         if osint_top_n > 0:
             arts["ips"] = pick_top_public_ips(feats, osint_top_n)
-        osint_data = osint_enrich(arts, osint_keys, phase=p, dns_analysis=result.dns_analysis or None)
-        osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
-        p.done("OSINT complete.")
+        if allows(_legacy_egress_policy(), EgressKind.OSINT):
+            enriched = osint_enrich(
+                arts, osint_keys, phase=p, dns_analysis=result.dns_analysis or None, resolve_ptr=False
+            )
+            if isinstance(enriched, dict):
+                osint_data = enriched
+            p.done("OSINT complete.")
+        else:
+            p.done("OSINT blocked by egress policy.")
 
         # Bulk rDNS for all public IPs (cached, fast)
         from app.utils.network_utils import bulk_resolve_ips
 
         all_public = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
-        rdns_map = bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS)
+        rdns_map = (
+            bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS)
+            if allows(_legacy_egress_policy(), EgressKind.RDNS)
+            else {}
+        )
         for ip, hostname in rdns_map.items():
             if ip in osint_data.get("ips", {}) and "ptr" not in osint_data["ips"][ip]:
                 osint_data["ips"][ip]["ptr"] = hostname
@@ -734,13 +752,22 @@ with tab_progress:
 
             merged_feats = st.session_state.get("features") or {}
             _pub = [ip for ip in merged_feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
-            st.session_state["rdns_map"] = bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
+            st.session_state["rdns_map"] = (
+                bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
+                if allows(_legacy_egress_policy(), EgressKind.RDNS)
+                else {}
+            )
 
             # Materialize every run's complete JA3 rows before retention can
             # remove its Zeek directory; the batch summary uses deduplicated rows.
-            from app.pipeline.ja3 import analyze_ja3_results, derive_ja3_evidence
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, analyze_ja3_results, derive_ja3_evidence
 
             ja3_sources = [derive_ja3_evidence(r.zeek_log_paths) for r in batch_result.pcap_results if not r.error]
+            if any(source.coverage == "unavailable" for source in ja3_sources):
+                warnings = list(st.session_state.get("pipeline_warnings") or [])
+                if WARNING_JA3_UNAVAILABLE not in warnings:
+                    warnings.append(WARNING_JA3_UNAVAILABLE)
+                st.session_state["pipeline_warnings"] = warnings
             ja3_frames = [pd.DataFrame.from_records(source.records) for source in ja3_sources if source.records]
             ja3_df = (
                 pd.concat(ja3_frames, ignore_index=True).drop_duplicates().reset_index(drop=True)
@@ -836,9 +863,14 @@ with tab_progress:
             st.session_state["rdns_map"] = result.rdns_map
 
             # Save complete derived rows while this run's Zeek log still exists.
-            from app.pipeline.ja3 import derive_ja3_evidence
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
 
             ja3_evidence = derive_ja3_evidence(result.zeek_log_paths)
+            if ja3_evidence.coverage == "unavailable":
+                warnings = list(st.session_state.get("pipeline_warnings") or [])
+                if WARNING_JA3_UNAVAILABLE not in warnings:
+                    warnings.append(WARNING_JA3_UNAVAILABLE)
+                st.session_state["pipeline_warnings"] = warnings
             st.session_state["ja3_df"] = pd.DataFrame.from_records(ja3_evidence.records)
             st.session_state["ja3_analysis"] = ja3_evidence.summary
             st.session_state["ja3_coverage"] = ja3_evidence.coverage
@@ -972,6 +1004,7 @@ with tab_progress:
                             language=current_lang,
                             context_window_tokens=llm_context_window,
                             unlimited_context=llm_unlimited_context,
+                            egress_policy=_legacy_egress_policy(),
                         )
                     except Exception as e:
                         st.error(f"LLM call failed: {e}")

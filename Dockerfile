@@ -68,8 +68,9 @@ FROM runtime-base AS native-runtime
 COPY --from=python-builder /opt/venv /opt/venv
 COPY --from=zeek-builder /opt/zeek /opt/zeek
 COPY --from=wireshark-builder /opt/wireshark /opt/wireshark
-# Resolve the parser ABI from the corresponding signed library package.
-RUN apk add --no-cache so:liblz4.so.1
+# Resolve the parser ABIs from the corresponding signed library packages. The browser removal
+# dropped the transitive provider that used to satisfy libzstd.so.1 for tshark and zeek.
+RUN apk add --no-cache so:liblz4.so.1 so:libzstd.so.1
 COPY --from=wireshark-builder /tmp/wireshark-4.6.9/COPYING /usr/share/licenses/pcap-hunter/tshark-COPYING
 COPY --from=zeek-builder /tmp/zeek-9.0.1/COPYING /usr/share/licenses/pcap-hunter/zeek-COPYING
 FROM native-runtime AS runtime

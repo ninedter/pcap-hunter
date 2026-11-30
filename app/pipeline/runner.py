@@ -97,8 +97,6 @@ def _prune_stale_run_dirs(base_dir: pathlib.Path, max_age_seconds: float) -> Non
     Only directories are touched — loose files from the old flat layout are left
     alone. Errors are swallowed: pruning must never break an analysis run.
     """
-    if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1":
-        return
     try:
         entries = list(base_dir.iterdir())
     except OSError:
@@ -259,7 +257,8 @@ def run_pipeline(
     run_id = _derive_run_id(case_id)
     zeek_run_dir = C.ZEEK_DIR / run_id
     carve_run_dir = C.CARVE_DIR / run_id
-    if options.do_zeek:
+    # Saved analyses still re-read ssl.log for JA3 on reopen/report refresh.
+    if options.do_zeek and os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") != "1":
         _prune_stale_run_dirs(C.ZEEK_DIR, C.RUN_DIR_RETENTION_SECONDS)
     if options.do_carve:
         _prune_stale_run_dirs(C.CARVE_DIR, C.RUN_DIR_RETENTION_SECONDS)

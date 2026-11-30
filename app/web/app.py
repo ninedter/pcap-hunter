@@ -62,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).with_name("static")
 UPLOADS_DIR_DEFAULT = pathlib.Path("data/api_uploads")
+MAX_CAPTURE_FILES = 50
+MAX_CAPTURE_TOTAL_BYTES = 5 * 1024**3
 CONFIG_KEYS = {
     "cfg_llm_endpoint",
     "cfg_llm_model",
@@ -485,7 +487,13 @@ def create_app() -> FastAPI:
 
     @app.get("/api/ui/bootstrap")
     def bootstrap(analysis_id: str | None = None) -> JSONResponse:
-        return JSONResponse(build_workbench_state(get_repo(), analysis_id=analysis_id))
+        payload = build_workbench_state(get_repo(), analysis_id=analysis_id)
+        payload["upload_limits"] = {
+            "maxFiles": MAX_CAPTURE_FILES,
+            "maxFileBytes": get_settings().max_pcap_bytes,
+            "maxTotalBytes": MAX_CAPTURE_TOTAL_BYTES,
+        }
+        return JSONResponse(payload)
 
     @app.get("/api/ui/cases/{case_id}")
     def case_detail(case_id: str) -> JSONResponse:
@@ -587,8 +595,12 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         if not files:
             raise HTTPException(status_code=422, detail="at_least_one_capture_required")
-        if len(files) > 50:
+        if len(files) > MAX_CAPTURE_FILES:
             raise HTTPException(status_code=422, detail="maximum_50_captures")
+        # Starlette has already spooled each multipart part and measured its size.
+        # Reject oversized batches before creating a case or enqueueing any work.
+        if sum(upload.size or 0 for upload in files) > MAX_CAPTURE_TOTAL_BYTES:
+            raise HTTPException(status_code=413, detail="capture_batch_too_large")
 
         capture_names = [file.filename or f"capture-{index + 1}.pcap" for index, file in enumerate(files)]
         case = _create_batch_case(capture_names)

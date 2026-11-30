@@ -12,7 +12,14 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
-from app.contracts.blobs import UnsupportedBlobVersion, decode_blob, encode_blob, normalize_json, redact_stored_osint
+from app.contracts.blobs import (
+    MAX_STORED_JSON_BYTES,
+    UnsupportedBlobVersion,
+    decode_blob,
+    encode_blob,
+    normalize_json,
+    redact_stored_osint,
+)
 from app.database.evidence_store import EvidenceStore
 from app.database.models import (
     IOC,
@@ -405,10 +412,10 @@ class AnalysisStore:
                 import io
 
                 with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-                    raw = stream.read(32 * 1024 * 1024 + 1)
+                    raw = stream.read(MAX_STORED_JSON_BYTES + 1)
             else:
                 raw = data
-            if len(raw) > 32 * 1024 * 1024:
+            if len(raw) > MAX_STORED_JSON_BYTES:
                 raise ValueError("JSON blob size limit exceeded")
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and "schema_version" in parsed:

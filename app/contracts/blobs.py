@@ -35,7 +35,10 @@ BlobKind: TypeAlias = Literal[
 ]
 
 _VERSION = 1
-_MAX_DECODED_BYTES = 32 * 1024 * 1024
+# A default-limit capture may produce 200,000 distinct flows and over 50 MiB
+# of JSON before compression. Keep a finite ceiling for corrupt/restored rows.
+MAX_STORED_JSON_BYTES = 512 * 1024 * 1024
+_MAX_DECODED_BYTES = MAX_STORED_JSON_BYTES
 _MAX_NESTING = 100
 _FLAT = frozenset({"job_options", "job_result", "evidence_manifest", "evidence_record", "agent_retry", "saved_config"})
 _LIST = frozenset({"correlations", "attack_timeline", "agent_permissions", "agent_cases"})

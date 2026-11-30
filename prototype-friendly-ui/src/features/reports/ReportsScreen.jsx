@@ -1,0 +1,195 @@
+// @ts-check
+import { lazy, Suspense, useState } from "react";
+import {
+  Brain,
+  CheckCircle,
+  ClockCounterClockwise,
+  DownloadSimple,
+  FileArrowDown,
+  Sparkle,
+  WarningCircle,
+} from "@phosphor-icons/react";
+import {
+  COVERAGE_STATUS_LABELS,
+  buildEvidenceCoverage,
+  describeEgressSkippedStages,
+  summarizeIndicatorCount,
+} from "../../verdict.js";
+import { buildIocCsv } from "../../uiActions.js";
+import { getLlmFieldKeys } from "../../workbench.js";
+import { downloadText } from "../../lib/download.js";
+import { PageHeading } from "../../components/PageHeading.jsx";
+import { SegmentedTabs } from "../../components/SegmentedTabs.jsx";
+import { EgressReceipt } from "../../components/EgressControls.jsx";
+
+const ReportMarkdown = lazy(() => import("../../ReportMarkdown.jsx"));
+
+export function ReportsScreen({ workbench }) {
+  const [exportError, setExportError] = useState("");
+  const [exportBusy, setExportBusy] = useState(false);
+  const [tab, setTab] = useState("report");
+
+  const exportSaved = async (format) => {
+    setExportError("");
+    setExportBusy(true);
+    try {
+      const payload = await workbench.exportEvidence();
+      if (format === "json") {
+        downloadText("pcap-hunter-evidence.json", JSON.stringify(payload, null, 2), "application/json");
+      } else {
+        downloadText(
+          "pcap-hunter-iocs.csv",
+          buildIocCsv(payload.items.map((item) => ({
+            value: item.value,
+            type: item.type,
+            context: typeof item.context === "string" ? item.context : JSON.stringify(item.context),
+            status: item.severity,
+            source: item.source_artifact_sha256 || "Unknown",
+          }))),
+          "text/csv",
+        );
+      }
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const dashboard = workbench.dashboard;
+  const config = workbench.config || {};
+  const provider = config.cfg_llm_provider || "Not configured";
+  const llmKeys = getLlmFieldKeys(config);
+  const model = llmKeys.usesSubscription
+    ? config[llmKeys.modelKey] || "CLI default"
+    : provider === "openai"
+      ? config.cfg_openai_model
+      : provider === "anthropic"
+        ? config.cfg_anthropic_model
+        : config.cfg_llm_model;
+  const providerText = llmKeys.usesSubscription ? `${provider} · subscription` : provider;
+  const indicators = summarizeIndicatorCount(dashboard.evidence, dashboard.evidence_total);
+  const coverage = buildEvidenceCoverage(dashboard);
+  const skippedByPolicy = describeEgressSkippedStages(dashboard);
+  const report = dashboard.report
+    || skippedByPolicy.find((item) => item.startsWith("Cloud AI report"))
+    || "No AI narrative has been generated for the active analysis. Deterministic findings and exports remain available.";
+
+  const downloadPdf = () => {
+    if (!workbench.active_case_id) return;
+    const link = document.createElement("a");
+    link.href = `/api/ui/cases/${workbench.active_case_id}/report.pdf`;
+    link.download = `pcap-hunter-${workbench.active_case_id}.pdf`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  const exportItems = [
+    /** @type {const} */ (["PDF report with dashboard", "Download a polished report with the narrative, KPIs, protocol charts, OSINT, and detector summaries.", downloadPdf]),
+    /** @type {const} */ (["Markdown investigation report", "Download the saved narrative exactly as generated.", () => downloadText("pcap-hunter-report.md", report, "text/markdown")]),
+    /** @type {const} */ (["Analysis evidence · JSON", "Export dashboard metrics, evidence, flows, and detector summaries.", () => exportSaved("json")]),
+    /** @type {const} */ (["IOC inventory · CSV", "Export the active evidence inventory for triage and handoff.", () => exportSaved("csv")]),
+  ];
+
+  return (
+    <div className="screen">
+      {exportError && <div className="error-notice" role="alert">{exportError}</div>}
+      {exportBusy && <div role="status">Preparing the complete saved evidence export…</div>}
+      <PageHeading
+        title="Reports"
+        description="Turn deterministic evidence into a narrative or machine-readable handoff."
+        actions={(
+          <span className="provider-summary">
+            <Sparkle size={17} /> {providerText} · {model || "default model"} · {config.cfg_llm_language || "US English"}
+          </span>
+        )}
+      />
+      <SegmentedTabs
+        items={[{ id: "report", label: "AI threat report", icon: Brain }, { id: "exports", label: "Exports", icon: DownloadSimple }]}
+        active={tab}
+        onChange={setTab}
+        label="Report workspace"
+      />
+      {tab === "report" ? (
+        <div className="report-layout">
+          <article className="panel report-document">
+            <div className="report-head">
+              <div>
+                <span className="eyebrow">Saved with the active analysis</span>
+                <h2>PCAP analysis report</h2>
+                <p>
+                  {workbench.capture_count} captures · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators
+                  {indicators.capped ? ` (${indicators.loaded.toLocaleString()} loaded in the workbench)` : ""}
+                </p>
+              </div>
+              <div className="report-actions">
+                <button type="button" className="button secondary" onClick={workbench.refresh}>
+                  <ClockCounterClockwise size={17} /> Refresh
+                </button>
+                <button type="button" className="button primary" disabled={!workbench.active_case_id} onClick={downloadPdf}>
+                  <FileArrowDown size={17} /> Download PDF
+                </button>
+              </div>
+            </div>
+            <div className="report-body actual-report">
+              {skippedByPolicy.length > 0 && (
+                <div className="egress-skip-note" role="status">
+                  <strong>Stages skipped by network policy</strong>
+                  <ul>{skippedByPolicy.map((item) => <li key={item}>{item}</li>)}</ul>
+                </div>
+              )}
+              <Suspense fallback={<div role="status">Rendering report…</div>}>
+                <ReportMarkdown>{report}</ReportMarkdown>
+              </Suspense>
+            </div>
+          </article>
+          <aside className="report-sidebar">
+            <section className="panel">
+              <h2>Evidence coverage</h2>
+              <div className="coverage-list">
+                {coverage.map(({ label, status, note }) => (
+                  <div key={label}>
+                    <span>{status === "included" ? <CheckCircle size={16} weight="fill" /> : <WarningCircle size={16} />}{label}</span>
+                    <strong>{COVERAGE_STATUS_LABELS[status]}{note ? ` · ${note}` : ""}</strong>
+                  </div>
+                ))}
+              </div>
+            </section>
+            <section className="panel">
+              <h2>Network egress</h2>
+              <EgressReceipt egress={dashboard.egress} />
+            </section>
+            {dashboard.report_egress && (
+              <section className="panel">
+                <h2>Report regeneration egress</h2>
+                <EgressReceipt egress={dashboard.report_egress} />
+              </section>
+            )}
+            <section className="panel">
+              <h2>Report configuration</h2>
+              <div className="setup-summary">
+                <div><span>Provider</span><strong>{providerText}</strong></div>
+                <div><span>Model</span><strong>{model || "Default"}</strong></div>
+                <div><span>Language</span><strong>{config.cfg_llm_language || "US English"}</strong></div>
+                <div><span>Context</span><strong>{config.cfg_llm_unlimited_context ? "Unlimited" : `${config.cfg_llm_context_window || 32000} tokens`}</strong></div>
+              </div>
+            </section>
+          </aside>
+        </div>
+      ) : (
+        <div className="export-grid">
+          {exportItems.map(([title, copy, action]) => (
+            <article className="panel export-card" key={title}>
+              <span><FileArrowDown size={25} weight="duotone" /></span>
+              <div><h2>{title}</h2><p>{copy}</p></div>
+              <button type="button" className="button secondary" onClick={action}>Download<DownloadSimple size={16} /></button>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default ReportsScreen;

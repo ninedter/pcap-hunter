@@ -9,6 +9,7 @@ from pathlib import PurePath
 
 from app import config as C
 from app.analysis.flow_analysis import DIRECTION_OUTBOUND, classify_direction
+from app.pipeline.ja3 import lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
 
 logger = logging.getLogger(__name__)
@@ -667,17 +668,12 @@ class ATTACKMapper:
         if not ja3_list:
             return techniques
 
-        # Known malicious JA3 patterns (subset for demonstration)
-        # In production, this would query a threat intel database
-        known_malware_ja3 = {
-            "72a589da586844d7f0818ce684948eea": "Emotet",
-            "a0e9f5d64349fb13191bc781f81f42e1": "TrickBot",
-        }
-
+        # Family labels come only from app.pipeline.ja3.KNOWN_JA3_FINGERPRINTS.
         for ja3 in ja3_list:
             ja3_hash = ja3 if isinstance(ja3, str) else ja3.get("hash", "")
-            if ja3_hash in known_malware_ja3:
-                malware_name = known_malware_ja3[ja3_hash]
+            info = lookup_ja3(ja3_hash) if isinstance(ja3_hash, str) else None
+            if info and info.get("malware"):
+                malware_name = str(info.get("client") or "unknown malware")
                 techniques.append(
                     TechniqueMatch(
                         technique_id="T1071.001",

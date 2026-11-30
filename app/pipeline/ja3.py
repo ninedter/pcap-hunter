@@ -17,18 +17,30 @@ logger = logging.getLogger(__name__)
 # Sources: abuse.ch, Salesforce JA3, MISP threat intel
 KNOWN_JA3_FINGERPRINTS = {
     # ==================== MALWARE ====================
-    # Cobalt Strike variants (C2 Framework)
+    # Windows 10 Schannel/socket ClientHello, not a single malware family.
+    # Salesforce JA3/JA3S (John Althouse): 72a589da… is this stack connecting to
+    # an IP, and a0e9f5d6… is the same stack connecting to a domain. Both
+    # Cobalt Strike Beacon and Metasploit Meterpreter use it, and so do ordinary
+    # Windows applications, so the hash alone is not family-specific. It is not Emotet
+    # (4d7a28d6f2263ed61de88ca66eb011e3) or Trickbot (6734f37431670b3ab4292b8f60f29984).
+    # https://engineering.salesforce.com/tls-fingerprinting-with-ja3-and-ja3s-247362855967/
     "72a589da586844d7f0818ce684948eea": {
-        "client": "Cobalt Strike",
+        "client": "shared by Cobalt Strike and Metasploit",
         "malware": True,
         "severity": "critical",
-        "notes": "Cobalt Strike Beacon default profile",
+        "notes": (
+            "Windows 10 socket ClientHello to an IP address; shared by Cobalt Strike "
+            "Beacon and Metasploit Meterpreter (Salesforce JA3/JA3S). JA3 alone is not family-specific."
+        ),
     },
     "a0e9f5d64349fb13191bc781f81f42e1": {
-        "client": "Cobalt Strike",
+        "client": "shared by Cobalt Strike and Metasploit",
         "malware": True,
         "severity": "critical",
-        "notes": "Cobalt Strike Beacon variant",
+        "notes": (
+            "Windows 10 socket ClientHello to a domain name; shared by Cobalt Strike "
+            "Beacon and Metasploit Meterpreter (Salesforce JA3/JA3S). JA3 alone is not family-specific."
+        ),
     },
     "b742b407517bac9536a77a7b0fee28e9": {
         "client": "Cobalt Strike",

@@ -87,11 +87,11 @@ class TestCalculateJA3:
 class TestLookupJA3:
     def test_lookup_known_malware(self):
         """Lookup known malware JA3."""
-        # Cobalt Strike JA3
+        # Windows 10 socket hash shared by Cobalt Strike and Metasploit (Salesforce JA3/JA3S).
         result = lookup_ja3("72a589da586844d7f0818ce684948eea")
         assert result is not None
         assert result["malware"] is True
-        assert "Cobalt Strike" in result["client"]
+        assert result["client"] == "shared by Cobalt Strike and Metasploit"
 
     def test_lookup_unknown_hash(self):
         """Unknown hash returns None."""
@@ -220,7 +220,7 @@ class TestExtractJA3FromMultipleRuns:
 
     def test_combines_ja3_across_runs(self, tmp_path):
         """Two runs with distinct ssl.logs: combined frame covers both files."""
-        # Malware JA3 (Cobalt Strike) in the FIRST run — under the old
+        # Malware JA3 (shared Windows-socket hash) in the FIRST run — under the old
         # last-ssl.log-wins merge this row would be dropped entirely.
         log1 = self._write_ssl_log(tmp_path / "run1", "192.168.1.1", "72a589da586844d7f0818ce684948eea")
         log2 = self._write_ssl_log(tmp_path / "run2", "192.168.1.2", "abcd1234abcd1234abcd1234abcd1234")
@@ -272,8 +272,8 @@ class TestKnownFingerprints:
     def test_malware_fingerprints_present(self):
         """Known malware fingerprints are in database."""
         malware_hashes = [
-            "72a589da586844d7f0818ce684948eea",  # Cobalt Strike
-            "a0e9f5d64349fb13191bc781f81f42e1",  # Cobalt Strike variant
+            "72a589da586844d7f0818ce684948eea",  # shared by Cobalt Strike and Metasploit
+            "a0e9f5d64349fb13191bc781f81f42e1",  # same stack, domain form
         ]
         for h in malware_hashes:
             assert h in KNOWN_JA3_FINGERPRINTS

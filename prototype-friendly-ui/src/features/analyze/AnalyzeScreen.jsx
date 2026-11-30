@@ -1,17 +1,18 @@
 // @ts-check
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Check, CheckCircle, File, HardDrives, Play, Queue, ShieldCheck, UploadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { PIPELINE_STAGES as pipelineStages } from "../../progress.js";
 import { formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "../../uploads.js";
 import { describeRunSetup } from "../../verdict.js";
 import { normalizeEgressPolicy } from "../../workbench.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { SegmentedTabs } from "../../components/SegmentedTabs.jsx";
+import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Toggle } from "../../components/Toggle.jsx";
 import { EgressPolicyControl } from "../../components/EgressControls.jsx";
 import { RunQueue } from "./RunQueue.jsx";
 
 export function AnalyzeScreen({ onNavigate, workbench }) {
+  const tabsId = useId();
   const inputRef = useRef(/** @type {HTMLInputElement | null} */ (null));
   const [view, setView] = useState(() => (new URLSearchParams(window.location.search).get("view") === "runs" ? "runs" : "upload"));
   const [includeLlm, setIncludeLlm] = useState(true);
@@ -91,9 +92,11 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
         active={view}
         onChange={changeView}
         label="Analyze workflow"
+        idPrefix={tabsId}
       />
 
-      {view === "upload" ? (
+      <TabPanel idPrefix={tabsId} id={view}>
+        {view === "upload" ? (
         <div className="analyze-layout">
           <section className="panel upload-panel" {...dropHandlers}>
             <div className="panel-title">
@@ -204,6 +207,7 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
       ) : (
         <RunQueue jobs={workbench.jobs} onNavigate={onNavigate} onRefresh={workbench.refresh} />
       )}
+      </TabPanel>
     </div>
   );
 }

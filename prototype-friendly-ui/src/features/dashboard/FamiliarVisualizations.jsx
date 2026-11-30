@@ -1,5 +1,5 @@
 // @ts-check
-import { useState } from "react";
+import { useId, useState } from "react";
 import { ClockCounterClockwise, DownloadSimple, Pulse, ShareNetwork } from "@phosphor-icons/react";
 import {
   Bar,
@@ -18,10 +18,11 @@ import {
 import { getDashboardViewForTarget } from "../../trafficViews.js";
 import { getDashboardChartExport } from "../../uiActions.js";
 import { downloadText } from "../../lib/download.js";
-import { SegmentedTabs } from "../../components/SegmentedTabs.jsx";
+import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { ChartEmptyState } from "../../components/ChartEmptyState.jsx";
 
 export function FamiliarVisualizations({ data, focusTarget = "" }) {
+  const tabsId = useId();
   const [view, setView] = useState(() => getDashboardViewForTarget(focusTarget));
   const profileHeat = data?.heatmap || [];
   const liveSankey = data?.sankey || { nodes: [], links: [] };
@@ -57,8 +58,9 @@ export function FamiliarVisualizations({ data, focusTarget = "" }) {
         active={view}
         onChange={setView}
         label="Dashboard visualization"
+        idPrefix={tabsId}
       />
-      <div className="panel advanced-chart-panel">
+      <TabPanel idPrefix={tabsId} id={view} className="panel advanced-chart-panel">
         {view === "paths" && (
           <div className="advanced-chart dashboard-view-target" id="sankey-flow" tabIndex={-1}>
             <div className="chart-heading roomy">
@@ -192,7 +194,7 @@ export function FamiliarVisualizations({ data, focusTarget = "" }) {
             )}
           </div>
         )}
-      </div>
+      </TabPanel>
     </section>
   );
 }

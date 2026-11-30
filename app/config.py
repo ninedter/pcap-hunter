@@ -220,7 +220,7 @@ FEATURE_ZEEK_ENABLED = True
 #   FLOW_ASYMMETRY_RATIO, FLOW_ASYMMETRY_MIN_BYTES
 #       -> live values: app/analysis/flow_analysis.py
 #   IOC_PRIORITY_CRITICAL, IOC_PRIORITY_HIGH, IOC_PRIORITY_MEDIUM
-#       -> live values: app/analysis/ioc_scorer.py
+#       -> the IOCScorer that read these was removed; nothing in app/ reads them
 #   FEATURE_YARA_ENABLED, FEATURE_PDF_ENABLED, FEATURE_OSINT_ENABLED, FEATURE_ZEEK_ENABLED
 #       -> stages are gated by PipelineOptions / UI toggles, not by these flags
 #   PARALLEL_PARSE_ENABLED, MAX_PARALLEL_WORKERS

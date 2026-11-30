@@ -12,7 +12,7 @@ export function DataSettings({ cases = [], preserveSavedData = false }) {
     <div className="settings-stack">
       <SettingsHeader
         title="Data & retention"
-        description="Understand what is retained by the analysis service."
+        description="Understand local pipeline pruning and optional Integrations API cleanup."
         badge={retention.badge}
       />
       <section className="settings-card">
@@ -25,9 +25,29 @@ export function DataSettings({ cases = [], preserveSavedData = false }) {
         </div>
       </section>
       <section className="settings-card">
-        <h3>Retention windows</h3>
+        <h3>Local pipeline pruning</h3>
+        <p className="settings-section-copy">
+          Runs during analysis in every deployment (including UI-only) and uses the worker process environment.
+        </p>
         <div className="retention-windows">
-          {retention.windows.map((windowItem) => (
+          {retention.pipelineWindows.map((windowItem) => (
+            <div key={windowItem.label}>
+              <div>
+                <strong>{windowItem.label}</strong>
+                <small>{windowItem.detail}</small>
+              </div>
+              <span>{windowItem.value}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+      <section className="settings-card">
+        <h3>Integrations API hourly cleanup (when Integrations API is running)</h3>
+        <p className="settings-section-copy">
+          Scheduled hourly only by the Integrations API service using that process&apos;s environment variables. UI-only deployments do not run this sweep.
+        </p>
+        <div className="retention-windows">
+          {retention.apiGcWindows.map((windowItem) => (
             <div key={windowItem.label}>
               <div>
                 <strong>{windowItem.label}</strong>

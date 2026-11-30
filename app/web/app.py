@@ -83,6 +83,7 @@ from app.utils.config_manager import (
 from app.utils.geo_data import get_cities, get_continents, get_countries, get_location_details
 from app.utils.network_utils import _validate_domain, get_whois_info, is_public_ipv4
 from app.web.agent_routes import router as local_agent_router
+from app.web.lineage_routes import router as lineage_router
 from app.web.security import LocalWorkbenchMiddleware
 from app.web.state import build_workbench_state, public_config, serialize_jobs
 
@@ -540,6 +541,7 @@ def create_app() -> FastAPI:
     app.state.generated_ui_token = generated_token
     app.add_middleware(LocalWorkbenchMiddleware, launch_token=launch_token)
     app.include_router(local_agent_router)
+    app.include_router(lineage_router)
 
     @app.get("/healthz")
     def health() -> dict[str, str]:

@@ -1,5 +1,5 @@
 // @ts-check
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useId, useState } from "react";
 import {
   Brain,
   CheckCircle,
@@ -19,7 +19,7 @@ import { buildIocCsv } from "../../uiActions.js";
 import { getLlmFieldKeys } from "../../workbench.js";
 import { downloadText } from "../../lib/download.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { SegmentedTabs } from "../../components/SegmentedTabs.jsx";
+import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { EgressReceipt } from "../../components/EgressControls.jsx";
 
 import { isPrivacyMode } from "../../privacy.js";
@@ -28,6 +28,7 @@ import { ReportClaims } from "./ReportClaims.jsx";
 const ReportMarkdown = lazy(() => import("../../ReportMarkdown.jsx"));
 
 export function ReportsScreen({ workbench }) {
+  const tabsId = useId();
   const [exportError, setExportError] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
   const [tab, setTab] = useState("report");
@@ -114,7 +115,9 @@ export function ReportsScreen({ workbench }) {
         active={tab}
         onChange={setTab}
         label="Report workspace"
+        idPrefix={tabsId}
       />
+      <TabPanel idPrefix={tabsId} id={tab}>
       {tab === "report" ? (
         <div className="report-layout">
           <article className="panel report-document">
@@ -200,6 +203,7 @@ export function ReportsScreen({ workbench }) {
           ))}
         </div>
       )}
+      </TabPanel>
     </div>
   );
 }

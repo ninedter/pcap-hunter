@@ -18,6 +18,7 @@ from typing import Any
 import pandas as pd
 
 from app.pipeline.state import PhaseHandle
+from app.services.lineage import clean_uid, evidence_from_dns_records
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +172,18 @@ TUNNELING_CONFIRMED_THRESHOLD = 0.5
 TUNNELING_MIN_SUBDOMAINS = 5
 FAST_FLUX_SCORE_THRESHOLD = 0.2
 FAST_FLUX_CONFIRMED_THRESHOLD = 0.5
+# A quiet second half is not proof of a CDN. Malware can introduce a fixed
+# proxy set and then stop. Late novelty is recorded as context on every such
+# series. The score is discounted only when that quiet half also shows reuse:
+# unique addresses are at most half the responses, so the pool was visited
+# again rather than enumerated once. Eight responses put four in the second
+# half, so "no new addresses" is not a one-response fluke. 0.25 pulls a mild
+# 0.55 score under the 0.5 gate. A single pass keeps its full score, including
+# a low-TTL pass. The name whitelist still multiplies on its own when it matches.
+STABLE_POOL_MIN_RESPONSES = 8
+STABLE_POOL_LATE_NOVELTY = 0.25
+STABLE_POOL_PENALTY = 0.25
+STABLE_POOL_REUSE_RATIO = 0.5
 FAST_FLUX_TOP_DOMAINS = 50
 NXDOMAIN_RATIO_THRESHOLD = 0.3
 QUERY_VELOCITY_THRESHOLD = 50  # queries per second
@@ -203,6 +216,7 @@ class DNSRecord:
     rcode: str = ""
     answers: list[str] = field(default_factory=list)
     ttls: list[int] = field(default_factory=list)
+    uid: str = ""
 
 
 @dataclass
@@ -674,6 +688,31 @@ def detect_tunneling(
     )
 
 
+def _late_address_novelty(response_sets: list[frozenset[str]]) -> float | None:
+    """Fraction of second-half responses that introduce an address not seen yet.
+
+    Args:
+        response_sets: Address sets in time order, one per response that had IPs.
+
+    Returns:
+        None when there are fewer than ``STABLE_POOL_MIN_RESPONSES`` responses.
+        Otherwise a value in ``[0, 1]``.
+    """
+    if len(response_sets) < STABLE_POOL_MIN_RESPONSES:
+        return None
+    midpoint = len(response_sets) // 2
+    seen: set[str] = set()
+    for addresses in response_sets[:midpoint]:
+        seen |= addresses
+    late = response_sets[midpoint:]
+    novel = 0
+    for addresses in late:
+        if not addresses <= seen:
+            novel += 1
+        seen |= addresses
+    return novel / len(late)
+
+
 def detect_fast_flux(
     dns_records: list[DNSRecord],
     domain: str,
@@ -775,6 +814,17 @@ def detect_fast_flux(
             reasons.append(f"frequent IP changes ({changes_per_minute:.1f}/min)")
         elif changes_per_minute > 0.5:
             score += 0.1
+
+    # Late novelty is context. Reuse is the benign evidence: a round-robin
+    # that revisits its pool, not a set that was introduced once and then
+    # repeated. TTL is not that evidence — a CDN and a fixed proxy can share it.
+    late_novelty = _late_address_novelty(response_sets)
+    reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
+    if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
+        reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
+        if reused:
+            score *= STABLE_POOL_PENALTY
+            reasons.append("address pool reused")
 
     # CDNs and cloud load balancers rotate large low-TTL pools by design
     if is_whitelisted_domain(domain):
@@ -912,6 +962,14 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
     return results[:20]
 
 
+def _attach_dns_evidence(payload: dict[str, Any], records: list[DNSRecord]) -> dict[str, Any]:
+    """Stamp Zeek uids onto one detection. Omit the key when none are usable."""
+    evidence = evidence_from_dns_records(records)
+    if evidence:
+        payload["evidence"] = evidence
+    return payload
+
+
 def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
     """
     Parse Zeek dns.log DataFrame into DNSRecord objects.
@@ -962,6 +1020,7 @@ def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
                         rcode=rcode,
                         answers=answers,
                         ttls=ttls,
+                        uid=clean_uid(row.get("uid")) or "",
                     )
                 )
         except (ValueError, TypeError) as e:
@@ -1042,10 +1101,12 @@ def analyze_dns(
 
     # Pre-index DNS records by base domain to avoid O(N*M) scans
     domain_records_index: dict[str, list[DNSRecord]] = defaultdict(list)
+    query_records_index: dict[str, list[DNSRecord]] = defaultdict(list)
     # (same registrable-domain helper as the grouping above, so the two agree).
     first_seen_by_query: dict[str, float] = {}
     for r in records:
         domain_records_index[registrable_domain(r.query)].append(r)
+        query_records_index[r.query].append(r)
         if r.query not in first_seen_by_query or r.ts < first_seen_by_query[r.query]:
             first_seen_by_query[r.query] = r.ts
 
@@ -1106,51 +1167,60 @@ def analyze_dns(
         "nxdomain_analysis": nxdomain_analysis,
         "query_velocity": query_velocity,
         "dga_detections": [
-            {
-                "domain": r.domain,
-                "score": r.score,
-                "entropy": r.entropy,
-                "consonant_ratio": r.consonant_ratio,
-                "digit_ratio": r.digit_ratio,
-                "length": r.length,
-                "is_dga": r.is_dga,
-                "reason": r.reason,
-                "analyzed_label": r.analyzed_label,
-                "normalized_entropy": r.normalized_entropy,
-                "first_seen": first_seen_by_query.get(r.domain),
-            }
+            _attach_dns_evidence(
+                {
+                    "domain": r.domain,
+                    "score": r.score,
+                    "entropy": r.entropy,
+                    "consonant_ratio": r.consonant_ratio,
+                    "digit_ratio": r.digit_ratio,
+                    "length": r.length,
+                    "is_dga": r.is_dga,
+                    "reason": r.reason,
+                    "analyzed_label": r.analyzed_label,
+                    "normalized_entropy": r.normalized_entropy,
+                    "first_seen": first_seen_by_query.get(r.domain),
+                },
+                query_records_index.get(r.domain, []),
+            )
             for r in dga_results[:MAX_DGA_RESULTS]
         ],
         "tunneling_detections": [
-            {
-                "domain": r.domain,
-                "subdomain_count": r.subdomain_count,
-                "avg_subdomain_length": r.avg_subdomain_length,
-                "max_subdomain_length": r.max_subdomain_length,
-                "unique_subdomains": r.unique_subdomains,
-                "query_volume": r.query_volume,
-                "txt_record_ratio": r.txt_record_ratio,
-                "score": r.score,
-                "is_tunneling": r.is_tunneling,
-                "reason": r.reason,
-                "first_seen": r.first_seen,
-                "last_seen": r.last_seen,
-            }
+            _attach_dns_evidence(
+                {
+                    "domain": r.domain,
+                    "subdomain_count": r.subdomain_count,
+                    "avg_subdomain_length": r.avg_subdomain_length,
+                    "max_subdomain_length": r.max_subdomain_length,
+                    "unique_subdomains": r.unique_subdomains,
+                    "query_volume": r.query_volume,
+                    "txt_record_ratio": r.txt_record_ratio,
+                    "score": r.score,
+                    "is_tunneling": r.is_tunneling,
+                    "reason": r.reason,
+                    "first_seen": r.first_seen,
+                    "last_seen": r.last_seen,
+                },
+                domain_records_index.get(r.domain, []),
+            )
             for r in tunneling_results[:MAX_TUNNELING_RESULTS]
         ],
         "fast_flux_detections": [
-            {
-                "domain": r.domain,
-                "unique_ips": r.unique_ips,
-                "ip_changes": r.ip_changes,
-                "min_ttl": r.min_ttl,
-                "avg_ttl": r.avg_ttl,
-                "time_window": r.time_window,
-                "score": r.score,
-                "is_fast_flux": r.is_fast_flux,
-                "reason": r.reason,
-                "first_seen": first_seen_by_query.get(r.domain),
-            }
+            _attach_dns_evidence(
+                {
+                    "domain": r.domain,
+                    "unique_ips": r.unique_ips,
+                    "ip_changes": r.ip_changes,
+                    "min_ttl": r.min_ttl,
+                    "avg_ttl": r.avg_ttl,
+                    "time_window": r.time_window,
+                    "score": r.score,
+                    "is_fast_flux": r.is_fast_flux,
+                    "reason": r.reason,
+                    "first_seen": first_seen_by_query.get(r.domain),
+                },
+                query_records_index.get(r.domain, []),
+            )
             for r in fast_flux_results[:MAX_FAST_FLUX_RESULTS]
         ],
         "high_risk_domains": [r.domain for r in dga_results if r.is_dga]

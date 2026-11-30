@@ -1,0 +1,38 @@
+schema: 1
+description: Cleartext HTTP with an IP Host, a tooling agent, periodic posts, and
+  Basic auth
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host:
+  - src: 10.17.0.5
+    dst: 198.51.100.10
+    host: 198.51.100.10
+  - src: 10.17.0.5
+    dst: 93.184.216.34
+    host: 93.184.216.34
+  http_suspicious_ua:
+  - src: 10.17.0.5
+    dst: 198.51.100.10
+    user_agent: curl/8.5.0
+  - src: 10.17.0.5
+    dst: 93.184.216.34
+    user_agent: curl/8.5.0
+  http_periodic_post:
+  - src: 10.17.0.5
+    dst: 93.184.216.34
+    uri: /gate
+  http_basic_auth:
+  - src: 10.17.0.5
+    dst: 151.101.1.69
+    host: login.service.test
+limitations:
+- The Basic username is the synthetic value example-user. The password field is omitted
+  so the fixture contains no credential.

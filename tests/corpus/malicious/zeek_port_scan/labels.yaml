@@ -1,0 +1,23 @@
+schema: 1
+description: A repeated port-scan notice and a SQL-injection notice
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice:
+  - note: Scan::Port_Scan
+    src: 10.17.0.5
+    dst: 93.184.216.34
+  - note: HTTP::SQL_Injection_Attacker
+    src: 10.17.0.5
+    dst: 93.184.216.34
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations: []

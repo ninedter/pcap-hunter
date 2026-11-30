@@ -25,7 +25,7 @@ from app.agents.middleware import AgentBoundaryMiddleware
 from app.api.auth import Scope
 from app.api.deps import get_key_repo, get_settings, get_usage_tracker
 from app.api.queue import job_sweep_loop, recover_jobs_at_boot
-from app.api.routers import admin, cases, health, iocs, jobs, pcaps
+from app.api.routers import admin, cases, health, iocs, jobs, lineage, pcaps
 from app.api.settings import FULL_SCOPE_RECOVERY_HINT, NoKeysConfiguredError
 from app.services.paths import DataPaths
 
@@ -296,4 +296,5 @@ def create_app() -> FastAPI:
     app.include_router(cases.router)
     app.include_router(iocs.router)
     app.include_router(admin.router)
+    app.include_router(lineage.router)
     return app

@@ -10,4 +10,10 @@ expected:
   exfil:
   - src: 10.17.0.5
     dst: 93.184.216.34
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
 limitations: []

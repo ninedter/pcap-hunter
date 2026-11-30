@@ -36,6 +36,8 @@ SENSITIVE_KEYS = {
 # On-disk record of keys the user actually set. Underscore keys are not settings.
 _EXPLICIT_RECORD = "_explicit_keys"
 _MISSING = object()
+# Provider API keys shorter than this are rejected at both settings saves.
+MIN_PROVIDER_KEY_LENGTH = 8
 
 # Default configuration values
 DEFAULT_CONFIG = {
@@ -208,21 +210,27 @@ class ConfigManager:
             return config
 
     def _explicit_from_raw(self, raw: dict[str, Any]) -> set[str]:
-        """Keys the user set, from the on-disk record or the legacy compromise.
+        """Keys the user set, from the on-disk record or a legacy file.
 
         A file written by this version lists them in ``_explicit_keys``. A legacy
-        file has no record: a stored value equal to ``DEFAULT_CONFIG`` is treated
-        as not explicit. That is the one compromise — a user who saved the
-        default itself before the record existed cannot be told apart from a
-        missing key until they save that setting again.
+        file has no record. When that file is sparse (it holds half or fewer of
+        ``DEFAULT_CONFIG``), every stored key is explicit, including a value
+        equal to the default — that file is a chosen save, not a dump of
+        defaults. When the file materialized most of ``DEFAULT_CONFIG``, a
+        stored value equal to the default is not explicit. That is the one
+        compromise for save-all files: a user who saved the default itself
+        before the record existed cannot be told apart until they save again.
         """
         recorded = raw.get(_EXPLICIT_RECORD)
         if isinstance(recorded, list):
             return {key for key in recorded if isinstance(key, str) and key and not key.startswith("_")}
+        present = [key for key in raw if isinstance(key, str) and key and not key.startswith("_")]
+        materialized = sum(1 for key in DEFAULT_CONFIG if key in raw)
+        if materialized * 2 <= len(DEFAULT_CONFIG):
+            return set(present)
         explicit: set[str] = set()
-        for key, value in raw.items():
-            if not isinstance(key, str) or key.startswith("_"):
-                continue
+        for key in present:
+            value = raw[key]
             decoded = self._decode(value, raw) if key in SENSITIVE_KEYS else value
             default = DEFAULT_CONFIG.get(key, _MISSING)
             if default is _MISSING or not _values_match(decoded, default):

@@ -142,6 +142,97 @@ def test_legacy_plaintext_key_migration_keeps_the_environment_provider(manager, 
     assert _load_llm_settings()[0] == "openai"
 
 
+def test_sparse_legacy_file_keeps_an_explicit_default_provider(manager, monkeypatch):
+    """A pre-record save of only the default provider is still a user choice.
+
+    The value-equals-default rule applies to files that materialized most of
+    DEFAULT_CONFIG. A sparse file has no such fillers, so every key in it is
+    explicit — including lmstudio, which is also the built-in default.
+    """
+    manager.config_path.write_text(json.dumps({"cfg_llm_provider": "lmstudio"}))
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+
+    assert manager.explicit_keys() == {"cfg_llm_provider"}
+    assert _load_llm_settings()[0] == "lmstudio"
+
+
+def test_full_legacy_file_does_not_treat_materialized_defaults_as_explicit(manager, monkeypatch):
+    """A save-all file with no record still uses the equal-to-default rule."""
+    raw = dict(DEFAULT_CONFIG)
+    raw["cfg_osint_top_ips"] = 10
+    manager.config_path.write_text(json.dumps(raw))
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+
+    assert "cfg_llm_provider" not in manager.explicit_keys()
+    assert "cfg_osint_top_ips" in manager.explicit_keys()
+    assert _load_llm_settings()[0] == "openai"
+
+
+def test_legacy_streamlit_save_of_unchanged_defaults_keeps_the_environment_provider(manager, monkeypatch):
+    """The legacy settings form saves its initialized session. Untouched defaults stay overridable."""
+    import streamlit as st
+
+    from app.ui.config_ui import init_config_defaults, save_config
+
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    st.session_state.clear()
+    try:
+        init_config_defaults()
+        assert st.session_state["cfg_llm_provider"] == "lmstudio"
+        st.session_state["cfg_osint_top_ips"] = 10
+
+        assert save_config() is True
+        assert manager.load()["cfg_osint_top_ips"] == 10
+        assert "cfg_llm_provider" not in manager.explicit_keys()
+        assert "cfg_osint_top_ips" in manager.explicit_keys()
+        assert _load_llm_settings()[0] == "openai"
+    finally:
+        st.session_state.clear()
+
+
+def test_legacy_streamlit_save_keeps_a_provider_the_user_already_set(manager, monkeypatch):
+    """An unrelated legacy save must not drop an explicit choice equal to the default."""
+    import streamlit as st
+
+    from app.ui.config_ui import init_config_defaults, save_config
+
+    manager.set("cfg_llm_provider", "lmstudio")
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    st.session_state.clear()
+    try:
+        init_config_defaults()
+        st.session_state["cfg_osint_top_ips"] = 10
+
+        assert save_config() is True
+        assert "cfg_llm_provider" in manager.explicit_keys()
+        assert _load_llm_settings()[0] == "lmstudio"
+    finally:
+        st.session_state.clear()
+
+
+def test_legacy_save_rejects_a_provider_key_shorter_than_8_characters(manager, monkeypatch):
+    import streamlit as st
+
+    from app.ui.config_ui import save_config
+
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    st.session_state.clear()
+    try:
+        st.session_state["cfg_vt"] = "ABC"
+        st.session_state["cfg_osint_top_ips"] = 10
+
+        assert save_config() is False
+        assert "at least 8" in st.session_state.get("_save_config_error", "")
+        assert manager.load()["cfg_vt_key"] == ""
+        stored = manager.config_path.read_text() if manager.config_path.exists() else ""
+        assert "ABC" not in stored
+        assert "cfg_osint_top_ips" not in manager.explicit_keys()
+    finally:
+        st.session_state.clear()
+
+
 def test_set_of_the_default_provider_still_beats_the_environment(manager, monkeypatch):
     """A real user choice of lmstudio stays explicit after another setting is saved."""
     manager.set("cfg_llm_provider", "lmstudio")

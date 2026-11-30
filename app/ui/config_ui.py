@@ -18,7 +18,12 @@ from app.pipeline.osint import (
 )
 from app.pipeline.osint_cache import get_osint_cache
 from app.utils import geo_data
-from app.utils.config_manager import get_config_manager
+from app.utils.config_manager import (
+    MIN_PROVIDER_KEY_LENGTH,
+    SENSITIVE_KEYS,
+    _values_match,
+    get_config_manager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,17 +162,46 @@ def _ss_default(key: str, value):
 
 
 def save_config() -> bool:
-    """Save current session config to persistent storage."""
+    """Save current session config to persistent storage.
+
+    Only keys whose value differs from what was loaded, plus keys the user
+    had already set, are recorded as explicit. Echoing initialized defaults
+    must not hide environment overrides. A provider API key shorter than
+    ``MIN_PROVIDER_KEY_LENGTH`` is rejected and nothing is written; the
+    message is left in ``st.session_state["_save_config_error"]``.
+    """
     cm = get_config_manager()
     config_to_save = {}
 
     for ss_key, cfg_key in PERSIST_KEYS.items():
         value = st.session_state.get(ss_key)
-        if value is not None:
-            config_to_save[cfg_key] = value
+        if value is None:
+            continue
+        if cfg_key in SENSITIVE_KEYS and isinstance(value, str):
+            value = value.strip()
+        config_to_save[cfg_key] = value
+
+    short = sorted(
+        key
+        for key, value in config_to_save.items()
+        if key in SENSITIVE_KEYS and isinstance(value, str) and value and len(value) < MIN_PROVIDER_KEY_LENGTH
+    )
+    if short:
+        st.session_state["_save_config_error"] = (
+            f"API keys must be at least {MIN_PROVIDER_KEY_LENGTH} characters ({', '.join(short)})."
+        )
+        return False
+    st.session_state.pop("_save_config_error", None)
 
     try:
-        cm.save(config_to_save)
+        loaded = cm.load()
+        explicit = set(cm.explicit_keys())
+        changed = {
+            key
+            for key, value in config_to_save.items()
+            if key not in loaded or not _values_match(value, loaded.get(key))
+        }
+        cm.save(config_to_save, explicit=explicit | changed)
         return True
     except Exception:
         return False
@@ -603,7 +637,7 @@ def render_config_tab():
             if save_config():
                 st.success("Config saved!")
             else:
-                st.error("Failed to save config.")
+                st.error(st.session_state.pop("_save_config_error", None) or "Failed to save config.")
     with col_buttons[1]:
         if st.button("Load Config"):
             if load_config():

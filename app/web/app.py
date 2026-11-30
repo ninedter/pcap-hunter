@@ -51,7 +51,7 @@ from app.llm.subscription_cli import (
     SubscriptionCliError,
     validate_model,
 )
-from app.utils.config_manager import SENSITIVE_KEYS, get_config_manager
+from app.utils.config_manager import MIN_PROVIDER_KEY_LENGTH, SENSITIVE_KEYS, get_config_manager
 from app.utils.geo_data import get_cities, get_continents, get_countries, get_location_details
 from app.utils.network_utils import _validate_domain, get_whois_info, is_public_ipv4
 from app.web.agent_routes import router as local_agent_router
@@ -308,6 +308,8 @@ def _apply_settings_update(current: dict[str, Any], payload: dict[str, Any]) -> 
                 errors[key] = "must be text"
             elif len(value) > _SETTINGS_TEXT_MAX or any(ord(char) < 32 or ord(char) == 127 for char in value):
                 errors[key] = "is not a valid key value"
+            elif value.strip() and len(value.strip()) < MIN_PROVIDER_KEY_LENGTH:
+                errors[key] = f"must be at least {MIN_PROVIDER_KEY_LENGTH} characters"
             elif value.strip():
                 updates[key] = value.strip()
             continue

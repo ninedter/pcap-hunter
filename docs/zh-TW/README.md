@@ -242,7 +242,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 PCAP Hunter 隨附以 FastAPI 打造的 REST API，與正式 React 工作台並行運作，讓 SOAR 平台、SIEM 系統與自訂腳本能以程式方式提交 PCAP、輪詢工作進度、取得案件 / PDF 報告，並拉取 IOC 摘要（JSON / CSV / STIX 2.1）。它重複使用與 UI 相同的 10 階段管道、SQLite 案件資料庫與設定；資料庫支援的 API 金鑰（`phk_`）透過已驗證的管理端點管理（`POST /api/v1/admin/keys` 等），而 v3 工作台中的 **Settings → API access** 僅顯示唯讀狀態。無介面結果包含擷取品質指標與 ATT&CK 假設，IOC 摘要則包含相關技術 ID；上傳檔會在排入佇列前以串流方式驗證。提交失敗時會移除暫存檔與暫設案件。已排入佇列的工作若無法儲存證據，會回報 `evidence_persistence_failed`。
 
 ```bash
-make run-api  # 無 Docker socket 的主機開發，使用 :8000
+make run-api  # 本機開發，使用 :8000，在工作行程內解析擷取檔
 make smoke-api   # 對本地 API 執行端對端冒煙測試
 ```
 
@@ -367,7 +367,7 @@ docker compose -f docker-compose.yml -f compose.uploads.yml up -d
 
 ### 方案 B — 獨立安裝（主機開發與選用舊版 Streamlit 介面）
 
-> **這不是正式環境執行 v3 工作台的支援路徑。** **Docker（方案 A）**——或[預先建置的 GHCR 映像檔](install-prebuilt-image.md)——才是執行視覺導覽中 React 工作台的支援方式。需要在主機上執行工作台的開發者可在無 Docker socket 的環境使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
+> **這不是正式環境執行 v3 工作台的支援路徑。** **Docker（方案 A）**——或[預先建置的 GHCR 映像檔](install-prebuilt-image.md)——才是執行視覺導覽中 React 工作台的支援方式。需要在主機上執行工作台的開發者可使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
 >
 > **Streamlit 為選用舊版套件組：** 舊版 Streamlit 介面（`make run`、`app/main.py` + `app/ui/`）不在 `requirements-runtime.txt` 與正式 Docker 映像檔中（定義於 `requirements-legacy.txt`）。核心 PDF 與圖表產生已獨立於 `app/reports/`（`charts.py` 與 `colors.py`），不需依賴 Streamlit。若已安裝所需的系統套件，且只需要執行階段的 Python 套件，可執行 `python3 -m pip install -r requirements-runtime.txt`。需要 `make run` 時，可安裝 `legacy` 套件組（`pip install -e '.[legacy]'`）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）亦已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
 >
@@ -443,11 +443,11 @@ make docker-up   # 以 Docker 執行 v3 工作台（支援的方式）→ http:/
 
 在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選金鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器（請勿使用 `docker compose restart`，它會保留舊的環境變數）。啟動日誌會印出 `http://localhost:8501/?token=...` 啟動網址（使用 `PCAP_HUNTER_UI_TOKEN` 時開啟 `/?token=<自選金鑰>`）；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui/*` 請求皆須附帶該 Cookie。交換 Cookie 並**不會**消耗該 token——只要該金鑰仍有效，啟動網址皆可**重複使用**，請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重啟或重建 `pcap-hunter-ui` 都會輪替新的隨機啟動 token；使用 `PCAP_HUNTER_UI_TOKEN` 時則維持固定，直到修改環境變數並以 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，工作階段 Cookie 金鑰都會在每次 UI 重啟時輪替）。本機回環 Docker 快速開始預設不啟用。
 
-以下指令適用於無 Docker socket 的主機開發，以及選用的舊版介面。
+以下指令適用於本機開發，以及選用的舊版介面。
 
 ```bash
-make run         # 舊版 Streamlit 介面（先執行 python3 scripts/install.py）
-make run-web  # 無 Docker socket 的主機開發（需 Node.js/npm）
+make run      # 在沒有 Docker socket 的主機啟動舊版 Streamlit（先執行 python3 scripts/install.py）
+make run-web  # 本機開發，在工作行程內解析擷取檔（需 Node.js/npm）
 ```
 
 ---
@@ -467,7 +467,9 @@ Compose 的工作台與整合 API 都以 `PCAP_HUNTER_JOBS_MODE=external` 將工
 
 預設 `PCAP_HUNTER_CAPTURE_EXECUTION=container`，每個工作台或整合 API 擷取分析（含工作台的路徑提交）各自使用一個停用網路的暫用 Docker 容器。Compose 的 `pcap-hunter-jobs` 與獨立的代理程式啟動器掛載 Docker socket；UI、API 和解析容器無法存取 socket。工作服務以磁碟型 `pcap-hunter-job-input-staging` volume 暫存每個擷取檔的一份快照，並以有容量上限的 `pcap-hunter-job-staging` tmpfs volume 暫存解析結果。Linux 主機請將 `DOCKER_GID` 設為 Docker socket 的群組 ID。Docker Engine 須支援 API 1.47 以上及預設 seccomp 設定。
 
-在無 Docker socket 的主機上開發時，`make run-web`、`make run-jobs`、`make run-api` 與 `make run-api-dev` 會設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`。直接啟動時，請在工作服務或內嵌服務的伺服器設定此變數。已掛載或設定 Docker socket 的環境會拒絕此模式。隔離解析啟動失敗時，工作會失敗並保留錯誤狀態。分析的 `capture_metrics.egress.capture_execution` 會記錄執行模式；隔離工作也會記錄擷取快照的 SHA-256 與位元組數。達到時間上限時，系統會停止解析容器，可從通過驗證的檢查點復原部分證據。
+在主機上開發時，`make run-web`、`make run-jobs`、`make run-api` 與 `make run-api-dev` 會明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`。直接啟動時，請在工作服務或內嵌工作服務的伺服器設定此變數。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括 Docker 和 Podman 容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。隔離解析啟動失敗時，工作會失敗並保留錯誤狀態。
+
+分析的 `capture_metrics.egress.capture_execution` 會記錄執行模式。行程內解析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → Network egress**。隔離工作也會記錄擷取快照的 SHA-256 與位元組數。達到時間上限時，系統會停止解析容器，可從通過驗證的檢查點復原部分證據。
 
 在無 Docker socket 的環境，以 `pip install -e .` 安裝後可執行 `pcap-hunter analyze <capture.pcap>`，離線分析並將 JSON 輸出至標準輸出。部署與暫存路徑的細節請參閱[英文工作服務說明](../../README.md#running-the-jobs-service)。
 

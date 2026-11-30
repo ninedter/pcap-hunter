@@ -1928,6 +1928,18 @@
             ],
             "title": "Capture Execution"
           },
+          "isolation": {
+            "anyOf": [
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Isolation"
+          },
           "llm": {
             "anyOf": [
               {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
@@ -75,18 +76,24 @@ def test_checked_in_openapi_snapshot_is_current_and_excludes_setting_secrets():
     assert "cfg_future_private_token" not in render_openapi().decode()
 
 
-def test_bootstrap_opens_saved_analysis_with_capture_execution_receipt(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("execution", "isolation"), [("container", None), ("in-process", "none")])
+def test_bootstrap_opens_saved_analysis_with_capture_execution_receipt(monkeypatch, tmp_path, execution, isolation):
     client, repo, _ = _client(monkeypatch, tmp_path)
-    case_id = repo.create_case(Case(title="Container receipt"))
+    case_id = repo.create_case(Case(title="Capture execution receipt"))
+    egress = {"policy": "offline", "capture_execution": execution}
+    if isolation is not None:
+        egress["isolation"] = isolation
     saved = Analysis(
         case_id=case_id,
         pcap_path="capture.pcap",
-        capture_metrics={"egress": {"policy": "offline", "capture_execution": "container"}},
+        capture_metrics={"egress": egress},
     )
     repo.save_analysis(saved)
     response = client.get("/api/ui/bootstrap", params={"analysis_id": saved.id})
     assert response.status_code == 200
-    assert response.json()["dashboard"]["egress"]["capture_execution"] == "container"
+    receipt = response.json()["dashboard"]["egress"]
+    assert receipt["capture_execution"] == execution
+    assert receipt.get("isolation") == isolation
 
 
 def test_historical_analysis_can_express_unknown_correlations_and_timeline():

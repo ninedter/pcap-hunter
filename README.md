@@ -286,7 +286,7 @@ files and case. A queued job that later fails to save evidence reports
 `evidence_persistence_failed`.
 
 ```bash
-make run-api  # socket-free host dev on :8000
+make run-api  # host development on :8000 with in-process parsing
 make smoke-api   # end-to-end smoke test against the local API
 ```
 
@@ -482,7 +482,7 @@ Include any separate upload mount in the data backup.
 > **This is not the supported production path for the v3 workbench.** **Docker
 > (Option A)** — or a [prebuilt GHCR image](docs/install-prebuilt-image.md) — is
 > the supported way to run the React workbench shown in the visual tour.
-> For socket-free host development, use `make run-web` (needs
+> For host development, use `make run-web` (needs
 > Node.js/npm on top of this install; see [Make targets](#make-targets)).
 >
 > **Streamlit is an optional legacy extra:** the legacy Streamlit UI (`make run`,
@@ -599,11 +599,11 @@ change the env var and recreate the container with
 every UI restart either way). The default is off for the loopback Docker quick
 start.
 
-For development on a socket-free host, or to run the optional legacy UI:
+For host development or the optional legacy UI:
 
 ```bash
-make run         # LEGACY Streamlit interface, after python3 scripts/install.py
-make run-web  # v3 host development without Docker
+make run      # LEGACY Streamlit interface on a socket-free host, after python3 scripts/install.py
+make run-web  # v3 host development with in-process capture parsing
 ```
 
 ---
@@ -643,18 +643,24 @@ accessible to the local Docker daemon. Set `PCAP_HUNTER_JOB_INPUT_STAGING` to
 use a separate input directory. If the parser cannot start, the job fails
 without switching to host parsing.
 
-For socket-free host development, `make run-web`, `make run-jobs`, `make run-api`
-and `make run-api-dev` set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`. For direct
-launches, set it on the jobs process or the server that embeds it. This mode
-rejects a Docker socket at startup and before parsing. The legacy Streamlit analysis path and
-the offline `pcap-hunter analyze <capture.pcap>` command also require a
-socket-free environment. The command writes JSON to stdout and does not save
-a case. Install the CLI with `pip install -e .`.
+For host development, `make run-web`, `make run-jobs`, `make run-api` and
+`make run-api-dev` set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`. For direct
+launches, set it on the jobs process or the server that embeds it. This opt-in
+allows a Docker socket only when Python runs natively on macOS or Windows. On
+Linux, including in Docker and Podman containers, the worker rejects in-process
+parsing when a Docker socket is configured or visible and rechecks before every
+parser command. Linux developers can use the default container mode or run
+in-process without Docker socket access. In-process mode logs a warning at
+startup and for each capture job. The legacy Streamlit analysis path and the
+offline `pcap-hunter analyze <capture.pcap>` command require a socket-free
+environment. The command writes JSON to stdout and does not save a case.
+Install the CLI with `pip install -e .`.
 
 The saved `capture_metrics.egress.capture_execution` receipt identifies
-`container` or `in-process` for workbench and API analyses. Isolated jobs also
-record the capture snapshot's SHA-256 and byte count. At the job deadline, the
-worker stops the parser and can recover valid partial evidence from completed
+`container` or `in-process` for workbench and API analyses. In-process jobs also
+record `capture_metrics.egress.isolation` as `none`, shown in Reports under
+**Network egress**. Isolated jobs record the capture snapshot's SHA-256 and byte
+count. At the job deadline, the worker stops the parser and can recover valid partial evidence from completed
 checkpoints. Abandoned containers and staging directories are reconciled by
 deployment and attempt.
 

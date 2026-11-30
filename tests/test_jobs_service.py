@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
+from logging import WARNING
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -32,10 +35,10 @@ def repo(tmp_path, monkeypatch):
     return CaseRepository(str(tmp_path / "cases.db"))
 
 
-def enqueue(repo):
+def enqueue(repo, capture=CAPTURE):
     case_id = repo.create_case(Case(title="Lease test"))
     return jobs.DurableJobQueue(repo, queue_depth=10).enqueue(
-        JobSubmission(case_id=case_id, pcap_path=str(CAPTURE.resolve()), options={"egress_policy": "offline"})
+        JobSubmission(case_id=case_id, pcap_path=str(capture.resolve()), options={"egress_policy": "offline"})
     )
 
 
@@ -50,6 +53,56 @@ def worker_with_test_config(job_id, db_path, *args):
     config_manager.get_config_manager(Path(db_path).with_name("settings.json"))
     with patch("app.security.capture_guard.docker_socket_present", return_value=False):
         _worker_run(job_id, db_path, *args)
+
+
+def init_worker_with_socket_fixture():
+    from app.security import capture_guard
+
+    jobs._init_worker()
+    socket = Path(os.environ["PCAP_HUNTER_DOCKER_SOCKET"])
+    config_manager.get_config_manager(socket.with_name("settings.json"))
+    capture_guard.sys = SimpleNamespace(platform="linux")
+    capture_guard.docker_socket_present = socket.exists
+
+
+@pytest.mark.parametrize("late_socket", [False, True], ids=["safe-child", "socket-visible-in-child"])
+def test_running_pool_rechecks_dispatcher_validated_mode(repo, monkeypatch, tmp_path, late_socket):
+    socket = tmp_path / "docker.sock"
+    capture = tmp_path / "data" / "tiny.pcap"
+    capture.parent.mkdir()
+    capture.write_bytes(CAPTURE.read_bytes())
+    mode = "PCAP_HUNTER_CAPTURE_EXECUTION"
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(capture.parent))
+    monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
+    monkeypatch.setenv(mode, "container")
+    monkeypatch.delenv("PCAP_HUNTER_JOB_IMAGE", raising=False)
+    monkeypatch.setattr(jobs, "_mp_context", lambda: multiprocessing.get_context("spawn"))
+    monkeypatch.setattr(jobs, "_init_worker", init_worker_with_socket_fixture)
+
+    with jobs.JobsService(repo, max_workers=1) as service:
+        isolated = enqueue(repo, capture)
+        assert service.run_once()
+        pool = service._executor
+        assert pool.submit(os.getenv, mode).result(timeout=30) == "container"
+        pid = pool.submit(os.getpid).result(timeout=30)
+        assert "PCAP_HUNTER_JOB_IMAGE" in repo.get_job(isolated).error_detail
+
+        monkeypatch.setenv(mode, "in-process")
+        if late_socket:
+            socket.touch()
+        switched = enqueue(repo, capture)
+        assert service.run_once()
+        assert service._executor is pool
+        assert pool.submit(os.getpid).result(timeout=30) == pid
+        assert pool.submit(os.getenv, mode).result(timeout=30) == "container"
+
+    job = repo.get_job(switched)
+    if late_socket:
+        assert job.status == JobStatus.FAILED
+        assert "Docker socket" in job.error_detail
+    else:
+        assert job.status == JobStatus.DONE, job.error_detail
+        assert json.loads(job.result_json)["capture_metrics"]["egress"]["capture_execution"] == "in-process"
 
 
 def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
@@ -94,8 +147,10 @@ def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
             assert job.status == JobStatus.DONE, job.error_detail
             result = json.loads(job.result_json)
             assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
+            assert result["capture_metrics"]["egress"]["isolation"] == "none"
             saved = repo.get_analysis(result["analysis_id"])
             assert saved.session_artifacts["evidence_provenance"]["egress"]["capture_execution"] == "in-process"
+            assert saved.session_artifacts["evidence_provenance"]["egress"]["isolation"] == "none"
     finally:
         for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
             getter.cache_clear()
@@ -174,6 +229,7 @@ def test_worker_persists_partial_result_at_deadline(repo):
     result = json.loads(job.result_json)
     assert "job_deadline" in result["warnings"]
     assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
+    assert result["capture_metrics"]["egress"]["isolation"] == "none"
     assert repo.analysis_exists(result["analysis_id"])
 
 
@@ -311,14 +367,46 @@ def test_container_configuration_failure_is_actionable(
     assert job.result_json is None
 
 
-def test_external_startup_refuses_in_process_with_docker_socket(monkeypatch, tmp_path):
+def test_external_startup_refuses_in_process_with_docker_socket_on_linux(monkeypatch, tmp_path):
     socket = tmp_path / "docker.sock"
     socket.touch()
+    monkeypatch.setattr("app.security.capture_guard.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     monkeypatch.setattr(jobs, "configured_worker_count", lambda: pytest.fail("worker pool must not start"))
     with pytest.raises(ValueError, match="Docker socket"):
         jobs.main()
+
+
+def test_macos_startup_warns_about_unisolated_parsing_with_docker_socket(monkeypatch, caplog):
+    monkeypatch.setattr("app.security.capture_guard.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: True)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+
+    jobs._prepare_capture_worker()
+
+    assert ("app.services.jobs", WARNING, "In-process capture parsing is enabled without container isolation.") in (
+        caplog.record_tuples
+    )
+
+
+def test_macos_job_warns_about_unisolated_parsing(repo, monkeypatch, caplog):
+    from app.services import job_worker
+
+    monkeypatch.setattr("app.security.capture_guard.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: True)
+    job_id = enqueue(repo)
+    job = repo.get_job(job_id)
+    lease = jobs.claim_job(repo, job_id, expected_owner=job.owner_token)
+
+    job_worker._worker_run(job_id, str(repo._db_path), job.pcap_path, job_worker._job_options(job), lease=lease)
+
+    assert repo.get_job(job_id).status == JobStatus.DONE
+    assert (
+        "app.services.job_worker",
+        WARNING,
+        f"Job {job_id}: running in-process capture parsing without container isolation.",
+    ) in caplog.record_tuples
 
 
 def test_container_worker_reconciles_on_startup(monkeypatch):
@@ -340,6 +428,7 @@ def test_dispatch_selects_current_capture_mode_without_allowing_socket_fallback(
     service = jobs.JobsService(repo, 2)
     service._executor = Executor()
     socket = False
+    monkeypatch.setattr("app.security.capture_guard.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: socket)
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
     enqueue(repo)

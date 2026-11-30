@@ -8,10 +8,11 @@ export function EgressReceipt({ egress }) {
     .map(([provider, count]) => `${provider}: ${count}`)
     .join(", ") || "None";
   const llmDestination = formatEgressLlmDestination(egress.llm);
+  const parsing = egress.capture_execution === "container" ? "Isolated container" : "In process";
   return (
     <div className="setup-summary">
       <div><span>Effective policy</span><strong>{label}</strong></div>
-      {egress.capture_execution && <div><span>Capture parsing</span><strong>{egress.capture_execution === "container" ? "Isolated container" : "In process"}</strong></div>}
+      {egress.capture_execution && <div><span>Capture parsing</span><strong>{parsing}{egress.isolation === "none" ? " · No container isolation" : ""}</strong></div>}
       <div><span>rDNS (PTR) lookups</span><strong>{egress.rdns?.lookups ?? 0}</strong></div>
       <div><span>OSINT requests</span><strong>{requests}</strong></div>
       <div><span>LLM attempt</span><strong>{llmDestination}</strong></div>

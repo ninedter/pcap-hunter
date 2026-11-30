@@ -90,7 +90,7 @@ fix-permissions:
 # Mirrors the Dockerfile: the web-builder stage runs `npm ci` + `npm run
 # build:web` and copies dist/client/ into app/web/static/, and the runtime CMD
 # is `uvicorn app.web.app:create_app --factory --port 8501`. The host binds
-# to loopback and explicitly selects socket-free in-process capture parsing.
+# to loopback and explicitly selects in-process capture parsing.
 # -------------------------------------------------------------------------
 
 WEB_UI_DIR := web

@@ -17,6 +17,7 @@ from app.threat_intel.attack_mapping import ATTACKMapper
 
 if TYPE_CHECKING:
     from app.contracts.analysis import FinalizationInput
+    from app.contracts.llm import CitedReport
     from app.database.repository import CaseRepository
 
 logger = logging.getLogger(__name__)
@@ -166,7 +167,13 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
 
 
 def update_analysis_report(
-    analysis: Analysis, *, narrative: str, stages: list[str], warnings: list[str], repo: CaseRepository
+    analysis: Analysis,
+    *,
+    narrative: str,
+    stages: list[str],
+    warnings: list[str],
+    repo: CaseRepository,
+    cited_report: CitedReport | None = None,
 ) -> Analysis:
     """Save a refreshed narrative without recomputing or replacing capture findings.
 
@@ -176,6 +183,7 @@ def update_analysis_report(
         stages: Stages completed after report generation.
         warnings: Warnings observed during report generation.
         repo: Repository that applies report freshness and snapshot semantics.
+        cited_report: Resolved model claims bound to the saved evidence snapshot.
 
     Returns:
         The updated analysis object.
@@ -188,6 +196,8 @@ def update_analysis_report(
     # change the capture coverage or mint a replacement snapshot.
     artifacts["report_stages"] = list(stages)
     artifacts["report_warnings"] = list(warnings)
+    if cited_report is not None:
+        artifacts["llm_report"] = cited_report.model_dump(mode="json")
     analysis.session_artifacts = artifacts
     repo.save_analysis(analysis)
     return analysis

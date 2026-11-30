@@ -18,6 +18,7 @@
     "src/EvidenceExplorer.jsx",
     "src/AgentsSettings.jsx",
     "src/evidenceExport.js",
+    "src/features/reports/ReportClaims.jsx",
     "src/generated/ui-api.d.ts"
   ]
 }

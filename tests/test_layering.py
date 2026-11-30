@@ -17,8 +17,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("app.agents.submission", "app.api.deps"): "Agent submission still resolves API repository and queue dependencies.",
     ("app.agents.submission", "app.api.routers.pcaps"): "Agent submission reuses the API upload path helper.",
     ("app.agents.submission", "app.api.validation"): "Agent submission reuses the API capture validator.",
-    ("app.reports.pdf_generator", "app.ui.charts"): "PDF renderer still imports legacy UI chart functions.",
-    ("app.reports.pdf_generator", "app.ui.colors"): "PDF renderer still imports the legacy UI color palette.",
 }
 
 

@@ -23,8 +23,19 @@ from app.api.queue import (
     cancel_queued_job,
     recover_stale_running_jobs,
 )
+from app.contracts.llm import CitedReport
 from app.database.models import Analysis, Case, CaseStatus, Job, JobKind, JobStatus, Severity
 from app.database.repository import CaseRepository
+
+
+def _fake_cited_report(summary, kwargs):
+    return CitedReport(
+        outcome="fallback",
+        summary=summary,
+        claims=[],
+        snapshot_id=kwargs["snapshot_id"],
+        prompted_evidence_count=len(kwargs["evidence_records"]),
+    )
 
 
 def test_jobqueue_is_abstract():
@@ -566,11 +577,15 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     from app.pipeline.progress import JobDeadline
     from app.pipeline.runner import PipelineResult
 
+    ssl_log = tmp_path / "ssl.log"
+    ssl_log.write_text('{"id.orig_h":"10.0.0.1","ja3":"51c64c77e60f3980eea90869b68c58a8"}\n{broken json\n')
+
     def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
         assert isinstance(options.deadline, JobDeadline)
         return PipelineResult(
             case_id=case_id,
             features={"flows": [], "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []}},
+            zeek_log_paths={"ssl.log": str(ssl_log)},
             carved_items=[{"path": "must-not-scan.bin", "sha256": "ab" * 32}],
         )
 
@@ -595,7 +610,7 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     job = repo.get_job(job_id)
     assert job.status == JobStatus.DONE
     result = json.loads(job.result_json)
-    assert result["warnings"] == ["job_deadline"]
+    assert result["warnings"] == ["job_deadline", "ja3_unavailable"]
     assert result["analysis_id"]
     egress = result["capture_metrics"]["egress"]
     assert egress["policy"] == "intel-only"
@@ -604,6 +619,9 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     assert egress["llm"]["attempted"] is False
     persisted = repo.get_analysis(result["analysis_id"])
     assert persisted.session_artifacts["evidence_provenance"]["egress"] == egress
+    assert persisted.session_artifacts["ja3_coverage"] == "unavailable"
+    assert len(persisted.session_artifacts["ja3_records"]) == 1
+    assert "ja3_unavailable" in persisted.session_artifacts["pipeline_warnings"]
 
 
 def test_osint_expiring_mid_stage_keeps_partial_data_and_skips_rdns(monkeypatch):
@@ -658,12 +676,12 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     )
     captured_llm_context = {}
 
-    def fake_synthesize_report(*args, **kwargs):
+    def fake_synthesize_cited_report(*args, **kwargs):
         assert kwargs["deadline_monotonic"] > time.monotonic()
         captured_llm_context.update(kwargs["context"])
-        return "# Durable report"
+        return _fake_cited_report("# Durable report", kwargs)
 
-    monkeypatch.setattr(provider_mod, "synthesize_report", fake_synthesize_report)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", fake_synthesize_cited_report)
 
     fake_pcap = tmp_path / "fake.pcap"
     fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
@@ -689,13 +707,76 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
         "attempted": True,
         "blocked": False,
     }
-    assert "llm" in persisted.session_artifacts["pipeline_stages"]
+    assert "llm" in persisted.session_artifacts["report_stages"]
     assert "correlations" in captured_llm_context
     assert "flow_asymmetry" in captured_llm_context
     assert "port_anomalies" in captured_llm_context
     assert "ja3_analysis" in captured_llm_context
     assert captured_llm_context["capture_metrics"]["detectors"]["correlation"] == "available"
     assert "pipeline_warnings" in captured_llm_context
+
+
+def test_worker_cites_saved_snapshot_before_model_call(tmp_path, monkeypatch):
+    """The model sees record IDs from the immutable snapshot it will cite."""
+    import app.llm.providers as provider_mod
+    import app.pipeline.runner as runner_mod
+    from app.contracts.llm import Citation, CitedReport, ResolvedClaim
+    from app.pipeline.runner import PipelineResult
+
+    def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
+        return PipelineResult(
+            case_id=case_id,
+            packet_count=2,
+            features={"flows": [], "artifacts": {"ips": ["198.51.100.7"], "domains": []}},
+        )
+
+    monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False, "api_key"),
+    )
+
+    def fake_cited_report(*args, **kwargs):
+        record = next(row for row in kwargs["evidence_records"] if row.get("value") == "198.51.100.7")
+        assert record["snapshot_id"] == kwargs["snapshot_id"]
+        assert repo.get_analysis(record["analysis_id"]) is not None
+        return CitedReport(
+            outcome="resolved",
+            summary="Observed indicator in the capture.",
+            claims=[
+                ResolvedClaim(
+                    statement="The indicator was observed.",
+                    severity="medium",
+                    confidence="high",
+                    evidence_ids=[record["id"]],
+                    techniques=[],
+                    evidence=[
+                        Citation(
+                            id=record["id"], type="ip", value=record["value"], investigate_url=record["investigate_url"]
+                        )
+                    ],
+                )
+            ],
+            snapshot_id=kwargs["snapshot_id"],
+            prompted_evidence_count=len(kwargs["evidence_records"]),
+        )
+
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", fake_cited_report)
+    fake_pcap = tmp_path / "fake.pcap"
+    fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="cited", status=CaseStatus.IN_PROGRESS))
+    opts = {"osint_enabled": False, "llm_enabled": True, "do_yara": False}
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(fake_pcap), options_json=json.dumps(opts)))
+
+    _worker_run(job_id, db, str(fake_pcap), opts)
+
+    result = json.loads(repo.get_job(job_id).result_json)
+    saved = repo.get_analysis(result["analysis_id"])
+    assert saved.session_artifacts["llm_report"]["outcome"] == "resolved"
+    assert saved.session_artifacts["llm_report"]["claims"][0]["evidence_ids"]
 
 
 def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
@@ -706,7 +787,9 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
         "_load_llm_settings",
         lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False, "api_key"),
     )
-    monkeypatch.setattr(provider_mod, "synthesize_report", lambda *args, **kwargs: "# Updated report")
+    monkeypatch.setattr(
+        provider_mod, "synthesize_cited_report", lambda *args, **kwargs: _fake_cited_report("# Updated report", kwargs)
+    )
 
     fake_pcap = tmp_path / "fake.pcap"
     fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
@@ -740,7 +823,8 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     assert repo.get_case(case_id).analysis_count == 1
 
 
-def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeypatch):
+@pytest.mark.parametrize("coverage", ["complete", "unavailable"])
+def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeypatch, coverage):
     import app.llm.providers as provider_mod
     from app.pipeline.runner import PipelineResult
 
@@ -766,6 +850,9 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
         )
         + "\n"
     )
+    if coverage == "unavailable":
+        with ssl_log.open("a", encoding="utf-8") as output:
+            output.write("{broken json\n")
     result = PipelineResult(
         case_id=case_id,
         packet_count=1,
@@ -778,7 +865,7 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
     monkeypatch.setattr("app.agents.provenance.capture_provenance", lambda *args: {"schema_version": "1"})
     queue_mod._persist_analysis(result, job, str(pcap), {}, None, repo)
     original = repo.get_analysis(result.analysis_id)
-    assert original.session_artifacts["ja3_coverage"] == "complete"
+    assert original.session_artifacts["ja3_coverage"] == coverage
     assert original.session_artifacts["ja3_records"][0]["server_name"] == "example.com"
     summary = original.session_artifacts["ja3_analysis"]
 
@@ -792,9 +879,9 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
 
     def synthesize(_provider, **kwargs):
         context.update(kwargs["context"])
-        return "# Refreshed"
+        return _fake_cited_report("# Refreshed", kwargs)
 
-    monkeypatch.setattr(provider_mod, "synthesize_report", synthesize)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", synthesize)
     options = {"_job_type": "llm_report", "_analysis_id": original.id, "llm_enabled": True}
     report_job = Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
     repo.create_job(report_job)
@@ -803,9 +890,10 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
     refreshed = repo.get_analysis(original.id)
     assert repo.get_job(report_job.id).status == JobStatus.DONE
     assert context["ja3_analysis"] == summary
-    assert context["ja3_coverage"] == "complete"
+    assert context["ja3_coverage"] == coverage
     assert refreshed.session_artifacts["ja3_records"] == original.session_artifacts["ja3_records"]
     assert refreshed.report == "# Refreshed"
+    assert ("ja3_unavailable" in context["pipeline_warnings"]) is (coverage == "unavailable")
 
 
 def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
@@ -853,9 +941,9 @@ def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_
         remaining = kwargs["deadline_monotonic"] - time.monotonic()
         assert remaining > 0
         time.sleep(remaining + 0.01)
-        return "_Anthropic report generation failed: Job deadline reached_"
+        return _fake_cited_report("_Anthropic report generation failed: Job deadline reached_", kwargs)
 
-    monkeypatch.setattr(provider_mod, "synthesize_report", expires_during_call)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", expires_during_call)
     pcap = tmp_path / "fake.pcap"
     pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
     db = str(tmp_path / "t.db")
@@ -1193,9 +1281,9 @@ def _run_llm_worker(tmp_path, monkeypatch, settings, *, options=None, saved_conf
 
     calls: list[dict] = []
 
-    def fake_synthesize_report(*args, **kwargs):
+    def fake_synthesize_cited_report(*args, **kwargs):
         calls.append({"args": args, **kwargs})
-        return "# Subscription report"
+        return _fake_cited_report("# Subscription report", kwargs)
 
     monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
     if settings is None:
@@ -1209,7 +1297,7 @@ def _run_llm_worker(tmp_path, monkeypatch, settings, *, options=None, saved_conf
         monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: Config())
     else:
         monkeypatch.setattr(queue_mod, "_load_llm_settings", lambda: settings)
-    monkeypatch.setattr(provider_mod, "synthesize_report", fake_synthesize_report)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", fake_synthesize_cited_report)
 
     fake_pcap = tmp_path / "fake.pcap"
     fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
@@ -1854,3 +1942,53 @@ def test_worker_rechecks_llm_policy_after_context_preparation(tmp_path, monkeypa
     assert receipt["policy"] == "offline"
     assert receipt["llm"]["blocked"] is True
     assert receipt["llm"]["attempted"] is False
+
+
+def test_cited_report_rechecks_egress_after_loading_saved_evidence(tmp_path, monkeypatch):
+    from app.agents.evidence import EvidenceService
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": "full"})
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("openai", "", "inert-test-key", "test-model", "US English", 4096, False, "api_key"),
+    )
+    monkeypatch.setattr(
+        "app.llm.providers.synthesize_cited_report",
+        lambda *_args, **_kwargs: pytest.fail("Cited synthesis started after the ceiling tightened"),
+    )
+    query = EvidenceService.query
+    snapshots = []
+
+    def tighten_during_evidence_query(self, *args, **kwargs):
+        page = query(self, *args, **kwargs)
+        snapshots.append(page["snapshot_id"])
+        manager.save({"cfg_egress_policy": "offline"})
+        return page
+
+    monkeypatch.setattr(EvidenceService, "query", tighten_during_evidence_query)
+    pcap = pathlib.Path("tests/fixtures/tiny.pcap").resolve()
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Cited report policy"))
+    analysis_id = repo.save_analysis(
+        Analysis(case_id=case_id, pcap_path=str(pcap), features={"artifacts": {"ips": ["8.8.8.8"]}})
+    )
+    options = {"_analysis_id": analysis_id, "_job_type": "llm_report", "llm_enabled": True, "egress_policy": "full"}
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(pcap), kind=JobKind.LLM_REPORT, options_json=json.dumps(options))
+    )
+
+    _worker_run(job_id, str(repo._db_path), str(pcap), options)
+
+    assert len(snapshots) == 1 and snapshots[0]
+    assert repo.get_job(job_id).status == JobStatus.DONE
+    saved = repo.get_analysis(analysis_id)
+    receipt = saved.capture_metrics["report_egress"]
+    assert receipt["initial_policy"] == "full"
+    assert receipt["policy"] == "offline"
+    assert receipt["llm"]["blocked"] is True
+    assert receipt["llm"]["attempted"] is False
+    assert queue_mod.WARNING_CLOUD_LLM_BLOCKED in saved.session_artifacts["report_warnings"]

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from app.contracts.llm import CitedReport
 from app.database.models import Analysis, Case, JobKind
 from app.database.repository import CaseRepository
 
@@ -154,7 +155,17 @@ def test_report_only_llm_job_invalidates_the_cached_pdf(client, tmp_path, monkey
         "_load_llm_settings",
         lambda: ("lmstudio", "http://localhost:1234/v1", "", "m", "en", 32000, False, "api_key"),
     )
-    monkeypatch.setattr(llm_providers, "synthesize_report", lambda *a, **kw: "new narrative")
+    monkeypatch.setattr(
+        llm_providers,
+        "synthesize_cited_report",
+        lambda *a, **kw: CitedReport(
+            outcome="fallback",
+            summary="new narrative",
+            claims=[],
+            snapshot_id=kw["snapshot_id"],
+            prompted_evidence_count=0,
+        ),
+    )
     options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True}
     job_id = repo.create_job(
         Job(case_id="pdfllm", pcap_path="x.pcap", options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
@@ -166,6 +177,50 @@ def test_report_only_llm_job_invalidates_the_cached_pdf(client, tmp_path, monkey
     assert client.get(url, headers=auth).content == b"%PDF-new narrative"
     assert client.get(url, headers=auth).content == b"%PDF-new narrative"
     assert rendered == ["old narrative", "new narrative"], "re-rendered once, then cached again"
+
+
+def test_cited_claim_change_refreshes_pdf_with_same_summary(client, monkeypatch):
+    from app.api.deps import get_repo
+    from app.contracts.llm import Citation, CitedReport, ResolvedClaim
+    from app.reports.pdf_generator import PDFReportGenerator
+    from app.services.analysis import update_analysis_report
+
+    repo = get_repo()
+    case_id = repo.create_case(Case(title="citation cache"))
+    analysis_id = repo.save_analysis(Analysis(case_id=case_id, pcap_path="x.pcap", report="same summary"))
+    rendered = []
+
+    def fake_generate(self, report_md="", **kwargs):
+        rendered.append(kwargs.get("cited_report"))
+        return SimpleNamespace(content=b"%PDF-" + str(len(rendered)).encode())
+
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+    auth = {"Authorization": "Bearer MAIN"}
+    url = f"/api/v1/cases/{case_id}/report.pdf"
+    assert client.get(url, headers=auth).content == b"%PDF-1"
+    claim = ResolvedClaim(
+        statement="An indicator was observed.",
+        severity="medium",
+        confidence="high",
+        evidence_ids=["record-id"],
+        techniques=[],
+        evidence=[Citation(id="record-id", type="ip", value="198.51.100.7", investigate_url="/investigate")],
+    )
+    cited = CitedReport(
+        outcome="resolved", summary="same summary", claims=[claim], snapshot_id="snapshot", prompted_evidence_count=1
+    )
+    update_analysis_report(
+        repo.get_analysis(analysis_id),
+        narrative="same summary",
+        stages=["llm"],
+        warnings=[],
+        cited_report=cited,
+        repo=repo,
+    )
+
+    assert client.get(url, headers=auth).content == b"%PDF-2"
+    assert rendered[-1]["claims"][0]["evidence_ids"] == ["record-id"]
 
 
 def test_full_scope_recovery_hint_points_at_real_v3_controls():

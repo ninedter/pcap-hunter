@@ -1,9 +1,7 @@
 """Tests for the multi-provider LLM dispatch (app/llm/providers.py).
 
-All backends are mocked — no test touches the network. The ``anthropic`` and
-``openai`` SDKs are stubbed in ``sys.modules`` before importing the module under
-test (the real packages may not be installed in CI), with real exception
-subclasses so the error-handling branches can be exercised.
+All backends are mocked. Anthropic uses test exception classes to exercise
+error handling. OpenAI fakes are scoped to the tests that use them.
 """
 
 import sys
@@ -37,9 +35,6 @@ _fake_anthropic.RateLimitError = _FakeRateLimitError
 _fake_anthropic.APIStatusError = _FakeAPIStatusError
 _fake_anthropic.APIError = _FakeAnthropicError
 sys.modules["anthropic"] = _fake_anthropic
-
-# openai is also stubbed (client.py imports it at module load)
-sys.modules.setdefault("openai", MagicMock())
 
 from app.llm import providers as P  # noqa: E402
 from app.llm.context_window import estimate_messages  # noqa: E402

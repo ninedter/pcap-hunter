@@ -71,15 +71,17 @@ def _findings_cache_key(analysis) -> str | None:
     """Identify report inputs added after the original PDF cache format."""
     features = analysis.features or {}
     beacons = features.get("beacon_records") or (analysis.session_artifacts or {}).get("beacon_records") or []
+    cited_report = (analysis.session_artifacts or {}).get("llm_report")
     public_ips = _public_report_ips(analysis)
-    if not (beacons or analysis.correlations or analysis.attack_timeline or public_ips):
+    if not (beacons or analysis.correlations or analysis.attack_timeline or public_ips or cited_report):
         return None
     payload = {
-        "version": 2,
+        "version": 3,
         "beacons": beacons,
         "correlations": analysis.correlations,
         "attack_timeline": analysis.attack_timeline,
         "geo_ips": public_ips,
+        "llm_report": cited_report,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
@@ -152,6 +154,7 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
             logger.warning("GeoIP lookup for case %s report failed: %s", case_id, exc)
         report = generator.generate(
             report_md=latest.report or "",
+            cited_report=(latest.session_artifacts or {}).get("llm_report"),
             features=latest.features or {},
             osint=latest.osint or None,
             yara_results=latest.yara_results,

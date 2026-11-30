@@ -378,15 +378,45 @@ class TestDetailViewAutoRestoreGuard:
 
 
 def test_legacy_quick_save_persists_live_correlations_and_timeline(tmp_path):
+    import json
+
     from app.analysis.correlation import CorrelationResult, CorrelationSignal
+    from app.pipeline.ja3 import derive_ja3_evidence
 
     st.session_state.clear()
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     st.session_state["case_repo"] = repo
     st.session_state["features"] = {"flows": [], "artifacts": {"ips": ["8.8.8.8"]}}
     st.session_state["beacon_df"] = pd.DataFrame.from_records(
-        [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9, "first_ts": 1700000000}]
+        [
+            {
+                "src": "10.0.0.1",
+                "dst": "8.8.8.8",
+                "dport": 443,
+                "score": 0.9,
+                "cv": 0.1,
+                "pkts": 20,
+                "first_ts": 1700000000,
+            }
+        ]
     )
+    ssl_log = tmp_path / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "ja3": "51c64c77e60f3980eea90869b68c58a8",
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "server_name": "example.com",
+            }
+        )
+        + "\n"
+    )
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl_log)})
+    st.session_state["ja3_df"] = pd.DataFrame.from_records(ja3.records)
+    st.session_state["ja3_analysis"] = ja3.summary
+    st.session_state["ja3_coverage"] = ja3.coverage
     st.session_state["correlations"] = [
         CorrelationResult(
             indicator="8.8.8.8",
@@ -401,4 +431,7 @@ def test_legacy_quick_save_persists_live_correlations_and_timeline(tmp_path):
     saved = repo.get_case(st.session_state["selected_case_id"]).analyses[0]
     assert saved.correlations[0]["signals"][0]["name"] == "beacon_score"
     assert saved.attack_timeline[0]["event_type"] == "c2_beacon"
+    assert saved.session_artifacts["ja3_records"] == ja3.records
+    assert saved.session_artifacts["ja3_analysis"] == ja3.summary
+    assert saved.session_artifacts["ja3_coverage"] == "complete"
     st.session_state.clear()

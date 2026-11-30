@@ -398,7 +398,7 @@ Compose notes:
   enabled. Old Zeek run directories are pruned on the next Zeek run, including
   with the flag. Legacy loose files are outside run-directory pruning. Saved
   analysis metadata remains in SQLite, but paths to removed carved files no
-  longer resolve. Zeek pruning will return once Phase 2 persists derived JA3.
+  longer resolve.
 - API keys saved in the UI persist in the `pcap-hunter-home` volume, encrypted
   with a random key in the separate `pcap-hunter-config-keys` volume. On first
   start after upgrading, the application copies an existing key from the home

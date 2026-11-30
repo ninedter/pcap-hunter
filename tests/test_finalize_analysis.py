@@ -12,7 +12,15 @@ def test_finalization_persists_findings_even_without_an_llm(tmp_path):
 
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case_id = repo.create_case(Case(title="offline"))
-    beacon = {"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.92, "first_ts": 1_700_000_000}
+    beacon = {
+        "src": "10.0.0.1",
+        "dst": "8.8.8.8",
+        "dport": 443,
+        "score": 0.92,
+        "cv": 0.1,
+        "pkts": 100,
+        "first_ts": 1_700_000_000,
+    }
     flow = {
         "src": "10.0.0.1",
         "dst": "8.8.8.8",

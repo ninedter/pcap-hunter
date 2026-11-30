@@ -12,6 +12,40 @@ from app.database.models import Analysis, Case, JobKind
 from app.database.repository import CaseRepository
 
 
+def test_report_cache_uses_resolved_data_root(tmp_path, monkeypatch):
+    from app.api.routers.cases import _reports_dir
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "custom-data"))
+    monkeypatch.delenv("PCAP_HUNTER_API_REPORTS_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_REPORTS_DIR", raising=False)
+
+    assert _reports_dir() == (tmp_path / "custom-data" / "reports").resolve()
+
+
+def test_case_delete_cleans_artifacts_in_resolved_data_root(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+
+    root = tmp_path / "custom-data"
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.delenv("PCAP_HUNTER_API_REPORTS_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_REPORTS_DIR", raising=False)
+    case_id = get_repo().create_case(Case(id="rootcase1", title="custom root"))
+    paths = (
+        root / "api_uploads" / f"{case_id}.pcap",
+        root / "reports" / f"{case_id}.pdf",
+        root / "zeek" / f"{case_id}_deadbeef" / "conn.log",
+        root / "carved" / f"{case_id}_deadbeef" / "payload.bin",
+    )
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"evidence")
+
+    response = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
+
+    assert response.status_code == 204
+    assert all(not path.exists() for path in paths)
+
+
 def test_report_stamp_moves_only_when_the_narrative_changes(tmp_path):
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     repo.create_case(Case(id="c1", title="t"))

@@ -227,6 +227,18 @@ def test_configuration_and_programming_errors_still_stop_the_launcher():
 # ---------------------------------------------------------------- broker side
 
 
+def test_agent_spool_paths_follow_resolved_data_root(tmp_path, monkeypatch):
+    root = tmp_path / "custom-data"
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_SPOOL", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_INPUT", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_OUTPUT", raising=False)
+
+    assert spool.spool_root() == (root / "agent-spool").resolve()
+    assert spool.input_root() == (root / "agent-spool" / "inbox").resolve()
+    assert spool.output_root() == (root / "agent-spool" / "results").resolve()
+
+
 @pytest.fixture
 def broker(tmp_path, monkeypatch):
     root = tmp_path / "spool"
@@ -305,7 +317,9 @@ def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
             "result": {
                 "packet_count": 1,
                 "features": {"flows": [], "artifacts": {"ips": ["8.8.8.8"], "ja3": [ja3_record["ja3"]]}},
-                "beacon_df_records": [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9}],
+                "beacon_df_records": [
+                    {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "score": 0.9, "cv": 0.1, "pkts": 20}
+                ],
                 "ja3": {"records": evidence.records, "summary": evidence.summary, "coverage": evidence.coverage},
             },
         },
@@ -317,6 +331,72 @@ def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
     assert saved.session_artifacts["ja3_analysis"]["total_tls_sessions"] == 1
     assert saved.features["beacon_records"] == saved.session_artifacts["beacon_records"]
     assert saved.capture_metrics["detectors"]["correlation"] == "available"
+
+
+def test_agent_submission_then_collection_persists_broker_trusted_offline_run_profile(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from app.api.app import create_app
+    from app.api.deps import get_key_repo, get_queue, get_repo, get_settings
+
+    root = tmp_path / "spool"
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_SPOOL", str(root))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "cases.db"))
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "admin")
+    for getter in (get_key_repo, get_queue, get_repo, get_settings):
+        getter.cache_clear()
+
+    class Queue:
+        def dispatch(self, _job_id):
+            pass
+
+    monkeypatch.setattr("app.agents.submission.get_queue", lambda: Queue())
+    try:
+        repo = get_repo()
+        credential = AgentRegistry(repo).create("Submitter", ["captures:submit"], [], rpm=600)
+        response = TestClient(create_app()).post(
+            "/api/v1/agent/captures",
+            headers={"Authorization": "Bearer " + credential["key"], "Idempotency-Key": "profile-submit-0001"},
+            files={"pcap": ("capture.pcap", PCAP)},
+        )
+        assert response.status_code == 202, response.text
+        job = repo.get_job(response.json()["job_id"])
+        assert job.kind == JobKind.AGENT_ANALYSIS
+        source = Path(job.pcap_path)
+        (root / "results").mkdir(parents=True, exist_ok=True)
+        success(
+            root,
+            source,
+            job.id,
+            provenance={
+                "run_profile": {"egress_policy": "full", "profile_sha256": "spoofed"},
+                "tool_versions": {"zeek": "parser-asserted"},
+                "rules_sha256": "parser-asserted",
+            },
+        )
+
+        collect(repo)
+
+        saved = repo.get_analysis(job.id + "_analysis")
+        assert saved is not None
+        provenance = saved.session_artifacts["evidence_provenance"]
+        profile = provenance["run_profile"]
+        assert profile["egress_policy"] == "offline"
+        assert profile["osint_enabled"] is False
+        assert profile["llm_enabled"] is False
+        assert profile["pyshark_packet_limit"] == OPTIONS["pyshark_packet_limit"]
+        assert profile["tool_versions"] == {"agent_image_id": IMAGE}
+        assert profile["rules_sha256"] is None
+        assert len(profile["profile_sha256"]) == 64
+        assert "run_profile" not in provenance.get("parser_asserted", {})
+        assert provenance["parser_asserted"]["tool_versions"] == {"zeek": "parser-asserted"}
+        assert provenance["parser_asserted"]["rules_sha256"] == "parser-asserted"
+    finally:
+        for getter in (get_key_repo, get_queue, get_repo, get_settings):
+            getter.cache_clear()
 
 
 def test_broker_rejects_truncated_ja3_claim(broker):

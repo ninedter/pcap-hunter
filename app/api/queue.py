@@ -55,6 +55,7 @@ WARNING_OSINT_FAILED = "osint_failed"
 WARNING_YARA_FAILED = "yara_failed"
 WARNING_LLM_NOT_CONFIGURED = "llm_not_configured"
 WARNING_LLM_FAILED = "llm_failed"
+WARNING_LLM_SNAPSHOT_MISMATCH = "llm_snapshot_mismatch"
 WARNING_CLOUD_LLM_BLOCKED = "cloud_llm_blocked_by_egress_policy"
 WARNING_RDNS_COVERAGE_LIMITED = "rdns_coverage_limited"
 # An environment-supplied provider key was not sent because the configured base URL
@@ -434,7 +435,8 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
 
             try:
                 arts = dict(feats.get("artifacts", {}))
-                top_n = int(opts.get("osint_top_n") or 50)
+                configured_top_n = opts.get("osint_top_n")
+                top_n = int(C.OSINT_TOP_IPS_DEFAULT if configured_top_n is None else configured_top_n)
                 arts["ips"] = (
                     pick_top_public_ips(feats, top_n)
                     if top_n > 0
@@ -668,6 +670,69 @@ def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool, str]:
     return provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode
 
 
+_LLM_SNAPSHOT_FIELDS = frozenset(
+    {
+        "_llm_provider",
+        "_llm_model",
+        "_llm_language",
+        "_llm_context_window",
+        "_llm_unlimited_context",
+        "_llm_auth_mode",
+        "_llm_endpoint_identity",
+    }
+)
+
+
+def _queued_llm_settings(opts: dict) -> tuple[tuple[str, str, str, str, str, int, bool, str], tuple[str, ...]]:
+    """Use enqueued non-secret preferences with current trusted endpoint and credentials.
+
+    Older jobs without a snapshot retain the legacy loader. A partial snapshot
+    fails closed, as does a changed endpoint path even when its origin is the same.
+    """
+    if not _LLM_SNAPSHOT_FIELDS.intersection(opts):
+        return _load_llm_settings(), ()
+    if not _LLM_SNAPSHOT_FIELDS.issubset(opts):
+        raise ValueError("incomplete queued LLM settings")
+
+    from app.services.settings import CasePolicy, RunSettings, endpoint_identity
+    from app.utils.config_manager import get_config_manager
+
+    policy = _effective_egress_policy(opts)
+    explicit = {
+        "egress_policy": policy.value,
+        "osint_enabled": False,
+        "llm_enabled": True,
+        "llm_provider": opts["_llm_provider"],
+        "llm_model": opts["_llm_model"],
+        "llm_language": opts["_llm_language"],
+        "llm_context_window": opts["_llm_context_window"],
+        "llm_unlimited_context": opts["_llm_unlimited_context"],
+        "llm_auth_mode": opts["_llm_auth_mode"],
+    }
+    trusted = RunSettings.resolve(
+        explicit=explicit,
+        saved=get_config_manager().load_saved(),
+        environ=os.environ,
+        policy=CasePolicy(policy),
+    )
+    llm = trusted.llm
+    current_identity = endpoint_identity(llm.endpoint) if llm.endpoint else None
+    if current_identity != opts["_llm_endpoint_identity"]:
+        raise ValueError("queued LLM endpoint changed")
+    api_key = llm.api_key or (LMSTUDIO_PLACEHOLDER_KEY if llm.provider == "lmstudio" else "")
+    values = (
+        llm.provider,
+        llm.endpoint,
+        api_key,
+        llm.model,
+        llm.language,
+        llm.context_window,
+        llm.unlimited_context,
+        llm.auth_mode,
+    )
+    return values, trusted.warnings
+
+
 def _run_llm_stage(
     result: PipelineResult,
     opts: dict,
@@ -686,7 +751,20 @@ def _run_llm_stage(
     from app.llm import providers as llm_providers
 
     _update_manual_stage(repo, job_id, "LLM report", message="Generating the saved threat narrative")
-    provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode = _load_llm_settings()
+    try:
+        settings, settings_warnings = _queued_llm_settings(opts)
+    except (OSError, ValueError, TypeError):
+        logger.warning("Job %s: queued LLM settings no longer match trusted configuration", job_id)
+        metrics = _egress_metrics(result, opts)
+        metrics["llm"]["provider"] = opts.get("_llm_provider")
+        metrics["llm"]["blocked"] = True
+        result.warnings.append(WARNING_LLM_SNAPSHOT_MISMATCH)
+        _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Queued LLM settings unavailable")
+        return
+    for warning in settings_warnings:
+        if warning not in result.warnings:
+            result.warnings.append(warning)
+    provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode = settings
     metrics = _egress_metrics(result, opts)
     metrics["llm"] = {
         "provider": provider,
@@ -884,7 +962,20 @@ def _persist_analysis(
     try:
         from app.agents.provenance import capture_provenance
 
-        provenance = capture_provenance(job, json.loads(job.options_json or "{}"))
+        provenance_options = json.loads(job.options_json or "{}")
+        if _LLM_SNAPSHOT_FIELDS.issubset(provenance_options):
+            provenance_options = dict(provenance_options)
+            provenance_options.update(
+                {
+                    "llm_provider": provenance_options["_llm_provider"],
+                    "llm_model": provenance_options["_llm_model"],
+                    "llm_language": provenance_options["_llm_language"],
+                    "llm_context_window": provenance_options["_llm_context_window"],
+                    "llm_unlimited_context": provenance_options["_llm_unlimited_context"],
+                    "llm_auth_mode": provenance_options["_llm_auth_mode"],
+                }
+            )
+        provenance = capture_provenance(job, provenance_options)
         provenance["egress"] = (result.capture_metrics or {}).get("egress", {})
         rdns_map = {
             ip: data["ptr"]

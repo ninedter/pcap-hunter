@@ -20,6 +20,7 @@ from app.agents.provenance import selected_options
 from app.agents.registry import canonical, ensure_once
 from app.database.models import JobKind, JobStatus
 from app.security.egress import EgressPolicy, new_egress_receipt
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -61,15 +62,15 @@ _PARSER_ASSERTED_KEYS = (
 
 
 def spool_root():
-    return Path(os.getenv("PCAP_HUNTER_AGENT_SPOOL", "data/agent-spool"))
+    return DataPaths.resolve().agent_spool
 
 
 def input_root():
-    return Path(os.getenv("PCAP_HUNTER_AGENT_INPUT") or spool_root() / "inbox")
+    return DataPaths.resolve().agent_input
 
 
 def output_root():
-    return Path(os.getenv("PCAP_HUNTER_AGENT_OUTPUT") or spool_root() / "results")
+    return DataPaths.resolve().agent_output
 
 
 def bounded_json(raw):
@@ -359,6 +360,24 @@ def broker_provenance(job, options, isolation, reported, completed_at):
     Tool versions, rule hashes and timestamps reported by the parser are
     unverifiable, so they are kept only under ``parser_asserted``.
     """
+    from app.services.settings import CasePolicy, RunSettings, run_profile
+
+    offline_options = selected_options(options) | {
+        "egress_policy": EgressPolicy.OFFLINE.value,
+        "osint_enabled": False,
+        "llm_enabled": False,
+    }
+    effective = RunSettings.resolve(
+        explicit=offline_options,
+        saved={},
+        environ={},
+        policy=CasePolicy(EgressPolicy.OFFLINE),
+    )
+    profile = run_profile(
+        effective,
+        tool_versions={"agent_image_id": isolation["image_id"]},
+        rules_sha256=None,
+    )
     return {
         "schema_version": "2",
         "run_id": job.id,
@@ -368,6 +387,7 @@ def broker_provenance(job, options, isolation, reported, completed_at):
         "completed_at": completed_at.isoformat(),
         "isolation": isolation,
         "egress": new_egress_receipt(EgressPolicy.OFFLINE),
+        "run_profile": profile,
         "parser_asserted": parser_asserted(reported),
     }
 

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     import pandas as pd
 
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.reports.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.logger import get_logger
 
@@ -200,7 +201,7 @@ class PDFReportGenerator:
 
         Design choice: RENDER FIRST, NUMBER AFTER. A renderer can't know its
         final section number up front because conditional sections may turn
-        out empty only at render time (charts when kaleido is unavailable,
+        out empty only at render time (charts without drawable data,
         beacons on a render error). Renderers therefore emit this
         deterministic placeholder; _build_html() swaps it for the final
         "<h2>N. Title</h2>" once the surviving sections are known.
@@ -319,7 +320,7 @@ class PDFReportGenerator:
         # --- Section assembly: render first, number after (see _h2). ---
         # Candidates are rendered in SECTION_REGISTRY order. A candidate can
         # come back empty even when its inclusion condition held (charts when
-        # kaleido is unavailable, beacons on a render error), so the final
+        # charts without drawable data, beacons on a render error), so the final
         # 1..N numbering is computed from the fragments that actually
         # survived. The TOC is built from the same survivor list.
         candidates: list[tuple[str, str]] = []
@@ -528,21 +529,23 @@ class PDFReportGenerator:
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
     ) -> str:
-        """Render the dashboard-style visual panel with charts as PNG images.
-
-        Charts are generated via Plotly and rendered with kaleido (pure-Python,
-        no browser). If kaleido isn't installed or rendering fails, the whole
-        section is omitted — the rest of the PDF still generates normally.
-        """
-        from app.reports.chart_images import ChartSpec, kaleido_installed, render_charts_batch
-
-        if not kaleido_installed():
-            logger.info("kaleido not available — skipping charts section in PDF")
-            return ""
+        """Render the dashboard-style visual panel as accessible inline SVG."""
+        from app.reports.chart_svg import figure_to_svg
 
         flows = features.get("flows") or []
+        chart_blocks: list[str] = []
+        omitted = 0
 
-        specs: list[ChartSpec] = []
+        def add_chart(title, fig, alt, width, height):
+            nonlocal omitted
+            try:
+                svg = figure_to_svg(fig, alt=alt, width=width, height=height)
+            except Exception as exc:
+                omitted += 1
+                logger.warning("SVG rendering failed for %s: %s", title, exc)
+                return
+            if svg:
+                chart_blocks.append(f'<div class="chart-block"><h3>{html.escape(title)}</h3>{svg}</div>')
 
         # 1) Protocol distribution — pie chart of packets per protocol
         try:
@@ -554,15 +557,11 @@ class PDFReportGenerator:
                 proto_counts[proto] = proto_counts.get(proto, 0) + int(f.get("count") or 0)
             if proto_counts:
                 fig = plot_protocol_distribution(proto_counts)
-                specs.append(
-                    ChartSpec(
-                        title="Protocol Distribution", fig=fig, alt="Protocol distribution", width=720, height=420
-                    )
-                )
+                add_chart("Protocol Distribution", fig, "Protocol distribution", 720, 420)
         except Exception as e:
             logger.warning("Protocol chart failed: %s", e)
 
-        # 2) Top talkers — stacked bar of top source/destination IPs and ports
+        # 2) Top talkers — horizontal bars of top source/destination IPs and ports
         try:
             from app.reports.charts import plot_top_n_charts
 
@@ -594,17 +593,17 @@ class PDFReportGenerator:
                     continue
                 # These dicts sum f["count"] per flow — packet totals, not flow counts.
                 fig = plot_top_n_charts(counts, subtitle, count_label="Packets")
-                specs.append(ChartSpec(title=subtitle, fig=fig, alt=subtitle, width=900, height=360))
+                add_chart(subtitle, fig, subtitle, 900, 360)
         except Exception as e:
             logger.warning("Top talkers chart failed: %s", e)
 
-        # 3) Flow timeline — packets-per-minute over the capture window
+        # 3) Flow timeline — flow duration and packet volume over time
         try:
             from app.reports.charts import plot_flow_timeline
 
             if flows:
                 fig = plot_flow_timeline(flows)
-                specs.append(ChartSpec(title="Flow Timeline", fig=fig, alt="Flow timeline", width=900, height=360))
+                add_chart("Flow Timeline", fig, "Flow timeline", 900, 360)
         except Exception as e:
             logger.warning("Flow timeline chart failed: %s", e)
 
@@ -614,7 +613,7 @@ class PDFReportGenerator:
 
             if flows:
                 fig = plot_network_graph(flows)
-                specs.append(ChartSpec(title="Network Graph", fig=fig, alt="Network graph", width=900, height=520))
+                add_chart("Network Graph", fig, "Network graph", 900, 520)
         except Exception as e:
             logger.warning("Network graph chart failed: %s", e)
 
@@ -624,15 +623,7 @@ class PDFReportGenerator:
 
             if geoip_data:
                 fig = plot_world_map(geoip_data)
-                specs.append(
-                    ChartSpec(
-                        title="Geographic Distribution",
-                        fig=fig,
-                        alt="Geographic distribution",
-                        width=900,
-                        height=460,
-                    )
-                )
+                add_chart("Geographic Distribution", fig, "Geographic distribution", 900, 460)
         except Exception as e:
             logger.warning("World map chart failed: %s", e)
 
@@ -642,25 +633,12 @@ class PDFReportGenerator:
                 from app.reports.charts import plot_attack_timeline
 
                 fig = plot_attack_timeline(attack_timeline)
-                specs.append(ChartSpec(title="Attack Timeline", fig=fig, alt="Attack timeline", width=900, height=420))
+                add_chart("Attack Timeline", fig, "Attack timeline", 900, 420)
         except Exception as e:
             logger.warning("Attack timeline chart failed: %s", e)
 
-        if not specs:
-            return ""
-
-        batch = render_charts_batch(specs)
-        chart_blocks = [
-            f'<div class="chart-block"><h3>{html.escape(spec.title)}</h3>{tag}</div>'
-            for spec, tag in zip(specs, batch.img_tags)
-            if tag
-        ]
-        if batch.omitted_count:
-            reason = f" ({html.escape(batch.error)})" if batch.error else ""
-            chart_blocks.append(
-                f'<p class="chart-omitted-note">{batch.omitted_count} chart(s) could not be rendered '
-                f"and were omitted{reason}.</p>"
-            )
+        if omitted:
+            chart_blocks.append(f'<p class="chart-omitted-note">{omitted} chart(s) could not be rendered.</p>')
 
         if not chart_blocks:
             return ""
@@ -704,8 +682,11 @@ class PDFReportGenerator:
             rows.append(f"<tr><td>Hash (SHA256)</td><td class='hash'>{self._escape(h)}</td><td></td></tr>")
 
         # JA3
-        for ja3 in artifacts.get("ja3", [])[:10]:
-            rows.append(f"<tr><td>JA3 Fingerprint</td><td class='hash'>{self._escape(ja3)}</td><td></td></tr>")
+        for ja3, context in list(ja3_artifact_contexts(artifacts).items())[:10]:
+            rows.append(
+                f"<tr><td>JA3 Fingerprint</td><td class='hash'>{self._escape(ja3)}</td>"
+                f"<td>{self._escape(context)}</td></tr>"
+            )
 
         table_rows = "\n".join(rows) if rows else "<tr><td colspan='3'>No IOCs extracted</td></tr>"
 
@@ -1315,7 +1296,7 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
     page-break-after: always;
 }
 
-/* Visual Overview section — dashboard charts embedded as images */
+/* Visual Overview section — dashboard charts embedded as SVG */
 .chart-block {
     margin: 1.2em 0;
     page-break-inside: avoid;
@@ -1328,7 +1309,7 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
     padding-bottom: 0.2em;
 }
 
-.chart-block img.report-chart {
+.chart-block svg.report-chart {
     display: block;
     width: 100%;
     max-width: 17cm;

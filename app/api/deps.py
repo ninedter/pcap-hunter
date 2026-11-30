@@ -9,11 +9,11 @@ from fastapi import Header, HTTPException, Request
 from app.api.auth import Scope
 from app.api.key_auth import RateLimitError, authenticate
 from app.api.key_repository import KeyRepository
-from app.api.queue import InProcessJobQueue
 from app.api.rate_limiter import RateLimiter
 from app.api.settings import APISettings
 from app.api.usage_tracker import UsageTracker
 from app.database.repository import CaseRepository
+from app.services.jobs import DurableJobQueue
 from app.services.paths import DataPaths
 
 
@@ -30,13 +30,8 @@ def get_repo() -> CaseRepository:
 
 
 @lru_cache(maxsize=1)
-def get_queue() -> InProcessJobQueue:
-    settings = get_settings()
-    return InProcessJobQueue(
-        repo=get_repo(),
-        max_workers=settings.workers,
-        queue_depth=settings.queue_depth,
-    )
+def get_queue() -> DurableJobQueue:
+    return DurableJobQueue(repo=get_repo(), queue_depth=get_settings().queue_depth)
 
 
 @lru_cache(maxsize=1)
@@ -75,6 +70,7 @@ def _do_auth(request: Request, authorization: str | None, required: Scope) -> Sc
             required=required,
         )
         request.state.key_name = result.key_name
+        request.state.key_id = result.api_key.id if result.api_key is not None else result.source
         return result.scope
     except ValueError as exc:
         # RFC 6750 §3: Bearer-auth APIs must advertise the scheme on 401.

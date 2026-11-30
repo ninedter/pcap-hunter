@@ -11,7 +11,7 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
 | **Base URL** | `http://<host>:8000` — all business endpoints live under `/api/v1`; health probes (`/healthz`, `/readyz`) are at the root |
 | **Interactive docs** | Swagger UI at `/docs`, ReDoc at `/redoc`, OpenAPI 3.1 JSON at `/api/v1/openapi.json` (all unauthenticated) |
 | **Auth scheme** | `Authorization: Bearer <key>` |
-| **Errors** | RFC 7807 `application/problem+json`, everywhere |
+| **Errors** | RFC 7807 `application/problem+json` for all route/validation errors; `AgentBoundaryMiddleware` returns bare JSON `{"detail": ...}` for `413 json_request_too_large` and `503 agent_audit_unavailable` |
 
 > **Timestamp format:** unless noted otherwise, all timestamps in request and response bodies are **ISO 8601 in server-local time without a timezone suffix** (e.g. `2026-06-12T09:14:02.731842`). The `Last-Modified` response header is the only RFC 7231 GMT date.
 
@@ -136,26 +136,28 @@ Authorization: Bearer <token>
 | 1 | Environment variable (main) | Any string | `PCAP_HUNTER_API_KEY=...` |
 | 2 | Environment variable (feed) | Any string | `PCAP_HUNTER_FEED_KEY=...` |
 | 3 | Database-backed integration keys | `phk_` prefix + 32 hex chars | Created via admin endpoints (`POST /api/v1/admin/keys`) or legacy Streamlit UI |
-| — | Case-scoped agent credentials (`/api/v1/agent/*` only) | `pha_` prefix | Created via `POST /api/v1/admin/agents` or **Settings → Agent access** |
+| — | Case-scoped agent credentials (case-scoped agent routes) | `pha_` prefix | Created via `POST /api/v1/admin/agents` or **Settings → Agent access** |
 
-Environment-variable keys are checked first using constant-time comparison (no database query). If neither matches, integration routes SHA-256 hash the token and look it up in the API key database. Expired and revoked DB keys fail with the same `invalid_key` error as unknown tokens — callers deliberately cannot distinguish key states. Case-scoped agent routes under `/api/v1/agent/*` authenticate exclusively against the agent credential registry (`pha_` tokens) rather than `full` or `feed` API keys.
+Environment-variable keys are checked first using constant-time comparison (no database query). If neither matches, integration routes SHA-256 hash the token and look it up in the API key database. Expired and revoked DB keys fail with the same `invalid_key` error as unknown tokens — callers deliberately cannot distinguish key states. Case-scoped agent routes (all `/api/v1/agent/*` routes **plus** the six read-only case/analysis evidence routes listed below) authenticate exclusively against the agent credential registry (`pha_` tokens); passing a `full` or `feed` integration key there fails with `401 invalid_agent_key`.
 
 ### Credential Scopes & Access
 
 | Credential / Scope | Access | Typical Use |
 |--------------------|--------|-------------|
-| `full` | Ingress (`/api/v1/pcaps`, `/api/v1/jobs/*`, `/api/v1/cases/*`), Egress (`/api/v1/iocs.*`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`). **Not** accepted on `/api/v1/agent/*` routes. | SOAR integrations, admin scripts, provisioning agent grants |
-| `feed` | Egress IOC feed endpoints only (`/api/v1/iocs.json`, `/api/v1/iocs.csv`, `/api/v1/iocs.stix`, `/api/v1/iocs/stix`) | SIEM pull agents, threat intel platforms |
-| Case-scoped agent (`pha_`) | `/api/v1/agent/*` routes only, restricted to the grant's allowed `case_ids`, `permissions`, expiry, and request/submission budgets. Cannot administer keys, change settings, delete cases, or call non-agent `/api/v1/*` routes. | Threat-hunting agents and local stdio MCP adapter |
+| `full` | Ingress (`POST /api/v1/pcaps`, `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs/{job_id}/result`, `GET`/`DELETE /api/v1/cases/{case_id}`, `GET /api/v1/cases/{case_id}/report.pdf`, `POST /api/v1/analyses/{analysis_id}/lineage-filters`, `POST /api/v1/analyses/{analysis_id}/supporting.zip`), Findings (`GET /api/v1/analyses/{analysis_id}/findings`, `POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`), Egress (`/api/v1/iocs.*`, `/api/v1/iocs/stix`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`). **Not** accepted on case-scoped agent routes (returns `401 invalid_agent_key`). | SOAR integrations, admin scripts, provisioning agent grants |
+| `feed` | Egress IOC feed endpoints only (`GET /api/v1/iocs.json`, `GET /api/v1/iocs.csv`, `GET /api/v1/iocs.stix`, `GET /api/v1/iocs/stix`) | SIEM pull agents, threat intel platforms |
+| Case-scoped agent (`pha_`) | All `/api/v1/agent/*` routes **and** the six case/analysis evidence routes (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`), restricted to the grant's allowed `case_ids`, `permissions`, expiry, and request/submission budgets. Cannot administer keys, change settings, delete cases, or call `full`/`feed` integration routes. | Threat-hunting agents and local stdio MCP adapter |
 
 - `PCAP_HUNTER_API_KEY` grants `full` scope.
 - `PCAP_HUNTER_FEED_KEY` grants `feed` scope.
 - Database-backed `phk_` keys carry their scope (`full` or `feed`) in the key record.
-- `full` implies `feed` — a full-scope key can pull the IOC feed, but cannot act as a case-scoped agent credential on `/api/v1/agent/*`.
+- `full` implies `feed` — a full-scope key can pull the IOC feed, but cannot act as a case-scoped agent credential on `/api/v1/agent/*` or the six agent-authenticated `/api/v1/cases/{case_id}/analyses` and `/api/v1/analyses/{analysis_id}/*` evidence routes.
 
 ### Startup Requirement
 
-The API **refuses to start** if no authentication source is configured (no env vars and no DB keys). This prevents accidentally running an unauthenticated API.
+Outside agent mode, the API refuses to start unless at least one integration key source is available (`PCAP_HUNTER_API_KEY`, `PCAP_HUNTER_FEED_KEY`, or an active database-backed `phk_` key).
+
+With `PCAP_HUNTER_AGENT_MODE=1`, the API can start without integration keys. Compose enables this mode. Protected integration routes still require a valid key with the appropriate scope, and case-scoped agent routes still require an active `pha_` credential.
 
 Two softer conditions log a **startup warning** instead of refusing to boot:
 
@@ -242,12 +244,17 @@ Two related paths exist:
 
 The generated OpenAPI tables below list **schema-declared** FastAPI responses only. Runtime middleware, dependencies, and handlers enforce additional authentication and error responses across every route group:
 
-- **Credential requirements:** `/healthz`, `/readyz`, `/docs`, `/redoc`, and `/api/v1/openapi.json` are unauthenticated; Ingress (`/api/v1/pcaps`, `/api/v1/jobs/*`, `/api/v1/cases/*`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`) require a **`full`**-scope API key; Egress IOC feeds (`/api/v1/iocs.*`, `/api/v1/iocs/stix`) accept **`feed`** or **`full`**; and `/api/v1/agent/*` routes require a **case-scoped agent credential (`pha_`)** with matching case access and permission.
-- **Runtime status codes outside the OpenAPI schema:** callers must handle `401` (missing/invalid/expired/revoked credential), `403` (insufficient scope or agent permission/case restriction), `404` (unknown case, job, analysis, or key), `409` (for example `DELETE /api/v1/cases/{case_id}` returning `case_has_running_job` while a job is actively running), `413`/`415` (upload limits or non-PCAP magic bytes), `429` (rate limit exceeded with `Retry-After`), and `503` (queue full or fail-closed agent audit unavailable). Every error is returned as RFC 7807 `application/problem+json` — see [Error Handling](#error-handling).
+- **Credential requirements (matching the Auth column below):**
+  - **Unauthenticated:** `/healthz`, `/readyz`, `/docs`, `/redoc`, and `/api/v1/openapi.json`.
+  - **`full`-scope API key:** Ingress (`POST /api/v1/pcaps`, `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs/{job_id}/result`, `GET`/`DELETE /api/v1/cases/{case_id}`, `GET /api/v1/cases/{case_id}/report.pdf`, `POST /api/v1/analyses/{analysis_id}/lineage-filters`, `POST /api/v1/analyses/{analysis_id}/supporting.zip`), Findings (`GET /api/v1/analyses/{analysis_id}/findings`, `POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`).
+  - **`feed` or `full` API key:** Egress IOC feeds (`GET /api/v1/iocs.json`, `GET /api/v1/iocs.csv`, `GET /api/v1/iocs.stix`, `GET /api/v1/iocs/stix`).
+  - **Case-scoped agent credential (`pha_`):** All `/api/v1/agent/*` routes **plus** the six evidence-retrieval routes (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`). Passing a `full` or `phk_` key to any of these returns `401 invalid_agent_key`.
+- **Runtime status codes outside the OpenAPI schema:** callers must handle `401` (missing, invalid, expired, or revoked credential), `403` (insufficient integration-key scope or missing agent permission `agent_permission_denied`), `404` (unknown case, job, analysis, or key — **including** agent requests for a case outside the grant's `case_ids`, which return `404 case_not_found` rather than `403`), `409` (for example `DELETE /api/v1/cases/{case_id}` returning `case_has_running_job` while a job is running, or `idempotency_key_conflict`), `413`/`415` (upload limits, 64 KiB non-multipart body limit, or non-PCAP magic bytes), `429` (rate limit or agent budget exceeded with `Retry-After`), and `503` (queue full or fail-closed `agent_audit_unavailable`).
+- **Error media types:** route exceptions (`HTTPException`), routing errors (`404`/`405`), and validation errors (`422`) are formatted as RFC 7807 `application/problem+json`. Two `AgentBoundaryMiddleware` responses return bare `application/json` `{"detail": ...}` instead: `413 {"detail": "json_request_too_large"}` (triggered on **any** API route for a non-multipart `POST`/`PUT`/`PATCH` body over 64 KiB) and `503 {"detail": "agent_audit_unavailable"}` (fail-closed agent audit write failure, with `Retry-After: 5`) — see [Error Handling](#error-handling).
 
 <!-- BEGIN GENERATED OPENAPI REFERENCE -->
 
-> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json`.
+> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json` — except `AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large` and `503 agent_audit_unavailable`.
 
 ### OpenAPI Route Index
 
@@ -263,6 +270,8 @@ The generated OpenAPI tables below list **schema-declared** FastAPI responses on
 | Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}` | `full` | Get Job | `200`, `422` |
 | Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}/result` | `full` | Get Job Result | `200`, `422` |
 | Ingress (PCAPs, Jobs & Cases) | `POST` | `/api/v1/pcaps` | `full` | Submit Pcap | `202`, `422` |
+| Findings & Suppressions | `GET` | `/api/v1/analyses/{analysis_id}/findings` | `full` | List Findings | `200`, `422` |
+| Findings & Suppressions | `POST` | `/api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress` | `full` | Suppress Finding | `201`, `422` |
 | Egress (IOC Feeds) | `GET` | `/api/v1/iocs.csv` | `feed` or `full` | Iocs Csv | `200`, `422` |
 | Egress (IOC Feeds) | `GET` | `/api/v1/iocs.json` | `feed` or `full` | Iocs Json | `200`, `422` |
 | Egress (IOC Feeds) | `GET` | `/api/v1/iocs.stix` | `feed` or `full` | Iocs Stix | `200`, `422` |
@@ -388,6 +397,7 @@ Request body (required): `multipart/form-data`
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
+| `detection_profile` | string | no | `"default"` | — |
 | `egress_policy` | string | no | — | enum: `offline`, `intel-only`, `full` |
 | `name` | string | no | — | — |
 | `osint_enabled` | boolean | no | `false` | — |
@@ -397,6 +407,30 @@ Request body (required): `multipart/form-data`
 | `tags` | string | no | — | — |
 
 Schema-declared responses: `202` (Successful Response: `application/json` (`PcapSubmissionResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+#### Findings & Suppressions (OpenAPI)
+
+**`GET /api/v1/analyses/{analysis_id}/findings`** — List Findings
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `suppressed` | `query` | boolean (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Schema-declared responses: `200` (Successful Response: `application/json` (`UiFindingsResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`** — Suppress Finding
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `finding_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `SuppressionRequest`.
+
+Schema-declared responses: `201` (Successful Response: `application/json` (`UiSuppressionCreated`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 #### Egress (IOC Feeds) (OpenAPI)
 
@@ -417,6 +451,8 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 **`GET /api/v1/iocs.json`** — Iocs Json
 
+Page with the opaque `next_cursor` from the previous response. Numeric cursor values remain supported as deprecated row offsets.
+
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
 | `since` | `query` | string (nullable) | no | — | — |
@@ -432,7 +468,7 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 **`GET /api/v1/iocs.stix`** — Iocs Stix
 
-STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor`` as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so rows can repeat or be skipped if the feed changes between pages (see ``_build_filter``). The bundle itself carries no cursor; request pages with ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON feed with the same filters. Numeric cursor values remain supported as deprecated row offsets. STIX bundles do not include a cursor.
 
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
@@ -449,7 +485,7 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 **`GET /api/v1/iocs/stix`** — Iocs Stix
 
-STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor`` as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so rows can repeat or be skipped if the feed changes between pages (see ``_build_filter``). The bundle itself carries no cursor; request pages with ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON feed with the same filters. Numeric cursor values remain supported as deprecated row offsets. STIX bundles do not include a cursor.
 
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
@@ -854,6 +890,67 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 | `job_id` | string | yes | — | — |
 | `links` | `JobLinks` | yes | — | — |
 | `status` | string | yes | — | — |
+
+**`SuppressionRequest`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `entity_type` | string (nullable) | no | — | — |
+| `entity_value` | string (nullable) | no | — | — |
+| `expires_at` | string (date-time) (nullable) | no | — | — |
+| `reason` | string | yes | — | length: 1..2000 |
+| `scope` | string | yes | — | enum: `finding`, `entity`, `detector_entity` |
+
+**`UiEvidenceRef`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `dst` | string (nullable) | yes | — | — |
+| `frames` | array[integer] | yes | — | — |
+| `source` | string | yes | — | — |
+| `src` | string (nullable) | yes | — | — |
+| `t0` | number (nullable) | yes | — | — |
+| `t1` | number (nullable) | yes | — | — |
+| `uid` | string (nullable) | yes | — | — |
+
+**`UiFinding`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `category` | string | yes | — | — |
+| `confidence` | number | yes | — | — |
+| `detector` | string | yes | — | — |
+| `detector_version` | string | yes | — | — |
+| `entities` | object | yes | — | — |
+| `evidence_refs` | array[`UiEvidenceRef`] | yes | — | — |
+| `id` | string | yes | — | — |
+| `mitre_techniques` | array[string] | yes | — | — |
+| `schema_version` | integer | yes | — | — |
+| `severity` | string | yes | — | — |
+| `summary` | string | yes | — | — |
+| `suppressed` | boolean | yes | — | — |
+| `suppression_reason` | string (nullable) | yes | — | — |
+| `title` | string | yes | — | — |
+
+**`UiFindingsResponse`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `analysis_id` | string | yes | — | — |
+| `detection_profile_hash` | string (nullable) | yes | — | — |
+| `detector_versions` | object | yes | — | — |
+| `findings` | array[`UiFinding`] | yes | — | — |
+
+**`UiSuppressionCreated`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `actor` | string | yes | — | — |
+| `created_at` | string | yes | — | — |
+| `expires_at` | string (nullable) | yes | — | — |
+| `id` | integer | yes | — | — |
+| `reason` | string | yes | — | — |
+| `scope` | string | yes | — | — |
 
 **`UpdateKeyRequest`**
 
@@ -1446,15 +1543,15 @@ All feed endpoints require `feed` scope (a `full`-scope key also works), are rea
 | `tag` | string | | Only IOCs from cases carrying this tag |
 | `case_id` | string | | Restrict to a single case |
 | `limit` | integer | `1000` | Results per page, 1–10000 (422 outside that range) |
-| `cursor` | string | | Pagination cursor from the previous response's `next_cursor` (an absolute row offset). A non-numeric, negative or over-long (more than 12 digits) value is rejected with `422 invalid_cursor` |
+| `cursor` | string | | Opaque pagination cursor from the previous JSON response's `next_cursor`. Numeric row offsets of up to 12 digits remain supported and are deprecated. Invalid cursors return `422 invalid_cursor` |
 
 **Feed semantics:**
 
 - **Scoring:** each indicator's `score` derives from the **worst** severity recorded across its sightings: `low` = 25, `medium` = 50, `high` = 75, `critical` = 100; `severity` is the matching label.
 - **Deduplication:** the same indicator appearing in multiple analyses collapses to a single row carrying that maximum severity/score; `first_seen`/`last_seen` span all sightings and `case_ids` lists every contributing case. `mitre_techniques` contains the distinct persisted ATT&CK technique IDs observed in those contributing analyses.
 - **Filtering:** `min_score` is applied in SQL (not post-filtered), so it composes correctly with `limit`/`cursor` — pages are always full up to `limit` and no matching rows are dropped at page boundaries.
-- **Ordering:** deterministic — `last_seen` descending, then indicator value ascending as a tie-breaker. Stable ordering makes cursor pagination reliable.
-- **Pagination:** `next_cursor` is non-null exactly when the page came back full (`count == limit`); pass it as `cursor` for the next page. (CSV/STIX responses don't carry a cursor — page by incrementing `cursor` by `limit` while pages stay full.) The cursor is a row offset, not a snapshot: if indicators are added or removed between page requests, later pages can repeat or skip rows. For an exact incremental pull, page until `next_cursor` is null, then poll with `since` set to the time of the previous pull.
+- **Ordering:** deterministic — `last_seen` descending, then indicator value and type ascending as tie-breakers. Stable ordering makes cursor pagination reliable.
+- **Pagination:** `next_cursor` is non-null when more rows match. Pass it as `cursor` with the same filters. The cursor excludes later IOC inserts, including new observations of an existing IOC. Deletions, replacements, and edits can still affect results, and removal of the preceding page's last indicator observation can invalidate a cursor. CSV and STIX can use the same cursor as JSON and do not return one in their response. Legacy numeric offsets still work, but feeds that change between requests can repeat or skip rows with offset pagination.
 
 **Caching:** responses include `ETag` (SHA-256 of the body), `Cache-Control: private, max-age=60`, and `Last-Modified` (RFC 7231 IMF-fixdate, e.g. `Fri, 12 Jun 2026 01:14:02 GMT`, derived from the newest `last_seen` in the response). Send `If-None-Match` with the saved ETag to receive `304 Not Modified` (empty body) when data hasn't changed.
 
@@ -1513,7 +1610,7 @@ curl "http://localhost:8000/api/v1/iocs.json?min_score=50&type=ip,domain&limit=1
 | 401 | `missing_or_malformed_auth` / `invalid_key` | Auth failure |
 | 422 | `validation_error` | Query constraint violated (e.g. `min_score=200`, `limit=0`) |
 | 422 | `invalid_since` | `since` is not an ISO 8601 datetime ("since must be an ISO 8601 datetime, for example 2026-08-01T00:00:00Z.") |
-| 422 | `invalid_cursor` | `cursor` is not a `next_cursor` value (non-numeric, negative or over-long) |
+| 422 | `invalid_cursor` | `cursor` is invalid, expired by removal of its boundary observation, or bound to different filters |
 | 429 | `rate_limit_exceeded` | DB key over its per-minute limit |
 
 Example `422`:
@@ -2026,7 +2123,12 @@ Revoking a key clears its rate-limit window immediately.
 
 ## Error Handling
 
-**All** errors use RFC 7807 `application/problem+json` format — including framework-generated ones: request validation failures (422), method-not-allowed (405), and unknown routes (404) are converted to problem documents, never bare FastAPI/Starlette JSON.
+All route exceptions (`HTTPException`), request validation failures (`422`), method-not-allowed (`405`), and unknown-route (`404`) errors use RFC 7807 `application/problem+json` format. Two middleware-level errors returned directly by `AgentBoundaryMiddleware` use bare `application/json` `{"detail": ...}` instead:
+
+- `413 {"detail": "json_request_too_large"}` — returned on **any** API route when a non-multipart `POST`, `PUT`, or `PATCH` body exceeds 64 KiB (`65536` bytes).
+- `503 {"detail": "agent_audit_unavailable"}` (with `Cache-Control: no-store` and `Retry-After: 5`) — returned when an authenticated agent request's audit log write fails closed.
+
+RFC 7807 problem document format:
 
 ```json
 {
@@ -2098,7 +2200,7 @@ Every response includes an `X-Request-ID` header (a generated UUID hex when you 
 curl -H "X-Request-ID: my-trace-001" ...
 ```
 
-The same ID is echoed in the `request_id` field of every error body and in the server-side audit log line.
+The server-side audit log also records the ID. RFC 7807 errors use `application/problem+json`. Problem documents include the same ID in their `request_id` field. The two bare JSON middleware errors carry it only in the response header.
 
 ---
 
@@ -2122,6 +2224,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_KEY` | (none) | Bootstrap key with `full` scope |
 | `PCAP_HUNTER_FEED_KEY` | (none) | Bootstrap key with `feed` scope |
+| `PCAP_HUNTER_AGENT_MODE` | Unset (`1` in Compose) | Set to `1` to allow startup without integration keys. Protected routes still enforce their credential requirements. |
 
 ### Limits
 

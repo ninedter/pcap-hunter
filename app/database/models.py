@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from enum import Enum
 
 from app.contracts.blobs import UnsupportedBlobVersion, decode_blob
+from app.contracts.findings import Finding
 
 
 class JobStatus(str, Enum):
@@ -184,11 +185,15 @@ class Analysis:
     # Keeping it separate from ``features`` avoids leaking persistence details
     # into the analysis/scoring contracts.
     session_artifacts: dict | None = None
+    findings: list[Finding] = field(default_factory=list)
+    detector_versions: dict[str, str] = field(default_factory=dict)
+    detection_profile_hash: str | None = None
     iocs: list[IOC] = field(default_factory=list)
     # Set by the repository whenever the stored narrative text changes, so
     # derived artifacts (the cached PDF) can tell a rewritten report from a
     # re-save that left ``analyzed_at`` untouched. ``None`` on legacy rows.
     report_updated_at: datetime | None = None
+    bootstrap_charts: dict | None = field(default=None, compare=False, repr=False)
 
     @property
     def sort_timestamp(self) -> float:
@@ -217,6 +222,9 @@ class Analysis:
             "correlations": self.correlations,
             "attack_timeline": self.attack_timeline,
             "session_artifacts": self.session_artifacts,
+            "findings": [finding.to_dict() for finding in self.findings],
+            "detector_versions": self.detector_versions,
+            "detection_profile_hash": self.detection_profile_hash,
             "iocs": [ioc.to_dict() for ioc in self.iocs],
             "report_updated_at": self.report_updated_at.isoformat() if self.report_updated_at else None,
         }
@@ -250,6 +258,9 @@ class Analysis:
             correlations=data.get("correlations"),
             attack_timeline=data.get("attack_timeline"),
             session_artifacts=data.get("session_artifacts"),
+            findings=[Finding.from_dict(item) for item in data.get("findings", [])],
+            detector_versions=data.get("detector_versions", {}),
+            detection_profile_hash=data.get("detection_profile_hash"),
             iocs=iocs,
             report_updated_at=report_updated_at,
         )

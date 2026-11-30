@@ -9,8 +9,12 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
+from app.contracts.blobs import encode_blob
+from app.contracts.ja3 import ja3_artifact_contexts
+from app.services.lineage import flow_lineage_payload
+
 _FLOW_FIELDS = ("src", "dst", "sport", "dport", "proto", "count", "bytes", "first_ts", "last_ts")
-_ARTIFACT_TYPES = {"ips": "ip", "domains": "domain", "hashes": "hash", "ja3": "ja3", "urls": "url", "macs": "mac"}
+_ARTIFACT_TYPES = {"ips": "ip", "domains": "domain", "hashes": "hash", "urls": "url", "macs": "mac"}
 _DETECTOR_PART_BYTES = 128 * 1024
 
 
@@ -72,7 +76,7 @@ def safe_data(value):
 
 
 class EvidenceStore:
-    """Capture snapshots in the caller's transaction without importing adapters."""
+    """Capture snapshots in the caller's transaction using prepared, immutable record rows."""
 
     def __init__(self, repo):
         self.repo = repo
@@ -91,7 +95,7 @@ class EvidenceStore:
         finally:
             conn.close()
 
-    def capture(self, analysis, *, provenance=None, connection=None):
+    def prepare(self, analysis, *, provenance=None):
         features = analysis.features or {}
         artifacts = analysis.session_artifacts or {}
         seen = set()
@@ -117,12 +121,21 @@ class EvidenceStore:
                         }
                     )
                     seen.add((kind, str(value)))
+        for value, context in ja3_artifact_contexts(features.get("artifacts") or {}).items():
+            if ("ja3", value) not in seen:
+                evidence.append({"type": "ja3", "value": value, "context": context, "severity": "observed"})
         detector_data = {
             "dns": analysis.dns_analysis,
             "tls": analysis.tls_analysis,
             "yara": analysis.yara_results,
             "beacon": artifacts.get("beacon_records") or features.get("beacon_records"),
             "attack_mapping": analysis.attack_mapping,
+            "http": features.get("http_analysis"),
+            "notice": features.get("notice_analysis"),
+            "files": features.get("zeek_file_hashes"),
+            "ja3": {"malware_ja3": matches}
+            if (matches := (artifacts.get("ja3_analysis") or {}).get("malware_ja3"))
+            else None,
         }
         chunked_detectors = False
         for kind, data in detector_data.items():
@@ -141,9 +154,12 @@ class EvidenceStore:
                             }
                         )
         source_flows = [flow if isinstance(flow, dict) else {} for flow in features.get("flows") or []]
-        # Snapshot identity uses this allowlist only. Uid, frames, and transport
-        # ride in a separate lineage document so existing snapshot ids stay stable.
-        flows = [safe_data({key: flow.get(key) for key in _FLOW_FIELDS}) for flow in source_flows]
+        flows = []
+        for flow in source_flows:
+            row = safe_data({key: flow.get(key) for key in _FLOW_FIELDS})
+            if lineage := flow_lineage_payload(flow):
+                row["lineage"] = json.loads(encode_blob("flow_lineage", lineage))
+            flows.append(row)
         stages = list(artifacts.get("pipeline_stages") or [])
         warnings = list(artifacts.get("pipeline_warnings") or [])
         if chunked_detectors:
@@ -155,7 +171,7 @@ class EvidenceStore:
             "packet_parse": "partial_or_unknown",
             "packet_count": analysis.packet_count,
             "flow_count": len(flows),
-            "sampled_packets": any(f.get("pkt_times") for f in features.get("flows") or []),
+            "sampled_packets": any(flow.get("pkt_times") for flow in source_flows),
             "pipeline_stages": stages,
             "parser_limit": provenance.get("options", {}).get("pyshark_packet_limit"),
             "provenance": "ingest_receipt" if provenance else "legacy_saved_analysis",
@@ -173,52 +189,60 @@ class EvidenceStore:
             "provenance": safe_data(provenance),
             "artifact_hashes": {key: digest(safe_data(data)) for key, data in detector_data.items() if data},
         }
-        snapshot_id = digest({"manifest": manifest, "evidence": safe_data(evidence), "flows": flows})
+        evidence = safe_data(evidence)
+        snapshot_id = digest({"manifest": manifest, "evidence": evidence, "flows": flows})
         manifest["snapshot_id"] = snapshot_id
+        records = []
+        for kind, rows in (("evidence", evidence), ("flows", flows)):
+            for position, raw in enumerate(rows):
+                record_id = digest([analysis.id, snapshot_id, kind, position, raw])[:32]
+                row = raw | {
+                    "schema_version": 1,
+                    "id": record_id,
+                    "analysis_id": analysis.id,
+                    "snapshot_id": snapshot_id,
+                    "source_artifact_sha256": analysis.pcap_hash or None,
+                    "investigate_url": "/investigate?"
+                    + urlencode({"analysis_id": analysis.id, "evidence_id": record_id, "snapshot_id": snapshot_id}),
+                }
+                records.append(
+                    (
+                        analysis.id,
+                        snapshot_id,
+                        kind,
+                        position,
+                        record_id,
+                        str(row.get("type", "flow")),
+                        str(row.get("value", "")),
+                        str(row.get("proto") or "").upper(),
+                        str(row.get("src") or ""),
+                        str(row.get("dst") or ""),
+                        canonical(row),
+                    )
+                )
+        return manifest, canonical(manifest), records
+
+    def persist(self, prepared, *, connection=None):
+        manifest, manifest_json, records = prepared
         with self._connection(write=True) if connection is None else nullcontext(connection) as conn:
             if conn.execute(
-                "SELECT 1 FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?", (analysis.id, snapshot_id)
+                "SELECT 1 FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?",
+                (manifest["analysis_id"], manifest["snapshot_id"]),
             ).fetchone():
                 return manifest
             conn.execute(
                 "INSERT INTO evidence_snapshots VALUES (?,?,?,?,?)",
-                (analysis.id, snapshot_id, analysis.case_id, canonical(manifest), utcnow().isoformat()),
+                (
+                    manifest["analysis_id"],
+                    manifest["snapshot_id"],
+                    manifest["case_id"],
+                    manifest_json,
+                    utcnow().isoformat(),
+                ),
             )
-            for kind, rows in (("evidence", evidence), ("flows", flows)):
-                for position, raw in enumerate(rows):
-                    row = safe_data(raw)
-                    record_id = digest([analysis.id, snapshot_id, kind, position, row])[:32]
-                    row |= {
-                        "schema_version": 1,
-                        "id": record_id,
-                        "analysis_id": analysis.id,
-                        "snapshot_id": snapshot_id,
-                        "source_artifact_sha256": analysis.pcap_hash or None,
-                        "investigate_url": "/investigate?"
-                        + urlencode({"analysis_id": analysis.id, "evidence_id": record_id, "snapshot_id": snapshot_id}),
-                    }
-                    if kind == "flows":
-                        from app.contracts.blobs import encode_blob
-
-                        from app.services.lineage import flow_lineage_payload
-
-                        row["lineage"] = json.loads(
-                            encode_blob("flow_lineage", flow_lineage_payload(source_flows[position]))
-                        )
-                    conn.execute(
-                        "INSERT INTO evidence_records VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            analysis.id,
-                            snapshot_id,
-                            kind,
-                            position,
-                            record_id,
-                            str(row.get("type", "flow")),
-                            str(row.get("value", "")),
-                            str(row.get("proto") or "").upper(),
-                            str(row.get("src") or ""),
-                            str(row.get("dst") or ""),
-                            canonical(row),
-                        ),
-                    )
+            conn.executemany("INSERT INTO evidence_records VALUES (?,?,?,?,?,?,?,?,?,?,?)", records)
         return manifest
+
+    def capture(self, analysis, *, provenance=None, connection=None):
+        prepared = self.prepare(analysis, provenance=provenance)
+        return self.persist(prepared, connection=connection)

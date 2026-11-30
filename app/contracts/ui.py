@@ -36,6 +36,7 @@ PUBLIC_CONFIG_KEYS = frozenset(
         "cfg_pyshark_limit",
         "cfg_osint_top_ips",
         "cfg_osint_cache_enabled",
+        "cfg_detection_profile",
         "cfg_yara_rules_dir",
         "cfg_home_lat",
         "cfg_home_lon",
@@ -331,6 +332,7 @@ class UiSettingsResponse(UiModel):
     cfg_pyshark_limit: int
     cfg_osint_top_ips: int
     cfg_osint_cache_enabled: bool
+    cfg_detection_profile: str
     cfg_yara_rules_dir: str
     cfg_home_lat: float | None = None
     cfg_home_lon: float | None = None
@@ -438,6 +440,49 @@ class UiIOC(UiModel):
     severity: str
 
 
+class UiEvidenceRef(UiModel):
+    source: str
+    uid: str | None
+    frames: list[int]
+    t0: float | None
+    t1: float | None
+    src: str | None
+    dst: str | None
+
+
+class UiFinding(UiModel):
+    schema_version: int
+    id: str
+    detector: str
+    detector_version: str
+    category: str
+    severity: str
+    confidence: float
+    title: str
+    summary: str
+    entities: dict[str, list[str]]
+    evidence_refs: list[UiEvidenceRef]
+    mitre_techniques: list[str]
+    suppressed: bool
+    suppression_reason: str | None
+
+
+class UiFindingsResponse(UiModel):
+    analysis_id: str
+    findings: list[UiFinding]
+    detector_versions: dict[str, str]
+    detection_profile_hash: str | None
+
+
+class UiSuppressionCreated(UiModel):
+    id: int
+    scope: str
+    actor: str
+    reason: str
+    created_at: str
+    expires_at: str | None
+
+
 class UiAnalysisDetail(UiModel):
     id: str
     case_id: str
@@ -456,6 +501,9 @@ class UiAnalysisDetail(UiModel):
     correlations: list[dict[str, JsonValue]] | None
     attack_timeline: list[UiTimelineEvent] | None
     session_artifacts: dict[str, JsonValue] | None
+    findings: list[UiFinding]
+    detector_versions: dict[str, str]
+    detection_profile_hash: str | None
     iocs: list[UiIOC]
     report_updated_at: str | None
 
@@ -576,6 +624,31 @@ class EvidenceRecord(UiModel):
     severity: str
 
 
+class FlowLineage(UiModel):
+    """Packet lineage that is available on newer saved flows.
+
+    ``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the
+    maximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``
+    stays the highest layer.
+    """
+
+    schema_version: Literal[1] = 1
+    transport: Literal["tcp", "udp"] | None = None
+    uid: str | None = None
+    frames: list[int] = Field(default_factory=list)
+    frame_min: int | None = None
+    frame_max: int | None = None
+    frames_sampled: bool = False
+    frames_cap: int | None = None
+
+    @field_validator("frames", mode="before")
+    @classmethod
+    def _frames(cls, value: list[int]) -> list[int]:
+        if not isinstance(value, list) or any(type(frame) is not int or not 1 <= frame <= 2**32 - 1 for frame in value):
+            raise ValueError("invalid frame list")
+        return value
+
+
 class FlowRecord(UiModel):
     schema_version: Literal[1] = 1
     id: str
@@ -592,31 +665,7 @@ class FlowRecord(UiModel):
     bytes: int | None
     first_ts: float | None
     last_ts: float | None
-
-
-class FlowLineage(UiModel):
-    """Packet lineage for one saved flow. It is not part of ``FlowRecord``.
-
-    ``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the
-    maximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``
-    stays the highest layer.
-    """
-
-    schema_version: Literal[1] = 1
-    transport: Literal["tcp", "udp"] | None = None
-    uid: str | None = None
-    frames: list[int] = Field(default_factory=list)
-    frame_min: int | None = None
-    frame_max: int | None = None
-    frames_sampled: bool = False
-    frames_cap: int | None = None
-
-    @field_validator("frames")
-    @classmethod
-    def _frames(cls, value: list[int]) -> list[int]:
-        if any(type(frame) is not int or frame < 1 for frame in value):
-            raise ValueError("invalid frame list")
-        return value
+    lineage: FlowLineage | None = None
 
 
 class UiEvidencePage(UiModel):
@@ -630,7 +679,6 @@ class UiEvidencePage(UiModel):
     coverage: EvidenceCoverage
     warnings: list[str]
     untrusted_data: Literal[True]
-    flow_lineage: dict[str, FlowLineage] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _count_matches_items(self) -> UiEvidencePage:

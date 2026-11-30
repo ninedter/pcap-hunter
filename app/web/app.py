@@ -6,7 +6,6 @@ approved prototype can become the real product without browser-side API keys.
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import json
 import logging
@@ -25,6 +24,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -36,18 +36,18 @@ from app.api.queue import (
     JobSubmission,
     QueueFullError,
     default_llm_base_url,
-    job_sweep_loop,
-    recover_jobs_at_boot,
     resolve_llm_api_key,
     url_origin,
 )
 from app.api.routers.cases import build_case_report_response
+from app.api.routers.findings import SuppressionRequest, create_suppression, finding_payload
 from app.api.upload_stream import stream_capture_multipart
 from app.contracts.blobs import JsonValue as StoredJsonValue
 from app.contracts.blobs import normalize_json
 from app.contracts.ui import (
     UiBootstrapResponse,
     UiCaseDetail,
+    UiFindingsResponse,
     UiGeoLocation,
     UiIdResponse,
     UiItemsResponse,
@@ -59,6 +59,7 @@ from app.contracts.ui import (
     UiSettingsSaved,
     UiSubmitResponse,
     UiSubscriptionStatus,
+    UiSuppressionCreated,
     UiWhoisResponse,
 )
 from app.database.models import Case, CaseStatus, Severity
@@ -72,6 +73,7 @@ from app.llm.subscription_cli import (
     validate_model,
 )
 from app.security.egress import EgressPolicy
+from app.services.jobs import jobs_lifespan
 from app.services.paths import DataPaths
 from app.services.settings import RunSettings, effective_option_snapshot
 from app.utils.config_manager import (
@@ -123,6 +125,7 @@ CONFIG_KEYS = {
     "cfg_pyshark_limit",
     "cfg_osint_top_ips",
     "cfg_osint_cache_enabled",
+    "cfg_detection_profile",
     "cfg_yara_rules_dir",
     "cfg_zeek_bin",
     "cfg_tshark_bin",
@@ -439,14 +442,8 @@ def _discover_llm_models(provider: str, *, base_url: str, api_key: str) -> list[
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if app.state.generated_ui_token:
         logger.warning("Workbench launch URL: http://localhost:8501/?token=%s", app.state.generated_ui_token)
-    # Fails this service's jobs from a previous boot, re-dispatches its orphaned
-    # queued jobs, and leaves the API process's live jobs alone.
-    recover_jobs_at_boot(get_repo(), get_queue, role="web")
-    sweep_task = asyncio.create_task(job_sweep_loop(get_repo()))
-    yield
-    sweep_task.cancel()
-    if get_queue.cache_info().currsize:
-        get_queue().shutdown(wait=False)
+    async with jobs_lifespan(get_repo(), get_settings().workers):
+        yield
 
 
 def _uploads_dir() -> pathlib.Path:
@@ -539,6 +536,7 @@ def create_app() -> FastAPI:
         generated_token = secrets.token_urlsafe(32)
         launch_token = generated_token
     app.state.generated_ui_token = generated_token
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
     app.add_middleware(LocalWorkbenchMiddleware, launch_token=launch_token)
     app.include_router(local_agent_router)
     app.include_router(lineage_router)
@@ -563,6 +561,18 @@ def create_app() -> FastAPI:
         if case is None:
             raise HTTPException(status_code=404, detail="case_not_found")
         return case.to_dict()
+
+    @app.get("/api/ui/analyses/{analysis_id}/findings", response_model=UiFindingsResponse)
+    def analysis_findings(analysis_id: str, suppressed: bool | None = None) -> dict[str, Any]:
+        return finding_payload(get_repo(), analysis_id, suppressed)
+
+    @app.post(
+        "/api/ui/analyses/{analysis_id}/findings/{finding_id}/suppress",
+        status_code=201,
+        response_model=UiSuppressionCreated,
+    )
+    def suppress_analysis_finding(analysis_id: str, finding_id: str, body: SuppressionRequest) -> dict[str, Any]:
+        return create_suppression(get_repo(), analysis_id, finding_id, body, "local analyst")
 
     @app.get("/api/ui/cases/{case_id}/report.pdf")
     def case_report_pdf(case_id: str) -> FileResponse:

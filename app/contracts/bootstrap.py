@@ -1,0 +1,76 @@
+"""Persisted, versioned packet sample aggregates for workbench bootstrap."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+BOOTSTRAP_CHART_VERSION = 1
+BOOTSTRAP_CHART_KEY = "_bootstrap_charts"
+
+
+def as_number(value: Any, default: float = 0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def sample_sequence(value: Any) -> list[Any] | tuple[Any, ...]:
+    return value if isinstance(value, (list, tuple)) else []
+
+
+def _histogram(values: list[float], buckets: int = 8) -> list[dict[str, int | str]]:
+    if not values:
+        return []
+    low, high = min(values), max(values)
+    if high <= low:
+        return [{"bucket": str(round(low, 2)), "count": len(values)}]
+    width = (high - low) / buckets
+    counts = [0] * buckets
+    for value in values:
+        index = min(buckets - 1, int((value - low) / width))
+        counts[index] += 1
+    return [{"bucket": str(round(low + index * width, 2)), "count": count} for index, count in enumerate(counts)]
+
+
+def packet_sample_charts(flows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build compact charts from saved packet samples."""
+    packet_lengths: list[float] = []
+    inter_arrivals: list[float] = []
+    heatmap_buckets = [0] * 48
+    timestamps: list[float] = []
+    for flow in flows:
+        packet_lengths.extend(as_number(value) for value in sample_sequence(flow.get("pkt_lens")))
+        times = sorted(as_number(value) for value in sample_sequence(flow.get("pkt_times")))
+        timestamps.extend(times)
+        inter_arrivals.extend(max(0, b - a) for a, b in zip(times, times[1:]))
+    if timestamps:
+        start, end = min(timestamps), max(timestamps)
+        span = max(1, end - start)
+        for timestamp in timestamps:
+            heatmap_buckets[min(47, int((timestamp - start) / span * 48))] += 1
+        peak = max(heatmap_buckets) or 1
+        heatmap = [min(5, math.ceil(value / peak * 5)) for value in heatmap_buckets]
+    else:
+        heatmap = []
+
+    return {
+        "schema_version": BOOTSTRAP_CHART_VERSION,
+        "packet_sizes": _histogram(packet_lengths),
+        "inter_arrivals": _histogram(inter_arrivals, buckets=6),
+        "heatmap": heatmap,
+    }
+
+
+def read_packet_sample_charts(payload: object, flows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Use current aggregates or rebuild them from historical flow data."""
+    if (
+        isinstance(payload, dict)
+        and type(payload.get("schema_version")) is int
+        and payload["schema_version"] == BOOTSTRAP_CHART_VERSION
+        and all(isinstance(payload.get(key), list) for key in ("packet_sizes", "inter_arrivals", "heatmap"))
+    ):
+        return payload
+    return packet_sample_charts(flows)

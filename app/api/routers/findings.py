@@ -1,0 +1,78 @@
+"""Authenticated finding review and analyst benign dispositions."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.api.deps import get_repo, require_full_scope
+from app.contracts.ui import UiFindingsResponse, UiSuppressionCreated
+
+router = APIRouter(prefix="/api/v1/analyses", tags=["findings"])
+
+
+class SuppressionRequest(BaseModel):
+    """Mark a finding, entity, or detector+entity benign with a reason."""
+
+    scope: Literal["finding", "entity", "detector_entity"]
+    reason: str = Field(min_length=1, max_length=2000)
+    entity_type: str | None = None
+    entity_value: str | None = None
+    expires_at: datetime | None = None
+
+
+def finding_payload(repo, analysis_id: str, suppressed: bool | None = None) -> dict:
+    """Read current dispositions without mutating the saved verdict blob."""
+    analysis = repo.get_analysis(analysis_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="analysis_not_found")
+    findings = [
+        finding.to_dict() for finding in analysis.findings if suppressed is None or finding.suppressed == suppressed
+    ]
+    return {
+        "analysis_id": analysis.id,
+        "findings": findings,
+        "detector_versions": analysis.detector_versions,
+        "detection_profile_hash": analysis.detection_profile_hash,
+    }
+
+
+def create_suppression(repo, analysis_id: str, finding_id: str, body: SuppressionRequest, actor: str) -> dict:
+    """Validate target, then atomically save disposition and its audit receipt."""
+    try:
+        return repo.mark_finding_benign(
+            analysis_id=analysis_id,
+            finding_id=finding_id,
+            scope=body.scope,
+            reason=body.reason,
+            actor=actor,
+            entity_type=body.entity_type,
+            entity_value=body.entity_value,
+            expires_at=body.expires_at,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/{analysis_id}/findings", response_model=UiFindingsResponse)
+def list_findings(
+    analysis_id: str, suppressed: bool | None = None, _scope=Depends(require_full_scope), repo=Depends(get_repo)
+):
+    return finding_payload(repo, analysis_id, suppressed)
+
+
+@router.post("/{analysis_id}/findings/{finding_id}/suppress", status_code=201, response_model=UiSuppressionCreated)
+def suppress_finding(
+    analysis_id: str,
+    finding_id: str,
+    body: SuppressionRequest,
+    request: Request,
+    _scope=Depends(require_full_scope),
+    repo=Depends(get_repo),
+):
+    return create_suppression(repo, analysis_id, finding_id, body, getattr(request.state, "key_id", "api"))

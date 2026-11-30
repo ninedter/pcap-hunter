@@ -1010,7 +1010,7 @@ def analyze_certificates(
         certificate_alerts.extend(_certificate_alerts_for(cert_dict))
     alerted = {(a["type"], a["dst_ip"]) for a in certificate_alerts}
     certificate_alerts.extend(_zeek_certificate_alerts(zeek_certs, alerted))
-    _stamp_certificate_evidence(certificate_alerts, cert_dicts, zeek_certs)
+    _stamp_certificate_evidence(certificate_alerts, certificates, zeek_certs)
 
     result = {
         "total_certificates": len(unique_certs),
@@ -1058,7 +1058,7 @@ def analyze_certificates(
 
 def _stamp_certificate_evidence(
     alerts: list[dict[str, Any]],
-    cert_dicts: list[dict[str, Any]],
+    certificates: list[Certificate],
     zeek_entries: list[dict[str, Any]],
 ) -> None:
     """Attach each tshark alert to the observation that produced it.
@@ -1067,18 +1067,31 @@ def _stamp_certificate_evidence(
     that emitted them. This pass does not fall back to the first session at
     the destination.
     """
-    from app.services.lineage import evidence_for_certificate_server
+    from app.services.lineage import cap_observation_evidence, evidence_for_certificate_server, index_ssl_sessions
 
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for cert in cert_dicts:
-        fingerprint = str(cert.get("fingerprint_sha256") or "")
-        for observation in cert.get("server_observations") or []:
-            if isinstance(observation, dict):
-                grouped.setdefault((fingerprint, str(observation.get("server_ip") or "")), []).append(observation)
+    grouped: dict[tuple[str, str], list[Certificate]] = {}
+    for cert in certificates:
+        if cert.cert_role == "server" and cert.dst_ip:
+            grouped.setdefault((cert.fingerprint_sha256, cert.dst_ip), []).append(cert)
+    ssl_sessions = index_ssl_sessions(zeek_entries)
     for alert in alerts:
         if not isinstance(alert, dict) or alert.get("source") == "zeek" or alert.get("evidence"):
             continue
         key = (str(alert.get("fingerprint_sha256") or ""), str(alert.get("dst_ip") or ""))
-        evidence = evidence_for_certificate_server(grouped.get(key, []), zeek_entries)
-        if evidence:
-            alert["evidence"] = [evidence]
+        alert_flag = f"is_{alert['type']}"
+        refs = (
+            ref
+            for cert in grouped.get(key, [])
+            if getattr(cert, alert_flag, False)
+            and (
+                ref := evidence_for_certificate_server(
+                    server=cert.dst_ip,
+                    port=cert.dst_port,
+                    client=cert.src_ip,
+                    frame=cert.frame_number,
+                    epoch=cert.observed_at.timestamp() if cert.observed_at else None,
+                    sessions=ssl_sessions,
+                )
+            )
+        )
+        alert.update(cap_observation_evidence(refs))

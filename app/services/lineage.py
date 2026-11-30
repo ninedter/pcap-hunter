@@ -15,19 +15,24 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import tempfile
 import threading
 import zipfile
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from app import config as C
+from app.contracts.blobs import decode_blob
 from app.contracts.findings import EvidenceRef
 from app.security.parser_exec import parser_command
 from app.services.paths import DataPaths
@@ -40,7 +45,8 @@ MAX_EXPORT_BYTES = 32 * 1024 * 1024
 # None scans the whole capture. A positive value is an input-packet scan limit,
 # reported separately from the matched-output cap above.
 MAX_EXPORT_SCAN_PACKETS: int | None = None
-MAX_FILTER_CHARS = 131_072
+MAX_FILTER_CHARS = 64 * 1024
+_EXPORT_PARSER_TIMEOUT = 120
 _MAX_FRAME = 2**32 - 1
 _TIME_QUANTUM = Decimal("0.000001")
 _PCAPNG_PACKET_TYPES = {0x00000002, 0x00000003, 0x00000006}
@@ -65,7 +71,7 @@ _ZEEK_CUT_FIELDS = {
     "http.log": "uid id.orig_h id.resp_h method host uri status_code ts",
     "ssl.log": "uid id.orig_h id.resp_h server_name version ts",
     "notice.log": "uid id.orig_h id.resp_h note msg ts",
-    "files.log": "fuid conn_uids tx_hosts rx_hosts mime_type filename ts",
+    "files.log": "fuid conn_uids uid tx_hosts rx_hosts id.orig_h id.resp_h mime_type filename ts",
 }
 
 
@@ -139,93 +145,50 @@ class LineageFilterResponse(BaseModel):
     zeek_cut: str | None = None
 
 
-def flow_lineage_payload(flow: dict[str, Any]) -> dict[str, Any]:
-    """Lineage for one flow. The frame list is a sample when it is narrower than the extent."""
-    frames: list[int] = []
-    for item in flow.get("frames") or []:
-        if type(item) is int and 1 <= item <= _MAX_FRAME and item not in frames:
-            frames.append(item)
-    cap = C.MAX_FLOW_SAMPLES if C.MAX_FLOW_SAMPLES > 0 else None
-    stored = frames if cap is None else frames[:cap]
-    frame_min = flow.get("frame_min")
-    frame_max = flow.get("frame_max")
-    minimum = frame_min if type(frame_min) is int and frame_min > 0 else None
-    maximum = frame_max if type(frame_max) is int and frame_max > 0 else None
-    extent = maximum - minimum + 1 if minimum is not None and maximum is not None and maximum >= minimum else None
-    sampled = bool(extent is not None and extent > len(stored)) or (cap is not None and len(frames) > cap)
+def flow_lineage_payload(flow: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep only the packet lineage stored alongside the flow's stable fields."""
+    cap = max(0, C.MAX_FLOW_SAMPLES)
+    raw = flow.get("frames")
+    frames = list(dict.fromkeys(frame for frame in raw if _valid_frame(frame))) if isinstance(raw, list) else []
+    stored = frames[:cap]
+    minimum = flow.get("frame_min")
+    maximum = flow.get("frame_max")
+    uid = clean_uid(flow.get("uid"))
     transport = _transport(flow.get("transport")) or None
+    if not (transport or uid or stored or _valid_frame(minimum) or _valid_frame(maximum)):
+        return None
+    count = flow.get("count")
     return {
         "transport": transport,
-        "uid": clean_uid(flow.get("uid")),
+        "uid": uid,
         "frames": stored,
-        "frame_min": minimum,
-        "frame_max": maximum,
-        "frames_sampled": sampled,
-        "frames_cap": cap,
+        "frame_min": minimum if _valid_frame(minimum) else None,
+        "frame_max": maximum if _valid_frame(maximum) else None,
+        "frames_sampled": bool(stored)
+        and (
+            len(frames) > len(stored)
+            or (type(count) is int and count > len(stored))
+            or (_valid_frame(maximum) and maximum not in stored)
+            or (_valid_frame(minimum) and minimum not in stored)
+        ),
+        "frames_cap": cap or None,
     }
 
 
-def read_flow_lineage(value: Any) -> dict[str, Any]:
-    """Upgrade a stored sidecar. A missing document is the pre-sidecar snapshot."""
-    import json
+def _valid_frame(value: Any) -> bool:
+    return type(value) is int and 1 <= value <= _MAX_FRAME
 
-    from app.contracts.blobs import decode_blob, upgrade_blob
 
-    if isinstance(value, dict) and value.get("kind") == "flow_lineage" and "data" in value:
+def read_flow_lineage(value: Any) -> dict[str, Any] | None:
+    """Decode a saved flow sidecar. Legacy rows omit the sidecar entirely."""
+    if not isinstance(value, dict) or value.get("kind") != "flow_lineage":
+        return None
+    try:
         data = decode_blob("flow_lineage", json.dumps(value))
-    else:
-        data = upgrade_blob("flow_lineage", 0, {})
-    if not isinstance(data, dict):
-        data = {}
-    return {"schema_version": 1, **data}
-
-
-def saved_flow_queries(record: dict[str, Any], sidecar: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Build the sample query and, when the frame list is incomplete, the full-flow query.
-
-    Transport comes from the sidecar. The flow's own ``proto`` is the highest
-    layer, so an HTTP or TLS row does not supply port predicates by itself.
-    """
-    if not isinstance(record, dict):
+    except ValueError:
+        logger.warning("Could not decode saved flow lineage", exc_info=True)
         return None
-    side = sidecar if isinstance(sidecar, dict) else {}
-    transport = side.get("transport") if side.get("transport") in {"tcp", "udp"} else None
-    proto_text = str(record.get("proto") or "").strip().lower()
-    proto = transport or (proto_text if proto_text in {"tcp", "udp"} else None)
-    src = _host(record.get("src"))
-    dst = _host(record.get("dst"))
-    sport = _port_text(record.get("sport"))
-    dport = _port_text(record.get("dport"))
-    t0 = _float_or_none(record.get("first_ts"))
-    t1 = _float_or_none(record.get("last_ts"))
-    frames = [frame for frame in side.get("frames") or [] if type(frame) is int and frame > 0]
-    uid = clean_uid(side.get("uid"))
-    query: dict[str, Any] = {}
-    if src:
-        query["src"] = src
-    if dst:
-        query["dst"] = dst
-    if proto and (sport is not None or dport is not None):
-        query["proto"] = proto
-        if sport is not None:
-            query["sport"] = int(sport)
-        if dport is not None:
-            query["dport"] = int(dport)
-    if t0 is not None:
-        query["t0"] = t0
-    if t1 is not None:
-        query["t1"] = t1
-    if uid:
-        query["uid"] = uid
-        query["log"] = "conn.log"
-    sampled = side.get("frames_sampled") is True
-    endpoint = dict(query)
-    if frames:
-        query["frames"] = frames
-    if not query:
-        return None
-    full_flow = endpoint or None if sampled and frames else None
-    return {"query": query, "full_flow": full_flow, "frames_sampled": bool(sampled and frames)}
+    return {"schema_version": 1, **data} if isinstance(data, dict) else None
 
 
 def clean_uid(value: Any) -> str | None:
@@ -307,34 +270,25 @@ def _host(value: Any) -> str | None:
     return text
 
 
-def _first_conn_uid(value: Any) -> str | None:
-    """First connection uid. ``fuid`` is a file id and is never accepted here."""
+def _conn_uids(value: Any) -> Iterable[str]:
+    """Read a Zeek connection UID vector from JSON or TSV."""
     if isinstance(value, str):
-        parts = value.replace("[", " ").replace("]", " ").split(",")
-        for part in parts:
-            uid = clean_uid(part)
-            if uid:
-                return uid
-        return None
-    if isinstance(value, list):
+        value = value.strip("[]").split(",")
+    if isinstance(value, (list, tuple)):
         for part in value:
-            uid = clean_uid(part)
-            if uid:
-                return uid
-    return None
+            if uid := clean_uid(part):
+                yield uid
 
 
 def _flow_frames(flow: dict[str, Any]) -> list[int]:
-    frames: list[int] = []
-    for item in flow.get("frames") or []:
-        if type(item) is int and item > 0:
-            frames.append(item)
+    raw = flow.get("frames")
+    frames = [frame for frame in raw if _valid_frame(frame)] if isinstance(raw, list) else []
     if frames:
         return frames
     frame_min = flow.get("frame_min")
     frame_max = flow.get("frame_max")
-    if type(frame_min) is int and frame_min > 0:
-        if type(frame_max) is int and frame_max > frame_min:
+    if _valid_frame(frame_min):
+        if _valid_frame(frame_max) and frame_max > frame_min:
             return [frame_min, frame_max]
         return [frame_min]
     return []
@@ -459,6 +413,8 @@ def _matching_uids(
     dport = _port_text(flow.get("dport"))
     if not src or not dst or sport is None or dport is None:
         return []
+    if "transport" in flow and flow["transport"] is None:
+        return []
     transport = _transport(flow.get("transport")) or _transport(flow.get("proto"))
     first = _float_or_none(flow.get("first_ts"))
     last = _float_or_none(flow.get("last_ts"))
@@ -475,8 +431,8 @@ def _matching_uids(
     return found
 
 
-def evidence_from_dns_records(records: list[Any], *, limit: int = _EVIDENCE_CAP) -> list[dict[str, Any]]:
-    """Evidence for DNS queries that carry a uid, capped per detection."""
+def evidence_from_dns_records(records: Iterable[Any], *, limit: int = _EVIDENCE_CAP) -> list[dict[str, Any]]:
+    """Evidence for DNS queries that carry a uid, up to the requested limit."""
     refs: list[dict[str, Any]] = []
     for record in records:
         uid = clean_uid(getattr(record, "uid", None))
@@ -491,11 +447,35 @@ def evidence_from_dns_records(records: list[Any], *, limit: int = _EVIDENCE_CAP)
     return refs
 
 
+def cap_observation_evidence(observations: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Present the first contributing observations and indicate when any were omitted."""
+    refs = list(islice(observations, _EVIDENCE_CAP + 1))
+    if not refs:
+        return {}
+    payload: dict[str, Any] = {"evidence": refs[:_EVIDENCE_CAP]}
+    if len(refs) > _EVIDENCE_CAP:
+        payload["evidence_sampled"] = True
+    return payload
+
+
+def dns_observation_evidence(records: Iterable[Any]) -> dict[str, Any]:
+    return cap_observation_evidence(evidence_from_dns_records(records, limit=_EVIDENCE_CAP + 1))
+
+
+def zeek_observation(source: str, *, uid: Any, ts: Any, src: Any = None, dst: Any = None) -> dict[str, Any] | None:
+    """Trace one detector observation to its Zeek connection or timestamp."""
+    uid = clean_uid(uid)
+    ts = _float_or_none(ts)
+    if uid is None and ts is None:
+        return None
+    return EvidenceRef(source=source, uid=uid, t0=ts, t1=ts, src=_host(src), dst=_host(dst)).to_dict()
+
+
 def evidence_from_zeek_row(row: dict[str, Any], source: str) -> dict[str, Any] | None:
     """One evidence ref from a Zeek display row. File ids are not conn uids."""
     if not isinstance(row, dict):
         return None
-    uid = clean_uid(row.get("uid")) or _first_conn_uid(row.get("conn_uids"))
+    uid = clean_uid(row.get("uid")) or next(iter(_conn_uids(row.get("conn_uids"))), None)
     if not uid:
         return None
     ts = _float_or_none(row.get("ts"))
@@ -525,12 +505,16 @@ def lineage_from_display_tables(zeek_tables: dict[str, Any]) -> dict[str, list[d
                 continue
             if ref:
                 refs.append(ref)
+                refs.extend(
+                    {**ref, "uid": uid} for uid in dict.fromkeys(_conn_uids(row.get("conn_uids"))) if uid != ref["uid"]
+                )
         if refs:
             lineage[key] = refs
     return lineage
 
 
 _SSL_MATCH_SECONDS = 1.0
+SslSessions = dict[tuple[str, str, str], list[tuple[float, str]]]
 
 
 def evidence_for_zeek_ssl(entry: dict[str, Any]) -> dict[str, Any] | None:
@@ -552,91 +536,47 @@ def evidence_for_zeek_ssl(entry: dict[str, Any]) -> dict[str, Any] | None:
     ).to_dict()
 
 
-def evidence_for_certificate_server(
-    observations: list[Any],
-    entries: list[Any],
-) -> dict[str, Any] | None:
-    """Evidence for one server's own certificate observations.
+def index_ssl_sessions(entries: list[dict[str, Any]]) -> SslSessions:
+    """Index suitable Zeek TLS observations once for all certificate alerts."""
+    result: SslSessions = {}
+    for entry in entries:
+        src, dst = _normal_host(entry.get("src")), _normal_host(entry.get("dst"))
+        port = _port_text(entry.get("port"))
+        ts = _float_or_none(entry.get("ts"))
+        uid = clean_uid(entry.get("uid"))
+        if src and dst and port is not None and ts is not None and uid:
+            result.setdefault((src, dst, port), []).append((ts, uid))
+    return result
 
-    A Zeek uid is included only when exactly one ssl.log row at that server and
-    port overlaps an observation. Several rows omit the uid. The frames are the
-    observations', never another server's.
-    """
-    frames: list[int] = []
-    epochs: list[float] = []
-    client = None
-    dst = None
-    port = None
-    for observation in observations:
-        if not isinstance(observation, dict):
-            continue
-        if dst is None:
-            dst = _normal_host(observation.get("server_ip"))
-        if port is None:
-            port = observation.get("port")
-        number = observation.get("frame_number")
-        if type(number) is int and 1 <= number <= _MAX_FRAME and number not in frames:
-            frames.append(number)
-        epoch = _float_or_none(observation.get("epoch"))
-        if epoch is not None:
-            epochs.append(epoch)
-        if client is None:
-            client = _normal_host(observation.get("client_ip"))
-    uid, zeek_src = _unique_ssl_uid(dst, port, epochs, entries)
-    if uid is None and not frames:
+
+def evidence_for_certificate_server(
+    *, server: str, port: int, client: str, frame: int | None, epoch: float | None, sessions: SslSessions
+) -> dict[str, Any] | None:
+    """Trace the exact certificate frame, adding a Zeek UID only for a unique session."""
+    src, dst = _normal_host(client), _normal_host(server)
+    uid = None
+    if src and dst and epoch is not None:
+        matches = {
+            identifier
+            for ts, identifier in sessions.get((src, dst, str(port)), [])
+            if abs(epoch - ts) <= _SSL_MATCH_SECONDS
+        }
+        if len(matches) == 1:
+            uid = next(iter(matches))
+    if uid is None and not _valid_frame(frame):
         return None
-    t0 = min(epochs) if epochs else None
-    t1 = max(epochs) if epochs else None
     return EvidenceRef(
         source="zeek.ssl" if uid else "tshark.tls",
         uid=uid,
-        frames=frames,
-        t0=t0,
-        t1=t1,
-        src=zeek_src or client,
+        frames=[frame] if _valid_frame(frame) else [],
+        t0=epoch,
+        t1=epoch,
+        src=src,
         dst=dst,
     ).to_dict()
 
 
-def _unique_ssl_uid(
-    dst: str | None,
-    port: Any,
-    epochs: list[float],
-    entries: list[Any],
-) -> tuple[str | None, str | None]:
-    """Return the only ssl.log uid at this server, or none when attribution is ambiguous."""
-    port_text = _port_text(port)
-    if not dst or port_text is None:
-        return None, None
-    matched: list[dict[str, Any]] = []
-    for entry in entries:
-        if not isinstance(entry, dict) or _normal_host(entry.get("dst")) != dst:
-            continue
-        if _port_text(entry.get("port")) != port_text:
-            continue
-        if epochs:
-            ts = _float_or_none(entry.get("ts"))
-            if ts is None or not any(abs(ts - epoch) <= _SSL_MATCH_SECONDS for epoch in epochs):
-                continue
-        matched.append(entry)
-    uids: list[str] = []
-    src = None
-    for entry in matched:
-        uid = clean_uid(entry.get("uid"))
-        if not uid or uid in uids:
-            continue
-        uids.append(uid)
-        if src is None:
-            src = _normal_host(entry.get("src"))
-    if len(uids) == 1:
-        return uids[0], src
-    return None, None
-
-
 def _ip_clause(role: str, value: str) -> str:
-    if "%" in value:
-        # A zone index survives IPv6 formatting (`fe80::1%en0`) and tshark parses `%` as modulo.
-        raise LineageError(422, "invalid_address")
     try:
         address = ipaddress.ip_address(value)
     except ValueError as exc:
@@ -644,17 +584,14 @@ def _ip_clause(role: str, value: str) -> str:
     if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
         raise LineageError(422, "invalid_address")
     family = "ip" if address.version == 4 else "ipv6"
-    text = address.compressed if address.version == 6 else str(address)
-    if "%" in text:
-        raise LineageError(422, "invalid_address")
-    return f"{family}.{role} == {text}"
+    return f"{family}.{role} == {address.compressed}"
 
 
 def _outward_time(value: float, *, upper: bool) -> str:
     """Format an epoch bound outward to microsecond precision."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+    if not math.isfinite(value) or abs(value) >= 2**53:
         raise LineageError(422, "invalid_time")
-    number = Decimal(format(float(value), ".12f"))
+    number = Decimal.from_float(value)
     rounded = number.quantize(_TIME_QUANTUM, rounding=ROUND_CEILING if upper else ROUND_FLOOR)
     return format(rounded, ".6f")
 
@@ -701,8 +638,8 @@ def _zeek_commands(uid: str, log: str) -> tuple[str, str]:
     quoted_uid = shlex.quote(uid)
     quoted_log = shlex.quote(log)
     if log == "files.log":
-        jq_filter = "select((.conn_uids // []) | index($uid))"
-        awk = f'awk -F \'\\t\' -v uid={quoted_uid} \'index("," $2 ",", "," uid ",")\''
+        jq_filter = "select(.uid == $uid or ((.conn_uids // []) | index($uid) != null))"
+        awk = f'awk -F \'\\t\' -v uid={quoted_uid} \'$3 == uid || index("," $2 ",", "," uid ",")\''
     else:
         jq_filter = "select(.uid == $uid)"
         awk = f"awk -F '\\t' -v uid={quoted_uid} '$1 == uid'"
@@ -778,7 +715,10 @@ def _open_contained_capture(raw: str) -> int:
         requested = Path.cwd() / requested
     if requested.suffix.lower() not in _CAPTURE_SUFFIXES:
         raise LineageError(422, "capture_not_exportable")
-    roots = _configured_capture_roots()
+    try:
+        roots = _configured_capture_roots()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise LineageError(422, "capture_not_exportable") from exc
     if not roots:
         raise LineageError(422, "capture_not_exportable")
     try:
@@ -788,7 +728,10 @@ def _open_contained_capture(raw: str) -> int:
     root = _root_containing(parent, roots)
     if root is None:
         raise LineageError(422, "capture_not_exportable")
-    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise LineageError(422, "capture_not_exportable") from exc
     try:
         for part in parent.relative_to(root).parts:
             try:
@@ -798,7 +741,7 @@ def _open_contained_capture(raw: str) -> int:
             os.close(dir_fd)
             dir_fd = next_fd
         try:
-            file_fd = os.open(requested.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            file_fd = os.open(requested.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         except OSError as exc:
             raise LineageError(422, "capture_not_exportable") from exc
     finally:
@@ -877,7 +820,7 @@ def _hash_pcapng(fd: int, digest: Any, first: bytes) -> int | None:
     count = 1 if struct.unpack("<I", first)[0] in _PCAPNG_PACKET_TYPES else 0
     pending = struct.unpack("<I", length_bytes)[0]
     while True:
-        if pending < 12 or pending % 4 != 0:
+        if not 12 <= pending <= 16 * 1024 * 1024 or pending % 4 != 0:
             _hash_rest(fd, digest)
             return None
         body = _read_fd(fd, pending - 8)
@@ -898,10 +841,13 @@ def _hash_pcapng(fd: int, digest: Any, first: bytes) -> int | None:
             count += 1
 
 
-def _hash_open_capture(fd: int) -> tuple[str, int | None]:
+def _hash_open_capture(fd: int, *, count_packets: bool) -> tuple[str, int | None]:
     """Hash and, when the format is recognized, count packets on this descriptor."""
     os.lseek(fd, 0, os.SEEK_SET)
     digest = hashlib.sha256()
+    if not count_packets:
+        _hash_rest(fd, digest)
+        return digest.hexdigest(), None
     first = _read_fd(fd, 4)
     if first is None:
         os.lseek(fd, 0, os.SEEK_SET)
@@ -923,6 +869,11 @@ def _require_stored_hash(analysis: Any, digest: str) -> None:
     stored = str(getattr(analysis, "pcap_hash", "") or "")
     if _SHA256_RE.fullmatch(stored) and stored.lower() != digest:
         raise LineageError(422, "capture_hash_mismatch")
+
+
+def _capture_version(fd: int) -> tuple[int, int, int]:
+    info = os.fstat(fd)
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _read_stream(stream: Any, size: int) -> bytes:
@@ -1013,6 +964,44 @@ def _tshark_argv(args: list[str]) -> tuple[list[str], dict[str, str]]:
     return parser_command([tshark, *args])
 
 
+@contextmanager
+def _running_parser(args: list[str], *, pass_fds: tuple[int, ...] = ()) -> Iterator[tuple[Any, bytearray]]:
+    """Bound pipe reads as well as process exit, and collect limited diagnostics."""
+    argv, env = _tshark_argv(args)
+    proc = _spawn_parser(argv, env, pass_fds=pass_fds)
+    stderr = bytearray()
+    timed_out = threading.Event()
+
+    def expire() -> None:
+        timed_out.set()
+        _terminate(proc)
+
+    timer = threading.Timer(_EXPORT_PARSER_TIMEOUT, expire)
+    timer.daemon = True
+    drain = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr), daemon=True)
+    drain.start()
+    timer.start()
+    try:
+        yield proc, stderr
+        if timed_out.is_set():
+            raise LineageError(422, "supporting_export_failed")
+    except subprocess.TimeoutExpired as exc:
+        raise LineageError(422, "supporting_export_failed") from exc
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            _terminate(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.warning("Supporting-capture parser did not exit after termination")
+        if proc.stdout is not None:
+            proc.stdout.close()
+        drain.join(timeout=5)
+        if proc.stderr is not None and not drain.is_alive():
+            proc.stderr.close()
+
+
 def _write_supporting_capture(
     capture_fd: int,
     display_filter: str,
@@ -1031,70 +1020,31 @@ def _write_supporting_capture(
         if input_packets is None or input_packets > scan_limit:
             incomplete = True
     args.extend(["-F", "pcapng", "-w", "-"])
-    argv, env = _tshark_argv(args)
-    proc = _spawn_parser(argv, env, pass_fds=(capture_fd,))
-    stderr = bytearray()
-    drain = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr), daemon=True)
-    drain.start()
-    killed = False
-    stats: _BoundedWrite | None = None
-    try:
+    with _running_parser(args, pass_fds=(capture_fd,)) as (proc, stderr):
         with output.open("wb") as handle:
-            try:
-                stats = _copy_bounded_pcapng(proc.stdout, handle, max_bytes, max_packets)
-            except Exception:
+            stats = _copy_bounded_pcapng(proc.stdout, handle, max_bytes, max_packets)
+        killed = False
+        if stats.truncated:
+            incomplete = True
+            if proc.poll() is None:
                 killed = True
                 _terminate(proc)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                raise
-        if stats.truncated:
-            killed = True
-            incomplete = True
-            _terminate(proc)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        drain.join(timeout=5)
-        try:
-            code = proc.wait(timeout=120)
-        except subprocess.TimeoutExpired as exc:
-            _terminate(proc)
-            raise LineageError(422, "supporting_export_failed") from exc
-    finally:
-        if proc.stdout is not None and not proc.stdout.closed:
-            proc.stdout.close()
-        drain.join(timeout=1)
-    if stats is None:
-        raise LineageError(422, "supporting_export_failed")
-    if not killed and code != 0:
-        logger.warning("tshark export failed: %s", bytes(stderr[:500]).decode("utf-8", "replace"))
-        raise LineageError(422, "supporting_export_failed")
+        code = proc.wait(timeout=_EXPORT_PARSER_TIMEOUT)
+        if code != 0 and not (killed and code == -signal.SIGKILL):
+            logger.warning("tshark export failed: %s", bytes(stderr[:500]).decode("utf-8", "replace"))
+            raise LineageError(422, "supporting_export_failed")
     return stats, incomplete
 
 
 def _verified_packet_count(output: Path, expected: int) -> int:
-    argv, env = _tshark_argv(["-n", "-r", str(output), "-T", "fields", "-e", "frame.number"])
-    proc = _spawn_parser(argv, env)
-    stderr = bytearray()
-    drain = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr), daemon=True)
-    drain.start()
-    try:
-        stdout = proc.stdout.read() if proc.stdout is not None else b""
-        if proc.stdout is not None:
-            proc.stdout.close()
-        drain.join(timeout=5)
-        try:
-            code = proc.wait(timeout=120)
-        except subprocess.TimeoutExpired as exc:
-            _terminate(proc)
-            raise LineageError(422, "supporting_export_failed") from exc
-    finally:
-        drain.join(timeout=1)
-    if code != 0:
-        logger.warning("tshark recount failed: %s", bytes(stderr[:500]).decode("utf-8", "replace"))
-        raise LineageError(422, "supporting_export_failed")
+    args = ["-n", "-r", str(output), "-T", "fields", "-e", "frame.number"]
+    with _running_parser(args) as (proc, stderr):
+        # One ASCII frame number and a newline per expected packet.
+        max_output = (expected + 1) * 11
+        stdout = proc.stdout.read(max_output) if proc.stdout is not None else b""
+        if len(stdout) >= max_output or proc.wait(timeout=_EXPORT_PARSER_TIMEOUT) != 0:
+            logger.warning("tshark recount failed: %s", bytes(stderr[:500]).decode("utf-8", "replace"))
+            raise LineageError(422, "supporting_export_failed")
     packet_count = len([line for line in stdout.splitlines() if line.strip()])
     if packet_count != expected:
         raise LineageError(422, "supporting_export_failed")
@@ -1116,8 +1066,11 @@ def export_supporting_zip(analysis: Any, query: LineageQuery) -> Path:
     workspace: Path | None = None
     try:
         capture_fd = _open_contained_capture(str(getattr(analysis, "pcap_path", "") or ""))
-        digest, input_packets = _hash_open_capture(capture_fd)
+        capture_version = _capture_version(capture_fd)
+        digest, input_packets = _hash_open_capture(capture_fd, count_packets=bool(MAX_EXPORT_SCAN_PACKETS))
         _require_stored_hash(analysis, digest)
+        if _capture_version(capture_fd) != capture_version:
+            raise LineageError(422, "capture_changed_during_export")
         os.lseek(capture_fd, 0, os.SEEK_SET)
         workspace = Path(tempfile.mkdtemp(prefix="pcap-hunter-lineage-"))
         output = workspace / "supporting.pcapng"
@@ -1130,6 +1083,8 @@ def export_supporting_zip(analysis: Any, query: LineageQuery) -> Path:
             scan_limit=MAX_EXPORT_SCAN_PACKETS,
             input_packets=input_packets,
         )
+        if _capture_version(capture_fd) != capture_version:
+            raise LineageError(422, "capture_changed_during_export")
         if output.stat().st_size != stats.byte_count or stats.byte_count > MAX_EXPORT_BYTES:
             raise LineageError(413, "supporting_pcap_too_large")
         packet_count = _verified_packet_count(output, stats.packet_blocks)

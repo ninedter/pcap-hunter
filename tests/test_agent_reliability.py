@@ -353,6 +353,17 @@ def test_agent_submission_then_collection_persists_broker_trusted_offline_run_pr
         def dispatch(self, _job_id):
             pass
 
+    from types import SimpleNamespace
+
+    from app.detectors import profiles
+
+    default = profiles.load_detection_profile()
+    monkeypatch.setattr(profiles, "_ROOT", tmp_path)
+    (tmp_path / "triage.yaml").write_text(default.path.read_text().replace("name: default", "name: triage"))
+    monkeypatch.setattr(
+        "app.agents.submission.get_config_manager",
+        lambda: SimpleNamespace(load_saved=lambda: {"cfg_detection_profile": "triage"}),
+    )
     monkeypatch.setattr("app.agents.submission.get_queue", lambda: Queue())
     try:
         repo = get_repo()
@@ -365,6 +376,10 @@ def test_agent_submission_then_collection_persists_broker_trusted_offline_run_pr
         assert response.status_code == 202, response.text
         job = repo.get_job(response.json()["job_id"])
         assert job.kind == JobKind.AGENT_ANALYSIS
+        assert json.loads(job.options_json)["detection_profile"] == "triage"
+        dispatch(job)
+        request = json.loads((root / "inbox" / job.id / "request.json").read_text())
+        assert request["detection_profile"] == "triage"
         source = Path(job.pcap_path)
         (root / "results").mkdir(parents=True, exist_ok=True)
         success(
@@ -384,6 +399,8 @@ def test_agent_submission_then_collection_persists_broker_trusted_offline_run_pr
         assert saved is not None
         provenance = saved.session_artifacts["evidence_provenance"]
         profile = provenance["run_profile"]
+        assert profile["detection_profile"] == "triage"
+        assert profile["detection_profile_hash"] == profiles.load_detection_profile("triage").sha256
         assert profile["egress_policy"] == "offline"
         assert profile["osint_enabled"] is False
         assert profile["llm_enabled"] is False

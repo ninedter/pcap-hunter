@@ -118,3 +118,19 @@ def test_carved_only_fixture_is_unchanged_without_zeek_records():
     iocs = IOCExporter(features).extract_iocs()
     assert len(iocs) == 6
     assert next(item for item in iocs if item.ioc_type == "hash").context == "Carved file"
+
+
+def test_file_hash_export_deduplication_survives_finalized_ja3_pairs():
+    from app.pipeline.ja3 import derive_ja3_evidence, populate_ja3_artifacts
+    from tests.corpus.harness import CORPUS_ROOT
+
+    features = _features()
+    features["artifacts"]["hashes"].extend([SHA256, SHA256.upper(), SHA1, MD5])
+    ssl_log = CORPUS_ROOT / "malicious/windows_ja3_c2/ssl.log"
+    populate_ja3_artifacts(features, derive_ja3_evidence({"ssl.log": str(ssl_log)}).records)
+    exported = IOCExporter(features).extract_iocs()
+    hashes = [item.value for item in exported if item.ioc_type == "hash"]
+    assert sorted(hashes) == sorted([CARVED, MD5, SHA1, SHA256])
+    (tls,) = [item for item in exported if item.ioc_type == "ja3"]
+    assert tls.value == "72a589da586844d7f0818ce684948eea"
+    assert "b742b407517bac9536a77a7b0fee28e9" in tls.context

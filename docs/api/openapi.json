@@ -561,6 +561,334 @@
         "title": "PcapSubmissionResponse",
         "type": "object"
       },
+      "SuppressionRequest": {
+        "description": "Mark a finding, entity, or detector+entity benign with a reason.",
+        "properties": {
+          "entity_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Type"
+          },
+          "entity_value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Value"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "finding",
+              "entity",
+              "detector_entity"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "reason"
+        ],
+        "title": "SuppressionRequest",
+        "type": "object"
+      },
+      "UiEvidenceRef": {
+        "additionalProperties": false,
+        "properties": {
+          "dst": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dst"
+          },
+          "frames": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Frames",
+            "type": "array"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "src": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Src"
+          },
+          "t0": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T0"
+          },
+          "t1": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T1"
+          },
+          "uid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uid"
+          }
+        },
+        "required": [
+          "source",
+          "uid",
+          "frames",
+          "t0",
+          "t1",
+          "src",
+          "dst"
+        ],
+        "title": "UiEvidenceRef",
+        "type": "object"
+      },
+      "UiFinding": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "confidence": {
+            "title": "Confidence",
+            "type": "number"
+          },
+          "detector": {
+            "title": "Detector",
+            "type": "string"
+          },
+          "detector_version": {
+            "title": "Detector Version",
+            "type": "string"
+          },
+          "entities": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Entities",
+            "type": "object"
+          },
+          "evidence_refs": {
+            "items": {
+              "$ref": "#/components/schemas/UiEvidenceRef"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "mitre_techniques": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Mitre Techniques",
+            "type": "array"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "suppressed": {
+            "title": "Suppressed",
+            "type": "boolean"
+          },
+          "suppression_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suppression Reason"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "id",
+          "detector",
+          "detector_version",
+          "category",
+          "severity",
+          "confidence",
+          "title",
+          "summary",
+          "entities",
+          "evidence_refs",
+          "mitre_techniques",
+          "suppressed",
+          "suppression_reason"
+        ],
+        "title": "UiFinding",
+        "type": "object"
+      },
+      "UiFindingsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "analysis_id": {
+            "title": "Analysis Id",
+            "type": "string"
+          },
+          "detection_profile_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detection Profile Hash"
+          },
+          "detector_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Detector Versions",
+            "type": "object"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/UiFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "analysis_id",
+          "findings",
+          "detector_versions",
+          "detection_profile_hash"
+        ],
+        "title": "UiFindingsResponse",
+        "type": "object"
+      },
+      "UiSuppressionCreated": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "actor",
+          "reason",
+          "created_at",
+          "expires_at"
+        ],
+        "title": "UiSuppressionCreated",
+        "type": "object"
+      },
       "UpdateKeyRequest": {
         "properties": {
           "description": {
@@ -2090,6 +2418,157 @@
         ]
       }
     },
+    "/api/v1/analyses/{analysis_id}/findings": {
+      "get": {
+        "operationId": "list_findings_api_v1_analyses__analysis_id__findings_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "suppressed",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Suppressed"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiFindingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Findings",
+        "tags": [
+          "findings"
+        ]
+      }
+    },
+    "/api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress": {
+      "post": {
+        "operationId": "suppress_finding_api_v1_analyses__analysis_id__findings__finding_id__suppress_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "finding_id",
+            "required": true,
+            "schema": {
+              "title": "Finding Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiSuppressionCreated"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Suppress Finding",
+        "tags": [
+          "findings"
+        ]
+      }
+    },
     "/api/v1/analyses/{analysis_id}/flows": {
       "get": {
         "operationId": "flows_api_v1_analyses__analysis_id__flows_get",
@@ -2972,6 +3451,7 @@
     },
     "/api/v1/iocs.json": {
       "get": {
+        "description": "Page with the opaque `next_cursor` from the previous response.\n\nNumeric cursor values remain supported as deprecated row offsets.",
         "operationId": "iocs_json_api_v1_iocs_json_get",
         "parameters": [
           {
@@ -3123,7 +3603,7 @@
     },
     "/api/v1/iocs.stix": {
       "get": {
-        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor``\nas the JSON/CSV feeds and shares its limitation: it is not a snapshot, so\nrows can repeat or be skipped if the feed changes between pages (see\n``_build_filter``). The bundle itself carries no cursor; request pages with\n``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.",
+        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON\nfeed with the same filters. Numeric cursor values remain supported as\ndeprecated row offsets. STIX bundles do not include a cursor.",
         "operationId": "iocs_stix_dot",
         "parameters": [
           {
@@ -3275,7 +3755,7 @@
     },
     "/api/v1/iocs/stix": {
       "get": {
-        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor``\nas the JSON/CSV feeds and shares its limitation: it is not a snapshot, so\nrows can repeat or be skipped if the feed changes between pages (see\n``_build_filter``). The bundle itself carries no cursor; request pages with\n``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.",
+        "description": "STIX 2.1 indicator bundle of the IOC feed.\n\nTimestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON\nfeed with the same filters. Numeric cursor values remain supported as\ndeprecated row offsets. STIX bundles do not include a cursor.",
         "operationId": "iocs_stix_path",
         "parameters": [
           {
@@ -3565,6 +4045,10 @@
             "multipart/form-data": {
               "schema": {
                 "properties": {
+                  "detection_profile": {
+                    "default": "default",
+                    "type": "string"
+                  },
                   "egress_policy": {
                     "enum": [
                       "offline",

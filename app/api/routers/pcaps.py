@@ -36,6 +36,7 @@ _UPLOAD_REQUEST_BODY = {
                     "osint_enabled": {"type": "boolean", "default": False},
                     "egress_policy": {"type": "string", "enum": [policy.value for policy in EgressPolicy]},
                     "pyshark_packet_limit": {"type": "integer"},
+                    "detection_profile": {"type": "string", "default": "default"},
                 },
             }
         }
@@ -123,6 +124,7 @@ async def submit_pcap(
         explicit["osint_enabled"] = form.osint_enabled
     if form.pyshark_packet_limit is not None:
         explicit["pyshark_packet_limit"] = form.pyshark_packet_limit
+    explicit["detection_profile"] = form.detection_profile
     try:
         saved = get_config_manager().load_saved()
     except (OSError, ValueError):

@@ -22,6 +22,7 @@ EXAMPLE_IP = "93.184.216.34"
 BENIGN_IP = "151.101.1.69"
 SHARED_WINDOWS_JA3 = "72a589da586844d7f0818ce684948eea"
 TRICKBOT_JA3 = "6734f37431670b3ab4292b8f60f29984"
+COBALT_STRIKE_JA3S = "b742b407517bac9536a77a7b0fee28e9"
 ORDINARY_JA3S = "3f4e5d6c7b8a9012a3b4c5d6e7f8091a"
 UNKNOWN_JA3 = "0" * 32
 FLOW_SAMPLE_CAP = 5000  # app.config.MAX_FLOW_SAMPLES at corpus creation
@@ -330,6 +331,24 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             limitations=[
                 "The synthetic server JA3S represents an ordinary non-C2 response, not an observed vendor hash."
             ],
+        )
+    )
+
+    cases.append(
+        _case(
+            "malicious",
+            "windows_ja3_c2",
+            "Shared Windows client JA3 paired with the Cobalt Strike server fingerprint",
+            ssl=[
+                _ssl(
+                    0,
+                    EXAMPLE_IP,
+                    name="control.service.test",
+                    ja3=SHARED_WINDOWS_JA3,
+                    ja3s=COBALT_STRIKE_JA3S,
+                )
+            ],
+            limitations=["The handshake pair is synthetic and exercises ATT&CK corroboration from ssl.log."],
         )
     )
 

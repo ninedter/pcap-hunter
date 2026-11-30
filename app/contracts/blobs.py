@@ -23,6 +23,8 @@ BlobKind: TypeAlias = Literal[
     "capture_metrics",
     "session_artifacts",
     "correlations",
+    "findings",
+    "detector_versions",
     "attack_timeline",
     "job_options",
     "job_result",
@@ -61,10 +63,11 @@ _LARGE_KINDS = frozenset(
 )
 _EVIDENCE_KINDS = frozenset({"evidence_manifest", "evidence_record"})
 _FLAT = frozenset({"job_options", "job_result", "evidence_manifest", "evidence_record", "agent_retry", "saved_config"})
-_LIST = frozenset({"correlations", "attack_timeline", "agent_permissions", "agent_cases"})
+_LIST = frozenset({"correlations", "findings", "attack_timeline", "agent_permissions", "agent_cases"})
 _DICT = frozenset(
     {
         "features",
+        "detector_versions",
         "osint",
         "yara",
         "dns",
@@ -227,13 +230,17 @@ def _upgrade_flow_lineage(version: int, payload: JsonValue) -> JsonValue:
         return empty
     transport = cleaned.get("transport")
     frames = cleaned.get("frames")
-    kept = [frame for frame in frames if type(frame) is int and frame > 0] if isinstance(frames, list) else []
+    kept = (
+        [frame for frame in frames if type(frame) is int and 1 <= frame <= 2**32 - 1]
+        if isinstance(frames, list)
+        else []
+    )
     frame_min = cleaned.get("frame_min")
     frame_max = cleaned.get("frame_max")
     frames_cap = cleaned.get("frames_cap")
     uid = cleaned.get("uid")
     return {
-        "transport": transport if transport in {"tcp", "udp"} else None,
+        "transport": transport if transport in ("tcp", "udp") else None,
         "uid": uid if isinstance(uid, str) and uid else None,
         "frames": kept,
         "frame_min": frame_min if type(frame_min) is int and frame_min > 0 else None,

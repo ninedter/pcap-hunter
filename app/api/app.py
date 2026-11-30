@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -24,9 +25,9 @@ from app.agents import submission as agent_submission  # noqa: F401
 from app.agents.middleware import AgentBoundaryMiddleware
 from app.api.auth import Scope
 from app.api.deps import get_key_repo, get_settings, get_usage_tracker
-from app.api.queue import job_sweep_loop, recover_jobs_at_boot
-from app.api.routers import admin, cases, health, iocs, jobs, lineage, pcaps
+from app.api.routers import admin, cases, findings, health, iocs, jobs, lineage, pcaps
 from app.api.settings import FULL_SCOPE_RECOVERY_HINT, NoKeysConfiguredError
+from app.services.jobs import jobs_lifespan
 from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
@@ -34,36 +35,27 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Startup/shutdown hook — recover interrupted jobs on boot, schedule sweeps and GC."""
-    from app.api.deps import get_queue, get_repo
-
-    # Fails this service's jobs from a previous boot, re-dispatches its orphaned
-    # queued jobs, and leaves the UI process's live jobs alone.
-    recover_jobs_at_boot(get_repo(), get_queue, role="api")
-    sweep_task = asyncio.create_task(job_sweep_loop(get_repo()))
-
-    # Schedule hourly GC sweep
-    gc_task = asyncio.create_task(_gc_loop())
-
-    # Schedule usage tracker flush every 60 seconds
-    flush_task = asyncio.create_task(_usage_flush_loop())
-
+    """Run server maintenance and attach to the configured jobs service."""
     from app.agents.spool import broker_loop
+    from app.api.deps import get_repo
 
-    broker_task = asyncio.create_task(broker_loop(get_repo()))
-    yield
-    broker_task.cancel()
-    sweep_task.cancel()
-
-    # Shutdown: final flush before stopping
-    flush_task.cancel()
-    gc_task.cancel()
-    try:
-        tracker = get_usage_tracker()
-        key_repo = get_key_repo()
-        tracker.flush(key_repo)
-    except Exception:
-        logger.exception("Final usage flush failed")
+    repo = get_repo()
+    async with jobs_lifespan(repo, get_settings().workers):
+        tasks = [
+            asyncio.create_task(_gc_loop()),
+            asyncio.create_task(_usage_flush_loop()),
+            asyncio.create_task(broker_loop(repo)),
+        ]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                get_usage_tracker().flush(get_key_repo())
+            except Exception:
+                logger.exception("Final usage flush failed")
 
 
 async def _usage_flush_loop() -> None:
@@ -194,6 +186,7 @@ def create_app() -> FastAPI:
         lifespan=_lifespan,
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
     app.add_middleware(AgentBoundaryMiddleware)
     app.include_router(agent_routes.router)
     app.include_router(agent_routes.admin_router)
@@ -294,6 +287,7 @@ def create_app() -> FastAPI:
     app.include_router(pcaps.router)
     app.include_router(jobs.router)
     app.include_router(cases.router)
+    app.include_router(findings.router)
     app.include_router(iocs.router)
     app.include_router(admin.router)
     app.include_router(lineage.router)

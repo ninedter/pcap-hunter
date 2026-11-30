@@ -7,7 +7,10 @@ import logging
 import math
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.detectors.profiles import DetectionProfile
 
 import pandas as pd
 
@@ -285,7 +288,10 @@ def _single_named_host_upload(src: str, dst: str, http_rows: list[dict[str, Any]
 
 
 def detect_flow_asymmetry(
-    flows: list[dict[str, Any]], http_rows: list[dict[str, Any]] | None = None
+    flows: list[dict[str, Any]],
+    http_rows: list[dict[str, Any]] | None = None,
+    *,
+    profile: DetectionProfile | None = None,
 ) -> list[FlowAsymmetryResult]:
     """
     Detect potential data exfiltration via upload/download byte ratio analysis.
@@ -340,7 +346,8 @@ def detect_flow_asymmetry(
     # one carries the bytes; only one orientation can clear the ratio threshold.
     for (src, dst), stats in list(pair_stats.items()):
         outbound = stats["outbound_bytes"]
-        if outbound < ASYMMETRY_MIN_BYTES:
+        min_bytes = profile.get("flow_asymmetry_min_bytes") if profile else ASYMMETRY_MIN_BYTES
+        if outbound < min_bytes:
             continue
 
         reverse = pair_stats.get((dst, src), {})
@@ -360,10 +367,10 @@ def detect_flow_asymmetry(
         if ratio >= 100:
             score += 0.5
             reasons.append(f"extreme ratio ({ratio:.0f}:1)")
-        elif ratio >= ASYMMETRY_RATIO_THRESHOLD:
+        elif ratio >= (profile.get("flow_asymmetry_ratio") if profile else ASYMMETRY_RATIO_THRESHOLD):
             score += 0.3
             reasons.append(f"high ratio ({ratio:.1f}:1)")
-        elif ratio >= 5:
+        elif ratio >= (profile.get("flow_asymmetry_elevated_ratio") if profile else 5):
             score += 0.15
             reasons.append(f"elevated ratio ({ratio:.1f}:1)")
         else:
@@ -404,7 +411,9 @@ def detect_flow_asymmetry(
     return results
 
 
-def detect_port_anomalies(flows: list[dict[str, Any]]) -> list[PortAnomalyResult]:
+def detect_port_anomalies(
+    flows: list[dict[str, Any]], *, profile: DetectionProfile | None = None
+) -> list[PortAnomalyResult]:
     """
     Detect port and protocol anomalies that may indicate C2 or lateral movement.
 
@@ -443,7 +452,7 @@ def detect_port_anomalies(flows: list[dict[str, Any]]) -> list[PortAnomalyResult
         seen.add(key)
 
         # Check known C2 ports
-        if dport in C2_COMMON_PORTS:
+        if dport in (profile.get("c2_ports") if profile else C2_COMMON_PORTS):
             results.append(
                 PortAnomalyResult(
                     src=src,

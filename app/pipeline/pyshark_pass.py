@@ -275,6 +275,10 @@ def parse_pcap_pyshark(
                 flow_index[key] = idx
 
             flow = flows[idx]
+            if flow["transport"] != transport:
+                # Preserve legacy flow grouping for scoring, while avoiding a
+                # transport or Zeek session claim for a mixed group.
+                flow["transport"] = None
             flow["count"] += 1
             flow["bytes"] += pkt_len
             flow["last_ts"] = ts

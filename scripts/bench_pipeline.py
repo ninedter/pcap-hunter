@@ -53,10 +53,17 @@ FATAL_WARNINGS = {
 }
 
 
+_LINEAGE_KEYS = frozenset({"evidence", "evidence_sampled", "uid", "uids", "frames", "frame_min", "frame_max"})
+
+
 def _normalized(value):
     """Canonicalize nested detection data independent of traversal order."""
     if isinstance(value, dict):
-        return {str(key): _normalized(item) for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))}
+        return {
+            str(key): _normalized(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            if str(key) not in _LINEAGE_KEYS
+        }
     if isinstance(value, (list, tuple, set)):
         items = [_normalized(item) for item in value]
         return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
@@ -66,20 +73,6 @@ def _normalized(value):
         return str(value)
     if hasattr(value, "to_dict"):
         return _normalized(value.to_dict())
-    return value
-
-
-_LINEAGE_KEYS = frozenset({"evidence", "uid", "uids", "frames", "frame_min", "frame_max"})
-
-
-def _strip_lineage(value):
-    """Drop packet-lineage metadata so a detection digest stays stable."""
-    if isinstance(value, dict):
-        return {str(key): _strip_lineage(item) for key, item in value.items() if str(key) not in _LINEAGE_KEYS}
-    if isinstance(value, list):
-        return [_strip_lineage(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_strip_lineage(item) for item in value)
     return value
 
 
@@ -104,12 +97,13 @@ def detection_digest(
         },
         "beacon_top_n": result.beacon_df_records,
         "tls": {"alerts": tls.get("alerts", {}), "certificate_alerts": tls.get("certificate_alerts", [])},
-        "ja3_matches": ja3_matches or [],
+        # The ssl.log timestamp locates the fingerprint but does not change its match.
+        "ja3_matches": [{key: value for key, value in row.items() if key != "ts"} for row in ja3_matches or []],
         "carved_hashes": [item["sha256"] for item in result.carved_items if item.get("sha256")],
         "correlations": correlations or [],
     }
     canonical = json.dumps(
-        _normalized(_strip_lineage(payload)), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        _normalized(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     )
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

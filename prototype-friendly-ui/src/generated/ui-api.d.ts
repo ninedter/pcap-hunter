@@ -73,6 +73,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/analyses/{analysis_id}/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Analysis Findings */
+        get: operations["analysis_findings_api_ui_analyses__analysis_id__findings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/analyses/{analysis_id}/findings/{finding_id}/suppress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Suppress Analysis Finding */
+        post: operations["suppress_analysis_finding_api_ui_analyses__analysis_id__findings__finding_id__suppress_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/analyses/{analysis_id}/lineage-filters": {
         parameters: {
             query?: never;
@@ -564,6 +598,39 @@ export interface components {
             /** Value */
             value: string;
         };
+        /**
+         * FlowLineage
+         * @description Packet lineage that is available on newer saved flows.
+         *
+         *     ``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the
+         *     maximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``
+         *     stays the highest layer.
+         */
+        FlowLineage: {
+            /** Frame Max */
+            frame_max?: number | null;
+            /** Frame Min */
+            frame_min?: number | null;
+            /** Frames */
+            frames?: number[];
+            /** Frames Cap */
+            frames_cap?: number | null;
+            /**
+             * Frames Sampled
+             * @default false
+             */
+            frames_sampled: boolean;
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+            /** Transport */
+            transport?: ("tcp" | "udp") | null;
+            /** Uid */
+            uid?: string | null;
+        };
         /** FlowRecord */
         FlowRecord: {
             /** Analysis Id */
@@ -584,6 +651,7 @@ export interface components {
             investigate_url: string;
             /** Last Ts */
             last_ts: number | null;
+            lineage?: components["schemas"]["FlowLineage"] | null;
             /** Proto */
             proto: string | null;
             /**
@@ -668,6 +736,25 @@ export interface components {
             /** Techniques */
             techniques: string[];
         };
+        /**
+         * SuppressionRequest
+         * @description Mark a finding, entity, or detector+entity benign with a reason.
+         */
+        SuppressionRequest: {
+            /** Entity Type */
+            entity_type?: string | null;
+            /** Entity Value */
+            entity_value?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Reason */
+            reason: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "finding" | "entity" | "detector_entity";
+        };
         /** UiAgentCreated */
         UiAgentCreated: {
             /** Case Ids */
@@ -729,6 +816,12 @@ export interface components {
             correlations: {
                 [key: string]: components["schemas"]["JsonValue"];
             }[] | null;
+            /** Detection Profile Hash */
+            detection_profile_hash: string | null;
+            /** Detector Versions */
+            detector_versions: {
+                [key: string]: string;
+            };
             /** Dns Analysis */
             dns_analysis: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -737,6 +830,8 @@ export interface components {
             features: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /** Findings */
+            findings: components["schemas"]["UiFinding"][];
             /** Id */
             id: string;
             /** Iocs */
@@ -1028,6 +1123,23 @@ export interface components {
             /** Warnings */
             warnings: string[];
         };
+        /** UiEvidenceRef */
+        UiEvidenceRef: {
+            /** Dst */
+            dst: string | null;
+            /** Frames */
+            frames: number[];
+            /** Source */
+            source: string;
+            /** Src */
+            src: string | null;
+            /** T0 */
+            t0: number | null;
+            /** T1 */
+            t1: number | null;
+            /** Uid */
+            uid: string | null;
+        };
         /** UiEvidenceSummaryRow */
         UiEvidenceSummaryRow: {
             /** Context */
@@ -1049,6 +1161,52 @@ export interface components {
             field: string;
             /** Message */
             message: string;
+        };
+        /** UiFinding */
+        UiFinding: {
+            /** Category */
+            category: string;
+            /** Confidence */
+            confidence: number;
+            /** Detector */
+            detector: string;
+            /** Detector Version */
+            detector_version: string;
+            /** Entities */
+            entities: {
+                [key: string]: string[];
+            };
+            /** Evidence Refs */
+            evidence_refs: components["schemas"]["UiEvidenceRef"][];
+            /** Id */
+            id: string;
+            /** Mitre Techniques */
+            mitre_techniques: string[];
+            /** Schema Version */
+            schema_version: number;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /** Suppressed */
+            suppressed: boolean;
+            /** Suppression Reason */
+            suppression_reason: string | null;
+            /** Title */
+            title: string;
+        };
+        /** UiFindingsResponse */
+        UiFindingsResponse: {
+            /** Analysis Id */
+            analysis_id: string;
+            /** Detection Profile Hash */
+            detection_profile_hash: string | null;
+            /** Detector Versions */
+            detector_versions: {
+                [key: string]: string;
+            };
+            /** Findings */
+            findings: components["schemas"]["UiFinding"][];
         };
         /** UiGeoLocation */
         UiGeoLocation: {
@@ -1367,6 +1525,8 @@ export interface components {
             cfg_anthropic_model: string;
             /** Cfg Anthropic Subscription Model */
             cfg_anthropic_subscription_model: string;
+            /** Cfg Detection Profile */
+            cfg_detection_profile: string;
             /** Cfg Egress Policy */
             cfg_egress_policy: string;
             /** Cfg Home City */
@@ -1470,6 +1630,21 @@ export interface components {
             transport: "bridge" | "local";
             /** Version */
             version: string | null;
+        };
+        /** UiSuppressionCreated */
+        UiSuppressionCreated: {
+            /** Actor */
+            actor: string;
+            /** Created At */
+            created_at: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Scope */
+            scope: string;
         };
         /** UiSystem */
         UiSystem: {
@@ -1772,6 +1947,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UiEvidenceDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    analysis_findings_api_ui_analyses__analysis_id__findings_get: {
+        parameters: {
+            query?: {
+                suppressed?: boolean | null;
+            };
+            header?: never;
+            path: {
+                analysis_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiFindingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    suppress_analysis_finding_api_ui_analyses__analysis_id__findings__finding_id__suppress_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                analysis_id: string;
+                finding_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuppressionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiSuppressionCreated"];
                 };
             };
             /** @description Validation Error */

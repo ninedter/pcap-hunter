@@ -12,6 +12,9 @@ from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asym
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
 from app.database.models import Analysis
+from app.detectors.profiles import load_detection_profile
+from app.detectors.registry import DetectionContext, run_detectors
+from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, populate_ja3_artifacts
 from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.threat_intel.attack_mapping import ATTACKMapper
 
@@ -38,19 +41,30 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         The saved analysis, including its repository-assigned ID.
     """
     features = dict(source.features or {})
+    profile = load_detection_profile(source.detection_profile)
+    populate_ja3_artifacts(features, source.ja3.records)
     beacons = list(source.beacon_records or [])
     features["beacon_records"] = beacons
     osint = dict(source.osint or {})
+    if set(osint) <= {"ips", "domains", "ja3"} and not any(osint.values()):
+        # The API worker's skipped stage returns three empty buckets; agent and
+        # legacy adapters use {}. Both mean there was no enrichment evidence.
+        osint = {}
     warnings = list(source.warnings or [])
+    if source.ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in warnings:
+        warnings.append(WARNING_JA3_UNAVAILABLE)
     flows = features.get("flows") or []
     zeek_tables = redact_zeek_tables(source.zeek_tables)
     scrub_password_logs(source.zeek_log_paths)
     if isinstance(features.get("http_exfil_rows"), list):
         features["http_exfil_rows"] = redact_zeek_tables({"http.log": features["http_exfil_rows"]})["http.log"]
 
+    asymmetry = []
     try:
         asymmetry = (
-            detect_flow_asymmetry(flows, http_rows=http_rows_for_asymmetry(features, zeek_tables)) if flows else []
+            detect_flow_asymmetry(flows, http_rows=http_rows_for_asymmetry(features, zeek_tables), profile=profile)
+            if flows
+            else []
         )
         correlations = [
             result.to_dict()
@@ -120,6 +134,21 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     if provenance is not None and isinstance(provenance.get("egress"), dict):
         metrics["egress"] = provenance["egress"]
 
+    findings, detector_versions = run_detectors(
+        DetectionContext(
+            features=features,
+            dns=source.dns_analysis,
+            tls=source.tls_analysis,
+            beacons=beacons,
+            yara=source.yara_results,
+            osint=osint,
+            correlations=correlations,
+            asymmetry=asymmetry,
+            ja3_records=source.ja3.records,
+            profile=profile,
+        )
+    )
+
     if source.ja3.coverage not in {"complete", "not_run", "unavailable"}:
         raise ValueError("invalid JA3 coverage")
     artifacts = {
@@ -130,6 +159,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         "ja3_records": list(source.ja3.records),
         "ja3_analysis": dict(source.ja3.summary),
         "ja3_coverage": source.ja3.coverage,
+        "detection_profile": profile.name,
         "pipeline_warnings": warnings,
         "pipeline_stages": list(source.stages_run or []),
         "duration_seconds": source.duration_seconds,
@@ -159,6 +189,9 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         correlations=correlations,
         attack_timeline=timeline,
         session_artifacts=artifacts,
+        findings=findings,
+        detector_versions=detector_versions,
+        detection_profile_hash=profile.sha256,
         **kwargs,
     )
     analysis.iocs = repo.extract_iocs(analysis)

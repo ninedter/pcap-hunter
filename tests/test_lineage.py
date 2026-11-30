@@ -9,6 +9,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,14 +20,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import config as C
+from app.analysis.correlation import CorrelationResult, CorrelationSignal
 from app.contracts.findings import EvidenceRef
 from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
 from app.pipeline.beacon import rank_beaconing
-from app.pipeline.dns_analysis import analyze_dns
+from app.pipeline.dns_analysis import DNSRecord, analyze_dns, analyze_nxdomain, analyze_query_velocity
+from app.pipeline.http_analysis import analyze_http
 from app.pipeline.ja3 import analyze_ja3_results, extract_ja3_from_zeek
 from app.pipeline.runner import PipelineResult
 from app.pipeline.tls_certs import TSHARK_CERT_FIELDS, Certificate, _parse_tshark_cert_line, analyze_certificates
+from app.pipeline.zeek_files import extract_file_hashes
+from app.pipeline.zeek_notice import analyze_notices
 from app.services.lineage import (
     LineageError,
     LineageQuery,
@@ -48,8 +53,9 @@ def test_evidence_ref_has_only_the_lineage_fields():
     ref = EvidenceRef(source="zeek.conn", uid="Cabc", frames=[1, 2], t0=1.0, t1=2.0, src=CLIENT, dst=SERVER)
     assert set(EvidenceRef.__dataclass_fields__) == {"source", "uid", "frames", "t0", "t1", "src", "dst"}
     assert ref.to_dict()["uid"] == "Cabc"
-    with pytest.raises(ValueError):
-        EvidenceRef.from_dict({"source": "zeek.conn", "frames": [True]})
+    for frames in ([True], [0], [-1], [1.5], False):
+        with pytest.raises(ValueError):
+            EvidenceRef.from_dict({"source": "zeek.conn", "frames": frames})
 
 
 def _flow(**overrides) -> dict:
@@ -346,7 +352,7 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
     tsv_rows = extract_ja3_from_zeek(ssl_tsv)
     assert tsv_rows.iloc[0]["uid"] == "Cja3tsv"
     malware = analyze_ja3_results(tsv_rows)["malware_ja3"]
-    assert malware and set(malware[0]) == {"ja3", "ja3_client", "src", "dst"}
+    assert malware[0]["evidence"][0]["uid"] == "Cja3tsv"
 
     values = {name: "" for name in TSHARK_CERT_FIELDS}
     values.update(
@@ -582,7 +588,6 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
     analysis = Analysis(pcap_path="capture.pcap", pcap_hash="ab" * 32)
     files = build_lineage_filters(analysis, LineageQuery(uid="Cfile1", log="files.log"))
     conn = build_lineage_filters(analysis, LineageQuery(uid="Ckeep", log="conn.log"))
-    assert "select(.uid == $uid)" not in files.jq
     assert "conn_uids" in files.jq
     assert "conn_uids" in files.zeek_cut
 
@@ -630,7 +635,7 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
     )
     (js / "files.log").write_text(
         '{"fuid":"F1","conn_uids":["Cfile1","Cother"]}\n'
-        '{"fuid":"F2","uid":"Cfile1","conn_uids":["Cnope"]}\n'
+        '{"fuid":"F2","uid":"Cfile1"}\n'
         '{"fuid":"F3","conn_uids":["Cfile10"]}\n',
         encoding="utf-8",
     )
@@ -639,11 +644,18 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
     assert "Cdrop" not in conn_json
     file_json = _run_copy_command(files.jq, js)
     assert '"fuid":"F1"' in file_json.replace(" ", "")
-    assert "F2" not in file_json
+    assert '"fuid":"F2"' in file_json.replace(" ", "")
     assert "F3" not in file_json
     scalar = _run_copy_command("jq -c 'select(.uid == \"Cfile1\")' files.log", js)
     assert "F1" not in scalar
     assert "F2" in scalar
+    (tsv / "files.log").write_text(
+        "#separator \\x09\n#fields\tfuid\tuid\tid.orig_h\tid.resp_h\n#types\tstring\tstring\taddr\taddr\n"
+        "Fscalar\tCfile1\t10.0.0.5\t203.0.113.9\nFother\tCfile10\t10.0.0.5\t203.0.113.9\n",
+        encoding="utf-8",
+    )
+    assert "Fscalar" in _run_copy_command(files.zeek_cut, tsv)
+    assert "Fother" not in _run_copy_command(files.zeek_cut, tsv)
 
 
 def _run_copy_command(command: str, cwd: Path) -> str:
@@ -771,6 +783,201 @@ def test_detection_digest_ignores_lineage_metadata():
     assert detection_digest(marked) != detection_digest(plain)
 
 
+def test_detection_digest_ignores_lineage_from_serialized_correlations_and_saved_ja3(tmp_path):
+    log = tmp_path / "ssl.log"
+    log.write_text(
+        json.dumps(
+            {
+                "uid": "Cja3",
+                "ts": CAPTURE_TS,
+                "id.orig_h": CLIENT,
+                "id.resp_h": SERVER,
+                "ja3": "72a589da586844d7f0818ce684948eea",
+            }
+        )
+        + "\n"
+    )
+    ja3 = extract_ja3_from_zeek(log).to_dict("records")
+    ref = EvidenceRef(source="zeek.ssl", uid="Cja3", t0=CAPTURE_TS, t1=CAPTURE_TS).to_dict()
+    correlations = [
+        CorrelationResult(
+            SERVER, "ip", [CorrelationSignal("tls", {"count": 1, "evidence": [ref]}, 0.5, "tls")], 0.5, "medium"
+        )
+    ]
+    plain_ja3 = [{key: value for key, value in row.items() if key not in {"uid", "ts"}} for row in ja3]
+    plain = [CorrelationResult(SERVER, "ip", [CorrelationSignal("tls", {"count": 1}, 0.5, "tls")], 0.5, "medium")]
+    expected = detection_digest(PipelineResult(), ja3_matches=plain_ja3, correlations=plain)
+    assert detection_digest(PipelineResult(), ja3_matches=ja3, correlations=correlations) == expected
+
+    db = str(tmp_path / "cases.db")
+    repo = CaseRepository(db)
+    analysis = _analysis(repo, log)
+    analysis.session_artifacts = {"ja3_records": ja3}
+    analysis.correlations = [item.to_dict() for item in correlations]
+    repo.save_analysis(analysis)
+    saved = CaseRepository(db).get_analysis(analysis.id)
+    assert saved.session_artifacts["ja3_records"][0]["uid"] == "Cja3"
+    assert saved.correlations[0]["signals"][0]["value"]["evidence"] == [ref]
+    assert (
+        detection_digest(
+            PipelineResult(), ja3_matches=saved.session_artifacts["ja3_records"], correlations=saved.correlations
+        )
+        == expected
+    )
+
+
+def test_saved_detector_context_includes_the_contributing_zeek_observations(web_client, tmp_path):
+    client, repo, _ = web_client
+    dns_records = [
+        DNSRecord(CAPTURE_TS + i / 100, CLIENT, SERVER, "missing.example", "A", "NXDOMAIN", uid=f"D{i}")
+        for i in range(2000)
+    ]
+    dns_records.append(DNSRecord(CAPTURE_TS, "192.0.2.17", SERVER, "other.example", "A", "NOERROR", uid="Dother"))
+    log = tmp_path / "ssl.log"
+    log.write_text(
+        json.dumps(
+            {
+                "uid": "Cja3",
+                "ts": CAPTURE_TS,
+                "id.orig_h": CLIENT,
+                "id.resp_h": SERVER,
+                "ja3": "6734f37431670b3ab4292b8f60f29984",
+            }
+        )
+        + "\n"
+    )
+    http = analyze_http(
+        pd.DataFrame(
+            [
+                {
+                    "ts": CAPTURE_TS,
+                    "uid": "Hrequest",
+                    "id.orig_h": CLIENT,
+                    "id.resp_h": SERVER,
+                    "host": SERVER,
+                    "method": "GET",
+                    "uri": "/",
+                }
+            ]
+        )
+    )
+    notice = analyze_notices(
+        pd.DataFrame([{"ts": CAPTURE_TS, "uid": "Nnotice", "src": CLIENT, "dst": SERVER, "note": "Scan::Port_Scan"}])
+    )
+    files = extract_file_hashes(
+        pd.DataFrame(
+            [
+                {
+                    "ts": CAPTURE_TS,
+                    "fuid": "Ffile",
+                    "conn_uids": ["Fconn1", "Fconn2"],
+                    "sha256": "a" * 64,
+                    "tx_hosts": [CLIENT],
+                    "rx_hosts": [SERVER],
+                }
+            ]
+        )
+    )
+    analysis = repo.get_analysis("analysis1")
+    analysis.features.update(http_analysis=http, notice_analysis=notice, zeek_file_hashes=files["files"])
+    analysis.dns_analysis = {
+        "nxdomain_analysis": analyze_nxdomain(dns_records),
+        "query_velocity": analyze_query_velocity(dns_records),
+    }
+    summary = analyze_ja3_results(extract_ja3_from_zeek(log))
+    assert summary["malware_ja3"], "fixture must produce a JA3 malware observation"
+    analysis.session_artifacts = {"ja3_analysis": summary}
+    repo.save_analysis(analysis)
+
+    response = client.get("/api/ui/analyses/analysis1/evidence")
+    assert response.status_code == 200
+    rows = {(row["type"], row["value"]): row["context"] for row in response.json()["items"]}
+    assert rows["http", "ip_literal_hosts"][0]["evidence"][0]["uid"] == "Hrequest"
+    assert rows["notice", "findings"][0]["evidence"][0]["uid"] == "Nnotice"
+    assert [ref["uid"] for ref in rows["files", "records"][0]["evidence"]] == ["Fconn1", "Fconn2"]
+    ja3_ref = rows["ja3", "malware_ja3"][0]["evidence"][0]
+    assert (ja3_ref["uid"], ja3_ref["t0"]) == ("Cja3", CAPTURE_TS)
+    nx = rows["dns", "nxdomain_analysis"]["sources"][0]
+    velocity = rows["dns", "query_velocity"][0]
+    assert [ref["uid"] for ref in nx["evidence"]] == [f"D{i}" for i in range(20)]
+    assert [ref["uid"] for ref in velocity["evidence"]] == [f"D{i}" for i in range(20)]
+    assert nx["evidence_sampled"] is velocity["evidence_sampled"] is True
+
+
+def test_saved_raw_flow_has_versioned_lineage_on_page_and_detail(web_client):
+    client, repo, _ = web_client
+    analysis = repo.get_analysis("analysis1")
+    flow = _flow(proto="tls", transport="tcp", uid="Craw", count=4, frames=[2, 5], frame_min=2, frame_max=8)
+    base_fields = ("src", "dst", "proto", "sport", "dport", "count", "bytes", "first_ts", "last_ts")
+    analysis.features["flows"] = [{key: flow[key] for key in base_fields}]
+    repo.save_analysis(analysis)
+    endpoint = "/api/ui/analyses/analysis1/evidence"
+    old = client.get(endpoint, params={"kind": "flows"}).json()
+    assert "lineage" not in old["items"][0]
+    # The lineage-only update should generate a new snapshot, leaving old citations readable.
+    analysis.features["flows"][0] = flow
+    repo.save_analysis(analysis)
+    response = client.get(endpoint, params={"kind": "flows"})
+    assert response.status_code == 200
+    page = response.json()
+    item = page["items"][0]
+    assert item["proto"] == "tls"
+    assert item["lineage"] == {
+        "schema_version": 1,
+        "transport": "tcp",
+        "uid": "Craw",
+        "frames": [2, 5],
+        "frame_min": 2,
+        "frame_max": 8,
+        "frames_sampled": True,
+        "frames_cap": C.MAX_FLOW_SAMPLES,
+    }
+    detail = client.get(f"{endpoint}/{item['id']}", params={"snapshot_id": page["snapshot_id"]})
+    assert detail.json() == item
+    assert client.get(endpoint, params={"kind": "flows", "snapshot_id": old["snapshot_id"]}).json() == old
+
+
+def test_registry_finding_preserves_every_file_uid_across_save_and_reopen(web_client, monkeypatch):
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    client, repo, _ = web_client
+    monkeypatch.setattr("app.web.app.get_repo", lambda: repo)
+    file_hash = "a" * 64
+    rows = pd.DataFrame(
+        [
+            {
+                "ts": CAPTURE_TS,
+                "fuid": "F1",
+                "conn_uids": ["Cfirst", "Csecond"],
+                "sha256": file_hash,
+                "tx_hosts": [CLIENT],
+                "rx_hosts": [SERVER],
+            },
+            {
+                "ts": CAPTURE_TS + 5,
+                "fuid": "F2",
+                "conn_uids": ["Cthird"],
+                "sha256": file_hash,
+                "tx_hosts": ["192.0.2.1"],
+                "rx_hosts": [SERVER],
+            },
+        ]
+    )
+    analysis = repo.get_analysis("analysis1")
+    analysis.features["zeek_file_hashes"] = extract_file_hashes(rows)["files"]
+    analysis.findings, analysis.detector_versions = run_detectors(DetectionContext(features=analysis.features))
+    repo.save_analysis(analysis)
+
+    response = client.get("/api/ui/analyses/analysis1/findings")
+    assert response.status_code == 200
+    finding = next(item for item in response.json()["findings"] if item["detector"] == "files")
+    assert [(ref["uid"], ref["t0"], ref["src"]) for ref in finding["evidence_refs"]] == [
+        ("Cfirst", CAPTURE_TS, CLIENT),
+        ("Csecond", CAPTURE_TS, CLIENT),
+        ("Cthird", CAPTURE_TS + 5, "192.0.2.1"),
+    ]
+
+
 def _analysis(repo: CaseRepository, pcap: Path, *, pcap_hash: str = "ab" * 32) -> Analysis:
     repo.create_case(Case(id="case1", title="lineage"))
     analysis = Analysis(
@@ -847,16 +1054,19 @@ class _FakeProcess:
         self.stdout = io.BytesIO(stdout)
         self.stderr = io.BytesIO(b"")
         self.code = code
+        self.exited = False
         self.killed = False
 
     def wait(self, timeout: float | None = None) -> int:
+        self.exited = True
         return self.code
 
     def kill(self) -> None:
         self.killed = True
+        self.code = -9
 
-    def poll(self) -> int:
-        return self.code
+    def poll(self) -> int | None:
+        return self.code if self.exited else None
 
 
 def _install_export_fake(
@@ -1098,15 +1308,11 @@ def test_export_rejects_a_stored_hash_mismatch_before_reading_frames(tmp_path, m
     calls, _procs = _install_export_fake(monkeypatch, on_write=_on_write)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     analysis = _analysis(repo, pcap, pcap_hash=digest)
-    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[4]))
-    try:
-        with zipfile.ZipFile(zip_path) as bundle:
-            manifest = json.loads(bundle.read("manifest.json"))
-    finally:
-        shutil.rmtree(zip_path.parent, ignore_errors=True)
+    with pytest.raises(LineageError) as changed:
+        export_supporting_zip(analysis, LineageQuery(frames=[4]))
+    assert changed.value.detail == "capture_changed_during_export"
     assert seen["bytes"] == payload
     assert seen["source"].startswith("/dev/fd/")
-    assert manifest["capture_sha256"] == digest
     assert pcap.read_bytes() == b"swapped-after-open"
 
     calls.clear()
@@ -1137,7 +1343,7 @@ def test_export_checks_parser_exit_codes_and_does_not_trust_a_partial_file(tmp_p
     assert recounted.value.detail == "supporting_export_failed"
 
     monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
-    _calls, procs = _install_export_fake(monkeypatch, pcapng=_pcapng(2), verify=b"1\n", write_code=9)
+    _calls, procs = _install_export_fake(monkeypatch, pcapng=_pcapng(2), verify=b"1\n")
     zip_path = export_supporting_zip(analysis, LineageQuery(src=CLIENT, dst=SERVER, proto="tcp", dport=80))
     try:
         with zipfile.ZipFile(zip_path) as bundle:
@@ -1149,6 +1355,29 @@ def test_export_checks_parser_exit_codes_and_does_not_trust_a_partial_file(tmp_p
     assert manifest["truncated"] is True
     assert manifest["incomplete_search"] is True
     assert manifest["packet_count"] == 1
+
+
+def test_export_timeout_applies_while_waiting_for_the_first_packet(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(b"pcap-bytes")
+    analysis = Analysis(pcap_path=str(pcap))
+    processes = []
+
+    def idle_parser(*_args, **_kwargs):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.services.lineage._spawn_parser", idle_parser)
+    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    monkeypatch.setattr("app.services.lineage._EXPORT_PARSER_TIMEOUT", 0.1)
+    with pytest.raises(LineageError, match="supporting_export_failed"):
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert len(processes) == 1
+    assert processes[0].returncode == -9
 
 
 def _write_indexed_pcap(path: Path, count: int) -> None:

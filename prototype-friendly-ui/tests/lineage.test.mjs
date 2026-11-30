@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { lineageQueryFromRecord } from "../src/lib/lineage.js";
+import { lineageQueriesFromRecord, lineageQueryFromRecord } from "../src/lib/lineage.js";
 
 test("a saved flow becomes addresses, ports, and a time window", () => {
   const built = lineageQueryFromRecord({
@@ -117,4 +117,31 @@ test("dns evidence keeps the uid one-liner and does not invent a display filter"
   assert.equal(built.query.uid, "D00");
   assert.equal(built.query.t0, 10);
   assert.equal(built.canExport, true);
+});
+
+test("a saved TLS flow keeps layer-four ports and labels the frame sample", () => {
+  const built = lineageQueryFromRecord({
+    proto: "tls", src: "10.0.0.5", dst: "203.0.113.9", sport: "50000", dport: "443",
+    first_ts: 1700000000, last_ts: 1700000001,
+    lineage: { schema_version: 1, transport: "tcp", uid: "Craw", frames: [2, 5], frames_sampled: true },
+  });
+  assert.deepEqual(built.query, {
+    src: "10.0.0.5", dst: "203.0.113.9", proto: "tcp", sport: 50000, dport: 443,
+    t0: 1700000000, t1: 1700000001, frames: [2, 5], log: "conn.log", uid: "Craw",
+  });
+  assert.equal(built.framesSampled, true);
+});
+
+test("each file UID remains selectable and keeps its own time and endpoints", () => {
+  const selections = lineageQueriesFromRecord({ context: { locator: "/0", data: {
+    evidence_sampled: true,
+    evidence: [
+      { source: "zeek.files", uid: "C1", t0: 1, t1: 1, src: "192.0.2.1" },
+      { source: "zeek.files", uid: "C2", t0: 2, t1: 2, src: "192.0.2.2" },
+    ],
+  } } });
+  assert.deepEqual(selections.map(({ query }) => [query.log, query.uid, query.src, query.t0]), [
+    ["files.log", "C1", "192.0.2.1", 1], ["files.log", "C2", "192.0.2.2", 2],
+  ]);
+  assert.ok(selections.every(({ evidenceSampled }) => evidenceSampled));
 });

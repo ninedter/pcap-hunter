@@ -1,0 +1,1 @@
+{"cipher": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "established": true, "id.orig_h": "10.17.0.5", "id.orig_p": 51000, "id.resp_h": "93.184.216.34", "id.resp_p": 443, "ja3": "72a589da586844d7f0818ce684948eea", "ja3s": "b742b407517bac9536a77a7b0fee28e9", "resumed": false, "server_name": "control.service.test", "ts": 1700000000.0, "uid": "S0000000", "version": "TLSv12"}

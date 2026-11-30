@@ -7,14 +7,22 @@ import json
 import math
 import os
 import shutil
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any
 
 from app import __version__
+from app.contracts.bootstrap import as_number as _as_number
+from app.contracts.bootstrap import read_packet_sample_charts
+from app.contracts.bootstrap import sample_sequence as _sample_sequence
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.contracts.ui import PUBLIC_CONFIG_KEYS
+from app.database.connection import connect_sqlite
 from app.database.models import Analysis, AnalysisSummary, Case
 from app.database.repository import CaseRepository
 from app.pipeline.geoip import GeoIP
@@ -28,20 +36,8 @@ _TRAFFIC_REPLAY_MAX_EVENTS = 2_000
 _NON_ASSESSMENT_KEYS = frozenset({"ptr", "city", "country"})
 
 
-def _as_number(value: Any, default: float = 0) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
-
-
 def _flow_weight(flow: dict[str, Any]) -> int:
     return max(1, int(_as_number(flow.get("count"), 1)))
-
-
-def _sample_sequence(value: Any) -> list[Any] | tuple[Any, ...]:
-    return value if isinstance(value, (list, tuple)) else []
 
 
 def _flow_bytes(flow: dict[str, Any]) -> int:
@@ -687,13 +683,18 @@ def _evidence_rows(analysis: Analysis | None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     labels = {"ips": "IP", "domains": "Domain", "hashes": "Hash", "ja3": "JA3", "urls": "URL"}
     for key, label in labels.items():
-        for value in artifacts.get(key) or []:
+        values = (
+            ja3_artifact_contexts(artifacts).items()
+            if key == "ja3"
+            else ((value, "Observed in capture") for value in artifacts.get(key) or [])
+        )
+        for value, context in values:
             rows.append(
                 {
                     "value": str(value),
                     "hostname": rdns_map.get(str(value)) if label == "IP" else None,
                     "type": label,
-                    "context": "Observed in capture",
+                    "context": context,
                     "status": "Observed",
                     "source": source,
                 }
@@ -744,20 +745,6 @@ def _osint_rows(analysis: Analysis | None) -> list[dict[str, Any]]:
     return rows[:100]
 
 
-def _histogram(values: list[float], buckets: int = 8) -> list[dict[str, int | str]]:
-    if not values:
-        return []
-    low, high = min(values), max(values)
-    if high <= low:
-        return [{"bucket": str(round(low, 2)), "count": len(values)}]
-    width = (high - low) / buckets
-    counts = [0] * buckets
-    for value in values:
-        index = min(buckets - 1, int((value - low) / width))
-        counts[index] += 1
-    return [{"bucket": str(round(low + index * width, 2)), "count": count} for index, count in enumerate(counts)]
-
-
 def _attack_timeline_chart_rows(events: list[dict], capture_start: float | None) -> list[dict[str, Any]]:
     """Project saved timeline evidence onto the React scatter chart's numeric axes."""
     from app.analysis.narrator import parse_observed_time
@@ -797,15 +784,18 @@ def _attack_timeline_chart_rows(events: list[dict], capture_start: float | None)
     return rows
 
 
-def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
+def _dashboard_home() -> dict[str, Any]:
     config = get_config_manager().load()
-    home = {
+    return {
         "lat": _as_number(config.get("cfg_home_lat"), 0),
         "lon": _as_number(config.get("cfg_home_lon"), 0),
         "city": config.get("cfg_home_city") or "Home",
         "country": config.get("cfg_home_country") or "",
         "continent": config.get("cfg_home_continent") or "",
     }
+
+
+def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     if analysis is None:
         return {
             "risk": "N/A",
@@ -869,7 +859,6 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
                 "last_seen": None,
                 "coverage": "unavailable",
             },
-            "home": home,
         }
 
     features = analysis.features or {}
@@ -885,24 +874,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     alerts = sum(1 for item in analysis.iocs if item.severity.value in {"high", "critical"})
     risk = "HIGH" if alerts or yara_issues else "MEDIUM" if beacons >= 3 or cert_issues else "LOW"
 
-    packet_lengths: list[float] = []
-    inter_arrivals: list[float] = []
-    heatmap_buckets = [0] * 48
-    timestamps: list[float] = []
-    for flow in flows:
-        packet_lengths.extend(_as_number(value) for value in _sample_sequence(flow.get("pkt_lens")))
-        times = sorted(_as_number(value) for value in _sample_sequence(flow.get("pkt_times")))
-        timestamps.extend(times)
-        inter_arrivals.extend(max(0, b - a) for a, b in zip(times, times[1:]))
-    if timestamps:
-        start, end = min(timestamps), max(timestamps)
-        span = max(1, end - start)
-        for timestamp in timestamps:
-            heatmap_buckets[min(47, int((timestamp - start) / span * 48))] += 1
-        peak = max(heatmap_buckets) or 1
-        heatmap = [min(5, math.ceil(value / peak * 5)) for value in heatmap_buckets]
-    else:
-        heatmap = []
+    charts = read_packet_sample_charts(analysis.bootstrap_charts, flows)
 
     domains = Counter(str(value) for value in (features.get("artifacts") or {}).get("domains") or [])
     capture_summary = _capture_summary(analysis, flows)
@@ -924,9 +896,9 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "evidence_total": len(analysis.iocs)
         if analysis.iocs
         else sum(len(values) for values in ((features.get("artifacts") or {}).values()) if isinstance(values, list)),
-        "packet_sizes": _histogram(packet_lengths),
-        "inter_arrivals": _histogram(inter_arrivals, buckets=6),
-        "heatmap": heatmap,
+        "packet_sizes": charts["packet_sizes"],
+        "inter_arrivals": charts["inter_arrivals"],
+        "heatmap": charts["heatmap"],
         "sankey": _sankey(flows),
         "network": _network(flows),
         "attack_timeline": _attack_timeline_chart_rows(analysis.attack_timeline or [], capture_summary["first_seen"]),
@@ -947,7 +919,6 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "protocol_distribution": _protocol_distribution(flows),
         "endpoint_ranking": _endpoint_ranking(flows),
         "traffic_replay": _traffic_replay(flows, capture_summary),
-        "home": home,
     }
 
 
@@ -973,6 +944,60 @@ def public_config() -> dict[str, Any]:
     return result
 
 
+class _DashboardCache:
+    """Observe commits from any connection and retain a few rendered analyses."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.repo = None
+        self.connection = None
+        self.generation = 0
+        self.entries = OrderedDict()
+
+    def _revision(self, repo: CaseRepository) -> int:
+        if self.repo is not repo:
+            if self.connection is not None:
+                self.connection.close()
+            self.connection = connect_sqlite(repo._db_path, check_same_thread=False)
+            self.repo = repo
+            self.entries.clear()
+        revision = self.connection.execute("PRAGMA data_version").fetchone()[0]
+        if self.generation != revision:
+            self.entries.clear()
+            self.generation = revision
+        return revision
+
+    def get(self, repo: CaseRepository, analysis_id: str | None) -> tuple[str | None, dict[str, Any]]:
+        if analysis_id is None:
+            return None, _dashboard_state(None)
+        with self.lock:
+            revision = self._revision(repo)
+            cached = self.entries.get(analysis_id)
+            if cached and monotonic() < cached[0]:
+                self.entries.move_to_end(analysis_id)
+            else:
+                cached = None
+        if cached:
+            return cached[1], deepcopy(cached[2])
+
+        analysis = repo.get_analysis(analysis_id)
+        dashboard = _dashboard_state(analysis)
+        if analysis is None:
+            return None, dashboard
+        with self.lock:
+            if self.repo is repo and self._revision(repo) == revision:
+                # GeoIP and cached PTR enrichment can change independently of
+                # the case database, so also expire entries after 30 seconds.
+                self.entries[analysis_id] = (monotonic() + 30, analysis.case_id, dashboard)
+                self.entries.move_to_end(analysis_id)
+                if len(self.entries) > 8:
+                    self.entries.popitem(last=False)
+        return analysis.case_id, deepcopy(dashboard)
+
+
+_DASHBOARD_CACHE = _DashboardCache()
+
+
 def build_workbench_state(repo: CaseRepository, analysis_id: str | None = None) -> dict[str, Any]:
     """Create the single bootstrap payload used by the production workbench.
 
@@ -984,23 +1009,22 @@ def build_workbench_state(repo: CaseRepository, analysis_id: str | None = None) 
     latest_case, latest_summary = _latest_case_and_analysis(summaries)
     analyses_by_case = {case.id: analyses for case, analyses in summaries}
     capture_count = len(analyses_by_case.get(latest_case.id, [])) if latest_case else 0
+    selected_id = analysis_id or (latest_summary.id if latest_summary else None)
+    active_case_id, dashboard = _DASHBOARD_CACHE.get(repo, selected_id)
     if analysis_id:
         from fastapi import HTTPException
 
-        latest_analysis = repo.get_analysis(analysis_id)
-        if latest_analysis is None:
+        if active_case_id is None:
             raise HTTPException(status_code=404, detail="analysis_not_found")
-        if latest_analysis.case_id in analyses_by_case:
-            selected_case = next(pair for pair in summaries if pair[0].id == latest_analysis.case_id)
+        if active_case_id in analyses_by_case:
+            selected_case = next(pair for pair in summaries if pair[0].id == active_case_id)
         else:
-            selected_case = repo.get_case_summary(latest_analysis.case_id)
+            selected_case = repo.get_case_summary(active_case_id)
         latest_case = selected_case[0] if selected_case else None
         capture_count = len(selected_case[1]) if selected_case else 0
-    else:
-        latest_analysis = repo.get_analysis(latest_summary.id) if latest_summary else None
     cases = _serialize_cases(summaries)
     jobs = _serialize_jobs(repo, {row["id"]: row["title"] for row in cases})
-    dashboard = _dashboard_state(latest_analysis)
+    dashboard["home"] = _dashboard_home()
     tools = [
         {"name": "tshark", "ready": bool(shutil.which("tshark"))},
         {"name": "Zeek", "ready": bool(shutil.which("zeek"))},
@@ -1009,10 +1033,10 @@ def build_workbench_state(repo: CaseRepository, analysis_id: str | None = None) 
     return {
         "version": __version__,
         "capture_count": capture_count,
-        "analysis_complete": latest_analysis is not None,
+        "analysis_complete": active_case_id is not None,
         "active_case_id": latest_case.id if latest_case else None,
         "active_case_title": latest_case.title if latest_case else None,
-        "active_analysis_id": latest_analysis.id if latest_analysis else None,
+        "active_analysis_id": selected_id if active_case_id is not None else None,
         "dashboard": dashboard,
         "cases": cases,
         "jobs": jobs,

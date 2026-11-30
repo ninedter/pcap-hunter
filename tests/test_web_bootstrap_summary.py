@@ -217,7 +217,8 @@ def test_bootstrap_loads_each_case_once_and_decompresses_only_what_it_shows(tmp_
 
     calls.clear()
     build_workbench_state(repo)
-    assert len(calls) == first - analyses_total, "flow counts are remembered; only the active analysis is re-read"
+    assert calls == [], "both flow counts and the rendered active analysis are reused"
+    assert full_loads == ["an-3-2"]
 
 
 def test_flow_count_follows_a_resaved_analysis(tmp_path):

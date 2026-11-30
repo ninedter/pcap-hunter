@@ -2475,3 +2475,27 @@ button.table-row:hover { background: #f8fafc; }
     transform: none;
   }
 }
+
+.detector-findings { padding: 18px; }
+.detector-findings-head,
+.detector-finding { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.detector-findings-head h2,
+.detector-finding h3 { margin: 0; }
+.detector-findings-head label { display: flex; align-items: center; gap: 8px; }
+.detector-finding { border-top: 1px solid var(--line); padding: 12px 0; }
+.detector-finding > div { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+.detector-finding p { margin: 4px 0 0; }
+.detector-finding-meta { color: var(--muted); }
+.finding-disposition-form { display: grid; gap: 14px; }
+.finding-disposition-form label { display: grid; gap: 6px; font-weight: 700; }
+.finding-disposition-form input,
+.finding-disposition-form textarea,
+.detector-findings-head select {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--surface);
+  color: inherit;
+}
+.finding-disposition-form textarea { resize: vertical; }
+.finding-disposition-form .modal-actions { margin-top: 0; }

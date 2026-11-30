@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from app.agents.registry import AgentRegistry, canonical, digest
 from app.database.evidence_store import EvidenceStore
 from app.database.evidence_store import safe_data as safe_data
+from app.services.lineage import read_flow_lineage
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 
@@ -131,21 +132,13 @@ class EvidenceService:
         where = " AND ".join(clauses)
         total, rows = self._page(where, params, limit, offset, order_by_severity=order_by_severity)
         items, size = [], 0
-        flow_lineage = {}
         for row in rows:
             size += len(row[0].encode())
             if size > _MAX_RESPONSE_BYTES:
                 if not items:
                     raise HTTPException(413, "evidence_record_exceeds_response_limit")
                 break
-            item = json.loads(row[0])
-            if kind == "flows":
-                from app.services.lineage import read_flow_lineage
-
-                stored = item.pop("lineage", None)
-                if isinstance(item.get("id"), str):
-                    flow_lineage[item["id"]] = read_flow_lineage(stored)
-            items.append(item)
+            items.append(self._decode_record(row[0]))
         next_cursor = None
         if offset + len(items) < total:
             encoded = base64.urlsafe_b64encode(
@@ -164,7 +157,6 @@ class EvidenceService:
             "returned_count": len(items),
             "total_matching": total,
             "next_cursor": next_cursor,
-            "flow_lineage": flow_lineage,
             "coverage": manifest["coverage"],
             "warnings": manifest["warnings"],
             "untrusted_data": True,
@@ -204,7 +196,13 @@ class EvidenceService:
             raise HTTPException(404, "evidence_not_found")
         if len(row[0].encode()) > _MAX_RESPONSE_BYTES:
             raise HTTPException(413, "evidence_record_exceeds_response_limit")
-        payload = json.loads(row[0])
-        if isinstance(payload, dict):
-            payload.pop("lineage", None)
+        return self._decode_record(row[0])
+
+    @staticmethod
+    def _decode_record(raw):
+        payload = json.loads(raw)
+        if "lineage" in payload:
+            lineage = read_flow_lineage(payload.pop("lineage"))
+            if lineage is not None:
+                payload["lineage"] = lineage
         return payload

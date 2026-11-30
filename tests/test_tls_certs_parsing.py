@@ -472,7 +472,45 @@ class TestCertificateAlerts:
         assert [item["frame_number"] for item in cert_row["server_observations"]] == [81]
         by_server = {alert["dst_ip"]: alert for alert in result["certificate_alerts"]}
         assert by_server["203.0.113.10"]["evidence"][0]["frames"] == [81]
-        assert "evidence" not in by_server["203.0.113.11"]
+        assert by_server["203.0.113.11"]["evidence"][0]["frames"] == [90]
+
+    def test_other_tls_client_cannot_supply_the_uid_for_a_certificate_frame(self, tmp_path):
+        leaf = make_der_cert("self-signed.example.net")
+        log = pd.DataFrame(
+            [
+                {
+                    "ts": CAPTURE_EPOCH,
+                    "uid": "Cwrongclient",
+                    "id.orig_h": "192.0.2.20",
+                    "id.resp_h": SERVER_IP,
+                    "id.resp_p": 443,
+                    "subject": "CN=self-signed.example.net",
+                    "validation_status": "ok",
+                }
+            ]
+        )
+        result = run_analysis([tshark_line([leaf], frame=40)], tmp_path, zeek_tables={"ssl.log": log})
+        ref = result["certificate_alerts"][0]["evidence"][0]
+        assert ref["uid"] is None
+        assert ref["frames"] == [40]
+        assert ref["src"] == CLIENT_IP
+
+    def test_expired_alert_uses_only_frames_where_the_certificate_was_expired(self, tmp_path):
+        leaf = make_der_cert(
+            "old.example.net",
+            issuer_name="Example Trust R3",
+            not_before=CAPTURE_TIME - timedelta(days=60),
+            not_after=CAPTURE_TIME - timedelta(days=1),
+        )
+        result = run_analysis(
+            [
+                tshark_line([leaf], frame=40, epoch=CAPTURE_EPOCH),
+                tshark_line([leaf], frame=50, epoch=CAPTURE_EPOCH - 2 * 86400),
+            ],
+            tmp_path,
+        )
+        expired = next(alert for alert in result["certificate_alerts"] if alert["type"] == "expired")
+        assert [ref["frames"] for ref in expired["evidence"]] == [[40]]
 
     def test_helper_handles_every_saved_shape(self):
         assert certificate_alerts_from_analysis(None) == []

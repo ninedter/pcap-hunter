@@ -68,6 +68,7 @@ jobs:
           # sites-worker.test.mjs asserts on the build output, so build first.
           npm run build
           npm run test:ui
+          npm run test:unit
           npm run typecheck:ui
 
   platform-test:
@@ -206,3 +207,54 @@ jobs:
         run: |
           test "$QUICK_RESULT" = success
           test "$PLATFORM_RESULT" = success
+
+  # Browser smokes against the FastAPI-served production bundle. This job is
+  # intentionally absent from test.needs: a browser flake must not block the
+  # required test check.
+  web-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build the workbench bundle
+        working-directory: prototype-friendly-ui
+        run: |
+          node --version
+          npm ci
+          npm run build:web
+      - name: Install lock-pinned uv
+        run: |
+          awk '/^uv==/{found=1} found{print} found && !/\\$/{exit}' requirements-build.lock > "$RUNNER_TEMP/uv.lock"
+          grep -q '^uv==' "$RUNNER_TEMP/uv.lock"
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
+          "$RUNNER_TEMP/uv-venv/bin/uv" --version
+      - name: Install Python 3.13 test dependencies
+        run: |
+          uv="$RUNNER_TEMP/uv-venv/bin/uv"
+          "$uv" python install 3.13
+          "$uv" venv --python 3.13 "$RUNNER_TEMP/e2e-venv"
+          "$uv" pip install --python "$RUNNER_TEMP/e2e-venv/bin/python" --require-hashes -r requirements-test.lock
+      - name: Install tshark
+        run: |
+          echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+      - name: Install Playwright Chromium
+        working-directory: prototype-friendly-ui
+        run: npx playwright install --with-deps chromium
+      - name: Run workbench smokes
+        working-directory: prototype-friendly-ui
+        env:
+          PCAP_HUNTER_PYTHON: ${{ runner.temp }}/e2e-venv/bin/python
+        run: npm run test:e2e
+      - name: Upload the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web-e2e-report
+          path: prototype-friendly-ui/e2e/.output/
+          if-no-files-found: ignore
+          retention-days: 14

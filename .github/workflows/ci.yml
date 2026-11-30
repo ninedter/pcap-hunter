@@ -68,6 +68,7 @@ jobs:
           # sites-worker.test.mjs asserts on the build output, so build first.
           npm run build
           npm run test:ui
+          npm run typecheck:ui
 
   platform-test:
     name: Native ${{ matrix.arch }}

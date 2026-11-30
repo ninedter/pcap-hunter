@@ -1,6 +1,7 @@
 // Pure helpers for the feedback shown after PUT /api/ui/settings: validation
 // errors (422, nothing saved) and stored keys the server cleared because a
 // provider's base-URL host changed without a new key.
+/** @typedef {import("./generated/ui-api").components["schemas"]["UiSettingsSaved"]} UiSettingsSaved */
 
 /** Display label and Settings section for every key the form can submit. */
 export const SETTINGS_FIELDS = {
@@ -68,6 +69,7 @@ const sentence = (message) => {
 export function mapSettingsErrors(source) {
   const payload = source?.payload && typeof source.payload === "object" ? source.payload : source && !(source instanceof Error) ? source : {};
   const detail = text(payload?.detail) || text(source?.message) || DEFAULT_SAVE_ERROR;
+  /** @type {Record<string, string>} */
   const fields = {};
   const items = [];
   for (const entry of Array.isArray(payload?.errors) ? payload.errors : []) {
@@ -89,7 +91,7 @@ export function mapSettingsErrors(source) {
 /**
  * Normalize a successful settings save response.
  *
- * @param {object} payload
+ * @param {Partial<UiSettingsSaved>} payload
  * @returns {{ notice: string, clearedKeys: string[], clearedLabels: string[] }}
  */
 export function parseSettingsSaveResult(payload) {

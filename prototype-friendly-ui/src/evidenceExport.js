@@ -1,3 +1,9 @@
+// @ts-check
+/** @typedef {import("./generated/ui-api").components["schemas"]["UiEvidencePage"]} UiEvidencePage */
+/**
+ * @param {(input: {cursor: string | null, snapshotId: string | null | undefined}) => Promise<UiEvidencePage>} fetchPage
+ * @param {{snapshotId?: string, maxBytes?: number}} [options]
+ */
 export async function collectEvidencePages(fetchPage, { snapshotId, maxBytes = 20 * 1024 * 1024 } = {}) {
   let cursor = null, first = null, totalBytes = 0;
   const items = [], seen = new Set();

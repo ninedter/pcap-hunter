@@ -16,6 +16,7 @@ imports this module with a bare system Python that has no project dependencies.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -56,8 +57,17 @@ BRIDGE_QUEUE_TIMEOUT_SECONDS = 600.0  # longest a bridge request waits behind an
 # Host-side bridge (Docker containers cannot reach the host's signed-in CLIs).
 BRIDGE_HOST_DEFAULT = "127.0.0.1"
 BRIDGE_PORT_DEFAULT = 28765
-# Relative to the repo root on the host == /app/data/... inside the container (data/ bind mount).
-BRIDGE_TOKEN_FILE_DEFAULT = "data/.subscription-bridge-token"
+
+
+def bridge_token_file_default() -> str:
+    """Return the protected token path under the current data-root settings."""
+    paths = importlib.import_module("app.services.paths")
+    return str(paths.DataPaths.resolve().subscription_bridge_token)
+
+
+# Compatibility constant for older transport imports. New callers use the
+# accessor so a data root selected after module import is still respected.
+BRIDGE_TOKEN_FILE_DEFAULT = bridge_token_file_default()
 # Every bridge response carries this header so the app can tell the helper from a foreign listener.
 BRIDGE_IDENTITY_HEADER = "X-PCAP-Hunter-Bridge"
 BRIDGE_MAX_BODY_BYTES = 16 * 1024 * 1024

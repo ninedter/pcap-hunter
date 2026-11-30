@@ -332,6 +332,26 @@ def test_get_settings_returns_public_config_without_building_the_workbench(clien
     assert body["configured_providers"]["cfg_vt_key"] is True
 
 
+def test_web_run_options_resolve_environment_and_explicit_zero_without_secrets(client, manager, monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_OSINT_TOP_IPS", "0")
+    monkeypatch.setenv("PCAP_HUNTER_PYSHARK_LIMIT", "0")
+    from_environment = web_app._pipeline_options(False, "intel-only")
+
+    assert from_environment["osint_top_n"] == 0
+    assert from_environment["pyshark_packet_limit"] == 0
+    assert from_environment["llm_enabled"] is False
+    assert from_environment["_llm_provider"] == "lmstudio"
+
+    manager.save({"cfg_osint_top_ips": 0, "cfg_pyshark_limit": 0, "cfg_vt_key": "secret-value"})
+    monkeypatch.setenv("PCAP_HUNTER_OSINT_TOP_IPS", "25")
+    monkeypatch.setenv("PCAP_HUNTER_PYSHARK_LIMIT", "250")
+    from_saved = web_app._pipeline_options(False, "intel-only")
+
+    assert from_saved["osint_top_n"] == 0
+    assert from_saved["pyshark_packet_limit"] == 0
+    assert "secret-value" not in repr(from_saved)
+
+
 def test_jobs_endpoint_matches_the_bootstrap_job_shape(client, monkeypatch):
     import json
 

@@ -457,15 +457,13 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     """
     import pandas as pd
 
-    import app.config as config
     import app.pipeline.runner as R
 
     zeek_base = tmp_path / "zeek"
     carve_base = tmp_path / "carved"
     zeek_base.mkdir(parents=True, exist_ok=True)
     carve_base.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(config, "ZEEK_DIR", zeek_base)
-    monkeypatch.setattr(config, "CARVE_DIR", carve_base)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path))
 
     captured = {"zeek_dirs": [], "carve_dirs": []}
 
@@ -484,6 +482,57 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
     monkeypatch.setattr(R, "carve_http_payloads", _fake_carve)
     return captured
+
+
+def test_run_pipeline_uses_custom_data_root_without_reimport(monkeypatch, tmp_path):
+    """A worker can receive its data root after the runner module was imported."""
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "custom"))
+    seen = []
+    monkeypatch.setattr(
+        "app.pipeline.runner.run_zeek", lambda _pcap, directory, phase=None: seen.append(directory) or {}
+    )
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        PipelineOptions(do_pyshark=False, do_carve=False, pre_count=False),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert len(seen) == 1
+    from pathlib import Path
+
+    assert Path(seen[0]).parent == (tmp_path / "custom" / "zeek").resolve()
+
+
+def test_run_pipeline_honors_legacy_directory_monkeypatches(monkeypatch, tmp_path):
+    """Stage calls must use patched compatibility aliases, not real data paths."""
+    from pathlib import Path
+
+    from app import config as C
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    captured = _stub_stage_dirs(monkeypatch, tmp_path / "configured")
+    patched_zeek = tmp_path / "patched-zeek"
+    patched_carved = tmp_path / "patched-carved"
+    monkeypatch.setattr(C, "ZEEK_DIR", patched_zeek)
+    monkeypatch.setattr(C, "CARVE_DIR", patched_carved)
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        _zeek_carve_only_options(),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert Path(captured["zeek_dirs"][0]).parent == patched_zeek
+    assert Path(captured["carve_dirs"][0]).parent == patched_carved
 
 
 def _zeek_carve_only_options():
@@ -631,19 +680,18 @@ def test_prune_stale_run_dirs_removes_only_old_dirs(tmp_path):
     assert loose_file.exists(), "loose files must not be touched"
 
 
-def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(monkeypatch, tmp_path):
-    """A persisted analysis still needs its ssl.log for legacy restore and report refresh."""
+def test_saved_ja3_evidence_survives_later_run_while_stale_artifacts_are_pruned(monkeypatch, tmp_path):
+    """Persisted JA3 rows survive pruning of their source log and carved payload."""
     import hashlib
     import os
     import struct
     import time
-    from pathlib import Path
 
     from app.database.models import Analysis, Case
     from app.database.repository import CaseRepository
+    from app.pipeline.ja3 import derive_ja3_evidence
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import run_pipeline
-    from app.pipeline.zeek import extract_ja3_from_zeek_tables
 
     _stub_stage_dirs(monkeypatch, tmp_path)
     monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
@@ -661,6 +709,7 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
     )
     payload = carved_dir / "payload.bin"
     payload.write_bytes(b"MZ")
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl_log)})
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case_id = repo.create_case(Case(title="Saved JA3 evidence"))
     analysis_id = repo.save_analysis(
@@ -670,6 +719,9 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
             features={"flows": [], "artifacts": {"ips": []}},
             session_artifacts={
                 "zeek_log_paths": {"ssl.log": str(ssl_log)},
+                "ja3_records": ja3.records,
+                "ja3_analysis": ja3.summary,
+                "ja3_coverage": ja3.coverage,
                 "carved": [
                     {
                         "path": str(payload),
@@ -694,13 +746,11 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
 
     saved = repo.get_analysis(analysis_id)
     assert saved is not None
-    saved_ssl_log = Path(saved.session_artifacts["zeek_log_paths"]["ssl.log"])
-    assert saved_ssl_log.exists()
+    assert not ssl_log.exists()
     assert not carved_dir.exists()
-    ja3_rows, ja3_summary = extract_ja3_from_zeek_tables(saved.session_artifacts["zeek_log_paths"])
-    assert ja3_rows["ja3"].tolist() == ["6734f37431670b3ab4292b8f60f29984"]
-    assert ja3_rows["ja3s"].tolist() == ["3f4e5d6c7b8a9012a3b4c5d6e7f8091a"]
-    assert ja3_summary["malware_detected"] is True
+    assert saved.session_artifacts["ja3_records"][0]["ja3"] == "6734f37431670b3ab4292b8f60f29984"
+    assert saved.session_artifacts["ja3_records"][0]["ja3s"] == "3f4e5d6c7b8a9012a3b4c5d6e7f8091a"
+    assert saved.session_artifacts["ja3_analysis"]["malware_detected"] is True
 
 
 def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import time
 from datetime import datetime, timedelta
 
@@ -22,7 +23,7 @@ from app.api.queue import (
     cancel_queued_job,
     recover_stale_running_jobs,
 )
-from app.database.models import Analysis, Case, CaseStatus, Job, JobStatus, Severity
+from app.database.models import Analysis, Case, CaseStatus, Job, JobKind, JobStatus, Severity
 from app.database.repository import CaseRepository
 
 
@@ -39,6 +40,64 @@ def test_job_submission_has_required_fields():
     )
     assert sub.case_id == "abc12345"
     assert sub.options["osint_enabled"] is True
+    assert sub.kind == JobKind.ANALYSIS
+
+
+def test_dispatch_rejects_job_kind_mismatch_without_submitting_to_pool(tmp_path, monkeypatch):
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            self.submitted = []
+
+        def submit(self, *args):
+            self.submitted.append(args)
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
+    repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
+    case_id = repo.create_case(Case(title="kind"))
+    queue = InProcessJobQueue(repo, max_workers=1)
+    try:
+        job_id = repo.create_job(
+            Job(
+                case_id=case_id,
+                pcap_path="capture.pcap",
+                kind=JobKind.ANALYSIS,
+                options_json=json.dumps({"_job_type": "llm_report", "_analysis_id": "other"}),
+            )
+        )
+        queue.dispatch(job_id)
+        assert repo.get_job(job_id).error_code == "job_kind_mismatch"
+        assert queue._executor.submitted == []
+
+        unknown_id = repo.create_job(Job(case_id=case_id, pcap_path="capture.pcap", kind=JobKind.UNKNOWN))
+        queue.dispatch(unknown_id)
+        assert repo.get_job(unknown_id).error_code == "unknown_job_kind"
+        assert queue._executor.submitted == []
+    finally:
+        queue.shutdown(wait=False)
+
+
+def test_worker_rejects_unknown_kind_with_explicit_error(tmp_path, monkeypatch):
+    from app.api.queue import _worker_run
+    from app.database.models import Case, Job, JobKind, JobStatus
+    from app.database.repository import CaseRepository
+
+    repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
+    case_id = repo.create_case(Case(title="unknown kind"))
+    capture = tmp_path / "capture.pcap"
+    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(capture), kind=JobKind.UNKNOWN))
+    monkeypatch.setattr(
+        "app.pipeline.runner.run_pipeline", lambda **_kwargs: pytest.fail("unknown job reached pipeline")
+    )
+
+    _worker_run(job_id, str(repo._db_path), str(capture), {})
+
+    failed = repo.get_job(job_id)
+    assert failed.status == JobStatus.FAILED
+    assert failed.error_code == "unknown_job_kind"
 
 
 FIXTURE_PCAP = pathlib.Path(__file__).parent.parent / "fixtures" / "tiny.pcap"
@@ -282,6 +341,131 @@ def test_rdns_is_persisted_without_osint_provider_keys(tmp_path, monkeypatch):
     assert osint["ips"]["8.8.8.8"]["ptr"] == "dns.google"
 
 
+def test_osint_top_n_zero_enriches_every_public_capture_ip(monkeypatch):
+    from app.pipeline.runner import PipelineResult
+
+    public_ips = [f"8.8.4.{part}" for part in range(1, 62)]
+    flows = [
+        {
+            "src": "10.0.0.1",
+            "dst": ip,
+            "sport": 50000 + index,
+            "dport": 443,
+            "proto": "TCP",
+            "count": 2,
+            "bytes": 128,
+            "first_ts": 1_700_000_000,
+            "last_ts": 1_700_000_001,
+        }
+        for index, ip in enumerate(public_ips)
+    ]
+    result = PipelineResult(
+        case_id="top-n-zero",
+        features={"flows": flows, "artifacts": {"ips": public_ips, "domains": [], "ja3": []}},
+    )
+    enriched = []
+
+    def fake_enrich(artifacts, _keys, **_kwargs):
+        enriched.extend(artifacts["ips"])
+        return {"ips": {ip: {} for ip in artifacts["ips"]}, "domains": {}, "ja3": {}}
+
+    monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "inert-test-key"})
+    monkeypatch.setattr(queue_mod, "osint_enrich", fake_enrich)
+    monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        queue_mod,
+        "_bounded_rdns",
+        lambda ips: ({}, {"lookups": 0, "skipped": len(ips), "cache_hits": 0, "timeouts": 0}),
+    )
+
+    queue_mod._run_osint_stage(
+        result,
+        {"osint_enabled": True, "egress_policy": "intel-only", "osint_top_n": 0},
+        "missing-job",
+        None,
+    )
+
+    assert enriched == public_ips
+
+
+@pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")
+def test_api_submission_keeps_zero_osint_limit_through_worker_stage(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api.app import create_app
+    from app.api.deps import get_queue, get_repo, get_settings
+    from app.pipeline.runner import PipelineResult
+
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "MAIN")
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "jobs.db"))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    for getter in (get_queue, get_repo, get_settings):
+        getter.cache_clear()
+    captured = []
+
+    class Queue:
+        def enqueue(self, submission):
+            captured.append(submission)
+            return "j_0123456789abcdef"
+
+    class Config:
+        def load_saved(self):
+            return {"cfg_osint_top_ips": 0}
+
+    monkeypatch.setattr("app.api.routers.pcaps.get_queue", lambda: Queue())
+    monkeypatch.setattr("app.api.routers.pcaps.get_config_manager", lambda: Config())
+    try:
+        with FIXTURE_PCAP.open("rb") as source:
+            response = TestClient(create_app()).post(
+                "/api/v1/pcaps",
+                headers={"Authorization": "Bearer MAIN"},
+                files={"pcap": ("tiny.pcap", source, "application/vnd.tcpdump.pcap")},
+                data={"osint_enabled": "true"},
+            )
+        assert response.status_code == 202, response.text
+        assert captured[0].options["osint_top_n"] == 0
+
+        public_ips = [f"8.8.4.{part}" for part in range(1, 62)]
+        flows = [
+            {
+                "src": "10.0.0.1",
+                "dst": ip,
+                "sport": 50000 + index,
+                "dport": 443,
+                "proto": "TCP",
+                "count": 2,
+                "bytes": 128,
+                "first_ts": 1_700_000_000,
+                "last_ts": 1_700_000_001,
+            }
+            for index, ip in enumerate(public_ips)
+        ]
+        result = PipelineResult(
+            case_id=response.json()["case_id"],
+            features={"flows": flows, "artifacts": {"ips": public_ips, "domains": [], "ja3": []}},
+        )
+        enriched = []
+
+        def fake_enrich(artifacts, _keys, **_kwargs):
+            enriched.extend(artifacts["ips"])
+            return {"ips": {ip: {} for ip in artifacts["ips"]}, "domains": {}, "ja3": {}}
+
+        monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "inert-test-key"})
+        monkeypatch.setattr(queue_mod, "osint_enrich", fake_enrich)
+        monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(
+            queue_mod,
+            "_bounded_rdns",
+            lambda ips: ({}, {"lookups": 0, "skipped": len(ips), "cache_hits": 0, "timeouts": 0}),
+        )
+        queue_mod._run_osint_stage(result, captured[0].options, "j_0123456789abcdef", None)
+
+        assert enriched == public_ips
+    finally:
+        for getter in (get_queue, get_repo, get_settings):
+            getter.cache_clear()
+
+
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")
 def test_worker_fails_when_evidence_is_not_persisted(tmp_path, monkeypatch):
     """A persistence failure must never be reported as completed evidence."""
@@ -511,7 +695,9 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
         "_analysis_id": analysis_id,
         "llm_enabled": True,
     }
-    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(fake_pcap), options_json=json.dumps(options)))
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(fake_pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    )
 
     _worker_run(job_id, db, str(fake_pcap), options)
 
@@ -521,6 +707,74 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     assert persisted.report == "# Updated report"
     assert persisted.features == {"flows": [], "artifacts": {"ips": []}}
     assert repo.get_case(case_id).analysis_count == 1
+
+
+def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeypatch):
+    import app.llm.providers as provider_mod
+    from app.pipeline.runner import PipelineResult
+
+    db = str(tmp_path / "cases.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="pruned zeek"))
+    pcap = tmp_path / "capture.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    run_dir = tmp_path / "zeek_run"
+    run_dir.mkdir()
+    ssl_log = run_dir / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "id.orig_p": 54321,
+                "id.resp_p": 443,
+                "ja3": "51c64c77e60f3980eea90869b68c58a8",
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "server_name": "example.com",
+            }
+        )
+        + "\n"
+    )
+    result = PipelineResult(
+        case_id=case_id,
+        packet_count=1,
+        features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": []}},
+        zeek_log_paths={"ssl.log": str(ssl_log)},
+        stages_run=["zeek"],
+    )
+    job = Job(case_id=case_id, pcap_path=str(pcap), options_json="{}", kind=JobKind.ANALYSIS)
+    repo.create_job(job)
+    monkeypatch.setattr("app.agents.provenance.capture_provenance", lambda *args: {"schema_version": "1"})
+    queue_mod._persist_analysis(result, job, str(pcap), {}, None, repo)
+    original = repo.get_analysis(result.analysis_id)
+    assert original.session_artifacts["ja3_coverage"] == "complete"
+    assert original.session_artifacts["ja3_records"][0]["server_name"] == "example.com"
+    summary = original.session_artifacts["ja3_analysis"]
+
+    shutil.rmtree(run_dir)
+    context = {}
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "model", "en", 32000, False, "api_key"),
+    )
+
+    def synthesize(_provider, **kwargs):
+        context.update(kwargs["context"])
+        return "# Refreshed"
+
+    monkeypatch.setattr(provider_mod, "synthesize_report", synthesize)
+    options = {"_job_type": "llm_report", "_analysis_id": original.id, "llm_enabled": True}
+    report_job = Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    repo.create_job(report_job)
+    queue_mod._worker_run(report_job.id, db, str(pcap), options)
+
+    refreshed = repo.get_analysis(original.id)
+    assert repo.get_job(report_job.id).status == JobStatus.DONE
+    assert context["ja3_analysis"] == summary
+    assert context["ja3_coverage"] == "complete"
+    assert refreshed.session_artifacts["ja3_records"] == original.session_artifacts["ja3_records"]
+    assert refreshed.report == "# Refreshed"
 
 
 def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
@@ -537,7 +791,9 @@ def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
     case_id = repo.create_case(Case(title="report-only", status=CaseStatus.IN_PROGRESS))
     analysis_id = repo.save_analysis(Analysis(case_id=case_id, pcap_path=str(pcap), report="# Old report"))
     options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True, "egress_policy": "offline"}
-    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options)))
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    )
 
     _worker_run(job_id, db, str(pcap), options)
 
@@ -583,7 +839,9 @@ def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_
         )
     )
     options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True, "egress_policy": "full"}
-    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options)))
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    )
 
     _worker_run(job_id, db, str(pcap), options)
 
@@ -889,7 +1147,7 @@ def test_complete_job_sets_done_and_reconciles_progress(tmp_path):
     assert j.progress_done == j.progress_total == 10
 
 
-def _run_llm_worker(tmp_path, monkeypatch, settings):
+def _run_llm_worker(tmp_path, monkeypatch, settings, *, options=None, saved_config=None):
     """Run a worker job with the LLM stage enabled; return (warnings, synthesize kwargs, calls)."""
     import app.llm.providers as provider_mod
     import app.pipeline.runner as runner_mod
@@ -909,7 +1167,17 @@ def _run_llm_worker(tmp_path, monkeypatch, settings):
         return "# Subscription report"
 
     monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
-    monkeypatch.setattr(queue_mod, "_load_llm_settings", lambda: settings)
+    if settings is None:
+        monkeypatch.setattr(queue_mod, "_load_llm_settings", lambda: pytest.fail("live LLM settings were reloaded"))
+
+        class Config:
+            def load_saved(self):
+                return saved_config or {}
+
+        monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
+        monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: Config())
+    else:
+        monkeypatch.setattr(queue_mod, "_load_llm_settings", lambda: settings)
     monkeypatch.setattr(provider_mod, "synthesize_report", fake_synthesize_report)
 
     fake_pcap = tmp_path / "fake.pcap"
@@ -917,13 +1185,21 @@ def _run_llm_worker(tmp_path, monkeypatch, settings):
     db = str(tmp_path / "t.db")
     repo = CaseRepository(db_path=db)
     repo.create_case(Case(id="cafe0008", title="t", status=CaseStatus.IN_PROGRESS, severity=Severity.LOW))
-    job_id = repo.create_job(Job(case_id="cafe0008", pcap_path=str(fake_pcap), options_json="{}"))
+    effective_options = options or {
+        "egress_policy": "full",
+        "osint_enabled": False,
+        "llm_enabled": True,
+        "do_yara": False,
+    }
+    job_id = repo.create_job(
+        Job(case_id="cafe0008", pcap_path=str(fake_pcap), options_json=json.dumps(effective_options))
+    )
 
     _worker_run(
         job_id,
         db,
         str(fake_pcap),
-        {"egress_policy": "full", "osint_enabled": False, "llm_enabled": True, "do_yara": False},
+        effective_options,
     )
 
     result = json.loads(repo.get_job(job_id).result_json)
@@ -949,6 +1225,149 @@ def test_api_key_mode_without_key_still_records_not_configured(tmp_path, monkeyp
 
     assert calls == []
     assert "llm_not_configured" in result["warnings"]
+
+
+def _enqueued_llm_options(saved):
+    from app.services.settings import RunSettings, effective_option_snapshot
+
+    settings = RunSettings.resolve(
+        explicit={"egress_policy": "offline", "osint_enabled": False, "llm_enabled": True},
+        saved=saved,
+        environ={},
+    )
+    return effective_option_snapshot(settings) | {"do_yara": False}
+
+
+def test_worker_uses_enqueued_llm_snapshot_when_live_preferences_change(tmp_path, monkeypatch):
+    queued = {
+        "cfg_llm_provider": "lmstudio",
+        "cfg_llm_endpoint": "http://localhost:1234/v1/team-a",
+        "cfg_llm_model": "queued-model",
+        "cfg_llm_language": "zh-TW",
+        "cfg_llm_context_window": 16000,
+        "cfg_llm_unlimited_context": True,
+    }
+    snapshot = _enqueued_llm_options(queued)
+    live = queued | {
+        "cfg_llm_provider": "openai",
+        "cfg_llm_model": "changed-model",
+        "cfg_llm_language": "en",
+        "cfg_llm_context_window": 12000,
+        "cfg_llm_unlimited_context": False,
+    }
+    monkeypatch.setenv("LMSTUDIO_API_KEY", "")
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, None, options=snapshot, saved_config=live)
+
+    assert result["summary_narrative"] == "# Subscription report"
+    (call,) = calls
+    assert call["args"] == ("lmstudio",)
+    assert call["base_url"] == queued["cfg_llm_endpoint"]
+    assert call["model"] == "queued-model"
+    assert call["language"] == "zh-TW"
+    assert call["context_window_tokens"] == 16000
+    assert call["unlimited_context"] is True
+    assert result["capture_metrics"]["egress"]["llm"]["attempted"] is True
+    saved_analysis = CaseRepository(db_path=str(tmp_path / "t.db")).get_analysis(result["analysis_id"])
+    profile = saved_analysis.session_artifacts["evidence_provenance"]["run_profile"]["llm"]
+    assert profile["provider"] == "lmstudio"
+    assert profile["model"] == "queued-model"
+    assert profile["language"] == "zh-TW"
+    assert profile["context_window"] == 16000
+    assert profile["unlimited_context"] is True
+    assert profile["endpoint_identity"] == snapshot["_llm_endpoint_identity"]
+
+
+def test_worker_blocks_snapshot_if_trusted_endpoint_path_changes(tmp_path, monkeypatch):
+    queued = {
+        "cfg_llm_provider": "lmstudio",
+        "cfg_llm_endpoint": "http://localhost:1234/v1/team-a",
+        "cfg_llm_model": "queued-model",
+    }
+    snapshot = _enqueued_llm_options(queued)
+    live = queued | {"cfg_llm_endpoint": "http://localhost:1234/v1/team-b"}
+    monkeypatch.setenv("LMSTUDIO_API_KEY", "")
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, None, options=snapshot, saved_config=live)
+
+    assert calls == []
+    assert "llm_snapshot_mismatch" in result["warnings"]
+    assert "llm" not in result["stages_run"]
+    assert result["analysis_id"]
+    assert result["capture_metrics"]["egress"]["llm"]["attempted"] is False
+
+
+def test_worker_blocks_blank_saved_url_when_environment_endpoint_path_changes(tmp_path, monkeypatch):
+    from app.services.settings import RunSettings, effective_option_snapshot
+
+    saved = {"cfg_llm_provider": "openai", "cfg_openai_base_url": "", "cfg_openai_model": "queued-model"}
+    snapshot = effective_option_snapshot(
+        RunSettings.resolve(
+            explicit={"egress_policy": "full", "osint_enabled": False, "llm_enabled": True},
+            saved=saved,
+            environ={"OPENAI_BASE_URL": "https://proxy.example/v1/tenant-a-secret"},
+        )
+    ) | {"do_yara": False}
+    assert "tenant-a-secret" not in json.dumps(snapshot)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1/tenant-b-secret")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, None, options=snapshot, saved_config=saved)
+
+    assert calls == []
+    assert "llm_snapshot_mismatch" in result["warnings"]
+    assert result["capture_metrics"]["egress"]["llm"]["attempted"] is False
+
+
+def test_worker_rechecks_trusted_secret_for_snapshotted_cloud_llm(tmp_path, monkeypatch):
+    queued = {
+        "cfg_llm_provider": "openai",
+        "cfg_openai_base_url": "https://api.openai.com/v1",
+        "cfg_openai_model": "queued-model",
+        "cfg_openai_cloud_key": "test-api-key-12345",
+    }
+    from app.services.settings import RunSettings, effective_option_snapshot
+
+    snapshot = effective_option_snapshot(
+        RunSettings.resolve(
+            explicit={"egress_policy": "full", "osint_enabled": False, "llm_enabled": True},
+            saved=queued,
+            environ={},
+        )
+    ) | {"do_yara": False}
+    live = queued | {"cfg_openai_cloud_key": ""}
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, None, options=snapshot, saved_config=live)
+
+    assert calls == []
+    assert "llm_not_configured" in result["warnings"]
+    assert result["capture_metrics"]["egress"]["llm"]["attempted"] is False
+
+
+def test_worker_rechecks_egress_policy_for_snapshotted_cloud_llm(tmp_path, monkeypatch):
+    from app.services.settings import RunSettings, effective_option_snapshot
+
+    saved = {
+        "cfg_llm_provider": "openai",
+        "cfg_openai_base_url": "https://api.openai.com/v1",
+        "cfg_openai_model": "queued-model",
+        "cfg_openai_cloud_key": "test-api-key-12345",
+    }
+    snapshot = effective_option_snapshot(
+        RunSettings.resolve(
+            explicit={"egress_policy": "full", "osint_enabled": False, "llm_enabled": True},
+            saved=saved,
+            environ={},
+        )
+    ) | {"do_yara": False, "egress_policy": "offline"}
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, None, options=snapshot, saved_config=saved)
+
+    assert calls == []
+    assert "cloud_llm_blocked_by_egress_policy" in result["warnings"]
+    assert result["capture_metrics"]["egress"]["llm"]["blocked"] is True
 
 
 # ---------------------------------------------------------------------------

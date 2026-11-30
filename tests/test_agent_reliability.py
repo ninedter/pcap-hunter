@@ -23,7 +23,7 @@ from app.agents.supervisor import (
     job_spec,
     run,
 )
-from app.database.models import Analysis, Case, Job, JobStatus
+from app.database.models import Analysis, Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 
 JOB_A = "j_000000000000000a"
@@ -227,6 +227,18 @@ def test_configuration_and_programming_errors_still_stop_the_launcher():
 # ---------------------------------------------------------------- broker side
 
 
+def test_agent_spool_paths_follow_resolved_data_root(tmp_path, monkeypatch):
+    root = tmp_path / "custom-data"
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_SPOOL", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_INPUT", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_OUTPUT", raising=False)
+
+    assert spool.spool_root() == (root / "agent-spool").resolve()
+    assert spool.input_root() == (root / "agent-spool" / "inbox").resolve()
+    assert spool.output_root() == (root / "agent-spool" / "results").resolve()
+
+
 @pytest.fixture
 def broker(tmp_path, monkeypatch):
     root = tmp_path / "spool"
@@ -237,7 +249,13 @@ def broker(tmp_path, monkeypatch):
     repo.create_case(Case(id="0123456789ab", title="Synthetic"))
     source = tmp_path / "capture.pcap"
     source.write_bytes(PCAP)
-    job = Job(id=JOB_A, case_id="0123456789ab", pcap_path=str(source), options_json=json.dumps(OPTIONS))
+    job = Job(
+        id=JOB_A,
+        case_id="0123456789ab",
+        pcap_path=str(source),
+        options_json=json.dumps(OPTIONS),
+        kind=JobKind.AGENT_ANALYSIS,
+    )
     repo.create_job(job)
     dispatch(job)
     (root / "results").mkdir()
@@ -267,6 +285,201 @@ def success(root, source, job_id, **extra):
         "result": {"packet_count": 1, "features": {"flows": [], "artifacts": {"ips": ["192.0.2.1"]}}},
     }
     atomic_json(root / "results" / (job_id + ".json"), payload | extra)
+
+
+def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    repo, root, source, job = broker
+    isolation(root, job.id)
+    ssl_log = root / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "id.orig_p": 54321,
+                "id.resp_p": 443,
+                "server_name": "example.com",
+                "ja3": "51c64c77e60f3980eea90869b68c58a8",
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+            }
+        )
+        + "\n"
+    )
+    evidence = derive_ja3_evidence({"ssl.log": str(ssl_log)})
+    ja3_record = evidence.records[0]
+    atomic_json(
+        root / "results" / (job.id + ".json"),
+        {
+            "ok": True,
+            "input_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "result": {
+                "packet_count": 1,
+                "features": {"flows": [], "artifacts": {"ips": ["8.8.8.8"], "ja3": [ja3_record["ja3"]]}},
+                "beacon_df_records": [
+                    {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "score": 0.9, "cv": 0.1, "pkts": 20}
+                ],
+                "ja3": {"records": evidence.records, "summary": evidence.summary, "coverage": evidence.coverage},
+            },
+        },
+    )
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert saved is not None
+    assert saved.session_artifacts["ja3_records"] == [ja3_record]
+    assert saved.session_artifacts["ja3_analysis"]["total_tls_sessions"] == 1
+    assert saved.features["beacon_records"] == saved.session_artifacts["beacon_records"]
+    assert saved.capture_metrics["detectors"]["correlation"] == "available"
+
+
+def test_agent_submission_then_collection_persists_broker_trusted_offline_run_profile(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from app.api.app import create_app
+    from app.api.deps import get_key_repo, get_queue, get_repo, get_settings
+
+    root = tmp_path / "spool"
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_SPOOL", str(root))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "cases.db"))
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "admin")
+    for getter in (get_key_repo, get_queue, get_repo, get_settings):
+        getter.cache_clear()
+
+    class Queue:
+        def dispatch(self, _job_id):
+            pass
+
+    monkeypatch.setattr("app.agents.submission.get_queue", lambda: Queue())
+    try:
+        repo = get_repo()
+        credential = AgentRegistry(repo).create("Submitter", ["captures:submit"], [], rpm=600)
+        response = TestClient(create_app()).post(
+            "/api/v1/agent/captures",
+            headers={"Authorization": "Bearer " + credential["key"], "Idempotency-Key": "profile-submit-0001"},
+            files={"pcap": ("capture.pcap", PCAP)},
+        )
+        assert response.status_code == 202, response.text
+        job = repo.get_job(response.json()["job_id"])
+        assert job.kind == JobKind.AGENT_ANALYSIS
+        source = Path(job.pcap_path)
+        (root / "results").mkdir(parents=True, exist_ok=True)
+        success(
+            root,
+            source,
+            job.id,
+            provenance={
+                "run_profile": {"egress_policy": "full", "profile_sha256": "spoofed"},
+                "tool_versions": {"zeek": "parser-asserted"},
+                "rules_sha256": "parser-asserted",
+            },
+        )
+
+        collect(repo)
+
+        saved = repo.get_analysis(job.id + "_analysis")
+        assert saved is not None
+        provenance = saved.session_artifacts["evidence_provenance"]
+        profile = provenance["run_profile"]
+        assert profile["egress_policy"] == "offline"
+        assert profile["osint_enabled"] is False
+        assert profile["llm_enabled"] is False
+        assert profile["pyshark_packet_limit"] == OPTIONS["pyshark_packet_limit"]
+        assert profile["tool_versions"] == {"agent_image_id": IMAGE}
+        assert profile["rules_sha256"] is None
+        assert len(profile["profile_sha256"]) == 64
+        assert "run_profile" not in provenance.get("parser_asserted", {})
+        assert provenance["parser_asserted"]["tool_versions"] == {"zeek": "parser-asserted"}
+        assert provenance["parser_asserted"]["rules_sha256"] == "parser-asserted"
+    finally:
+        for getter in (get_key_repo, get_queue, get_repo, get_settings):
+            getter.cache_clear()
+
+
+def test_broker_rejects_truncated_ja3_claim(broker):
+    repo, root, source, job = broker
+    isolation(root, job.id)
+    atomic_json(
+        root / "results" / (job.id + ".json"),
+        {
+            "ok": True,
+            "input_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "result": {
+                "features": {"flows": [], "artifacts": {"ips": []}},
+                "ja3": {
+                    "records": [],
+                    "summary": {"total_tls_sessions": 1, "unique_ja3": 1, "malware_detected": False},
+                    "coverage": "complete",
+                },
+            },
+        },
+    )
+    collect(repo)
+    assert repo.get_job(job.id).error_code == "worker_result_invalid"
+    assert repo.get_case(job.case_id).analyses == []
+
+
+def test_over_bound_isolated_worker_result_fails_without_saved_analysis(broker):
+    repo, root, source, job = broker
+    isolation(root, job.id)
+    atomic_json(
+        root / "results" / (job.id + ".json"),
+        {
+            "ok": False,
+            "input_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "error_code": "agent_result_too_large",
+        },
+    )
+    collect(repo)
+    assert repo.get_job(job.id).error_code == "agent_result_too_large"
+    assert repo.get_case(job.case_id).analyses == []
+
+
+def test_worker_rejects_oversized_complete_ja3_before_publishing(tmp_path, monkeypatch):
+    from app.agents import worker
+    from app.contracts.analysis import Ja3Evidence
+    from app.pipeline.runner import PipelineResult
+
+    job_id = JOB_A
+    case_id = "0123456789ab"
+    inbox = tmp_path / "inbox" / job_id
+    inbox.mkdir(parents=True)
+    (inbox / "request.json").write_text(json.dumps({"job_id": job_id, "case_id": case_id}))
+    (inbox / "capture.pcap").write_bytes(PCAP)
+    results = tmp_path / "results"
+    results.mkdir()
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_INPUT", str(tmp_path / "inbox"))
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_OUTPUT", str(results))
+    monkeypatch.setattr(worker, "MAX_WORKER_RESULT_BYTES", 512)
+    monkeypatch.setattr(
+        "app.pipeline.runner.run_pipeline",
+        lambda *a, **kw: PipelineResult(
+            case_id=case_id, features={"flows": [], "artifacts": {"ips": [], "domains": []}}
+        ),
+    )
+    monkeypatch.setattr(
+        "app.pipeline.ja3.derive_ja3_evidence",
+        lambda *_: Ja3Evidence(
+            records=[{"src": "10.0.0.1", "dst": "8.8.8.8", "ja3": "a" * 32, "server_name": "example.com" * 50}],
+            summary={
+                "total_tls_sessions": 1,
+                "unique_ja3": 1,
+                "malware_detected": False,
+                "malware_ja3": [],
+                "unknown_ja3": 1,
+                "top_clients": {},
+            },
+            coverage="complete",
+        ),
+    )
+    monkeypatch.setattr("app.agents.provenance.capture_provenance", lambda *a, **kw: {})
+
+    with pytest.raises(worker.AgentResultTooLarge):
+        worker.process(job_id)
+    assert not (results / (job_id + ".json")).exists()
 
 
 def count(repo, sql, *params):
@@ -460,7 +673,15 @@ def test_database_refuses_an_analysis_for_a_cancelled_agent_job_only(broker):
     assert repo.save_analysis(Analysis(id=other, case_id=job.case_id, pcap_path=str(source))) == other
     assert repo.save_analysis(Analysis(id=other, case_id=job.case_id, pcap_path=str(source), packet_count=2)) == other
     # An analysis saved before its job was cancelled can still be re-saved by an analyst.
-    repo.create_job(Job(id=JOB_B, case_id=job.case_id, pcap_path=str(source), options_json=json.dumps(OPTIONS)))
+    repo.create_job(
+        Job(
+            id=JOB_B,
+            case_id=job.case_id,
+            pcap_path=str(source),
+            options_json=json.dumps(OPTIONS),
+            kind=JobKind.AGENT_ANALYSIS,
+        )
+    )
     cancel_like_the_route(repo, JOB_B)
     assert repo.save_analysis(Analysis(id=other, case_id=job.case_id, pcap_path=str(source), packet_count=3)) == other
     assert repo.get_analysis(other).packet_count == 3

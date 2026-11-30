@@ -422,6 +422,62 @@ def test_run_pipeline_persists_partial_stage_samples(monkeypatch: pytest.MonkeyP
     assert list(stages).index("pcap_count") < list(stages).index("carve")
 
 
+@pytest.mark.parametrize("exit_code", [None, 2, 0], ids=["missing", "failed", "complete"])
+def test_parser_bytes_require_confirmed_capture_scan(monkeypatch, tmp_path, exit_code):
+    from app.pipeline import pyshark_pass, runner, tls_certs
+    from app.pipeline.progress import CallbackProgress
+    from tests.test_pyshark_robustness import FakePopen, _line
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000"))
+    ssl_log = tmp_path / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "192.0.2.3",
+                "id.resp_p": 443,
+                "subject": "CN=example.com",
+            }
+        )
+        + "\n"
+    )
+    monkeypatch.setattr(runner, "run_zeek", lambda *_a, **_kw: {"ssl.log": str(ssl_log)})
+
+    def find_tshark(*_a, **_kw):
+        return "tshark" if exit_code is not None else None
+
+    monkeypatch.setattr(pyshark_pass, "find_bin", find_tshark)
+    monkeypatch.setattr(tls_certs, "find_bin", find_tshark)
+    for module in (pyshark_pass, tls_certs):
+        monkeypatch.setattr(module, "parser_command", lambda argv: (argv, {}))
+
+    commands = []
+
+    def popen(argv, **_kwargs):
+        commands.append(argv)
+        fields = [_line(1)] if "frame.len" in argv else []
+        return FakePopen(fields, exit_code=exit_code)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    result = runner.run_pipeline(
+        str(pcap),
+        "capture-byte-coverage",
+        runner.PipelineOptions(pre_count=False, do_carve=False, pyshark_packet_limit=1),
+        CallbackProgress(lambda _event: None),
+    )
+
+    assert len(commands) == (0 if exit_code is None else 2)
+    assert result.tls_analysis["zeek_ssl_summary"]["total"] == 1
+    assert len(result.features["flows"]) == (0 if exit_code is None else 1)
+    expected = pcap.stat().st_size if exit_code == 0 else None
+    stages = result.capture_metrics["perf"]["stages"]
+    assert stages["pyshark_pass"]["bytes_read"] == expected
+    assert stages["tls_certs"]["bytes_read"] == expected
+    if exit_code == 0:
+        assert stages["pyshark_pass"]["partial"] is False
+
+
 def test_zeek_timeout_marks_stage_partial(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     from app.pipeline import runner
     from app.pipeline.progress import CallbackProgress

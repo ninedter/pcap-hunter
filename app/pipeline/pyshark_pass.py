@@ -25,6 +25,7 @@ def _new_parse_stats(limit: int | None) -> dict[str, Any]:
         "packet_limit": limit,  # effective cap; None = unlimited
         "limit_reached": False,  # parsing stopped because the cap was hit
         "timed_out": False,  # PYSHARK_TIMEOUT_SECONDS watchdog fired
+        "scan_complete": False,  # tshark reached EOF and exited successfully
         "error": None,  # short reason when tshark could not run / exited non-zero
     }
 
@@ -329,6 +330,8 @@ def parse_pcap_pyshark(
             else f"tshark exited with code {proc.returncode}"
         )
         log_runtime_error(f"Tshark failed (rc={proc.returncode}): {stderr_text or 'no stderr output'}")
+
+    stats["scan_complete"] = not stopped_early and not stats["timed_out"] and proc.returncode == 0
 
     if skipped:
         log_runtime_error(f"Tshark parse skipped {skipped:,} malformed line(s) out of {n:,}.")

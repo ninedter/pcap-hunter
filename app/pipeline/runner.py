@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -187,15 +188,13 @@ class PipelineResult:
     timing: PerfCollector = field(default_factory=PerfCollector, repr=False, compare=False)
 
     @contextmanager
-    def time_optional_stage(self, name: str, *, enabled: bool = True):
-        """Time configured follow-up work and flag a job deadline."""
+    def time_optional_stage(self, name: str, *, enabled: bool = True) -> Iterator[Callable[[], None] | None]:
+        """Time configured follow-up work and let the caller report truncation."""
         if not enabled:
             yield None
             return
         with self.timing.stage(name) as sample:
-            yield sample
-            if self.deadline is not None and self.deadline.expired():
-                sample.mark_partial()
+            yield sample.mark_partial
 
     def refresh_perf(self) -> None:
         """Add completed stage samples to capture metrics before saving."""
@@ -435,10 +434,10 @@ def run_pipeline(
             if not features.get("flows") and not any(features.get("artifacts", {}).values()):
                 warnings.append(WARNING_PYSHARK_NO_DATA)
             parse_stats = features.get("parse_stats") if isinstance(features.get("parse_stats"), dict) else {}
-            if parse_stats.get("timed_out") or parse_stats.get("limit_reached"):
-                sample.mark_partial()
-            else:
+            if parse_stats.get("scan_complete") is True:
                 sample.set_bytes(read=pcap_bytes)
+            elif parse_stats.get("timed_out") or parse_stats.get("limit_reached"):
+                sample.mark_partial()
             if parse_stats.get("timed_out"):
                 logger.warning("Packet parse for %s timed out; flows are partial", filename)
                 warnings.append(WARNING_PYSHARK_TIMEOUT)
@@ -578,7 +577,7 @@ def run_pipeline(
                     logger.warning("TLS certificate extraction for %s timed out; results are partial", filename)
                     entry["partial_warning"] = WARNING_TLS_CERTS_TIMEOUT
                     sample.mark_partial()
-                else:
+                elif isinstance(tls_out, dict) and tls_out.get("tshark_scan_complete") is True:
                     sample.set_bytes(read=pcap_bytes)
                 outcomes["tls_certs"] = entry
                 h.done("TLS analysis complete.")

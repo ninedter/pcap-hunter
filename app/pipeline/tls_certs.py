@@ -1234,7 +1234,13 @@ def analyze_certificates(
             evidence_cert = zeek_by_endpoint.get((alert["fingerprint_sha256"], alert["dst_ip"]))
             if evidence_cert is not None:
                 observed = evidence_cert.observed_at.timestamp() if evidence_cert.observed_at else None
-                alert["source"] = "zeek"
+                alert.update(
+                    source="zeek",
+                    dst_port=evidence_cert.dst_port,
+                    server_name=evidence_cert.server_name,
+                    timestamp=evidence_cert.observed_at.isoformat() if evidence_cert.observed_at else None,
+                    cert=evidence_cert.subject_cn or evidence_cert.server_name or evidence_cert.fingerprint_sha256[:16],
+                )
                 alert["evidence"] = [
                     EvidenceRef(
                         source="zeek.ssl",

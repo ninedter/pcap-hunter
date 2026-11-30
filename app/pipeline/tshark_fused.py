@@ -240,7 +240,7 @@ class FusedSession:
         self, raw_line: str, acc: CarveAccumulator, certs: list, *, accept_cert: bool, accept_carve: bool
     ) -> None:
         accept_cert = accept_cert and _has_certificate(raw_line)
-        accept_carve = accept_carve and _has_http_body(raw_line)
+        accept_carve = accept_carve and self.carve_error is None and _has_http_body(raw_line)
         if not (accept_cert or accept_carve):
             return
         fields = _field_bounds(raw_line)
@@ -257,7 +257,12 @@ class FusedSession:
                 if cert is not None:
                     certs.append(cert)
         if accept_carve:
-            _consume_carve(raw_line, fields, acc)
+            try:
+                _consume_carve(raw_line, fields, acc)
+            except Exception as exc:
+                # The standalone runner marks this as a carve failure. The
+                # shared reader still owns the TLS rows that follow this body.
+                self.carve_error = CarveError(f"Could not process carved HTTP body: {exc}")
 
     def _consume_timeout_output(self, exc: subprocess.TimeoutExpired, acc: CarveAccumulator, certs: list) -> None:
         if acc.lines_read or certs or not exc.output:
@@ -269,11 +274,15 @@ class FusedSession:
                 continue
             self._ingest(raw_line, acc, certs, accept_cert=True, accept_carve=True)
 
-    def _prepare_consumers(self) -> bool:
-        """Return whether both stages can share the read, or run the remaining stage."""
-        # Skip can change between the runner's scheduling decision and launch.
-        if self.tls_phase and self.tls_phase.should_skip():
-            self.tls_skipped = True
+    def _run_remaining_consumer(self) -> bool:
+        """Handle skips and deadlines before launch. Return whether fusion is unnecessary."""
+        self.tls_skipped = bool(self.tls_phase and self.tls_phase.should_skip())
+        deadline_expired = self.deadline is not None and self.deadline.expired()
+        carve_skipped = deadline_expired or bool(self.carve_phase and self.carve_phase.should_skip())
+        if deadline_expired:
+            self.carved = CarveResults(deadline_hit=True)
+            self.warnings.append(WARNING_JOB_DEADLINE)
+        if self.tls_skipped and not carve_skipped:
             phase = self.carve_phase
             if phase and self.deadline is not None:
                 phase = DeadlinePhaseHandle(phase, self.deadline)
@@ -287,27 +296,23 @@ class FusedSession:
                 self.carve_error = CarveError(str(exc))
             finally:
                 _FUSED.reset(token)
-            return False
-        deadline_expired = self.deadline is not None and self.deadline.expired()
-        if deadline_expired or (self.carve_phase and self.carve_phase.should_skip()):
+        elif carve_skipped and not self.tls_skipped:
             self.certificates = extract_certificates_tshark(self.pcap_path, self.tls_phase)
-            if deadline_expired:
-                self.carved = CarveResults(deadline_hit=True)
-                self.warnings.append(WARNING_JOB_DEADLINE)
-            return False
-        try:
-            Path(self.out_dir).mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self.carve_error = CarveError(f"Could not create the carve output directory: {exc}")
-            self.certificates = extract_certificates_tshark(self.pcap_path, self.tls_phase)
-            return False
-        return True
+        return self.tls_skipped or carve_skipped
 
     def _execute(self) -> None:
         from app.security.parser_exec import parser_command
         from app.utils.common import find_bin
 
-        if not self._prepare_consumers():
+        if self._run_remaining_consumer():
+            return
+        try:
+            Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.carve_error = CarveError(f"Could not create the carve output directory: {exc}")
+            self.tls_skipped = bool(self.tls_phase and self.tls_phase.should_skip())
+            if not self.tls_skipped:
+                self.certificates = extract_certificates_tshark(self.pcap_path, self.tls_phase)
             return
         tshark = find_bin("tshark", cfg_key="cfg_tshark_bin")
         if not tshark:
@@ -317,7 +322,7 @@ class FusedSession:
             self.certificates = CertificateResults()
             return
 
-        self.command = fused_tshark_command(tshark, self.pcap_path)
+        command = fused_tshark_command(tshark, self.pcap_path)
         if self.tls_phase:
             self.tls_phase.set(10, "Extracting TLS certificates...")
         if self.carve_phase:
@@ -338,7 +343,12 @@ class FusedSession:
         use_process_group = os.name == "posix"
 
         try:
-            argv, env = parser_command(self.command)
+            argv, env = parser_command(command)
+            # A Skip can arrive while the output directory or launcher is
+            # being prepared. Decide again at the parser launch boundary.
+            if self._run_remaining_consumer():
+                return
+            self.command = command
             proc = subprocess.Popen(
                 argv,
                 env=env,
@@ -369,16 +379,29 @@ class FusedSession:
 
             def _terminate() -> None:
                 try:
-                    if group_id is not None:
-                        os.killpg(group_id, signal.SIGKILL)
-                    else:
+                    if group_id is None:
                         proc.kill()
+                        return
+                    # Reap a naturally exited leader before signalling its
+                    # group. The group can outlive the leader and hold pipes.
+                    proc.poll()
+                    try:
+                        os.killpg(group_id, signal.SIGKILL)
+                    except PermissionError:
+                        # macOS can report EPERM if the leader exited between
+                        # poll and killpg. Reap it and retry for descendants.
+                        if proc.poll() is None:
+                            proc.kill()
+                        else:
+                            os.killpg(group_id, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except PermissionError as exc:
+                    logger.warning("Could not terminate the tshark parser: %s", exc)
 
             def _kill() -> None:
                 nonlocal carve_waiting_at_watchdog
-                carve_waiting_at_watchdog = not (carve_capped or carve_skipped)
+                carve_waiting_at_watchdog = not (carve_capped or carve_skipped or self.carve_error is not None)
                 timed_out.set()
                 _terminate()
 
@@ -415,7 +438,9 @@ class FusedSession:
                     if not carve_timed_out and self.carve_phase and self.carve_phase.should_skip():
                         carve_skipped = True
                     accept_cert = not tls_timed_out
-                    accept_carve = not (carve_capped or carve_skipped or carve_timed_out)
+                    accept_carve = not (
+                        carve_capped or carve_skipped or carve_timed_out or self.carve_error is not None
+                    )
                     if not accept_cert and not accept_carve:
                         skipped_early = True
                         break
@@ -478,7 +503,9 @@ class FusedSession:
             self.warnings.append(WARNING_CARVE_TRUNCATED)
 
         if proc is not None and proc.returncode not in (0, None):
-            if not (carve_timed_out or carve_capped or carve_skipped or skipped_early or acc.results):
+            if self.carve_error is None and not (
+                carve_timed_out or carve_capped or carve_skipped or skipped_early or acc.results
+            ):
                 if proc.returncode == 127:
                     self.carve_error = CarveError("tshark exec failed: parser launcher could not start tshark (rc=127)")
                 else:

@@ -140,6 +140,35 @@ def test_stock_logs_still_call_tshark():
     extract.assert_called_once()
 
 
+def test_reused_zeek_certificate_alert_uses_its_own_server_observation():
+    tables = _covered_tables()
+    ssl = tables["ssl.log"]
+    second = ssl.iloc[0].to_dict()
+    second.update(
+        {
+            "frame.time_epoch": "1700000060.0",
+            "frame.number": 29,
+            "id.resp_h": "203.0.113.10",
+            "id.resp_p": 8443,
+            "server_name": "other.example",
+            "uid": "Czeek2",
+        }
+    )
+    tables["ssl.log"] = pd.concat([ssl, pd.DataFrame([second])], ignore_index=True)
+    result = analyze_certificates(zeek_tables=tables)
+
+    assert result["unique_fingerprints"] == 1
+    alerts = {alert["dst_ip"]: alert for alert in result["certificate_alerts"] if alert["type"] == "self_signed"}
+    assert set(alerts) == {"203.0.113.9", "203.0.113.10"}
+    alert = alerts["203.0.113.10"]
+    assert alert["dst_port"] == 8443
+    assert alert["server_name"] == "other.example"
+    assert alert["timestamp"] == datetime.fromtimestamp(1700000060, tz=timezone.utc).isoformat()
+    assert alert["evidence"][0]["uid"] == "Czeek2"
+    assert alert["evidence"][0]["frames"] == [29]
+    assert alert["evidence"][0]["t0"] == 1700000060.0
+
+
 def test_unmatched_leaf_requires_deep_extraction():
     tables = _covered_tables()
     tables["ssl.log"].loc[0, "fingerprint_sha256"] = "cd" * 32

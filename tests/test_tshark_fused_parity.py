@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from errno import EIO, EPERM
 from pathlib import Path
 from unittest.mock import patch
 
@@ -188,6 +189,9 @@ def test_zeek_first_exact_fields_reproduce_fixture_tls_records(tmp_path):
         assert evidence["source"] == "zeek.ssl"
         assert evidence["frames"] == [cert.frame_number]
         assert evidence["t0"] == cert.observed_at.timestamp()
+        expected_alert.update(
+            dst_port=cert.dst_port, server_name=cert.server_name, timestamp=cert.observed_at.isoformat()
+        )
     assert actual == expected
 
 
@@ -379,7 +383,7 @@ def test_fused_early_exit_closes_stdout_from_descendant_of_exited_wrapper(tmp_pa
 
     monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 3)
-    session = FusedSession("dummy.pcap", str(tmp_path / "fused"), carve_phase=FakePhase(skip_after=1))
+    session = FusedSession("dummy.pcap", str(tmp_path / "fused"), carve_phase=FakePhase(skip_after=2))
     with patch("subprocess.Popen", side_effect=child):
         session.run_once()
 
@@ -425,19 +429,35 @@ def test_runner_keeps_tls_when_carve_output_directory_is_unavailable(tmp_path, m
     assert result.carved_items == []
 
 
-@pytest.mark.parametrize("skip_after", [0, 1], ids=["pre-skipped", "skipped-at-launch"])
+@pytest.mark.parametrize("skip_after", [0, 1, None], ids=["pre-skipped", "skipped-at-launch", "skipped-during-setup"])
 def test_runner_skipped_tls_uses_carve_filter_and_timeout(tmp_path, monkeypatch, skip_after):
     from app import config as C
     from app.pipeline.runner import WARNING_CARVE_TIMEOUT, WARNING_TLS_CERTS_TIMEOUT
     from tests.test_carve_streaming import FakePhase
 
+    skip_during_setup = threading.Event()
+    carve_root = tmp_path / "carved"
+    real_mkdir = Path.mkdir
+
+    def mkdir(path, *args, **kwargs):
+        result = real_mkdir(path, *args, **kwargs)
+        if path.parent == carve_root:
+            skip_during_setup.set()
+        return result
+
+    class SkipTLSPhase(FakePhase):
+        def should_skip(self):
+            return skip_during_setup.is_set() or super().should_skip()
+
     class SkipTLS:
         def start_phase(self, title):
-            return FakePhase(skip_after=skip_after if title == "TLS Certificate Analysis" else None)
+            return SkipTLSPhase(skip_after=skip_after) if title == "TLS Certificate Analysis" else FakePhase()
 
     capture = tmp_path / "mixed.pcap"
     write_capture(capture, size_bytes=256 * 1024, seed=20261130)
-    monkeypatch.setattr(C, "CARVE_DIR", tmp_path / "carved")
+    monkeypatch.setattr(C, "CARVE_DIR", carve_root)
+    if skip_after is None:
+        monkeypatch.setattr(Path, "mkdir", mkdir)
     monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.25)
     monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 3)
     real_popen = subprocess.Popen
@@ -457,6 +477,122 @@ def test_runner_skipped_tls_uses_carve_filter_and_timeout(tmp_path, monkeypatch,
     assert len(commands) == 1 and "tls.handshake.certificate" not in commands[0]
     assert "http && http.file_data" in commands[0]
     assert time.monotonic() - start < 2
+
+
+def test_runner_keeps_later_tls_rows_after_carve_cleanup_io_error(tmp_path, monkeypatch):
+    from app import config as C
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import WARNING_CARVE_FAILED, WARNING_TLS_CERTS_FAILED
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    expected_tls = analyze_certificates(pcap_path=capture)
+    raw = subprocess.check_output(fused_tshark_command(shutil.which("tshark"), str(capture)), text=True)
+    first_bodies = [line for line in raw.splitlines(keepends=True) if not line.rstrip().endswith("|")][:2]
+    cert_rows = [line for line in raw.splitlines(keepends=True) if line.rstrip().endswith("|")]
+    payload = "".join(first_bodies + cert_rows)
+    script = f"import sys; sys.stdout.write({payload!r})"
+    real_unlink = Path.unlink
+    real_popen = subprocess.Popen
+    cleanup_errors = []
+    launched = []
+
+    def unlink(path, *args, **kwargs):
+        if path.name.startswith(".carve-"):
+            cleanup_errors.append(path)
+            raise OSError(EIO, "test carve cleanup failure")
+        return real_unlink(path, *args, **kwargs)
+
+    def child(argv, **kwargs):
+        launched.append(argv)
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(C, "CARVE_DIR", tmp_path / "carved")
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with patch("subprocess.Popen", side_effect=child):
+        result = _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, CallbackProgress(lambda _event: None))
+
+    assert len(launched) == 1 and "tls.handshake.certificate" in launched[0] and "http.file_data" in launched[0]
+    assert len(cleanup_errors) == 1
+    assert WARNING_CARVE_FAILED in result.warnings
+    assert WARNING_TLS_CERTS_FAILED not in result.warnings
+    assert result.tls_analysis["certificates"] == expected_tls["certificates"]
+    assert result.tls_analysis["certificate_alerts"] == expected_tls["certificate_alerts"]
+    assert result.carved_items == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX process group")
+@pytest.mark.parametrize("exit_race", [False, True], ids=["already-exited", "exits-at-kill"])
+def test_fused_watchdog_reaps_naturally_exited_parser(tmp_path, monkeypatch, exit_race):
+    import os
+
+    from app import config as C
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    raw = subprocess.check_output(fused_tshark_command(shutil.which("tshark"), str(capture)), text=True)
+    rows = raw.splitlines(keepends=True)
+    body = next(row for row in rows if not row.rstrip().endswith("|"))
+    cert_row = next(row for row in rows if row.rstrip().endswith("|"))
+    script = f"import sys; sys.stdout.write({(body + cert_row)!r})"
+    done = threading.Event()
+    watchdog_errors = []
+    polls = []
+    real_timer = threading.Timer
+    real_popen = subprocess.Popen
+    real_killpg = os.killpg
+    process = None
+
+    def child(_argv, **kwargs):
+        nonlocal process
+        process = real_popen([sys.executable, "-c", script], **kwargs)
+        # Synchronize on child shutdown without reaping it. This keeps host
+        # load from turning the reap race into a parser startup timeout.
+        assert process.stderr.read() == ""
+        poll = process.poll
+
+        def poll_at_exit():
+            polls.append(True)
+            return None if exit_race and len(polls) == 1 else poll()
+
+        process.poll = poll_at_exit
+        return process
+
+    def killpg(group, sig):
+        if process.returncode is None:
+            raise PermissionError(EPERM, "macOS process group with an unreaped leader")
+        return real_killpg(group, sig)
+
+    def timer(interval, callback):
+        def fire():
+            try:
+                callback()
+            except OSError as exc:
+                watchdog_errors.append(exc)
+            finally:
+                done.set()
+
+        return real_timer(interval, fire)
+
+    class PauseCarve:
+        def should_skip(self):
+            return False
+
+        def set(self, _percent, message):
+            if message == "Carved 1":
+                assert done.wait(5)
+
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(os, "killpg", killpg)
+    session = FusedSession(str(capture), str(tmp_path / "fused"), carve_phase=PauseCarve())
+    with patch("subprocess.Popen", side_effect=child), patch("threading.Timer", side_effect=timer):
+        session.run_once()
+
+    assert done.is_set()
+    assert watchdog_errors == []
+    assert process.returncode == 0
+    assert len(session.carved) == len(session.certificates) == 1
 
 
 def test_runner_fused_session_launches_one_tshark(tmp_path, monkeypatch):

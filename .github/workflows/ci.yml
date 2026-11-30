@@ -203,11 +203,17 @@ jobs:
         run: |
           # The Dockerfile default (2) suits small local machines; hosted runners have more cores.
           echo "zeek=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Resolve Wolfi package index snapshot
+        id: wolfi
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: sh scripts/ci_native_acceptance.sh resolve-wolfi-toolchain
       - name: Compute content-addressed native build cache keys
         id: cache-keys
         env:
           ARCH: ${{ matrix.arch }}
           ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
         run: sh scripts/ci_native_acceptance.sh native-cache-keys
       - name: Build and cache Zeek stage
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -218,6 +224,8 @@ jobs:
           outputs: type=cacheonly
           build-args: |
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+            WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
+            WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
           cache-from: type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
           cache-to: type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }},mode=max
       - name: Build and cache TShark stage
@@ -227,6 +235,9 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: wireshark-builder
           outputs: type=cacheonly
+          build-args: |
+            WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
+            WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
           cache-from: type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
           cache-to: type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }},mode=max
       - name: Build canonical test image
@@ -239,11 +250,13 @@ jobs:
           load: true
           build-args: |
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+            WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
+            WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
           cache-from: |
             type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
             type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
-            type=gha,scope=pcap-hunter-${{ matrix.arch }}
-          cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
+            type=gha,scope=pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}
+          cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }},mode=max
       - name: Python checks and offline PDF/security tests
         run: sh scripts/ci_native_acceptance.sh run-test-image
       - name: Build frontend and test browser logic
@@ -254,6 +267,8 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
+          WOLFI_APK_ARCH: ${{ steps.wolfi.outputs.apk_arch }}
         run: sh scripts/ci_native_acceptance.sh build-runtime-candidate
       - name: Real per-job filesystem, process and network isolation controls
         run: sh scripts/ci_native_acceptance.sh worker-isolation
@@ -306,9 +321,12 @@ jobs:
           "$RUNNER_TEMP/uv-venv/bin/uv" pip install --python "$RUNNER_TEMP/test-venv/bin/python" \
             --no-deps --no-build-isolation --require-hashes -r requirements-test.lock
       - name: Run known-answer corpus ratchet and report
+        shell: bash
         run: |
+          set -o pipefail
           PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" -m pytest tests/test_corpus_detection.py -v
-          PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" scripts/corpus_report.py | tee -a "$GITHUB_STEP_SUMMARY"
+          PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" scripts/corpus_report.py > "$RUNNER_TEMP/corpus-report.txt"
+          cat "$RUNNER_TEMP/corpus-report.txt" >> "$GITHUB_STEP_SUMMARY"
 
   benchmark:
     name: Pipeline benchmark
@@ -324,11 +342,17 @@ jobs:
       - name: Size the Zeek source build to the runner
         id: build-jobs
         run: echo "zeek=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Resolve Wolfi package index snapshot
+        id: wolfi
+        env:
+          ARCH: amd64
+        run: sh scripts/ci_native_acceptance.sh resolve-wolfi-toolchain
       - name: Compute content-addressed native build cache keys
         id: cache-keys
         env:
           ARCH: amd64
           ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
         run: sh scripts/ci_native_acceptance.sh native-cache-keys
       - name: Load cached canonical test image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -340,24 +364,28 @@ jobs:
           load: true
           build-args: |
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+            WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
+            WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
           cache-from: |
             type=gha,scope=pcap-hunter-zeek-amd64-${{ steps.cache-keys.outputs.zeek }}
             type=gha,scope=pcap-hunter-tshark-amd64-${{ steps.cache-keys.outputs.tshark }}
-            type=gha,scope=pcap-hunter-amd64
+            type=gha,scope=pcap-hunter-amd64-${{ steps.wolfi.outputs.toolchain }}
       - name: Run offline benchmark contract tests and 10 MiB capture profile
+        shell: bash
         run: |
-          install -d -m 0777 .ci-benchmark
+          set -o pipefail
+          install -d -m 0777 ci-benchmark
           docker run --rm --init --network none --no-healthcheck \
-            -v "$PWD/.ci-benchmark:/bench-out:rw" \
+            -v "$PWD/ci-benchmark:/bench-out:rw" \
             --entrypoint sh pcap-hunter:test -c \
             'python -m pytest tests/test_bench_harness.py -v && python scripts/bench_pipeline.py --size 10MB --runs 1 --cache-dir /tmp/bench-cache --out /bench-out/bench-10mb.json' \
-            | tee .ci-benchmark/summary.txt
-          cat .ci-benchmark/summary.txt >> "$GITHUB_STEP_SUMMARY"
+            > ci-benchmark/summary.txt
+          cat ci-benchmark/summary.txt >> "$GITHUB_STEP_SUMMARY"
       - name: Upload benchmark report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pipeline-benchmark-amd64
-          path: .ci-benchmark/
+          path: ci-benchmark/
           if-no-files-found: error
           retention-days: 14

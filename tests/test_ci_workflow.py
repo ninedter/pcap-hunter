@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -256,8 +257,8 @@ def test_slow_path_preserves_native_matrix_corpus_and_benchmark() -> None:
     test_with = by_target["test"]
     assert "pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}" in test_with["cache-from"]
     assert "pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}" in test_with["cache-from"]
-    assert "pcap-hunter-${{ matrix.arch }}" in test_with["cache-from"]
-    assert "pcap-hunter-${{ matrix.arch }},mode=max" in test_with["cache-to"]
+    assert "pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}" in test_with["cache-from"]
+    assert "pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }},mode=max" in test_with["cache-to"]
 
     evidence_upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert evidence_upload["if"] == "always()"
@@ -281,7 +282,7 @@ def test_slow_path_preserves_native_matrix_corpus_and_benchmark() -> None:
     assert "cache-to" not in bench_build
     assert "pcap-hunter-zeek-amd64-${{ steps.cache-keys.outputs.zeek }}" in bench_build["cache-from"]
     assert "pcap-hunter-tshark-amd64-${{ steps.cache-keys.outputs.tshark }}" in bench_build["cache-from"]
-    assert "pcap-hunter-amd64" in bench_build["cache-from"]
+    assert "pcap-hunter-amd64-${{ steps.wolfi.outputs.toolchain }}" in bench_build["cache-from"]
 
     bench_run = _job_run_text(bench)
     assert "--network none" in bench_run
@@ -342,6 +343,8 @@ def _run_cache_keys(
     *,
     arch: str = "amd64",
     zeek_jobs: str = "4",
+    toolchain: str = "a" * 64,
+    context: Path | None = None,
 ) -> dict[str, str]:
     with tempfile.TemporaryDirectory() as out_dir:
         out_file = Path(out_dir) / "github_output.txt"
@@ -349,10 +352,13 @@ def _run_cache_keys(
             **os.environ,
             "ARCH": arch,
             "ZEEK_BUILD_JOBS": zeek_jobs,
+            "WOLFI_TOOLCHAIN_ID": toolchain,
             "DOCKERFILE_PATH": str(dockerfile),
             "NATIVE_COMPONENTS_PATH": str(components),
             "GITHUB_OUTPUT": str(out_file),
         }
+        if context is not None:
+            env["NATIVE_CONTEXT"] = str(context)
         subprocess.run(
             ["sh", str(ACCEPTANCE_SCRIPT), "native-cache-keys"],
             check=True,
@@ -382,6 +388,9 @@ def test_native_cache_key_invalidates_on_any_binary_input_change() -> None:
         components = root / "native-components.json"
         dockerfile.write_text(original_dockerfile, encoding="utf-8")
         components.write_text(original_components, encoding="utf-8")
+        script_dir = root / "docker"
+        script_dir.mkdir()
+        (script_dir / "verify_wolfi_toolchain.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
         base = _run_cache_keys(dockerfile, components, arch="amd64", zeek_jobs="4")
         assert set(base.keys()) == {"zeek", "tshark"}
@@ -503,6 +512,494 @@ def test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle()
         assert unknown.returncode != 0
 
 
+_TOOLCHAIN_A = "a" * 64
+_TOOLCHAIN_B = "b" * 64
+_ACCEPTANCE_LINE = re.compile(r"^sh scripts/ci_native_acceptance\.sh ([a-z0-9-]+)$")
+_SUCCESS_LINE = re.compile(r'^test "\$([A-Za-z0-9_]+)" = "?success"?$')
+
+
+def _executable_lines(text: str) -> list[str]:
+    """Return shell lines that actually run, dropping blanks and comments."""
+    lines = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lines.append(stripped)
+    return lines
+
+
+def _acceptance_subcommands(job: dict) -> list[str]:
+    found = []
+    for step in job.get("steps", []):
+        for line in _executable_lines(step.get("run", "")):
+            match = _ACCEPTANCE_LINE.fullmatch(line)
+            if match:
+                found.append(match.group(1))
+    return found
+
+
+def _assert_acceptance_steps(job: dict, label: str) -> None:
+    found = [cmd for cmd in _acceptance_subcommands(job) if cmd in SHARED_ACCEPTANCE_SUBCOMMANDS]
+    assert found == list(SHARED_ACCEPTANCE_SUBCOMMANDS), (
+        f"{label} acceptance steps must be executable commands in order, not comments or surrounding text"
+    )
+
+
+def _transitive_needs(jobs: dict, root: str) -> set[str]:
+    seen: set[str] = set()
+    stack = list(_needs_list(jobs[root]))
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        if name not in jobs:
+            raise AssertionError(f"{root} needs missing job {name}")
+        seen.add(name)
+        stack.extend(_needs_list(jobs[name]))
+    return seen
+
+
+def _assert_acyclic(jobs: dict) -> None:
+    color: dict[str, str] = {}
+
+    def walk(name: str) -> None:
+        state = color.get(name, "white")
+        if state == "gray":
+            raise AssertionError(f"dependency cycle involving {name}")
+        if state == "black":
+            return
+        if name not in jobs:
+            raise AssertionError(f"needs missing job {name}")
+        color[name] = "gray"
+        for dep in _needs_list(jobs[name]):
+            walk(dep)
+        color[name] = "black"
+
+    for name in jobs:
+        walk(name)
+
+
+def _assert_required_gate(workflow: dict) -> None:
+    """Reject cycles, disabled jobs, a renamed check, and partial success comparisons."""
+    jobs = workflow["jobs"]
+    assert "test" in jobs
+    # The branch-protection check name is the job id unless `name:` overrides it.
+    assert jobs["test"].get("name", "test") == "test"
+    expected_jobs = FAST_REQUIRED_JOBS | SLOW_NON_REQUIRED_JOBS | {"test"}
+    assert set(jobs) == expected_jobs
+    _assert_acyclic(jobs)
+
+    test_job = jobs["test"]
+    assert set(_needs_list(test_job)) == FAST_REQUIRED_JOBS
+    assert _transitive_needs(jobs, "test") == FAST_REQUIRED_JOBS
+    assert test_job.get("if") == "always()"
+
+    for job_name, job in jobs.items():
+        if job_name == "test":
+            continue
+        assert "if" not in job, f"{job_name} condition would skip the job: {job.get('if')}"
+        assert str(job.get("continue-on-error", "false")) != "true"
+
+    for job_name in FAST_REQUIRED_JOBS:
+        assert _transitive_needs(jobs, job_name).isdisjoint(SLOW_NON_REQUIRED_JOBS | {"test"})
+
+    gate = test_job["steps"][0]
+    env = gate.get("env", {})
+    checked = set()
+    for line in _executable_lines(gate.get("run", "")):
+        match = _SUCCESS_LINE.fullmatch(line)
+        if match:
+            checked.add(match.group(1))
+    for fast_job in FAST_REQUIRED_JOBS:
+        expected_expr = "${{ needs." + fast_job + ".result }}"
+        variables = [name for name, value in env.items() if value == expected_expr]
+        assert variables, f"test gate does not read {fast_job}.result"
+        assert any(name in checked for name in variables), f"test gate does not require {fast_job} success"
+
+
+def _logical_dockerfile_lines(text: str) -> list[str]:
+    logical: list[str] = []
+    buffer = ""
+    for line in text.splitlines():
+        if buffer:
+            buffer = buffer + " " + line.strip()
+        else:
+            buffer = line.strip()
+        if buffer.endswith("\\"):
+            buffer = buffer[:-1].rstrip()
+            continue
+        logical.append(buffer)
+        buffer = ""
+    if buffer:
+        logical.append(buffer)
+    return logical
+
+
+def _cache_scopes(value: str) -> list[str]:
+    scopes = []
+    for line in value.splitlines():
+        stripped = line.strip().rstrip(",")
+        if "scope=" not in stripped:
+            continue
+        scopes.append(stripped.split("scope=", 1)[1].split(",", 1)[0])
+    return scopes
+
+
+def _run_resolve(apkindex: Path, *, arch: str = "amd64") -> dict[str, str]:
+    with tempfile.TemporaryDirectory() as out_dir:
+        out_file = Path(out_dir) / "github_output.txt"
+        env = {
+            **os.environ,
+            "ARCH": arch,
+            "WOLFI_APKINDEX_FILE": str(apkindex),
+            "GITHUB_OUTPUT": str(out_file),
+        }
+        completed = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "resolve-wolfi-toolchain"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert completed.returncode == 0, completed.stderr
+        parsed = {}
+        for line in out_file.read_text(encoding="utf-8").splitlines():
+            key, value = line.split("=", 1)
+            parsed[key] = value
+        return parsed
+
+
+def test_dockerfile_native_package_installs_are_bound_to_the_toolchain_snapshot() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "id=pcap-zeek-9.0.1-${TARGETARCH}-${WOLFI_TOOLCHAIN_ID}" in dockerfile
+    apk_runs = [
+        line
+        for line in _logical_dockerfile_lines(dockerfile)
+        if line.startswith("RUN ") and re.search(r"\bapk\b", line)
+    ]
+    assert apk_runs, "Dockerfile should install Wolfi packages"
+    for run in apk_runs:
+        assert "WOLFI_TOOLCHAIN_ID" in run, f"apk install is not bound to the toolchain snapshot: {run[:160]}"
+
+
+def test_native_builds_import_only_toolchain_scoped_caches() -> None:
+    workflow = _load_yaml(CI_WORKFLOW)
+    release = _load_yaml(RELEASE_WORKFLOW)
+    toolchain_scope = "pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}"
+    bare_scopes = {
+        "pcap-hunter-${{ matrix.arch }}",
+        "pcap-hunter-amd64",
+        "pcap-hunter-arm64",
+    }
+
+    for label, job, broad_scope in (
+        ("ci platform-test", workflow["jobs"]["platform-test"], toolchain_scope),
+        ("ci benchmark", workflow["jobs"]["benchmark"], "pcap-hunter-amd64-${{ steps.wolfi.outputs.toolchain }}"),
+        ("release publish", release["jobs"]["publish"], toolchain_scope),
+    ):
+        assert any(
+            line == "sh scripts/ci_native_acceptance.sh resolve-wolfi-toolchain"
+            for step in job["steps"]
+            for line in _executable_lines(step.get("run", ""))
+        ), label
+        builds = [step for step in job["steps"] if step.get("uses", "").startswith("docker/build-push-action@")]
+        assert builds, label
+        job_scopes = []
+        for step in builds:
+            build_args = step["with"].get("build-args", "")
+            assert "WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}" in build_args, label
+            assert "WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}" in build_args, label
+            assert "unpinned" not in build_args
+            scopes = []
+            for key in ("cache-from", "cache-to"):
+                if key in step["with"]:
+                    scopes.extend(_cache_scopes(step["with"][key]))
+            assert scopes, label
+            assert bare_scopes.isdisjoint(scopes), (label, scopes)
+            job_scopes.extend(scopes)
+        assert broad_scope in job_scopes, (label, job_scopes)
+        if label != "ci benchmark":
+            candidate = next(step for step in job["steps"] if "build-runtime-candidate" in step.get("run", ""))
+            assert candidate["env"]["WOLFI_TOOLCHAIN_ID"] == "${{ steps.wolfi.outputs.toolchain }}"
+            assert candidate["env"]["WOLFI_APK_ARCH"] == "${{ steps.wolfi.outputs.apk_arch }}"
+    script = ACCEPTANCE_SCRIPT.read_text(encoding="utf-8")
+    assert '--build-arg "WOLFI_TOOLCHAIN_ID=$WOLFI_TOOLCHAIN_ID"' in script
+    assert '--build-arg "WOLFI_APK_ARCH=$WOLFI_APK_ARCH"' in script
+
+
+def test_resolve_wolfi_toolchain_hashes_the_snapshot_as_a_standalone_digest() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "APKINDEX.tar.gz"
+        index.write_bytes(b"wolfi-index-v1")
+        digest = hashlib.sha256(b"wolfi-index-v1").hexdigest()
+        amd64 = _run_resolve(index, arch="amd64")
+        assert amd64["toolchain"] == digest
+        assert amd64["apk_arch"] == "x86_64"
+        arm64 = _run_resolve(index, arch="arm64")
+        assert arm64["apk_arch"] == "aarch64"
+        assert arm64["toolchain"] == digest
+
+        index.write_bytes(b"wolfi-index-v2")
+        changed = _run_resolve(index, arch="amd64")
+        assert changed["toolchain"] == hashlib.sha256(b"wolfi-index-v2").hexdigest()
+        assert changed["toolchain"] != digest
+
+
+def test_native_cache_keys_follow_toolchain_snapshot_and_copied_inputs() -> None:
+    dockerfile_src = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    components_src = (REPO_ROOT / "docker" / "native-components.json").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dockerfile = root / "Dockerfile"
+        dockerfile.write_text(dockerfile_src, encoding="utf-8")
+        docker_dir = root / "docker"
+        docker_dir.mkdir()
+        components = docker_dir / "native-components.json"
+        components.write_text(components_src, encoding="utf-8")
+        script = docker_dir / "verify_wolfi_toolchain.sh"
+        script.write_text("#!/bin/sh\necho base\n", encoding="utf-8")
+
+        base = _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
+        assert base == _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
+        other = _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_B, context=root)
+        assert other["zeek"] != base["zeek"]
+        assert other["tshark"] != base["tshark"]
+
+        script.write_text("#!/bin/sh\necho changed\n", encoding="utf-8")
+        script_change = _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
+        assert script_change["zeek"] != base["zeek"]
+        assert script_change["tshark"] != base["tshark"]
+        script.write_text("#!/bin/sh\necho base\n", encoding="utf-8")
+
+        zeek_patch = dockerfile_src.replace(
+            "FROM native-base AS zeek-builder\n",
+            "FROM native-base AS zeek-builder\nCOPY docker/zeek.patch /tmp/zeek.patch\n",
+            1,
+        )
+        dockerfile.write_text(zeek_patch, encoding="utf-8")
+        missing = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "native-cache-keys"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "ARCH": "amd64",
+                "ZEEK_BUILD_JOBS": "4",
+                "WOLFI_TOOLCHAIN_ID": _TOOLCHAIN_A,
+                "DOCKERFILE_PATH": str(dockerfile),
+                "NATIVE_COMPONENTS_PATH": str(components),
+                "NATIVE_CONTEXT": str(root),
+            },
+        )
+        assert missing.returncode != 0, missing.stdout
+
+        patch = docker_dir / "zeek.patch"
+        patch.write_text("patch-v1\n", encoding="utf-8")
+        with_patch = _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
+        patch.write_text("patch-v2\n", encoding="utf-8")
+        changed_patch = _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
+        assert changed_patch["zeek"] != with_patch["zeek"]
+        assert changed_patch["tshark"] == with_patch["tshark"]
+
+
+def test_native_cache_keys_fail_when_the_hash_utility_fails() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "sha256sum"
+        stub.write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
+        stub.chmod(0o755)
+        dockerfile = root / "Dockerfile"
+        dockerfile.write_text((REPO_ROOT / "Dockerfile").read_text(encoding="utf-8"), encoding="utf-8")
+        docker_dir = root / "docker"
+        docker_dir.mkdir()
+        components = docker_dir / "native-components.json"
+        components.write_text(
+            (REPO_ROOT / "docker" / "native-components.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (docker_dir / "verify_wolfi_toolchain.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        out_file = root / "github_output.txt"
+        out_file.write_text("", encoding="utf-8")
+        completed = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "native-cache-keys"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "ARCH": "amd64",
+                "ZEEK_BUILD_JOBS": "4",
+                "WOLFI_TOOLCHAIN_ID": _TOOLCHAIN_A,
+                "DOCKERFILE_PATH": str(dockerfile),
+                "NATIVE_COMPONENTS_PATH": str(components),
+                "NATIVE_CONTEXT": str(root),
+                "GITHUB_OUTPUT": str(out_file),
+            },
+        )
+        assert completed.returncode == 42, completed.stderr
+        assert "zeek=" not in completed.stdout
+        assert "tshark=" not in completed.stdout
+        assert "zeek=" not in out_file.read_text(encoding="utf-8")
+
+
+def test_require_evidence_fails_explicitly_when_the_size_utility_fails() -> None:
+    required_files = (
+        "runner.txt",
+        "tested-commit.txt",
+        "runtime-image.txt",
+        "native-runtime.json",
+        "native-controls.json",
+        "runtime-scan.json",
+        "sbom.json",
+        "native-components.json",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        evidence = root / "evidence"
+        evidence.mkdir()
+        for name in required_files:
+            content = '{"bomFormat": "CycloneDX"}\n' if name == "sbom.json" else "ok\n"
+            (evidence / name).write_text(content, encoding="utf-8")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        wc = bin_dir / "wc"
+        wc.write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
+        wc.chmod(0o755)
+        completed = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "EVIDENCE_DIR": str(evidence),
+            },
+        )
+        assert completed.returncode == 42, completed.stderr
+        assert "failed to measure SBOM size" in completed.stderr
+
+
+def test_gate_checker_rejects_cycles_masked_jobs_and_partial_success_checks() -> None:
+    workflow = _load_yaml(CI_WORKFLOW)
+    _assert_required_gate(workflow)
+
+    def rejected(mutate) -> None:
+        mutated = json.loads(json.dumps(workflow))
+        mutate(mutated)
+        try:
+            _assert_required_gate(mutated)
+        except AssertionError:
+            return
+        raise AssertionError("gate checker accepted a broken workflow")
+
+    def depend_on_platform(mutated: dict) -> None:
+        mutated["jobs"]["python-fast"]["needs"] = ["platform-test"]
+
+    def cycle_through_test(mutated: dict) -> None:
+        mutated["jobs"]["quick"]["needs"] = ["test"]
+
+    def disable_corpus(mutated: dict) -> None:
+        mutated["jobs"]["corpus-ratchet"]["if"] = "${{ false }}"
+
+    def rename_check(mutated: dict) -> None:
+        mutated["jobs"]["test"]["name"] = "fast-gate"
+
+    def drop_python_comparison(mutated: dict) -> None:
+        step = mutated["jobs"]["test"]["steps"][0]
+        step["run"] = "\n".join(line for line in step["run"].splitlines() if "PYTHON_FAST_RESULT" not in line)
+
+    rejected(depend_on_platform)
+    rejected(cycle_through_test)
+    rejected(disable_corpus)
+    rejected(rename_check)
+    rejected(drop_python_comparison)
+
+
+def test_acceptance_steps_are_executable_commands_in_order() -> None:
+    ci_platform = _load_yaml(CI_WORKFLOW)["jobs"]["platform-test"]
+    release_publish = _load_yaml(RELEASE_WORKFLOW)["jobs"]["publish"]
+    _assert_acceptance_steps(ci_platform, "ci.yml:platform-test")
+    _assert_acceptance_steps(release_publish, "release.yml:publish")
+
+    commented = json.loads(json.dumps(ci_platform))
+    for step in commented["steps"]:
+        lines = []
+        for line in step.get("run", "").splitlines():
+            if "native-controls" in line:
+                lines.append("# " + line)
+            else:
+                lines.append(line)
+        step["run"] = "\n".join(lines)
+    try:
+        _assert_acceptance_steps(commented, "commented native-controls")
+    except AssertionError:
+        return
+    raise AssertionError("a comment containing the acceptance command was treated as an invocation")
+
+
+def test_reporting_steps_cannot_mask_a_failed_producer() -> None:
+    jobs = _load_yaml(CI_WORKFLOW)["jobs"]
+    corpus = next(step for step in jobs["corpus-ratchet"]["steps"] if "corpus_report.py" in step.get("run", ""))
+    benchmark = next(step for step in jobs["benchmark"]["steps"] if "bench_pipeline.py" in step.get("run", ""))
+    for step in (corpus, benchmark):
+        assert step.get("shell") == "bash"
+        for line in _executable_lines(step.get("run", "")):
+            assert " | tee " not in f" {line} ", line
+            if "corpus_report.py" in line or "docker run" in line:
+                assert "|" not in line
+
+
+def test_verify_wolfi_toolchain_accepts_only_the_snapshot_digest() -> None:
+    script = REPO_ROOT / "docker" / "verify_wolfi_toolchain.sh"
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "APKINDEX.tar.gz"
+        payload = b"wolfi-index-bytes"
+        index.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        env = {**os.environ, "WOLFI_APKINDEX_FILE": str(index)}
+        matched = subprocess.run(
+            ["sh", str(script), digest, "x86_64"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert matched.returncode == 0, matched.stderr
+        mismatched = subprocess.run(
+            ["sh", str(script), "b" * 64, "aarch64"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert mismatched.returncode != 0
+        assert "does not match snapshot" in mismatched.stderr
+        unpinned = subprocess.run(
+            ["sh", str(script), "unpinned", "x86_64"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert unpinned.returncode == 0, unpinned.stderr
+
+
+def test_benchmark_upload_sees_a_visible_output_directory() -> None:
+    benchmark = _load_yaml(CI_WORKFLOW)["jobs"]["benchmark"]
+    upload = next(step for step in benchmark["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    path = upload["with"]["path"]
+    assert path == "ci-benchmark/"
+    assert not path.startswith(".")
+    run_text = "\n".join(_executable_lines(_job_run_text(benchmark)))
+    assert "ci-benchmark" in run_text
+    assert ".ci-benchmark" not in run_text
+
+
 if __name__ == "__main__":
     for test in (
         test_ci_workflow_triggers_concurrency_and_hardening,
@@ -513,5 +1010,16 @@ if __name__ == "__main__":
         test_ci_and_release_share_native_acceptance_script_without_inline_duplication,
         test_native_cache_key_invalidates_on_any_binary_input_change,
         test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle,
+        test_dockerfile_native_package_installs_are_bound_to_the_toolchain_snapshot,
+        test_native_builds_import_only_toolchain_scoped_caches,
+        test_resolve_wolfi_toolchain_hashes_the_snapshot_as_a_standalone_digest,
+        test_native_cache_keys_follow_toolchain_snapshot_and_copied_inputs,
+        test_native_cache_keys_fail_when_the_hash_utility_fails,
+        test_require_evidence_fails_explicitly_when_the_size_utility_fails,
+        test_gate_checker_rejects_cycles_masked_jobs_and_partial_success_checks,
+        test_acceptance_steps_are_executable_commands_in_order,
+        test_reporting_steps_cannot_mask_a_failed_producer,
+        test_verify_wolfi_toolchain_accepts_only_the_snapshot_digest,
+        test_benchmark_upload_sees_a_visible_output_directory,
     ):
         test()

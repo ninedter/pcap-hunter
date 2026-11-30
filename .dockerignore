@@ -6,6 +6,7 @@ docs/**
 !docs/*.md
 !docs/**/*.md
 docs/reviews/**
+docs/superpowers/**
 !docs/api/openapi.json
 !docs/api/ui-openapi.json
 !docs/benchmarks/*.json

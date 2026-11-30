@@ -154,7 +154,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 多 PCAP 批次處理
 - **多檔案上傳** — 同時上傳並分析多個 PCAP 檔案。
-- **經驗證的串流檔案上傳** — 共用的串流 multipart 解析器會直接將請求區塊寫入 `./data/uploads` 下的 `.pcap`／`.pcapng` 目標檔案（不會另外暫存第二份副本），檢查單檔與批次上限及 Magic Bytes，若驗證或排程失敗會回滾已建立的檔案與暫存案件。
+- **經驗證的串流檔案上傳** — 共用的串流 multipart 解析器會直接將請求區塊寫入 預設上傳目錄 `./data/api_uploads` 下的 `.pcap`／`.pcapng` 目標檔案，檢查單檔與批次上限及 Magic Bytes，若驗證或排程失敗會回滾已建立的檔案與暫存案件。
 - **跨檔案關聯** — 偵測跨檔案共用的 IP、網域與 JA3 指紋。
 - **合併儀表板** — 彙整結果，附逐檔案詳細資訊卡與批次摘要。
 - **資源限制** — 每檔預設 2 GiB（可用 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 調整）、每批最多 50 個檔案且總計 5 GiB；瀏覽器會讀取伺服器提供的上限。
@@ -262,7 +262,7 @@ app/
 │   ├── key_auth.py  # 資料庫 + 環境變數認證流程
 │   ├── key_repository.py  # SQLite API 金鑰儲存
 │   ├── rate_limiter.py    # 逐金鑰滑動視窗速率限制
-│   └── queue.py     # 背景管道執行（ProcessPoolExecutor、forkserver）
+│   └── queue.py     # 舊版 API 工作程序模組的相容匯入路徑
 ├── contracts/       # 版本化持久化資料格式、分析 / TLS / UI Pydantic 傳輸合約
 ├── database/        # SQLite 連線輔助工具、user_version 結構遷移、Case / Analysis / Job / Evidence 儲存層
 ├── llm/             # LLM 用戶端、多供應商分派（providers.py）、訂閱 CLI / 輔助橋接程式
@@ -281,7 +281,7 @@ app/
 │   └── yara_scan.py # YARA 規則掃描（具時間預算上限）
 ├── reports/         # PDF 報告產生（WeasyPrint + SVG 圖表、charts.py 與 colors.py）
 ├── security/        # 網路對外連線政策、解析器環境與 rlimit 隔離、OPSEC 強化與資料清理
-├── services/        # 應用程式服務（finalize_analysis、RunSettings、DataPaths、lineage）
+├── services/        # 應用程式服務（jobs.py 共用佇列與工作程序集區、分析、設定、路徑）
 ├── threat_intel/    # MITRE ATT&CK 對應
 ├── web/             # 正式 FastAPI UI 服務、選用啟動 token、React 靜態檔案
 ├── ui/              # 選用舊版 Streamlit 介面（`pip install -e '.[legacy]'`）
@@ -335,9 +335,9 @@ Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入。若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。
-- 工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）會將 multipart 上傳請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp`（`TMPDIR=/app/upload-tmp`）中另外暫存第二份副本。請確保實際資料綁定掛載（`./data` 或 `PCAP_HUNTER_DATA_BIND`）具備足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決這些路徑的資料目錄已滿問題。相對地，限案件範圍的代理程式擷取提交端點（`POST /api/v1/agent/captures`）使用 FastAPI `UploadFile`／`request.form()`，會先透過 Starlette 暫存至 `TMPDIR`（`/app/upload-tmp`）再複製至 `./data/uploads`（上限 100 MiB），因此 `pcap-hunter-upload-tmp` 仍需保留空間供代理程式提交與工具暫存檔使用。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
-- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，但此旗標**只**停用整合 API 每小時清理對**已儲存案件**的自動過期刪除，**不會**保留磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3/JA3S 紀錄、關聯結果、時間軸與 IOC）保存在 SQLite 中，重新開啟分析或重新整理報告時不需依賴原始 Zeek log；而超過 7 天的原始 Zeek 執行目錄仍會在每次啟用 Zeek 的分析時清除，超過 30 天的提取檔執行目錄也會在下次酬載提取及 API 清理時清除。舊版平面目錄中的單獨檔案不在這項清理範圍；被清除的提取檔路徑將無法再存取。另請注意，每小時清理排程**僅**由 `pcap-hunter-api` 執行——若僅啟動 UI（不含 API），舊上傳檔、快取 PDF 與已完成工作不會有每小時自動清理。
-- 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
+- 工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）會將 multipart 上傳請求區塊**直接**串流寫入 預設目錄 `./data/api_uploads`（Compose 容器內為 `/app/data/api_uploads`）。可設定 `PCAP_HUNTER_API_UPLOADS_DIR` 指定其他目錄，並確認上傳目的地有足夠的可用空間。限案件範圍的代理程式擷取提交端點（`POST /api/v1/agent/captures`）先由 Starlette 解析 multipart 請求。較小的檔案暫存在記憶體，較大的檔案寫到 `TMPDIR`（Compose 容器內為 `/app/upload-tmp`）。複製到上傳目錄時，檔案大小上限為 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 與 100 MiB 中較小的值，先前的暫存檔仍可能超過此上限。請在 `pcap-hunter-upload-tmp` 為代理程式上傳與工具預留暫存空間。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
+- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，但此旗標**只**停用整合 API 每小時清理對**已儲存案件**的自動過期刪除，**不會**保留磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3/JA3S 紀錄、關聯結果、時間軸與 IOC）保存在 SQLite 中，重新開啟分析或重新整理報告時不需依賴原始 Zeek log；而超過 7 天的原始 Zeek 執行目錄仍會在每次啟用 Zeek 的分析時清除，超過 30 天的提取檔執行目錄也會在下次酬載提取及 API 清理時清除。分析管道只會清理執行目錄。API 每小時清理也會移除提取目錄下已逾期的舊版獨立檔案。被清除的提取檔路徑將無法再存取。另請注意，每小時清理排程**僅**由 `pcap-hunter-api` 執行——若僅啟動 UI（不含 API），舊上傳檔、快取 PDF 與已完成工作不會有每小時自動清理。
+- 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份或還原前，請先暫停提交，停止 UI 與 API，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。其他仍會寫入資料的程序（包括代理程式啟動器）也要停止，並等候仍在執行的代理工作容器結束。請一併備份兩個具名 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
@@ -346,9 +346,9 @@ Compose 注意事項：
 
 > **這不是正式環境執行 v3 工作台的支援路徑。** **Docker（方案 A）**——或[預先建置的 GHCR 映像檔](install-prebuilt-image.md)——才是執行視覺導覽中 React 工作台的支援方式。需要在主機上執行工作台的開發者可使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
 >
-> **Streamlit 為選用舊版套件組：** 舊版 Streamlit 介面（`make run`、`app/main.py` + `app/ui/`）不在 `requirements-runtime.txt` 與正式 Docker 映像檔中（定義於 `requirements-legacy.txt`）。核心 PDF 與圖表產生已獨立於 `app/reports/`（`charts.py` 與 `colors.py`），不需依賴 Streamlit。只有在確實需要 `make run` 時，才安裝選用的 `legacy` 套件組（`pip install -e '.[legacy]'`）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）亦已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
+> **Streamlit 為選用舊版套件組：** 舊版 Streamlit 介面（`make run`、`app/main.py` + `app/ui/`）不在 `requirements-runtime.txt` 與正式 Docker 映像檔中（定義於 `requirements-legacy.txt`）。核心 PDF 與圖表產生已獨立於 `app/reports/`（`charts.py` 與 `colors.py`），不需依賴 Streamlit。若已安裝所需的系統套件，且只需要執行階段的 Python 套件，可執行 `python3 -m pip install -r requirements-runtime.txt`。需要 `make run` 時，可安裝 `legacy` 套件組（`pip install -e '.[legacy]'`）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）亦已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
 >
-> **Python：** 支援且經過測試的版本是 3.13——Docker 映像檔、CI 與含雜湊的 `requirements*.lock` 鎖定檔都以它為目標。獨立安裝程式是依 `requirements.txt` 中未鎖定的版本範圍安裝，而不是使用鎖定檔；CI 不會驗證其他直譯器版本。
+> **Python：** 支援且經過測試的版本是 3.13——Docker 映像檔、CI 與含雜湊的 `requirements*.lock` 鎖定檔都以它為目標。完整的開發安裝程式依 `requirements.txt` 中未鎖定的版本範圍安裝，包含執行階段、開發與舊版介面所需的套件。
 
 所有安裝邏輯都集中在單一跨平台腳本（`scripts/install.py`），它會偵測你的作業系統與套件管理器、安裝系統執行檔與 Python 套件，最後驗證一切就緒。
 
@@ -446,7 +446,7 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 **Settings → Data & retention** 會顯示保留中的案件、分析與 IOC 筆數以及資料保留狀態；瀏覽器工作台刻意不提供破壞性刪除操作。若需主動刪除案件，請使用整合 API 上需驗證的 `DELETE /api/v1/cases/{case_id}` 端點（需具備 `full` 權限的金鑰）。
 
-整合 API 會排程每小時執行一次清理，三類資料可分別設定保存期限（此每小時排程**僅**在 `pcap-hunter-api` 服務中執行；若為純 UI 部署，例如 `make run-web` 或僅啟動 `pcap-hunter-ui`，則不會有舊上傳檔、快取 PDF 或已完成工作的每小時清理，只會觸發分析管道對過期 Zeek 與提取檔執行目錄的每次執行清理）：已儲存案件預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` **只**保護 API 清理中的已儲存案件不會過期——原始封包檔、提取檔案與原始單次執行 Zeek log 目錄（不論此旗標是否啟用，皆於每次啟用 Zeek 的分析時清除超過 7 天的目錄，而持久化案件證據保留於 SQLite）仍依各自期限清理。若未設定對應的新變數，原有的 `PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為備援預設值。快取 PDF 與已完成工作維持原有預設 30 天。同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的備援預設值與 `0`（不清理）。
+整合 API 會排程每小時執行一次清理，三類資料可分別設定保存期限（此每小時排程**僅**在 `pcap-hunter-api` 服務中執行；若為純 UI 部署，例如 `make run-web` 或僅啟動 `pcap-hunter-ui`，則不會有舊上傳檔、快取 PDF 或已完成工作的每小時清理，只會觸發分析管道對過期 Zeek 與提取檔執行目錄的每次執行清理）：已儲存案件預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` **只**保護 API 清理中的已儲存案件不會過期——原始封包檔、提取檔案與原始單次執行 Zeek log 目錄（不論此旗標是否啟用，皆於每次啟用 Zeek 的分析時清除超過 7 天的目錄，而持久化案件證據保留於 SQLite）仍依各自期限清理。若未設定對應的新變數，原有的 `PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為備援預設值。快取 PDF 與已完成工作維持原有預設 30 天。同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的備援預設值與 `0`（不清理）。在 Compose 中，請在 `pcap-hunter-api` 與 `pcap-hunter-jobs` 設定相同的提取檔保存期限，讓每小時清理與分析管道使用相同的值。
 
 ---
 
@@ -527,7 +527,7 @@ make verify     # 格式檢查 + lint + 完整測試套件
 
 映像檔建置時會以 `docker/verify_runtime.py` 檢查 TShark 是否連結至已修補的系統 XML 函式庫、元件最低版本，以及已移除的套件家族。執行階段的 Python／測試／建置相依套件各有獨立的雜湊鎖定檔。編譯器與測試相依套件不會進入執行階段。
 
-CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原生元件清單。**所有 HIGH 與 CRITICAL 的比對結果（包含尚無修補的項目）都會讓檢查失敗**；沒有設定任何概括性的發行版例外。Wolfi 是滾動式更新的容器發行版，因此每次發佈前都要重新建置並重新掃描。掃描通過只代表涵蓋其資料來源中的已知公告，不代表不存在任何漏洞。第一次原生建置可能需要數十分鐘；BuildKit 會在建置中斷後保留 Zeek 的目的檔。本機 Docker 操作說明與代理程式的信任邊界請見[代理程式操作說明](AGENT_USAGE.md)。代理程式提交的擷取檔會在全新、受限、無網路的容器中處理，容器只掛載該工作自己的唯讀輸入。Docker socket 由另一個受信任的啟動器獨佔；封包解析器、UI 與 API 都不會取得它。容器仍共用主機核心，而啟動器本身仍具有 Docker 管理權限。
+CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原生元件清單。所有 HIGH 與 CRITICAL 的比對結果（包含尚無修補的項目）都會讓各原生平台的檢查失敗，並阻止發行映像檔發布。合併 PR 所需的 `test` 檢查只取決於 `quick` 與 `python-fast`。Wolfi 是滾動式更新的容器發行版，因此每次發佈前都要重新建置並重新掃描。掃描通過只代表涵蓋其資料來源中的已知公告，不代表不存在任何漏洞。第一次原生建置可能需要數十分鐘；BuildKit 會在建置中斷後保留 Zeek 的目的檔。本機 Docker 操作說明與代理程式的信任邊界請見[代理程式操作說明](AGENT_USAGE.md)。代理程式提交的擷取檔會在全新、受限、無網路的容器中處理，容器只掛載該工作自己的唯讀輸入。Docker socket 由另一個受信任的啟動器獨佔；封包解析器、UI 與 API 都不會取得它。容器仍共用主機核心，而啟動器本身仍具有 Docker 管理權限。
 
 ### Make 目標
 
@@ -562,7 +562,7 @@ CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原
 | 鎖定檔 | 編譯來源 | 使用者 |
 |--------|----------|--------|
 | `requirements.lock` | `requirements-runtime.txt` | 執行階段映像檔 |
-| `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` | 測試映像檔、CI 快速檢查（Ruff） |
+| `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` + `requirements-legacy.txt` | 測試映像檔、CI 快速檢查（Ruff） |
 | `requirements-build.lock` | `requirements-build.txt` | 建置工具與 CI 鎖定檔檢查所用的雜湊固定版 uv |
 
 ```bash

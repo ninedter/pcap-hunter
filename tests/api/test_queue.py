@@ -778,3 +778,83 @@ def test_api_key_mode_without_key_still_records_not_configured(tmp_path, monkeyp
 
     assert calls == []
     assert "llm_not_configured" in result["warnings"]
+
+
+# ---------------------------------------------------------------------------
+# B16: explicit multiprocessing start method
+# ---------------------------------------------------------------------------
+
+
+def test_mp_context_uses_forkserver_on_linux_and_spawn_elsewhere(monkeypatch):
+    import multiprocessing
+    import sys
+
+    seen_methods: list[str] = []
+    real_get_context = multiprocessing.get_context
+
+    def spy_get_context(method=None):
+        seen_methods.append(method)
+        return real_get_context(method)
+
+    monkeypatch.setattr(multiprocessing, "get_context", spy_get_context)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    ctx_linux = queue_mod._mp_context()
+    assert ctx_linux.get_start_method() == "forkserver"
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    ctx_mac = queue_mod._mp_context()
+    assert ctx_mac.get_start_method() == "spawn"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    ctx_win = queue_mod._mp_context()
+    assert ctx_win.get_start_method() == "spawn"
+
+    assert seen_methods == ["forkserver", "spawn", "spawn"]
+
+
+def test_inprocess_queue_passes_explicit_mp_context_on_init_and_rebuild(tmp_path, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+
+    created: list[dict] = []
+
+    class _SpyExecutor:
+        def __init__(self, max_workers=None, mp_context=None):
+            self.broken = len(created) == 0
+            created.append({"max_workers": max_workers, "mp_context": mp_context})
+
+        def submit(self, *args):
+            if self.broken:
+                raise BrokenProcessPool("simulated crash")
+
+        def shutdown(self, wait=True):
+            pass
+
+    monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", _SpyExecutor)
+
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    case_id = repo.create_case(Case(title="mp-ctx"))
+    queue = InProcessJobQueue(repo=repo, max_workers=2, queue_depth=10)
+    try:
+        assert len(created) == 1
+        assert created[0]["max_workers"] == 2
+        assert created[0]["mp_context"] is not None
+        assert created[0]["mp_context"].get_start_method() == queue_mod._mp_context().get_start_method()
+
+        # Trigger a pool rebuild via BrokenProcessPool and verify mp_context is passed again.
+        job_id = repo.create_job(Job(case_id=case_id, pcap_path="/tmp/x.pcap", options_json="{}"))
+        queue.dispatch(job_id)
+        assert len(created) == 2
+        assert created[1]["mp_context"] is not None
+        assert created[1]["mp_context"].get_start_method() == queue_mod._mp_context().get_start_method()
+    finally:
+        queue.shutdown(wait=False)
+
+
+def test_worker_run_and_dispatch_args_are_picklable():
+    import pickle
+
+    payload = (_worker_run, "job-123", "/tmp/cases.db", "/tmp/cap.pcap", {"osint_enabled": False}, "api@host:1:abc")
+    restored = pickle.loads(pickle.dumps(payload))
+    assert restored[0] is _worker_run
+    assert restored[1:] == payload[1:]

@@ -84,6 +84,26 @@ def test_generate_returns_text(server):
     assert kwargs["model"] == "gpt-5" and kwargs["system_prompt"] == "sys" and kwargs["prompt"] == "hello"
 
 
+def test_generate_passes_remaining_job_budget_to_cli(server):
+    payload = {"cli": "codex", "model": "", "system_prompt": "sys", "prompt": "hello", "timeout_seconds": 0.25}
+    with patch.object(subscription_cli, "run_subscription_cli", return_value="report") as run:
+        status, body = _call(server, "/v1/generate", method="POST", body=payload)
+    assert status == 200 and body == {"text": "report"}
+    assert 0 < run.call_args.kwargs["timeout"] <= 0.25
+
+
+def test_generate_rejects_expired_budget_while_queued(server):
+    payload = {"cli": "codex", "model": "", "system_prompt": "sys", "prompt": "hello", "timeout_seconds": 0.02}
+    assert subscription_bridge._GENERATE_LOCK.acquire(blocking=False)
+    try:
+        with patch.object(subscription_cli, "run_subscription_cli") as run:
+            status, body = _call(server, "/v1/generate", method="POST", body=payload)
+    finally:
+        subscription_bridge._GENERATE_LOCK.release()
+    assert status == 503 and body["error"] == "timeout"
+    run.assert_not_called()
+
+
 def test_generate_maps_cli_errors(server):
     err = SubscriptionCliError("not_logged_in", "Run claude")
     with patch.object(subscription_cli, "run_subscription_cli", side_effect=err):

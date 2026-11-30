@@ -17,6 +17,7 @@ import argparse
 import hmac
 import json
 import logging
+import math
 import os
 import pathlib
 import secrets
@@ -162,7 +163,24 @@ class _Handler(BaseHTTPRequestHandler):
         except SubscriptionCliError as exc:
             self._error(400, err_kind, exc.message, cli=cli, started=started)
             return
-        if not _GENERATE_LOCK.acquire(timeout=subscription_cli.BRIDGE_QUEUE_TIMEOUT_SECONDS):
+        timeout_raw = data.get("timeout_seconds")
+        if timeout_raw is not None and (
+            isinstance(timeout_raw, bool)
+            or not isinstance(timeout_raw, (int, float))
+            or not math.isfinite(timeout_raw)
+            or timeout_raw <= 0
+        ):
+            self._error(400, err_kind, "timeout_seconds must be a positive number.", cli=cli, started=started)
+            return
+        budget = (
+            min(float(timeout_raw), subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS) if timeout_raw is not None else None
+        )
+        queue_timeout = (
+            min(subscription_cli.BRIDGE_QUEUE_TIMEOUT_SECONDS, budget)
+            if budget is not None
+            else subscription_cli.BRIDGE_QUEUE_TIMEOUT_SECONDS
+        )
+        if not _GENERATE_LOCK.acquire(timeout=queue_timeout):
             self._error(
                 503,
                 subscription_cli.ERR_TIMEOUT,
@@ -172,8 +190,15 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         try:
+            remaining = budget - (time.monotonic() - started) if budget is not None else None
+            if remaining is not None and remaining <= 0:
+                self._error(
+                    503, subscription_cli.ERR_TIMEOUT, "The job deadline was reached.", cli=cli, started=started
+                )
+                return
+            run_options = {"timeout": remaining} if remaining is not None else {}
             text = subscription_cli.run_subscription_cli(
-                cli, system_prompt=data["system_prompt"], prompt=data["prompt"], model=model
+                cli, system_prompt=data["system_prompt"], prompt=data["prompt"], model=model, **run_options
             )
         except SubscriptionCliError as exc:
             self._error(502, exc.kind, exc.message, cli=cli, started=started)

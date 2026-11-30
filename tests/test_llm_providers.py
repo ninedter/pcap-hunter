@@ -7,6 +7,8 @@ subclasses so the error-handling branches can be exercised.
 """
 
 import sys
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -236,6 +238,70 @@ class TestSynthesizeDispatch(unittest.TestCase):
         # The legitimate first section heading must survive post-processing
         self.assertIn("Executive Summary", out)
 
+    def test_openai_timeout_respects_remaining_job_budget(self):
+        fake_openai = MagicMock()
+        completion = MagicMock()
+        completion.choices = [MagicMock(message=MagicMock(content="## Executive Summary\n\nbody"))]
+        fake_openai.return_value.chat.completions.create.return_value = completion
+        expires_at = time.monotonic() + 0.25
+
+        with patch.dict(sys.modules, {"openai": MagicMock(OpenAI=fake_openai)}):
+            P.synthesize_report(
+                P.PROVIDER_OPENAI,
+                base_url="",
+                api_key="sk-test",
+                model="gpt-test",
+                context=_min_context(),
+                deadline_monotonic=expires_at,
+            )
+
+        timeout = fake_openai.call_args.kwargs["timeout"]
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 0.25)
+
+    def test_openai_slow_response_consumption_stops_at_absolute_deadline(self):
+        fake_openai = MagicMock()
+        completion = MagicMock()
+        completion.choices = [MagicMock(message=MagicMock(content="## Executive Summary\n\nToo late"))]
+
+        def slow_create(**kwargs):
+            for _ in range(10):
+                time.sleep(0.03)
+            return completion
+
+        fake_openai.return_value.chat.completions.create.side_effect = slow_create
+        closed = threading.Event()
+        fake_openai.return_value.close.side_effect = closed.set
+        started = time.monotonic()
+        with patch.dict(sys.modules, {"openai": MagicMock(OpenAI=fake_openai)}):
+            out = P.synthesize_report(
+                P.PROVIDER_OPENAI,
+                base_url="",
+                api_key="sk-test",
+                model="gpt-test",
+                context=_min_context(),
+                deadline_monotonic=time.monotonic() + 0.06,
+            )
+
+        self.assertEqual(out, "")
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertTrue(closed.wait(0.1), "timed-out SDK client must be closed")
+
+    def test_subscription_receives_remaining_job_budget(self):
+        expires_at = time.monotonic() + 0.25
+        with patch.object(P.subscription, "generate", return_value="## report") as generate:
+            out = P.synthesize_report(
+                P.PROVIDER_OPENAI,
+                base_url="",
+                api_key="",
+                model="",
+                context=_min_context(),
+                auth_mode=P.AUTH_SUBSCRIPTION,
+                deadline_monotonic=expires_at,
+            )
+        assert out == "## report"
+        assert 0 < generate.call_args.kwargs["timeout_seconds"] <= 0.25
+
     def test_openai_prompt_and_output_respect_10k_window(self):
         fake_openai = MagicMock()
         completion = MagicMock()
@@ -357,6 +423,36 @@ class TestSynthesizeDispatch(unittest.TestCase):
         self.assertGreaterEqual(stream_kwargs["max_tokens"], 16000)
 
         self.assertIn("Threat report body.", out)
+
+    def test_anthropic_slow_stream_stops_at_absolute_deadline(self):
+        final_msg = SimpleNamespace(content=[_text_block("## Executive Summary\n\nToo late")])
+        stream_cm = MagicMock()
+
+        def slow_final_message():
+            for _ in range(10):
+                time.sleep(0.03)
+            return final_msg
+
+        stream_cm.__enter__.return_value.get_final_message.side_effect = slow_final_message
+        anth_client = MagicMock()
+        anth_client.messages.stream.return_value = stream_cm
+        closed = threading.Event()
+        anth_client.close.side_effect = closed.set
+        _fake_anthropic.Anthropic.return_value = anth_client
+        started = time.monotonic()
+
+        out = P.synthesize_report(
+            P.PROVIDER_ANTHROPIC,
+            base_url="",
+            api_key="ak-test",
+            model="claude-opus-4-8",
+            context=_min_context(),
+            deadline_monotonic=time.monotonic() + 0.06,
+        )
+
+        self.assertEqual(out, "")
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertTrue(closed.wait(0.1), "timed-out SDK client must be closed")
 
     def test_anthropic_joins_multiple_text_blocks(self):
         final_msg = SimpleNamespace(

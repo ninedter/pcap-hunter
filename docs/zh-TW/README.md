@@ -313,7 +313,7 @@ prototype-friendly-ui/
 9. **OSINT 豐富化** — 多供應商信譽查詢
 10. **LLM 報告產生** — AI 驅動的威脅綜整
 
-階段 2–3（TShark 欄位解析、Zeek）平行執行；解析合流後，階段 4–7（DNS、TLS、信標偵測、酬載提取）同時執行。Zeek 與酬載提取會寫入每次執行專屬的輸出目錄（`data/zeek|carved/<case>_<uuid8>/`），因此同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次提取時清除；未設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時，Zeek 目錄也會在下次執行 Zeek 時清除。
+階段 2–3（TShark 欄位解析、Zeek）平行執行；解析合流後，階段 4–7（DNS、TLS、信標偵測、酬載提取）同時執行。Zeek 與酬載提取會寫入每次執行專屬的輸出目錄（`data/zeek|carved/<case>_<uuid8>/`），因此同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次提取時清除；超過 7 天的 Zeek 目錄會在下次執行 Zeek 時清除，包含啟用 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時。
 
 ---
 
@@ -335,7 +335,7 @@ Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - UI 與 API 會把大型 multipart 上傳檔暫存到磁碟型具名 volume `pcap-hunter-upload-tmp`，掛載位置為 `/app/upload-tmp`。映像檔先建立僅供 uid 1000 使用的目錄；此 volume 與 `./data` 綁定掛載目錄分開。上傳期間須預留暫存檔及正式儲存檔所需空間。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
-- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存案件的自動清理；原始擷取檔與提取檔仍依各自期限清理。已儲存的分析與重新產生的報告仍需讀取 Zeek 的 `ssl.log` 來重建 JA3，因此此設定也會保留每次執行產生的 Zeek log。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 30 天的執行目錄；即使啟用此設定也會清除。未啟用此設定時，過期的 Zeek 目錄也會於下次執行 Zeek 時清除。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。Phase 2 持久化衍生 JA3 資料後，才會恢復清理 Zeek 目錄。
+- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存案件的自動清理；原始擷取檔與提取檔仍依各自期限清理。已儲存的 JA3 資料可供重新開啟分析與重新產生報告使用，不再依賴過期的 Zeek `ssl.log`。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 30 天的執行目錄；即使啟用此設定也會清除。過期的 Zeek 目錄也會於下次執行 Zeek 時清除，包括啟用此設定時。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。

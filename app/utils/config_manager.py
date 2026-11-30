@@ -180,6 +180,29 @@ class ConfigManager:
                 self._save_locked(config)
             return config
 
+    def load_saved(self) -> dict[str, Any]:
+        """Return only keys stored on disk, with secrets decrypted.
+
+        Unlike :meth:`load`, built-in defaults are not merged in. A key present
+        here was written by :meth:`save` or :meth:`set`, even when its value
+        equals the default.
+
+        Returns:
+            The decoded on-disk configuration, without ``DEFAULT_CONFIG``.
+        """
+        with self._lock:
+            raw = self._read_saved()
+            saved: dict[str, Any] = {}
+            for key, value in raw.items():
+                if not isinstance(key, str) or key.startswith("_"):
+                    continue
+                saved[key] = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+            return saved
+
+    def explicit_keys(self) -> set[str]:
+        """Return keys the user saved, excluding defaults filled in by :meth:`load`."""
+        return set(self.load_saved())
+
     def _save_locked(self, config: dict[str, Any]) -> None:
         saved = {"_encryption_version": 2}
         for key, value in config.items():

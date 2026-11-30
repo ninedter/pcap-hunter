@@ -137,6 +137,16 @@ class TestConfigEdgeCases:
         # Default values still present
         assert "cfg_pyshark_limit" in loaded
 
+    def test_load_saved_omits_unsaved_defaults(self, config_manager):
+        """Keys filled in by load() are not explicit unless they were written."""
+        config_manager.save({"cfg_vt_key": "vt-secret", "cfg_llm_provider": "lmstudio"})
+        saved = config_manager.load_saved()
+        assert saved["cfg_vt_key"] == "vt-secret"
+        assert saved["cfg_llm_provider"] == "lmstudio"
+        assert "cfg_llm_model" not in saved
+        assert config_manager.explicit_keys() == {"cfg_vt_key", "cfg_llm_provider"}
+        assert "cfg_llm_model" in config_manager.load()
+
     def test_unicode_values(self, config_manager):
         """Handle unicode values correctly."""
         config_manager.save({"cfg_llm_model": "模型名稱-test"})

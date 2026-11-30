@@ -108,9 +108,8 @@ RUN apk add --no-cache py3.13-pip
 COPY requirements-test.lock /tmp/requirements-test.lock
 RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-test.lock
 COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject.toml Makefile ./
-COPY --chown=runner:runner README.md CHANGELOG.md ./
-COPY --chown=runner:runner docs/API.md ./docs/API.md
-COPY --chown=runner:runner docs/zh-TW/README.md ./docs/zh-TW/README.md
+COPY --chown=runner:runner README.md CHANGELOG.md LICENSE ./
+COPY --chown=runner:runner docs/ ./docs/
 COPY --chown=runner:runner requirements*.txt requirements*.lock ./
 COPY --chown=runner:runner prototype-friendly-ui/package.json ./prototype-friendly-ui/package.json
 COPY --chown=runner:runner prototype-friendly-ui/package-lock.json ./prototype-friendly-ui/package-lock.json

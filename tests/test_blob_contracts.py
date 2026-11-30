@@ -91,7 +91,25 @@ def test_osint_cache_reads_old_rows_and_writes_versioned_rows(tmp_path):
     assert cache.get("198.51.100.7", "provider") == {"verdict": "legacy"}
 
 
-@pytest.mark.parametrize("bad_data", ["{", "x" * 200])
+_GZIP_JSON = gzip.compress(b"{}", mtime=0)
+_BAD_DEFLATE = _GZIP_JSON[:10] + b"\xff" + _GZIP_JSON[11:]
+_BAD_CRC = _GZIP_JSON[:-8] + b"\x00\x00\x00\x00" + _GZIP_JSON[-4:]
+
+
+@pytest.mark.parametrize(
+    "bad_gzip",
+    [
+        pytest.param(_BAD_DEFLATE, id="invalid-deflate"),
+        pytest.param(_BAD_CRC, id="bad-crc"),
+        pytest.param(_GZIP_JSON[:-3], id="truncated"),
+    ],
+)
+def test_corrupt_gzip_is_normalized_to_value_error(bad_gzip):
+    with pytest.raises(ValueError, match="compressed JSON blob"):
+        decode_blob("osint_cache", bad_gzip)
+
+
+@pytest.mark.parametrize("bad_data", ["{", "x" * 200, pytest.param(_BAD_DEFLATE, id="corrupt-gzip")])
 def test_bad_osint_cache_row_is_deleted_before_fresh_provider_query(tmp_path, monkeypatch, bad_data):
     cache = OSINTCache(tmp_path / "cache.db")
     monkeypatch.setattr(blobs, "_MAX_DECODED_BYTES", 128)
@@ -117,6 +135,28 @@ def test_bad_osint_cache_row_is_deleted_before_fresh_provider_query(tmp_path, mo
     assert result == {"greynoise": {"fresh": True}}
     assert hits == 0 and fetched == ["https://example.invalid/198.51.100.7"]
     assert cache.get("198.51.100.7", "greynoise") == {"fresh": True}
+
+
+def test_cache_gzip_expansion_is_rejected_before_json_parse(tmp_path, monkeypatch):
+    cache = OSINTCache(tmp_path / "cache.db")
+    expanded = b'{"padding":"' + b"x" * (8 * 1024 * 1024) + b'"}'
+    compressed = gzip.compress(expanded, mtime=0)
+    assert len(compressed) < 8 * 1024 * 1024
+    with cache._get_conn() as conn:
+        conn.execute(
+            "INSERT INTO osint_cache (indicator,provider,data,created_at) VALUES (?,?,?,?)",
+            ("198.51.100.7", "greynoise", compressed, time.time()),
+        )
+        conn.commit()
+
+    def fail_on_parse(*args, **kwargs):
+        pytest.fail("JSON parser received an oversized disposable cache row")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(blobs.json, "loads", fail_on_parse)
+        assert cache.get("198.51.100.7", "greynoise") is None
+    with cache._get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM osint_cache").fetchone()[0] == 0
 
 
 def test_default_caches_resolve_the_shared_data_paths(tmp_path, monkeypatch):

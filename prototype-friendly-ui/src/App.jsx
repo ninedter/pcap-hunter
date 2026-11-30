@@ -1,272 +1,27 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
-const AgentsSettings = lazy(() => import("./AgentsSettings.jsx"));
-import {
-  ArrowRight,
-  Brain,
-  ChartPieSlice,
-  CheckCircle,
-  ClockCounterClockwise,
-  Code,
-  Database,
-  GlobeHemisphereWest,
-  HardDrives,
-  Key,
-  MapPin,
-  SlidersHorizontal,
-  WarningCircle,
-} from "@phosphor-icons/react";
-
+// @ts-check
+import { lazy, Suspense, useEffect, useState } from "react";
+import { WarningCircle } from "@phosphor-icons/react";
 import { shouldShowEgressPolicyNotice } from "./verdict.js";
 import { buildDashboardViewRoute, buildScreenRoute, isCurrentRoute } from "./dashboardFilters.js";
-import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
 import { getTrafficViewTool } from "./trafficViews.js";
-import { acceptsLlmDiscoveryResponse, describeSubscriptionStatus, getLlmConnectionSignature, getLlmFieldKeys, getLlmModelPickerState, nextLlmDiscoveryGeneration, normalizeEgressPolicy, shouldResetLlmDiscoveryForConfigSync, shouldSyncSettingsDraft, useWorkbench } from "./workbench.js";
+import { useWorkbench } from "./workbench.js";
 import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
-import { PageHeading } from "./components/PageHeading.jsx";
-import { Toggle } from "./components/Toggle.jsx";
 import { Notice } from "./components/Notice.jsx";
-import { EgressPolicyControl } from "./components/EgressControls.jsx";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
+
 const FindingsScreen = lazy(() => import("./features/findings/FindingsScreen.jsx"));
 const DashboardScreen = lazy(() => import("./features/dashboard/DashboardScreen.jsx"));
 const InvestigateScreen = lazy(() => import("./features/investigate/InvestigateScreen.jsx"));
 const ReportsScreen = lazy(() => import("./features/reports/ReportsScreen.jsx"));
 const CasesScreen = lazy(() => import("./features/cases/CasesScreen.jsx"));
+const SettingsScreen = lazy(() => import("./features/settings/SettingsScreen.jsx"));
 
-const settingsNavigation = [
-  { id: "llm", label: "LLM & reports", icon: Brain },
-  { id: "intel", label: "Threat intelligence", icon: GlobeHemisphereWest },
-  { id: "pipeline", label: "Analysis pipeline", icon: SlidersHorizontal },
-  { id: "tools", label: "Tools & YARA", icon: HardDrives },
-  { id: "map", label: "Map & location", icon: MapPin },
-  { id: "api", label: "API access", icon: Key },
-  { id: "agents", label: "Agent access", icon: Brain },
-  { id: "data", label: "Data & retention", icon: Database },
-  { id: "logs", label: "Runtime logs", icon: Code },
-];
+const VALID_SCREENS = ["analyze", "dashboard", "findings", "investigate", "reports", "cases", "settings"];
 
-const SettingsFeedbackContext = createContext({ errors: {}, clearedKeys: [], draft: {} });
-
-// Inline validation error or cleared-key prompt for one settings field.
-function FieldFeedback({ field }) {
-  const feedback = settingsFieldFeedback(field, useContext(SettingsFeedbackContext));
-  if (!feedback) return null;
-  return <small className={`field-feedback ${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"}><WarningCircle size={14} weight="fill" aria-hidden="true" /><span>{feedback.message}</span></small>;
-}
-
-function Settings({ workbench }) {
-  const [section, setSection] = useState("llm");
-  const [saved, setSaved] = useState(false);
-  const [saveError, setSaveError] = useState(null);
-  const [saveNotice, setSaveNotice] = useState("");
-  const [clearedKeys, setClearedKeys] = useState([]);
-  const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState(workbench.config || {});
-  const [draftDirty, setDraftDirty] = useState(false);
-  const [llmDiscoveryReset, setLlmDiscoveryReset] = useState(0);
-  const savedConnectionSignature = useRef(getLlmConnectionSignature(workbench.config));
-  const resetLlmDiscovery = () => setLlmDiscoveryReset((current) => current + 1);
-  useEffect(() => {
-    const incomingConfig = workbench.config || {};
-    const nextSignature = getLlmConnectionSignature(incomingConfig);
-    const connectionChanged = shouldResetLlmDiscoveryForConfigSync(savedConnectionSignature.current, nextSignature);
-    savedConnectionSignature.current = nextSignature;
-    if (!shouldSyncSettingsDraft(draftDirty)) return;
-    setDraft(incomingConfig);
-    if (connectionChanged) resetLlmDiscovery();
-  }, [workbench.config, draftDirty]);
-  const change = (key, value) => { setSaved(false); setDraftDirty(true); setDraft((current) => ({ ...current, [key]: value })); };
-  const save = async () => {
-    if (saving) return;
-    setSaving(true);
-    setSaveError(null);
-    setSaved(false);
-    try {
-      const result = await workbench.saveSettings(draft);
-      setSaved(true);
-      setDraftDirty(false);
-      // A cleared stored key is easy to miss: keep the notice and the field marker until the next save.
-      setSaveNotice(result?.notice || "");
-      setClearedKeys(result?.clearedKeys || []);
-      if (result?.clearedKeys?.length) setSection("llm");
-    } catch (error) {
-      const mapped = mapSettingsErrors(error);
-      setSaveError(mapped);
-      if (mapped.sections.length && !mapped.sections.includes(section)) setSection(mapped.sections[0]);
-    } finally {
-      setSaving(false);
-    }
-  };
-  const feedback = useMemo(() => ({ errors: saveError?.fields || {}, clearedKeys, draft }), [saveError, clearedKeys, draft]);
-  const flaggedSections = new Set([...(saveError?.sections || []), ...(clearedKeys.some((key) => !String(draft[key] || "").trim()) ? ["llm"] : [])]);
-  const changeLlmSetting = (key, value) => {
-    change(key, value);
-    if (["cfg_llm_provider", "cfg_llm_endpoint", "cfg_openai_base_url", "cfg_openai_key", "cfg_openai_cloud_key", "cfg_anthropic_key", "cfg_openai_auth_mode", "cfg_anthropic_auth_mode"].includes(key)) resetLlmDiscovery();
-  };
-  const loadSaved = () => { setDraft(workbench.config || {}); setDraftDirty(false); setSaved(false); setSaveError(null); resetLlmDiscovery(); };
-  return <div className="screen settings-screen"><PageHeading title="Settings" description="Configure analysis, enrichment, reports, integrations, and stored data in one place." actions={<><button className="button secondary" onClick={loadSaved}>Load saved</button><button className="button primary" onClick={save} disabled={saving} aria-busy={saving}>{saving ? "Saving…" : "Save changes"}</button></>} />{saved && <Notice onClose={() => setSaved(false)}>Settings saved. Sensitive provider values remain encrypted at rest.</Notice>}{saveNotice && <Notice tone="warning" onClose={() => setSaveNotice("")}><strong>Stored API key cleared.</strong> {saveNotice}</Notice>}{saveError && <div className="error-notice settings-save-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><div><span>{saveError.summary}</span>{saveError.items.length > 0 && <ul>{saveError.items.map((item) => <li key={item.field}><strong>{item.label}:</strong> {item.message}</li>)}</ul>}</div></div>}<SettingsFeedbackContext.Provider value={feedback}><div className="settings-layout"><aside className="settings-nav" aria-label="Settings sections">{settingsNavigation.map(({ id, label, icon: Icon }) => <button className={section === id ? "active" : ""} aria-current={section === id ? "true" : undefined} onClick={() => setSection(id)} key={id}><Icon size={19} />{label}{flaggedSections.has(id) ? <WarningCircle className="settings-nav-flag" size={16} weight="fill" aria-label="Needs attention" /> : <ArrowRight size={15} />}</button>)}</aside><div className="settings-content">{section === "llm" && <LlmSettings config={draft} onChange={changeLlmSetting} discoverModels={workbench.discoverLlmModels} checkSubscription={workbench.checkLlmSubscription} discoveryReset={llmDiscoveryReset} />}{section === "intel" && <IntelSettings config={draft} onChange={change} />}{section === "pipeline" && <PipelineSettings config={draft} onChange={change} />}{section === "tools" && <ToolSettings config={draft} onChange={change} system={workbench.system} />}{section === "map" && <MapSettings config={draft} onChange={change} getGeoItems={workbench.getGeoItems} resolveGeoLocation={workbench.resolveGeoLocation} />}{section === "api" && <ApiSettings />}{section === "agents" && <AgentsSettings cases={workbench.cases} />}{section === "data" && <DataSettings cases={workbench.cases} preserveSavedData={workbench.system?.preserve_saved_data} />}{section === "logs" && <LogsSettings jobs={workbench.jobs} />}</div></div></SettingsFeedbackContext.Provider></div>;
-}
-
-function SettingsHeader({ title, description, badge }) {
-  return <div className="settings-header"><div><h2>{title}</h2><p>{description}</p></div>{badge && <span className="settings-badge">{badge}</span>}</div>;
-}
-
-function LlmSettings({ config, onChange, discoverModels, checkSubscription, discoveryReset }) {
-  const provider = config.cfg_llm_provider || "lmstudio";
-  const providerLabel = { lmstudio: "LM Studio", openai: "OpenAI", anthropic: "Anthropic" }[provider] || "LM Studio";
-  const unlimited = Boolean(config.cfg_llm_unlimited_context);
-  const [discovery, setDiscovery] = useState({ status: "idle", models: [] });
-  const [customModelMode, setCustomModelMode] = useState(false);
-  const discoveryRequest = useRef(0);
-  const { authMode, usesSubscription, endpointKey, modelKey, secretKey } = getLlmFieldKeys(config);
-  const cliLabel = provider === "anthropic" ? "Claude Code" : "Codex";
-  const authKey = `cfg_${provider}_auth_mode`;
-  const [subscription, setSubscription] = useState({ status: "idle", payload: null });
-  const subscriptionRequest = useRef(0);
-  const configured = Boolean(secretKey && config.configured_providers?.[secretKey]);
-  const baseUrl = provider === "anthropic" || !endpointKey ? "" : config[endpointKey] || "";
-  const apiKey = secretKey ? config[secretKey] || "" : "";
-  const selectedModel = config[modelKey] || "";
-  const picker = getLlmModelPickerState({ models: discovery.models, selectedModel, customModelMode });
-
-  useEffect(() => {
-    discoveryRequest.current = nextLlmDiscoveryGeneration(discoveryRequest.current);
-    setDiscovery({ status: "idle", models: [] });
-    setCustomModelMode(false);
-    subscriptionRequest.current += 1;
-    setSubscription({ status: "idle", payload: null });
-  }, [discoveryReset]);
-
-  const checkSubscriptionStatus = async () => {
-    const requestId = subscriptionRequest.current + 1;
-    subscriptionRequest.current = requestId;
-    setSubscription({ status: "loading", payload: null });
-    let payload = null;
-    try { payload = await checkSubscription(provider); } catch { payload = null; }
-    if (requestId !== subscriptionRequest.current) return;
-    setSubscription({ status: "done", payload });
-  };
-  const subscriptionStatus = subscription.status === "done" ? describeSubscriptionStatus(subscription.payload) : null;
-  const subscriptionModels = Array.isArray(subscription.payload?.models) ? subscription.payload.models.filter((name) => typeof name === "string" && name) : [];
-
-  const verifyAndDiscover = async () => {
-    const requestId = nextLlmDiscoveryGeneration(discoveryRequest.current);
-    discoveryRequest.current = requestId;
-    setDiscovery({ status: "loading", models: [] });
-    try {
-      const models = await discoverModels({ provider, baseUrl, apiKey });
-      if (!acceptsLlmDiscoveryResponse(requestId, discoveryRequest.current)) return;
-      setDiscovery({ status: models.length ? "success" : "empty", models });
-    } catch {
-      if (!acceptsLlmDiscoveryResponse(requestId, discoveryRequest.current)) return;
-      setDiscovery({ status: "error", models: [] });
-    }
-  };
-
-  return <div className="settings-stack"><SettingsHeader title="LLM & reports" description="Choose how the optional AI report is generated. Deterministic analysis remains available without an LLM." badge="Optional" /><section className="settings-card"><label className="field-label">Provider</label><div className="provider-choice">{[["LM Studio", "lmstudio"], ["OpenAI", "openai"], ["Anthropic", "anthropic"]].map(([label, value]) => <button type="button" className={provider === value ? "active" : ""} onClick={() => onChange("cfg_llm_provider", value)} key={value}><Brain size={20} /><span><strong>{label}</strong><small>{value === "lmstudio" ? "Local · air-gapped" : "Cloud · full context"}</small></span>{provider === value && <CheckCircle size={17} weight="fill" />}</button>)}</div><FieldFeedback field="cfg_llm_provider" />{(provider === "openai" || provider === "anthropic") && <><label className="field-label">Authentication</label><div className="provider-choice auth-choice">{[["API key", "api_key", "Billed per token by the provider"], ["Subscription", "subscription", `Uses your signed-in ${cliLabel} CLI`]].map(([label, value, hint]) => <button type="button" className={authMode === value ? "active" : ""} aria-pressed={authMode === value} onClick={() => onChange(authKey, value)} key={value}><span><strong>{label}</strong><small>{hint}</small></span>{authMode === value && <CheckCircle size={17} weight="fill" />}</button>)}</div><FieldFeedback field={authKey} /></>}{usesSubscription ? <><div className="form-grid two"><label>Model (optional)<input value={selectedModel} onChange={(event) => onChange(modelKey, event.target.value)} placeholder="CLI default" list={provider === "anthropic" ? "llm-subscription-models" : undefined} />{provider === "anthropic" && <datalist id="llm-subscription-models">{subscriptionModels.map((name) => <option value={name} key={name} />)}</datalist>}<FieldFeedback field={modelKey} /></label><div className="field-actions"><button type="button" className="button secondary" onClick={checkSubscriptionStatus} disabled={subscription.status === "loading"} aria-busy={subscription.status === "loading"}>{subscription.status === "loading" ? "Checking…" : "Check subscription"}</button></div></div><div className="llm-discovery-status" aria-live="polite">{subscriptionStatus && <div className={subscriptionStatus.tone === "ok" ? "notice" : subscriptionStatus.tone === "warn" ? "notice warning" : "error-notice"}>{subscriptionStatus.tone === "ok" ? <CheckCircle size={20} weight="fill" aria-hidden="true" /> : <WarningCircle size={18} aria-hidden="true" />}<span>{subscriptionStatus.text}</span></div>}</div><div className="budget-note"><WarningCircle size={20} aria-hidden="true" /><span><small>Reports use your own {cliLabel} CLI and your plan's usage limits. pcap-hunter never sees or stores your subscription login. The CLI runs with its shell, file, web and plugin tools disabled and receives only the sanitized evidence prompt. If pcap-hunter runs in Docker, first start the helper on this computer: make subscription-bridge. Vendor terms for automated use of consumer plans vary; use an API key for shared or production deployments.</small></span></div></> : <><div className="form-grid two"><label>{provider === "lmstudio" ? "OpenAI-compatible base URL" : provider === "openai" ? "Base URL (optional)" : "Provider endpoint"}<input value={provider === "anthropic" ? "Managed by Anthropic SDK" : baseUrl} onChange={(event) => onChange(endpointKey, event.target.value)} disabled={provider === "anthropic"} />{provider !== "anthropic" && <FieldFeedback field={endpointKey} />}</label><label>API key<input type="password" value={apiKey} onChange={(event) => onChange(secretKey, event.target.value)} placeholder={configured ? "Configured · enter a new value to replace" : "Paste API key"} /><FieldFeedback field={secretKey} /></label><label>Model{discovery.models.length ? <select value={picker.pickerValue} onChange={(event) => { if (event.target.value === "__custom__") { setCustomModelMode(true); return; } setCustomModelMode(false); onChange(modelKey, event.target.value); }} aria-describedby="llm-model-discovery-status"><option value="">Select a discovered model</option>{discovery.models.map((model) => <option value={model} key={model}>{model}</option>)}<option value="__custom__">Custom model…</option></select> : <input value={selectedModel} onChange={(event) => onChange(modelKey, event.target.value)} placeholder="Model name" />}{discovery.models.length > 0 && picker.showCustomInput && <small>Choose a discovered model or enter a custom model name below.</small>}<FieldFeedback field={modelKey} /></label>{discovery.models.length > 0 && picker.showCustomInput && <label>Custom model name<input value={selectedModel} onChange={(event) => onChange(modelKey, event.target.value)} placeholder="Model name" /></label>}<div className="field-actions"><button type="button" className="button secondary" onClick={verifyAndDiscover} disabled={discovery.status === "loading"} aria-busy={discovery.status === "loading"}>{discovery.status === "loading" ? "Loading model list…" : "Load model list"}</button></div></div><div id="llm-model-discovery-status" className="llm-discovery-status" aria-live="polite">{discovery.status === "success" && <Notice>Model list loaded from {providerLabel}. Choose one of {discovery.models.length} available models or enter a custom model name.</Notice>}{discovery.status === "empty" && <div className="empty-state-note"><WarningCircle size={17} /><span>The provider responded but did not return any models. Enter a model name manually.</span></div>}{discovery.status === "error" && <div className="error-notice"><WarningCircle size={18} /><span>Could not load the provider model list. Check the endpoint and credentials, then try again.</span></div>}</div></>}</section><section className="settings-card"><h3>Report output</h3><div className="form-grid two"><label>Report language<select value={config.cfg_llm_language || "US English"} onChange={(event) => onChange("cfg_llm_language", event.target.value)}>{["US English", "Traditional Chinese (zh-tw)", "Simplified Chinese (zh-cn)", "Japanese", "Korean", "Italian", "Spanish", "French", "German"].map((lang) => <option key={lang}>{lang}</option>)}</select><FieldFeedback field="cfg_llm_language" /></label><label>Model context window<input type="number" min="10000" max="1000000" step="1000" value={config.cfg_llm_context_window || 32000} onChange={(event) => onChange("cfg_llm_context_window", Number(event.target.value))} disabled={unlimited} /><FieldFeedback field="cfg_llm_context_window" /></label></div><Toggle checked={unlimited} onChange={(value) => onChange("cfg_llm_unlimited_context", value)} label="No context window limit" hint="Send all available sanitized evidence in one request. The provider can still reject an oversized request." /><FieldFeedback field="cfg_llm_unlimited_context" /><div className="budget-note"><ChartPieSlice size={20} /><span><strong>{unlimited ? "Unlimited sanitized input" : `${Math.round((config.cfg_llm_context_window || 32000) / 2).toLocaleString()}-token input budget`}</strong><small>{unlimited ? "Physical model limits still apply." : "Half of the selected context window is reserved for evidence."}</small></span></div></section></div>;
-}
-
-function IntelSettings({ config, onChange }) {
-  const providers = [["VirusTotal", "cfg_vt_key"], ["AbuseIPDB", "cfg_abuseipdb_key"], ["GreyNoise", "cfg_greynoise_key"], ["OTX", "cfg_otx_key"], ["Shodan", "cfg_shodan_key"]];
-  const connectedCount = providers.filter(([, key]) => config.configured_providers?.[key] || config[key]).length;
-  return <div className="settings-stack"><SettingsHeader title="Threat intelligence" description="Choose the default network egress policy and optional enrichment providers." badge={`${connectedCount} of ${providers.length} connected`} /><section className="settings-card"><EgressPolicyControl value={normalizeEgressPolicy(config.cfg_egress_policy)} onChange={(value) => onChange("cfg_egress_policy", value)} name="default-egress-policy" legend="Default policy for new runs" /><FieldFeedback field="cfg_egress_policy" /></section><section className="settings-card"><div className="provider-config-list">{providers.map(([name, key]) => { const connected = Boolean(config.configured_providers?.[key] || config[key]); return <div key={name}><span className={connected ? "provider-mark connected" : "provider-mark"}><GlobeHemisphereWest size={19} /></span><div><strong>{name}</strong><small>{connected ? "Configured · key stored securely" : "Not configured"}</small><FieldFeedback field={key} /></div><input aria-label={`${name} API key`} type="password" value={config[key] || ""} onChange={(event) => onChange(key, event.target.value)} placeholder={connected ? "Enter a new value to replace" : "Paste API key"} /><span className={connected ? "status-good" : "status-muted"}>{connected ? "Connected" : "Optional"}</span></div>; })}</div></section><section className="settings-card"><h3>Enrichment behavior</h3><div className="form-grid two"><label>Top public IPs to enrich<input type="number" min="0" max="1000" step="5" value={config.cfg_osint_top_ips ?? 50} onChange={(event) => onChange("cfg_osint_top_ips", Number(event.target.value))} /><small>Use 0 to enrich every public IP.</small><FieldFeedback field="cfg_osint_top_ips" /></label><label>Cache lifetime<input value="24 hours" disabled /></label></div><Toggle checked={Boolean(config.cfg_osint_cache_enabled)} onChange={(value) => onChange("cfg_osint_cache_enabled", value)} label="Enable OSINT cache" hint="Reuse recent results to protect provider quota. Clear the cache under Data & retention." /><FieldFeedback field="cfg_osint_cache_enabled" /></section></div>;
-}
-
-function PipelineSettings({ config, onChange }) {
-  const stages = ["Pre-count packets", "Packet parsing (tshark/PyShark)", "Zeek processing", "DNS analysis", "TLS certificate analysis", "Beaconing ranking", "HTTP body carving", "YARA scanning", "OSINT enrichment", "LLM report generation"];
-  const packetLimit = Number(config.cfg_pyshark_limit ?? 200000);
-  const profile = packetLimit === 0 ? "Deep inspection" : packetLimit <= 50000 ? "Fast triage" : "Balanced";
-  const profiles = [
-    ["Fast triage", "First 50,000 packets", 50000],
-    ["Balanced", "First 200,000 packets", 200000],
-    ["Deep inspection", "No packet-count limit", 0],
-  ];
-  return <div className="settings-stack"><SettingsHeader title="Analysis pipeline" description="Choose packet depth before a run is submitted. Every listed detector remains part of the pipeline." badge="10 stages enabled" /><section className="settings-card"><label className="field-label">Packet-depth preset</label><div className="profile-choice">{profiles.map(([name, copy, limit]) => <button className={profile === name ? "active" : ""} onClick={() => onChange("cfg_pyshark_limit", limit)} key={name} aria-pressed={profile === name}><strong>{name}</strong><small>{copy}</small>{profile === name && <CheckCircle size={17} weight="fill" />}</button>)}</div><label>PyShark packet limit <input type="number" min="0" step="10000" value={packetLimit} onChange={(event) => onChange("cfg_pyshark_limit", Number(event.target.value))} /><small>0 removes the limit. Per-flow timestamp samples remain capped at 5,000.</small><FieldFeedback field="cfg_pyshark_limit" /></label></section><section className="settings-card"><h3>Pipeline stages</h3><p className="settings-section-copy">Stages are always enabled in this build. If a required tool or input is unavailable, the result is reported as a visibility gap.</p><div className="pipeline-stage-list">{stages.map((stage, index) => <div key={stage}><span><CheckCircle size={17} weight="fill" /><span><strong>{stage}</strong>{(index === 3 || index === 4) && <small>Requires Zeek output</small>}{index === 7 && <small>Requires carved files and YARA rules</small>}</span></span><b>Included</b></div>)}</div></section></div>;
-}
-
-function ToolSettings({ config, onChange, system }) {
-  const status = Object.fromEntries((system?.tools || []).map((tool) => [tool.name.toLowerCase(), tool.ready]));
-  return <div className="settings-stack"><SettingsHeader title="Tools & YARA" description="Review detected analysis tools and configure YARA rules." badge={system?.healthy ? "System healthy" : "Tool check needed"} /><section className="settings-card"><h3>Detected tools</h3><div className="binary-row" style={{ gridTemplateColumns: "1fr 85px" }}><span><HardDrives size={22} /><div><strong>Zeek</strong><small>Protocol and log analysis</small></div></span><b>{status.zeek ? <CheckCircle size={16} weight="fill" /> : <WarningCircle size={16} />} {status.zeek ? "Found" : "Not found"}</b></div><div className="binary-row" style={{ gridTemplateColumns: "1fr 85px" }}><span><HardDrives size={22} /><div><strong>tshark</strong><small>Packet parsing, counting, and carving</small></div></span><b>{status.tshark ? <CheckCircle size={16} weight="fill" /> : <WarningCircle size={16} />} {status.tshark ? "Found" : "Not found"}</b></div></section><section className="settings-card"><h3>YARA rules</h3><label>Rules directory<input value={config.cfg_yara_rules_dir || ""} onChange={(event) => onChange("cfg_yara_rules_dir", event.target.value)} placeholder="Use the default data directory" /><small>Scanned recursively for .yar and .yara files. Leave blank to use the default data directory.</small><FieldFeedback field="cfg_yara_rules_dir" /></label></section></div>;
-}
-
-function MapSettings({ config, onChange, getGeoItems, resolveGeoLocation }) {
-  const [continents, setContinents] = useState([]);
-  const [countries, setCountries] = useState([]);
-  const [cities, setCities] = useState([]);
-  const [geoError, setGeoError] = useState("");
-  const [resolving, setResolving] = useState(false);
-  const latestConfig = useRef(config);
-  latestConfig.current = config;
-
-  useEffect(() => {
-    let active = true;
-    getGeoItems("continents").then((items) => { if (active) setContinents(items); }).catch((error) => { if (active) setGeoError(error.message); });
-    return () => { active = false; };
-  }, [getGeoItems]);
-
-  useEffect(() => {
-    let active = true;
-    if (!config.cfg_home_continent) { setCountries([]); return () => { active = false; }; }
-    getGeoItems("countries", { continent: config.cfg_home_continent }).then((items) => { if (active) setCountries(items); }).catch((error) => { if (active) setGeoError(error.message); });
-    return () => { active = false; };
-  }, [config.cfg_home_continent, getGeoItems]);
-
-  useEffect(() => {
-    let active = true;
-    if (!config.cfg_home_country) { setCities([]); return () => { active = false; }; }
-    getGeoItems("cities", { country: config.cfg_home_country }).then((items) => { if (active) setCities(items); }).catch((error) => { if (active) setGeoError(error.message); });
-    return () => { active = false; };
-  }, [config.cfg_home_country, getGeoItems]);
-
-  useEffect(() => {
-    let active = true;
-    if (!config.cfg_home_country || !config.cfg_home_city) return () => { active = false; };
-    setResolving(true);
-    setGeoError("");
-    resolveGeoLocation(config.cfg_home_country, config.cfg_home_city)
-      .then(({ latitude, longitude }) => {
-        if (!active) return;
-        // Only report a change when the resolved point differs; otherwise simply
-        // opening this section would mark the settings draft as edited.
-        if (Number(latestConfig.current.cfg_home_lat) !== Number(latitude)) onChange("cfg_home_lat", latitude);
-        if (Number(latestConfig.current.cfg_home_lon) !== Number(longitude)) onChange("cfg_home_lon", longitude);
-      })
-      .catch((error) => { if (active) setGeoError(error.message); })
-      .finally(() => { if (active) setResolving(false); });
-    return () => { active = false; };
-  }, [config.cfg_home_country, config.cfg_home_city, resolveGeoLocation]);
-
-  const chooseContinent = (value) => {
-    onChange("cfg_home_continent", value);
-    onChange("cfg_home_country", "");
-    onChange("cfg_home_city", "");
-    onChange("cfg_home_lat", 0);
-    onChange("cfg_home_lon", 0);
-  };
-  const chooseCountry = (value) => {
-    onChange("cfg_home_country", value);
-    onChange("cfg_home_city", "");
-    onChange("cfg_home_lat", 0);
-    onChange("cfg_home_lon", 0);
-  };
-  const coordinatesReady = Boolean(config.cfg_home_city && !resolving && !geoError);
-  return <div className="settings-stack"><SettingsHeader title="Map & location" description="Choose the analyst’s home point for connection arcs on the world map. Coordinates are filled automatically." badge={coordinatesReady ? "Location resolved" : "Select a city"} /><section className="settings-card"><div className="form-grid three"><label>Continent<select value={config.cfg_home_continent || ""} onChange={(event) => chooseContinent(event.target.value)}><option value="">Select continent</option>{continents.map((item) => <option key={item}>{item}</option>)}</select><FieldFeedback field="cfg_home_continent" /></label><label>Country<select value={config.cfg_home_country || ""} onChange={(event) => chooseCountry(event.target.value)} disabled={!config.cfg_home_continent}><option value="">Select country</option>{countries.map((item) => <option key={item}>{item}</option>)}</select><FieldFeedback field="cfg_home_country" /></label><label>City<select value={config.cfg_home_city || ""} onChange={(event) => onChange("cfg_home_city", event.target.value)} disabled={!config.cfg_home_country}><option value="">Select city</option>{cities.map((item) => <option key={item}>{item}</option>)}</select><FieldFeedback field="cfg_home_city" /></label><label>Latitude<input className="resolved-coordinate" readOnly value={resolving ? "Resolving…" : Number(config.cfg_home_lat || 0).toFixed(6)} /><small>Filled from the selected city.</small><FieldFeedback field="cfg_home_lat" /></label><label>Longitude<input className="resolved-coordinate" readOnly value={resolving ? "Resolving…" : Number(config.cfg_home_lon || 0).toFixed(6)} /><small>Filled from the selected city.</small><FieldFeedback field="cfg_home_lon" /></label></div>{geoError && <div className="error-notice"><WarningCircle size={18} /><span>{geoError}</span></div>}<div className="location-preview"><MapPin size={28} weight="duotone" /><div><strong>{resolving ? "Resolving location…" : config.cfg_home_city || "Choose a city"}{config.cfg_home_country && !resolving ? `, ${config.cfg_home_country}` : ""}</strong><small>{coordinatesReady ? `${Number(config.cfg_home_lat).toFixed(4)}, ${Number(config.cfg_home_lon).toFixed(4)} · ready for world-map arcs` : "Complete the continent, country, and city selections to anchor local-to-external traffic arcs."}</small></div></div></section></div>;
-}
-
-function ApiSettings() {
-  return <div className="settings-stack"><SettingsHeader title="API access" description="Programmatic access for PCAP submission, job polling, case retrieval, and IOC feeds." badge="Protected service · port 8000" /><section className="settings-card"><div className="retention-card"><Key size={25} weight="duotone" /><div><h3>Keys are managed by the authenticated integrations service</h3><p>Bootstrap full-scope and feed keys through the deployment environment. Secrets are never displayed or edited in this browser workbench.</p></div></div></section><section className="settings-card"><h3>Integration endpoints</h3><div className="endpoint-list"><code>POST /api/v1/pcaps</code><code>GET /api/v1/jobs/:job_id</code><code>GET /api/v1/iocs.json</code><code>GET /api/v1/iocs.csv</code><code>GET /api/v1/iocs.stix</code></div></section></div>;
-}
-
-function DataSettings({ cases = [], preserveSavedData = false }) {
-  const analyses = cases.reduce((sum, item) => sum + item.analysis_count, 0);
-  const iocs = cases.reduce((sum, item) => sum + item.ioc_count, 0);
-  return <div className="settings-stack"><SettingsHeader title="Data & retention" description="Understand what is retained by the analysis service." badge={preserveSavedData ? "Saved data preserved" : "7-day run retention"} /><section className="settings-card"><div className="retention-card"><ClockCounterClockwise size={25} weight="duotone" /><div><h3>{preserveSavedData ? "Automatic saved-data cleanup is disabled" : "Run directories are pruned after 7 days"}</h3><p>{preserveSavedData ? "Captures, case records, reports, and saved settings remain in their persistent volumes. Disposable worker storage and build cache are separate." : "Zeek logs and carved payloads live in per-run folders. Cases and cached summaries remain available in the persistent data volume."}</p></div></div></section><div className="metric-grid three"><article><strong>{cases.length}</strong><span>Cases retained</span></article><article><strong>{analyses}</strong><span>Analyses retained</span></article><article><strong>{iocs}</strong><span>IOCs retained</span></article></div><section className="settings-card"><h3>Safe data management</h3><p>Destructive cleanup is intentionally kept out of the browser workbench. Use the authenticated administration API so deletion remains scoped and auditable.</p></section></div>;
-}
-
-function LogsSettings({ jobs = [] }) {
-  const lines = jobs.slice(0, 50).map((job) => `${job.submitted_at}  ${job.status.toUpperCase().padEnd(9)}  ${job.name} · ${job.stage || "submitted"}${job.error ? ` · ${job.error}` : ""}`);
-  return <div className="settings-stack"><SettingsHeader title="Runtime logs" description="Read-only recent analysis activity from the durable job queue." /><section className="settings-card logs-card"><div className="log-toolbar"><span>Showing {lines.length} recent queue entries</span></div><pre>{lines.length ? lines.join("\n") : "No analysis jobs have been submitted yet."}</pre></section></div>;
+function pathScreen() {
+  const candidate = window.location.pathname.split("/").filter(Boolean)[0] || "analyze";
+  return VALID_SCREENS.includes(candidate) ? candidate : "analyze";
 }
 
 export function App() {
@@ -278,34 +33,65 @@ export function App() {
     try { window.localStorage.setItem(EGRESS_POLICY_NOTICE_KEY, "dismissed"); } catch { /* storage may be unavailable */ }
     setEgressNoticeDismissed(true);
   };
-  const validScreens = ["analyze", "dashboard", "findings", "investigate", "reports", "cases", "settings"];
-  const pathScreen = () => { const candidate = window.location.pathname.split("/").filter(Boolean)[0] || "analyze"; return validScreens.includes(candidate) ? candidate : "analyze"; };
+
   const [screen, setScreen] = useState(pathScreen);
   useEffect(() => {
     const onPopState = () => setScreen(pathScreen());
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
   const navigate = (next, state = {}) => {
-    if (!validScreens.includes(next)) return;
+    if (!VALID_SCREENS.includes(next)) return;
     const nextPath = buildScreenRoute(next, window.location.search);
-    if (!isCurrentRoute(window.location.pathname, window.location.search, nextPath) || Object.keys(state).length) window.history.pushState({ screen: next, ...state }, "", nextPath);
+    if (!isCurrentRoute(window.location.pathname, window.location.search, nextPath) || Object.keys(state).length) {
+      window.history.pushState({ screen: next, ...state }, "", nextPath);
+    }
     setScreen(next);
   };
+
   const openTrafficView = (target) => {
     if (!getTrafficViewTool(target)) return;
     const nextPath = buildDashboardViewRoute(target, window.location.search);
     window.history.pushState({ screen: "dashboard", trafficView: target }, "", nextPath);
     setScreen("dashboard");
   };
+
   const renderScreen = () => {
     if (screen === "analyze") return <AnalyzeScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "dashboard") return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "investigate") return <InvestigateScreen workbench={workbench} onOpenTrafficView={openTrafficView} />;
     if (screen === "reports") return <ReportsScreen workbench={workbench} />;
     if (screen === "cases") return <CasesScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "settings") return <Settings workbench={workbench} />;
+    if (screen === "settings") return <SettingsScreen workbench={workbench} />;
     return <FindingsScreen onNavigate={navigate} workbench={workbench} />;
   };
-  return <div className="app-shell"><a className="skip-link" href="#main-content">Skip to main content</a><Header onNavigate={navigate} workbench={workbench} /><Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} /><main className="main-content" id="main-content" tabIndex={-1}>{workbench.error && <div className="global-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><span>{workbench.error}</span><button type="button" onClick={workbench.refresh}>Retry</button></div>}{shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && <Notice tone="warning" onClose={dismissEgressNotice}>Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS (PTR), and cloud AI reports will be skipped. <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>Choose a policy in Settings</button></Notice>}<Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>{renderScreen()}</Suspense></main></div>;
+
+  return (
+    <div className="app-shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
+      <Header onNavigate={navigate} workbench={workbench} />
+      <Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} />
+      <main className="main-content" id="main-content" tabIndex={-1}>
+        {workbench.error && (
+          <div className="global-error" role="alert">
+            <WarningCircle size={19} aria-hidden="true" />
+            <span>{workbench.error}</span>
+            <button type="button" onClick={workbench.refresh}>Retry</button>
+          </div>
+        )}
+        {shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && (
+          <Notice tone="warning" onClose={dismissEgressNotice}>
+            Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS (PTR), and cloud AI reports will be skipped.{" "}
+            <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>
+              Choose a policy in Settings
+            </button>
+          </Notice>
+        )}
+        <Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>
+          {renderScreen()}
+        </Suspense>
+      </main>
+    </div>
+  );
 }

@@ -1,13 +1,7 @@
 import re
-import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-# Mock openai module BEFORE importing app.llm.client
-mock_openai_module = MagicMock()
-sys.modules["openai"] = mock_openai_module
-
-# Now we can import the client
 from app.llm.client import fetch_models
 
 

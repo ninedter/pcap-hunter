@@ -60,6 +60,11 @@ jobs:
           "$RUNNER_TEMP/ruff-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/pyyaml.lock"
           "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_workflow.py
           "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_tagging.py
+      - name: Check documentation links and generated API reference
+        run: |
+          # Stdlib-only fast checks; live app-to-OpenAPI drift is verified by pytest in platform-test.
+          python3 scripts/check_doc_links.py
+          python3 scripts/export_api_openapi.py --check-rendered
       - name: Frontend build and unit tests
         working-directory: prototype-friendly-ui
         run: |

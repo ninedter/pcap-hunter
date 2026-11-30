@@ -30,6 +30,7 @@ from app.utils.config_manager import (
 logger = logging.getLogger(__name__)
 
 _CONFIG_INITIALIZED_KEY = "_config_defaults_initialized"
+_DETECTION_PROFILE_KEY = "cfg_detection_profile"
 # Session key -> value copied from the environment because nothing was saved.
 _ENV_SEEDED_KEYS = "_env_seeded_keys"
 
@@ -168,6 +169,8 @@ def init_config_defaults():
     _ss_default("cfg_pre_count", C.PRECNT_DEFAULT)
     _ss_default("cfg_osint_top_ips", saved_config.get("cfg_osint_top_ips", C.OSINT_TOP_IPS_DEFAULT))
     _ss_default("cfg_osint_cache_enabled", saved_config.get("cfg_osint_cache_enabled", False))
+    if _DETECTION_PROFILE_KEY in explicit:
+        _ss_default(_DETECTION_PROFILE_KEY, saved_config.get(_DETECTION_PROFILE_KEY))
 
     # Binary paths
     _ss_default("cfg_zeek_bin", saved_config.get("cfg_zeek_bin") or "")
@@ -246,6 +249,9 @@ def save_config() -> bool:
     try:
         loaded = cm.load()
         explicit = set(cm.explicit_keys())
+        # The profile is configured outside this form. Preserve the current saved value.
+        if _DETECTION_PROFILE_KEY in explicit:
+            config_to_save[_DETECTION_PROFILE_KEY] = loaded[_DETECTION_PROFILE_KEY]
         changed = {
             key
             for key, value in config_to_save.items()
@@ -262,6 +268,7 @@ def load_config() -> bool:
     cm = get_config_manager()
     try:
         saved_config = cm.load()
+        detection_profile = cm.load_saved_value(_DETECTION_PROFILE_KEY)
 
         for ss_key, cfg_key in PERSIST_KEYS.items():
             if cfg_key in saved_config and saved_config[cfg_key] is not None:
@@ -269,6 +276,7 @@ def load_config() -> bool:
                 if cfg_key in SENSITIVE_KEYS:
                     value = usable_stored_provider_key(cfg_key, value)
                 st.session_state[ss_key] = value
+        st.session_state[_DETECTION_PROFILE_KEY] = detection_profile
         st.session_state[_ENV_SEEDED_KEYS] = {}
         st.session_state[_CONFIG_INITIALIZED_KEY] = True
         return True

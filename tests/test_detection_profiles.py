@@ -64,3 +64,81 @@ def test_named_profile_cannot_resolve_as_a_different_worker_profile(tmp_path, mo
     assert effective_option_snapshot(settings)["detection_profile"] == "triage"
     receipt = run_profile(settings, tool_versions={}, rules_sha256=None)
     assert receipt["detection_profile_hash"] == profiles.load_detection_profile("triage").sha256
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["startup", "reload"])
+def test_legacy_config_loads_saved_detection_profile_for_foreground_run(tmp_path, monkeypatch, reload):
+    import streamlit as st
+
+    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+    from app.detectors import profiles
+    from app.ui.config_ui import init_config_defaults, load_config, save_config
+    from app.utils.config_manager import ConfigManager
+
+    monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY_FILE", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_DETECTION_PROFILE", raising=False)
+    manager = ConfigManager(tmp_path / "settings.json")
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    default = profiles.load_detection_profile()
+    (tmp_path / "default.yaml").write_text(default.path.read_text())
+    (tmp_path / "triage.yaml").write_text(
+        default.path.read_text()
+        .replace("name: default", "name: triage")
+        .replace("flow_asymmetry_ratio: 10.0", "flow_asymmetry_ratio: 50.0")
+        .replace("c2_ports: [4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337]", "c2_ports: [9443]")
+    )
+    monkeypatch.setattr(profiles, "_ROOT", tmp_path)
+
+    st.session_state.clear()
+    try:
+        if reload:
+            init_config_defaults()
+        manager.set("cfg_detection_profile", "triage")
+        if reload:
+            assert load_config()
+        else:
+            init_config_defaults()
+
+        profile = profiles.load_detection_profile(st.session_state.get("cfg_detection_profile") or "default")
+        flows = [
+            {
+                "src": "10.0.0.2",
+                "dst": "8.8.8.8",
+                "sport": "12000",
+                "dport": "4444",
+                "proto": "tcp",
+                "count": 8_000,
+                "bytes": 12_000_000,
+            },
+            {
+                "src": "8.8.8.8",
+                "dst": "10.0.0.2",
+                "sport": "4444",
+                "dport": "12000",
+                "proto": "tcp",
+                "count": 400,
+                "bytes": 600_000,
+            },
+        ]
+        assert detect_flow_asymmetry(flows, profile=default)[0].is_suspicious
+        assert detect_port_anomalies(flows, profile=default)[0].port == 4444
+        assert profile.name == "triage"
+        assert not detect_flow_asymmetry(flows, profile=profile)[0].is_suspicious
+        assert detect_port_anomalies(flows, profile=profile) == []
+        assert save_config()
+        assert manager.load_saved_value("cfg_detection_profile") == "triage"
+
+        # This settings form has no profile control and must preserve a newer saved choice.
+        manager.set("cfg_detection_profile", "default")
+        assert save_config()
+        assert manager.load_saved_value("cfg_detection_profile") == "default"
+        assert load_config()
+        assert st.session_state["cfg_detection_profile"] == "default"
+
+        # Removing the explicit setting lets the foreground selector use its environment fallback.
+        manager.clear()
+        assert load_config()
+        assert st.session_state.get("cfg_detection_profile") is None
+    finally:
+        st.session_state.clear()

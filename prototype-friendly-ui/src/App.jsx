@@ -6,12 +6,9 @@ const AnalysisScope = lazy(() => import("./EvidenceExplorer.jsx").then((module) 
 import {
   ArrowLeft,
   ArrowRight,
-  Bell,
   Brain,
-  CaretDown,
   ChartLine,
   ChartPieSlice,
-  Check,
   CheckCircle,
   ClockCounterClockwise,
   Code,
@@ -27,11 +24,9 @@ import {
   Key,
   MagnifyingGlass,
   MapPin,
-  Play,
   Plus,
   Pulse,
   ShareNetwork,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkle,
   Target,
@@ -39,39 +34,14 @@ import {
   Waveform,
   X,
 } from "@phosphor-icons/react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-  Sankey,
-  Scatter,
-  ScatterChart,
-  ZAxis,
-} from "recharts";
-import {
-  ComposableMap,
-  Geographies,
-  Geography,
-  Line as MapLine,
-  Marker,
-  ZoomableGroup,
-  createCoordinates,
-} from "@vnedyalk0v/react19-simple-maps";
-import worldGeography from "world-atlas/countries-110m.json";
 const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
-import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, summarizeStageCoverage } from "./progress.js";
-import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, describeEgressSkippedStages, describeMappedDestinations, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
-import { aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLabel, getMapAggregationLevel, getNextMapZoom } from "./mapAggregation.js";
-import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, isCurrentRoute } from "./dashboardFilters.js";
+import { STAGE_COVERAGE_LABELS, buildStageCoverage } from "./progress.js";
+import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, describeEgressSkippedStages, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
+import { buildDashboardViewRoute, buildScreenRoute, isCurrentRoute } from "./dashboardFilters.js";
 import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
-import { getDashboardViewForTarget, getTrafficViewTool, trafficViewTools } from "./trafficViews.js";
-import { buildAttackNavigatorLayer, buildIocCsv, getDashboardChartExport } from "./uiActions.js";
+import { getTrafficViewTool, trafficViewTools } from "./trafficViews.js";
+import { buildAttackNavigatorLayer, buildIocCsv } from "./uiActions.js";
 import { acceptsLlmDiscoveryResponse, describeSubscriptionStatus, getLlmConnectionSignature, getLlmFieldKeys, getLlmModelPickerState, nextLlmDiscoveryGeneration, normalizeEgressPolicy, shouldResetLlmDiscoveryForConfigSync, shouldSyncSettingsDraft, useWorkbench } from "./workbench.js";
 import TrafficReplay from "./TrafficReplay.jsx";
 import { summarizeTrafficReplayEvents } from "./trafficReplay.js";
@@ -84,13 +54,13 @@ import { SegmentedTabs } from "./components/SegmentedTabs.jsx";
 import { Toggle } from "./components/Toggle.jsx";
 import { Notice } from "./components/Notice.jsx";
 import { EgressPolicyControl, EgressReceipt } from "./components/EgressControls.jsx";
-import { ChartEmptyState } from "./components/ChartEmptyState.jsx";
 import { ExportCards } from "./components/ExportCards.jsx";
 import { CaptureMetricCards, CaptureScope, EndpointRanking } from "./components/CaptureMetrics.jsx";
 import { ProtocolByteDistribution } from "./components/ProtocolByteDistribution.jsx";
 import { TrafficOverview } from "./components/TrafficOverview.jsx";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 const FindingsScreen = lazy(() => import("./features/findings/FindingsScreen.jsx"));
+const DashboardScreen = lazy(() => import("./features/dashboard/DashboardScreen.jsx"));
 
 const investigateTabs = [
   { id: "evidence", label: "Evidence", icon: MagnifyingGlass },
@@ -111,242 +81,6 @@ const settingsNavigation = [
   { id: "data", label: "Data & retention", icon: Database },
   { id: "logs", label: "Runtime logs", icon: Code },
 ];
-
-function FlowDestinationTree({ flows, selected, onSelect }) {
-  const hierarchy = useMemo(() => buildMapFlowHierarchy(flows), [flows]);
-  const [expandedGroups, setExpandedGroups] = useState(new Set());
-  const selectedPath = useMemo(() => {
-    if (!selected) return null;
-    for (const continent of hierarchy) {
-      for (const country of continent.countries) {
-        for (const city of country.cities) {
-          if (city.members.some((flow) => flow.ip === selected.ip)) return { continent, country, city };
-        }
-      }
-    }
-    return null;
-  }, [hierarchy, selected]);
-
-  useEffect(() => {
-    if (!selectedPath) return;
-    setExpandedGroups((current) => {
-      const next = new Set(current);
-      next.add(selectedPath.continent.key);
-      next.add(selectedPath.country.key);
-      if (selectedPath.city.endpointCount > 1) next.add(selectedPath.city.key);
-      return next.size === current.size ? current : next;
-    });
-  }, [selectedPath]);
-
-  const toggleGroup = (key) => {
-    setExpandedGroups((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const groupButton = (group, depth, childLabel, children) => {
-    const open = expandedGroups.has(group.key);
-    return <div className="flow-tree-group" key={group.key}>
-      <button className={`flow-tree-row flow-tree-group-row ${open ? "open" : ""}`} style={{ "--flow-depth": depth }} onClick={() => toggleGroup(group.key)} aria-expanded={open}>
-        <CaretDown className="flow-tree-caret" size={13} weight="bold" />
-        <span className="flow-tree-dot" style={{ background: group.color }} title={group.assessment} />
-        <div><strong>{group.label}</strong><small>{group.endpointCount} {group.endpointCount === 1 ? "endpoint" : "endpoints"} · {childLabel}</small></div>
-        <b>{group.packets.toLocaleString()}</b>
-      </button>
-      {open && <div className="flow-tree-children">{children}</div>}
-    </div>;
-  };
-
-  const endpointButton = (flow, depth, label = flow.ip, context = flow.city) => (
-    <button className={`flow-tree-row flow-tree-endpoint ${selected?.ip === flow.ip ? "active" : ""}`} style={{ "--flow-depth": depth }} key={flow.ip} onClick={() => onSelect(flow.ip)}>
-      <span className="flow-tree-spacer" />
-      <span className="flow-tree-dot" style={{ background: getFlowAssessmentColor(flow) }} title={getFlowAssessment(flow)} />
-      <div><strong>{label}</strong><small>{context}</small></div>
-      <b>{Number(flow.packets).toLocaleString()}</b>
-    </button>
-  );
-
-  const cityRows = (country) => country.cities.map((city) => {
-    if (city.endpointCount === 1) {
-      const flow = city.members[0];
-      return endpointButton(flow, 2, city.label, flow.ip);
-    }
-    return groupButton(city, 2, `${city.protocols.length} ${city.protocols.length === 1 ? "protocol" : "protocols"}`, city.members.map((flow) => endpointButton(flow, 3, flow.ip, `${flow.packets.toLocaleString()} packets`)));
-  });
-
-  const countryRows = (continent) => continent.countries.map((country) => groupButton(
-    country,
-    1,
-    `${country.cities.length} ${country.cities.length === 1 ? "city" : "cities"}`,
-    cityRows(country),
-  ));
-
-  return <div className="flow-destination-list">
-    <div className="flow-list-title"><span>Destinations by region</span><b>{flows.length}</b></div>
-    {hierarchy.map((continent) => groupButton(
-      continent,
-      0,
-      `${continent.countries.length} ${continent.countries.length === 1 ? "country" : "countries"}`,
-      countryRows(continent),
-    ))}
-  </div>;
-}
-
-function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows }) {
-  const [selectedIp, setSelectedIp] = useState(flows[0]?.ip || "");
-  const [position, setPosition] = useState({ coordinates: createCoordinates(0, 8), zoom: 1 });
-  const selected = flows.find((flow) => flow.ip === selectedIp) || flows[0];
-  const homePoint = createCoordinates(home.lon || 0, home.lat || 0);
-  const aggregationLevel = getMapAggregationLevel(position.zoom);
-  const visibleMapItems = useMemo(() => aggregateMapFlows(flows, aggregationLevel), [flows, aggregationLevel]);
-  const activeMapItem = visibleMapItems.find((item) => item.members.some((flow) => flow.ip === selected?.ip));
-
-  const selectMapItem = (item) => {
-    const primaryFlow = item.primaryFlow || item.members[0];
-    if (primaryFlow) setSelectedIp(primaryFlow.ip);
-    if (aggregationLevel !== "city") {
-      setPosition({ coordinates: createCoordinates(item.coordinates[0], item.coordinates[1]), zoom: getNextMapZoom(aggregationLevel) });
-    }
-  };
-
-  useEffect(() => {
-    if (!flows.length) setSelectedIp("");
-    else if (!flows.some((flow) => flow.ip === selectedIp)) setSelectedIp(flows[0].ip);
-  }, [flows, selectedIp]);
-
-  return (
-    <section className="panel world-map-panel dashboard-view-target" id="world-flow-map" tabIndex={-1}>
-      <div className="panel-title compact map-title">
-        <div><h2>Global traffic origins & connectivity</h2><p>{home.city || "Home"} → public destinations · zoom reveals continent, country, then city detail</p></div>
-        <div className="map-actions"><button className="button secondary" onClick={() => setPosition({ coordinates: createCoordinates(0, 8), zoom: 1 })}>Reset map</button></div>
-      </div>
-      <div className="world-map-layout">
-        <div className="world-map-canvas" aria-label={`World map showing network flow paths from ${home.city || "the home location"} to ${flows.length} public destinations, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}`}>
-          <ComposableMap projection="geoEqualEarth" projectionConfig={{ scale: 180, center: createCoordinates(0, 1) }} width={960} height={560}>
-            <ZoomableGroup center={position.coordinates} zoom={position.zoom} minZoom={1} maxZoom={4} onMoveEnd={setPosition}>
-              <Geographies geography={worldGeography}>
-                {({ geographies }) => geographies.map((geo) => (
-                  <Geography key={geo.rsmKey} geography={geo} tabIndex={-1} style={{ default: { fill: "#132c49", stroke: "#35506c", strokeWidth: 0.45, outline: "none" }, hover: { fill: "#193b60", stroke: "#4c6c8d", strokeWidth: 0.6, outline: "none" }, pressed: { fill: "#193b60", outline: "none" } }} />
-                ))}
-              </Geographies>
-              {visibleMapItems.map((item) => (
-                <MapLine key={`line-${item.key}`} from={homePoint} to={item.coordinates} stroke={item.assessment === "Review" ? "#ffbd59" : item.assessment === "Expected" ? "#4da7f7" : "#8b96aa"} strokeWidth={Math.min(6, Math.max(1.4, item.packets / 300)) / position.zoom} strokeLinecap="round" fill="transparent" className={activeMapItem?.key === item.key ? "map-flow active" : "map-flow"} />
-              ))}
-              <Marker coordinates={homePoint}>
-                <circle r={7 / position.zoom} fill="#ff3942" stroke="#ffffff" strokeWidth={2.5 / position.zoom} />
-                <text y={-13 / position.zoom} textAnchor="middle" className="map-label home" style={{ fontSize: `${10 / position.zoom}px`, strokeWidth: 3 / position.zoom }}>{home.city || "Home"}</text>
-              </Marker>
-              {visibleMapItems.map((item) => {
-                const isActive = activeMapItem?.key === item.key;
-                const baseRadius = item.endpointCount > 1 ? Math.min(11, 7 + Math.log2(item.endpointCount)) : 5;
-                const showLabel = aggregationLevel === "continent" || isActive || item.endpointCount > 1;
-                return <Marker key={item.key} coordinates={item.coordinates} onClick={() => selectMapItem(item)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") selectMapItem(item); }} role="button" tabIndex={0} aria-label={`${item.label}, ${item.endpointCount} ${item.endpointCount === 1 ? "endpoint" : "endpoints"}, ${item.packets.toLocaleString()} packets, ${item.assessment}`} className={isActive ? "map-marker selected" : "map-marker"}>
-                  <circle r={(isActive ? baseRadius + 1.5 : baseRadius) / position.zoom} fill={item.color} stroke="#ffffff" strokeWidth={2 / position.zoom} />
-                  {item.endpointCount > 1 && <text y={2.6 / position.zoom} textAnchor="middle" className="map-cluster-count" style={{ fontSize: `${7.5 / position.zoom}px` }}>{item.endpointCount}</text>}
-                  {showLabel && <text y={-(baseRadius + 7) / position.zoom} textAnchor="middle" className="map-label" style={{ fontSize: `${10 / position.zoom}px`, strokeWidth: 3 / position.zoom }}>{item.label}</text>}
-                </Marker>
-              })}
-            </ZoomableGroup>
-          </ComposableMap>
-          <div className="map-legend"><strong className="map-detail-label">{getMapAggregationLabel(aggregationLevel)}</strong><span><i className="map-key blue" /> Expected flow</span><span title="No reputation provider answered for these destinations, or only for some in the group"><i className="map-key grey" /> Not assessed</span><span><i className="map-key amber" /> Review</span><span>Drag to pan · scroll to zoom</span></div>
-        </div>
-        <aside className="flow-inspector">
-          <div className="flow-inspector-head"><div className="flow-inspector-kicker"><span className="eyebrow">Selected destination</span>{selected && <span className={`flow-assessment ${{ Review: "review", Expected: "expected" }[getFlowAssessment(selected)] || "unassessed"}`} title={getFlowAssessment(selected) === "Not assessed" ? "No reputation provider answered for this destination" : undefined}>{getFlowAssessment(selected)}</span>}</div><strong>{selected?.city || "No match"}</strong><small>{selected ? `${selected.country} · ${selected.ip}` : "Adjust the dashboard filters"}</small></div>
-          {selected ? <><div className="flow-stats"><div><span>Packets</span><strong>{selected.packets.toLocaleString()}</strong></div><div><span>Traffic</span><strong>{selected.bytes}</strong></div><div className="protocol-stat"><span>Protocols</span><strong>{selected.protocols.join(" · ")}</strong></div></div><button className="button secondary full" onClick={() => onOpenFlows?.(selected)}>Open matching flows <ArrowRight size={16} /></button></> : <div className="map-empty-copy"><GlobeHemisphereWest size={30} weight="duotone" /><strong>No public GeoIP matches</strong><span>The global canvas stays available; public destinations appear here when resolved.</span></div>}
-          <FlowDestinationTree flows={flows} selected={selected} onSelect={setSelectedIp} />
-        </aside>
-      </div>
-    </section>
-  );
-}
-
-function FamiliarVisualizations({ data, focusTarget = "" }) {
-  const [view, setView] = useState(() => getDashboardViewForTarget(focusTarget));
-  const profileHeat = data?.heatmap || [];
-  const liveSankey = data?.sankey || { nodes: [], links: [] };
-  const liveNetwork = data?.network || [];
-  const livePacketSizes = data?.packet_sizes || [];
-  const liveArrivals = data?.inter_arrivals || [];
-  const liveTimeline = data?.attack_timeline || [];
-  const sankeyNames = liveSankey.nodes.map((node) => node.name);
-  const exportCurrentChart = () => {
-    const chartExport = getDashboardChartExport(view, data);
-    downloadText(chartExport.filename, chartExport.content, "application/json");
-  };
-  return (
-    <section className="dashboard-advanced" id="dashboard-deep-dives">
-      <div className="section-heading"><div><h2>Deep-Dive Visualization</h2><p>The established flow, topology, timeline, and profiling views remain one click away.</p></div><button className="button secondary" onClick={exportCurrentChart}><DownloadSimple size={17} /> Export current chart</button></div>
-      <SegmentedTabs items={[{ id: "paths", label: "Sankey flow", icon: ShareNetwork }, { id: "network", label: "Network graph", icon: ShareNetwork }, { id: "profile", label: "Traffic profiling", icon: Pulse }, { id: "timeline", label: "Attack timeline", icon: ClockCounterClockwise }]} active={view} onChange={setView} label="Dashboard visualization" />
-      <div className="panel advanced-chart-panel">
-        {view === "paths" && <div className="advanced-chart dashboard-view-target" id="sankey-flow" tabIndex={-1}><div className="chart-heading roomy"><strong>Traffic flow · client → service → server</strong><span>Width represents packet volume; hover a path for detail.</span></div>{liveSankey.links.length ? <><div className="sankey-label-grid"><div><span>Observed nodes</span><strong>{sankeyNames.slice(0, 2).join(" · ")}</strong></div><div><span>Services</span><strong>{sankeyNames.filter((name) => name.includes(" / ")).slice(0, 2).join(" · ") || "Protocol paths"}</strong></div><div><span>Destinations</span><strong>{sankeyNames.slice(-3).join(" · ")}</strong></div></div><ResponsiveContainer width="100%" height={300}><Sankey data={liveSankey} nodePadding={28} nodeWidth={12} margin={{ top: 10, right: 24, bottom: 10, left: 24 }} link={{ stroke: "#83aee0" }}><Tooltip /></Sankey></ResponsiveContainer></> : <ChartEmptyState label="No flow paths are available for this capture." />}</div>}
-        {view === "network" && <div className="network-layout dashboard-view-target" id="network-graph" tabIndex={-1}><div className="advanced-chart"><div className="chart-heading roomy"><strong>Network communication graph</strong><span>Node size reflects total connections; local nodes use the red home color.</span></div>{liveNetwork.length ? <ResponsiveContainer width="100%" height={355}><ScatterChart margin={{ top: 24, right: 24, bottom: 18, left: 18 }}><CartesianGrid stroke="#edf1f6" /><XAxis type="number" dataKey="x" domain={[0, 100]} hide /><YAxis type="number" dataKey="y" domain={[0, 100]} hide /><ZAxis type="number" dataKey="size" range={[90, 1000]} /><Tooltip cursor={{ strokeDasharray: "3 3" }} /><Scatter data={liveNetwork} fill="#378fd7">{liveNetwork.map((node) => <Cell key={node.name} fill={node.private ? "#ff3942" : "#378fd7"} />)}</Scatter></ScatterChart></ResponsiveContainer> : <ChartEmptyState label="No network graph is available for this capture." />}</div><div className="network-key">{liveNetwork.map((node) => <div key={node.name}><span className={node.private ? "home" : ""} /><strong>{node.name}</strong><small>{node.size} weighted connections</small></div>)}</div></div>}
-        {view === "profile" && <div className="profile-view"><div className="profile-charts"><div className="dashboard-view-target" id="packet-size-histogram" tabIndex={-1}><div className="chart-heading roomy"><strong>Packet size distribution</strong><span>Bytes per packet</span></div><ResponsiveContainer width="100%" height={245}><BarChart data={livePacketSizes}><CartesianGrid stroke="#edf1f6" vertical={false} /><XAxis dataKey="bucket" tick={{ fontSize: 10, fill: "#748096" }} /><YAxis tick={{ fontSize: 10, fill: "#748096" }} /><Tooltip /><Bar dataKey="count" fill="#378fd7" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div><div className="dashboard-view-target" id="inter-arrival-histogram" tabIndex={-1}><div className="chart-heading roomy"><strong>Inter-arrival distribution</strong><span>Seconds between packets</span></div><ResponsiveContainer width="100%" height={245}><BarChart data={liveArrivals}><CartesianGrid stroke="#edf1f6" vertical={false} /><XAxis dataKey="bucket" tick={{ fontSize: 10, fill: "#748096" }} /><YAxis tick={{ fontSize: 10, fill: "#748096" }} /><Tooltip /><Bar dataKey="count" fill="#3dbb6f" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div></div><div className="heatmap-wrap dashboard-view-target" id="traffic-heatmap" tabIndex={-1}><div className="chart-heading roomy"><strong>Traffic timeline heatmap · top destination IPs</strong><span>Brighter cells indicate more packets in that minute.</span></div><div className="traffic-heatmap" aria-label="Traffic timeline heatmap">{profileHeat.map((value, index) => <span key={index} data-level={value} />)}</div><div className="heatmap-axis"><span>Start</span><span>25%</span><span>50%</span><span>75%</span><span>End</span></div></div></div>}
-        {view === "timeline" && <div className="advanced-chart dashboard-view-target" id="attack-timeline" tabIndex={-1}><div className="chart-heading roomy"><strong>Attack timeline</strong><span>Analytical observations ordered by capture minute and severity.</span></div>{liveTimeline.length ? <ResponsiveContainer width="100%" height={350}><ScatterChart margin={{ top: 25, right: 25, bottom: 25, left: 5 }}><CartesianGrid stroke="#edf1f6" /><XAxis type="number" dataKey="time" name="Capture minute" unit=" min" domain={[0, 60]} tick={{ fontSize: 11, fill: "#748096" }} /><YAxis type="number" dataKey="severity" name="Severity" domain={[0, 4]} ticks={[0, 1, 2, 3, 4]} tickFormatter={(value) => ["Info", "Low", "Medium", "High", "Critical"][value]} width={70} tick={{ fontSize: 11, fill: "#748096" }} /><ZAxis type="number" dataKey="size" range={[90, 360]} /><Tooltip cursor={{ strokeDasharray: "3 3" }} /><Scatter data={liveTimeline} fill="#f3aa35" /></ScatterChart></ResponsiveContainer> : <ChartEmptyState label="Attack timeline is not available for this analysis." detail="No attack-timeline data was provided, so this empty view is not evidence that nothing happened. Use Findings and Investigate for detections." />}</div>}
-      </div>
-    </section>
-  );
-}
-
-function Dashboard({ workbench, onNavigate }) {
-  const [query, setQuery] = useState("");
-  const [protocol, setProtocol] = useState("All");
-  const [timeBucket, setTimeBucket] = useState("");
-  const [topMode, setTopMode] = useState("IP");
-  const focusTarget = getTrafficViewTool(window.location.hash.slice(1))?.target || "";
-  const dashboard = workbench.dashboard;
-  const mapFlows = useMemo(() => filterDashboardMapFlows(dashboard.map_flows, { query, protocol, time: timeBucket }), [dashboard.map_flows, query, protocol, timeBucket]);
-  const topData = topMode === "IP" ? dashboard.top_ips : dashboard.top_domains;
-  const issueCount = dashboard.yara_issues + dashboard.cert_issues;
-  const clearDashboardFilters = () => { setQuery(""); setProtocol("All"); setTimeBucket(""); };
-  const exportDashboard = () => downloadText("pcap-hunter-dashboard.json", JSON.stringify({
-    case_id: workbench.active_case_id,
-    analysis_id: workbench.active_analysis_id,
-    dashboard,
-  }, null, 2), "application/json");
-  const openTopItem = (row) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: row.name });
-  const captureSummary = dashboard.capture_summary || {};
-
-  useEffect(() => {
-    if (!focusTarget) return undefined;
-    const frame = window.requestAnimationFrame(() => {
-      const target = document.getElementById(focusTarget);
-      if (!target) return;
-      target.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
-      target.focus({ preventScroll: true });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [focusTarget]);
-
-  return (
-    <div className="screen dashboard-screen">
-      <PageHeading title="Dashboard" description={`The familiar visual overview, restored for ${workbench.active_case_title || "the active capture set"}.`} actions={<><span className="coverage-badge"><Check size={14} /> {summarizeStageCoverage(dashboard.stages).available}/{pipelineStages.length} stages recorded</span><button className="button secondary" onClick={() => onNavigate("investigate", { investigateTab: "traffic", trafficProtocol: protocol === "All" ? "" : protocol })}><Play size={17} /> Open traffic replay</button><button className="button secondary" onClick={exportDashboard}><DownloadSimple size={17} /> Export dashboard</button></>} />
-      <CaptureScope summary={captureSummary} replay={dashboard.traffic_replay} />
-      <CaptureMetricCards summary={captureSummary} fallback={dashboard} />
-      <section className="detection-status" aria-label="Detection status"><span><ShieldCheck size={16} /> Risk {dashboard.risk}</span><span><Bell size={16} /> {dashboard.alerts} alerts</span><span><Pulse size={16} /> {dashboard.beacons} beacons</span><span><CheckCircle size={16} /> {issueCount} YARA / certificate issues</span></section>
-      <div className="traffic-summary-grid">
-        <ProtocolByteDistribution protocols={dashboard.protocol_distribution} activeProtocol={protocol} onProtocolSelect={setProtocol} showDonut onOpenTraffic={() => onNavigate("investigate", { investigateTab: "traffic", trafficProtocol: protocol === "All" ? "" : protocol, trafficChart: "all-capture-protocol-distribution" })} />
-        <EndpointRanking endpoints={dashboard.endpoint_ranking || []} onOpen={(trafficIp) => onNavigate("investigate", { investigateTab: "traffic", trafficIp })} />
-      </div>
-      <div className="dashboard-filter-bar">
-        <div className="dashboard-search"><MagnifyingGlass size={19} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search IPs or locations on the dashboard…" aria-label="Search dashboard IPs and locations" /></div>
-        <div className="protocol-filters" aria-label="Protocol filter">{["All", "TCP", "UDP", "DNS"].map((item) => <button className={protocol === item ? "active" : ""} onClick={() => setProtocol(item)} key={item}>{item}</button>)}</div>
-        <span className="public-only-note"><ShieldCheck size={15} /> Public destinations only</span>
-        <button className="text-button" onClick={clearDashboardFilters}>Clear filters</button>
-        <span className="filter-count">{describeMappedDestinations(mapFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total)} · home anchor included</span>
-      </div>
-      <WorldFlowMap flows={mapFlows} home={dashboard.home} onOpenFlows={(flow) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: flow?.ip || "" })} />
-      <TrafficOverview expanded data={dashboard} activeProtocol={protocol} activeTime={timeBucket} onProtocolSelect={setProtocol} onTimeSelect={setTimeBucket} onClearFilters={() => { setProtocol("All"); setTimeBucket(""); }} filterTarget="map" />
-      <section className="top-analysis panel dashboard-view-target" id="top-10-analysis" tabIndex={-1}>
-        <div className="panel-title compact"><div><h2>Top 10 analysis</h2><p>Switch between the IP-centric and domain-centric views analysts already know.</p></div><div className="button-group"><button className={`button ${topMode === "IP" ? "primary" : "secondary"}`} onClick={() => setTopMode("IP")}>IP view</button><button className={`button ${topMode === "Domain" ? "primary" : "secondary"}`} onClick={() => setTopMode("Domain")}>Domain view</button></div></div>
-        <div className="top-analysis-grid"><div><div className="chart-heading roomy"><strong>{topMode === "IP" ? "Top source & destination IPs" : "Top queried & resolved domains"}</strong><span>By flow or DNS query count</span></div><ResponsiveContainer width="100%" height={270}><BarChart data={topData} layout="vertical" margin={{ left: 18, right: 34, top: 10, bottom: 8 }}><XAxis type="number" hide /><YAxis type="category" dataKey="name" width={150} tick={{ fill: "#66728a", fontSize: 11 }} axisLine={false} tickLine={false} /><Tooltip /><Bar dataKey="value" fill="#378fd7" radius={[0, 5, 5, 0]} barSize={12} /></BarChart></ResponsiveContainer></div><div className="top-table"><div className="top-table-head"><span>{topMode === "IP" ? "Endpoint" : "Domain"}</span><span>Count</span></div>{topData.map((row) => <button key={row.name} onClick={() => openTopItem(row)} aria-label={`Open evidence for ${row.name}`}><strong>{row.name}</strong><b>{row.value}</b></button>)}</div></div>
-      </section>
-      <FamiliarVisualizations data={dashboard} focusTarget={focusTarget} />
-    </div>
-  );
-}
 
 function Investigate({ workbench, onOpenTrafficView }) {
   const requestedTab = window.history.state?.investigateTab;
@@ -838,7 +572,7 @@ export function App() {
   };
   const renderScreen = () => {
     if (screen === "analyze") return <AnalyzeScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "dashboard") return <Dashboard onNavigate={navigate} workbench={workbench} />;
+    if (screen === "dashboard") return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "investigate") return <Investigate workbench={workbench} onOpenTrafficView={openTrafficView} />;
     if (screen === "reports") return <Reports workbench={workbench} />;
     if (screen === "cases") return <Cases onNavigate={navigate} workbench={workbench} />;

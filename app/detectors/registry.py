@@ -335,28 +335,6 @@ def _notice(ctx: DetectionContext) -> list[Finding]:
     return result
 
 
-def _files(ctx: DetectionContext) -> list[Finding]:
-    result = []
-    for row in ctx.features.get("zeek_file_hashes") or []:
-        digest = row["hash"]
-        hashes = [row[key] for key in ("sha256", "sha1", "md5") if row[key]]
-        ips = list(dict.fromkeys(row["tx_hosts"] + row["rx_hosts"]))
-        result.append(
-            _finding(
-                "files",
-                {"hash": digest},
-                category="file",
-                severity="low",
-                confidence=1.0,
-                title="Observed file hash",
-                summary=digest,
-                entities={"hashes": hashes, "ips": ips},
-                ref=EvidenceRef(source="zeek:files.log", uid=next(iter(row["conn_uids"]), row["fuid"] or None)),
-            )
-        )
-    return result
-
-
 _HTTP_FINDINGS = (
     ("ip_literal_hosts", ("host",), "IP literal HTTP Host", "medium"),
     ("suspicious_user_agents", ("user_agent",), "Suspicious HTTP User-Agent", "medium"),
@@ -429,12 +407,9 @@ for _name, _inputs, _function in (
     ("osint_reputation", ("osint",), _osint),
     ("correlation", ("correlations",), _correlation),
     ("notice", ("features.notice_analysis",), _notice),
-    ("files", ("features.zeek_file_hashes",), _files),
     ("http", ("features.http_analysis",), _http),
 ):
     _version = (
-        "2.0.0"
-        if _name in {"beacon", "dns_fast_flux", "flow_exfil", "notice", "files", "http", "correlation"}
-        else "1.0.0"
+        "2.0.0" if _name in {"beacon", "dns_fast_flux", "flow_exfil", "notice", "http", "correlation"} else "1.0.0"
     )
     register(_Adapter(_name, _version, _inputs, _function))

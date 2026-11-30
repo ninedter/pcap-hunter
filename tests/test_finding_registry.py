@@ -70,7 +70,6 @@ def test_registry_covers_saved_stage_outputs_and_finalizer_persists_metadata(tmp
         "osint_reputation",
         "correlation",
         "notice",
-        "files",
         "http",
     } <= names
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
@@ -255,8 +254,7 @@ def test_zeek_adapters_use_authoritative_detector_outputs():
     assert [(finding.severity, finding.evidence_refs[0].uid) for finding in notices] == [
         (record["severity"], record["uid"] or None) for record in notice["findings"]
     ]
-    (file_finding,) = [finding for finding in findings if finding.detector == "files"]
-    assert file_finding.entities["hashes"] == [files[0][algorithm] for algorithm in ("sha256", "sha1", "md5")]
+    assert {finding.detector for finding in findings} == {"notice", "http"}
     http_findings = [finding for finding in findings if finding.detector == "http"]
     assert len(http_findings) <= sum(http["alerts"].values())
     assert {signal for finding in http_findings for signal in finding.summary.split(", ")} == {
@@ -267,6 +265,56 @@ def test_zeek_adapters_use_authoritative_detector_outputs():
     }
     assert any(finding.title == "Periodic HTTP POST" for finding in findings)
     assert not any("example-user" in finding.summary for finding in findings)
+
+
+def test_registry_ignores_ordinary_http_and_capture_loss(tmp_path):
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.pipeline.http_analysis import analyze_http
+    from app.pipeline.zeek import load_zeek_any
+    from app.pipeline.zeek_notice import analyze_notices
+    from tests.corpus.harness import CORPUS_ROOT
+
+    path = tmp_path / "http.log"
+    path.write_text(
+        "#separator \\x09\n"
+        "#fields\tts\tuid\tid.orig_h\tid.resp_h\tmethod\thost\turi\tuser_agent\tusername\tpassword\n"
+        "1700000000.0\tC1\t10.17.0.5\t93.184.216.34\tGET\texample.test\t/\tBrowserA/1.0\t-\t-\n"
+        "1700000001.0\tC2\t10.17.0.5\t93.184.216.34\tGET\texample.test\t/next\tBrowserB/1.0\t-\t-\n"
+    )
+    http_log = load_zeek_any(str(path))
+    notice_log = load_zeek_any(str(CORPUS_ROOT / "benign/notice_capture_loss/notice.log"))
+    http = analyze_http(http_log)
+    notices = analyze_notices(notice_log)
+
+    assert list(http_log["username"]) == ["-", "-"]
+    assert not any(http["alerts"].values())
+    assert notices["alerts"]["low"] == 1 and notices["findings"] == []
+    findings, _ = run_detectors(DetectionContext(features={"http_analysis": http, "notice_analysis": notices}))
+    assert findings == []
+
+
+@pytest.mark.parametrize("algorithm", ["sha256", "sha1", "md5"])
+def test_registry_exports_benign_file_hashes_without_creating_findings(algorithm):
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.pipeline.zeek import load_zeek_any
+    from app.pipeline.zeek_files import extract_file_hashes
+    from app.utils.ioc_export import IOCExporter
+    from tests.corpus.harness import CORPUS_ROOT
+
+    table = load_zeek_any(str(CORPUS_ROOT / "benign/downloaded_file/files.log"))
+    if algorithm != "sha256":
+        digest = {"sha1": "a" * 40, "md5": "b" * 32}[algorithm]
+        table = table.assign(sha256="-", **{algorithm: digest})
+    files = extract_file_hashes(table)["files"]
+    features = {"zeek_file_hashes": files}
+    (exported,) = IOCExporter(features).extract_iocs()
+    assert exported.ioc_type == "hash"
+    assert exported.value == table[algorithm].iloc[0]
+    assert "fuid=Fbenign" in exported.context
+
+    findings, versions = run_detectors(DetectionContext(features=features))
+    assert findings == []
+    assert "files" not in versions
 
 
 def test_exfil_findings_keep_distinct_ports_for_one_flagged_pair():

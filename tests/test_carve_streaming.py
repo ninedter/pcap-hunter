@@ -314,6 +314,79 @@ class TestCarveStreaming:
         assert r["dst_ip"] == "198.51.100.4"
         assert (tmp_path / f"stream7_{expected_sha[:10]}.bin").read_bytes() == expected
 
+    def test_carve_timeout_discards_unterminated_final_fragment_real_child(self, tmp_path, monkeypatch):
+        """Real child killed mid-line: keep newline-terminated records, discard unterminated fragment."""
+        import sys
+
+        monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.2)
+        script = (
+            "import sys, time\n"
+            # Complete newline-terminated record (5-byte 'hello' payload)
+            "sys.stdout.write('1700000000.0\\t1\\ttext/plain\\t5\\t68656c6c6f\\t10.0.0.5\\t203.0.113.9\\t\\t\\n')\n"
+            # Incomplete trailing fragment: claims 100 bytes, only wrote 2 bytes ('AB'), NO newline
+            "sys.stdout.write('1700000001.0\\t2\\tapplication/octet-stream\\t100\\t4142')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+        )
+        real_popen = subprocess.Popen
+
+        def spawn_child(cmd, **kwargs):
+            return real_popen([sys.executable, "-c", script], **kwargs)
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", side_effect=spawn_child),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert getattr(results, "timed_out", False) is True
+        assert len(results) == 1, f"expected only the complete line, got {results}"
+        expected_sha = hashlib.sha256(b"hello").hexdigest()
+        assert results[0]["tcp_stream"] == "1"
+        assert results[0]["sha256"] == expected_sha
+        assert results[0]["src_ip"] == "10.0.0.5"
+        assert results[0]["dst_ip"] == "203.0.113.9"
+        # No truncated 2-byte artifact may be written to disk.
+        written_files = list(tmp_path.glob("*.bin"))
+        assert len(written_files) == 1
+        assert written_files[0].read_bytes() == b"hello"
+
+    def test_carve_timeout_expired_output_discards_unterminated_fragment(self, tmp_path):
+        """TimeoutExpired.output ending mid-line keeps complete lines and drops the final fragment."""
+        complete = "1700000000.0\t1\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t198.51.100.7\t\t\n"
+        truncated = "1700000001.0\t2\tapplication/octet-stream\t100\t4142"
+
+        class _TimeoutWithPartial(FakePopen):
+            def __init__(self, output):
+                super().__init__([])
+                self._output = output
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd=["tshark"], timeout=300, output=self._output)
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=_TimeoutWithPartial(complete + truncated)),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert getattr(results, "timed_out", False) is True
+        assert len(results) == 1
+        assert results[0]["tcp_stream"] == "1"
+        assert len(list(tmp_path.glob("*.bin"))) == 1
+
+        # Output containing ONLY an unterminated fragment must produce zero carved files.
+        only_partial_dir = tmp_path / "only_partial"
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=_TimeoutWithPartial(truncated)),
+        ):
+            results2 = carve_http_payloads("dummy.pcap", str(only_partial_dir))
+
+        assert getattr(results2, "timed_out", False) is True
+        assert results2 == []
+        assert list(only_partial_dir.glob("*.bin")) == []
+
     def test_carve_exec_failure_raises_carve_error(self, tmp_path):
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),

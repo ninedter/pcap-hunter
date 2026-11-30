@@ -138,7 +138,10 @@ def carve_http_payloads(pcap_path: str, out_dir: str, phase=None) -> list[dict]:
         if lines_read > 0 or not exc.output:
             return
         partial = exc.output.decode("utf-8", errors="surrogateescape") if isinstance(exc.output, bytes) else exc.output
-        for raw_line in partial.splitlines():
+        for raw_line in partial.splitlines(keepends=True):
+            if not raw_line.endswith(("\n", "\r")):
+                logger.debug("Discarding unterminated final carve fragment from timed-out output")
+                continue
             if phase and phase.should_skip():
                 break
             _consume_line(raw_line)
@@ -172,16 +175,35 @@ def carve_http_payloads(pcap_path: str, out_dir: str, phase=None) -> list[dict]:
         watchdog.daemon = True
         watchdog.start()
 
+        unterminated_fragment: str | None = None
         try:
             for raw_line in proc.stdout:
                 if phase and phase.should_skip():
                     skipped_early = True
                     break
+                if not raw_line.endswith(("\n", "\r")):
+                    # Hold an unterminated trailing fragment until we know tshark
+                    # exited cleanly; if killed mid-line on timeout, discard it so
+                    # a truncated body is never written or hashed as IOC evidence.
+                    unterminated_fragment = (unterminated_fragment or "") + raw_line
+                    continue
+                if unterminated_fragment is not None:
+                    raw_line = unterminated_fragment + raw_line
+                    unterminated_fragment = None
                 _consume_line(raw_line)
             if not skipped_early:
                 # Watchdog is still armed here, so a child that closed stdout but
                 # refuses to exit is killed rather than hanging the pool thread.
                 proc.wait()
+            if (
+                unterminated_fragment is not None
+                and not timed_out.is_set()
+                and not skipped_early
+                and proc.returncode in (0, None)
+            ):
+                _consume_line(unterminated_fragment)
+            elif unterminated_fragment is not None:
+                logger.debug("Discarding unterminated final carve fragment after interrupted tshark exit")
         except subprocess.TimeoutExpired as exc:
             timed_out.set()
             _consume_timeout_output(exc)

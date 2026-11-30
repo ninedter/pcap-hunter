@@ -387,14 +387,26 @@ class TestCarveStreaming:
         assert read_carved(results[0]["path"]) == b"hello"
         assert warnings == ["carve_truncated"]
 
-    def test_accepted_colon_hex_body_keeps_peak_memory_near_encoded_line(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("fused", [False, True], ids=["standalone", "fused"])
+    def test_accepted_colon_hex_body_keeps_peak_memory_near_encoded_line(self, tmp_path, monkeypatch, fused):
         from app import config as C
+        from app.pipeline.tshark_fused import FUSED_FIELDS, FusedSession
 
         file_bytes = 8 * 1024 * 1024
         monkeypatch.setattr(C, "CARVE_MAX_FILE_BYTES", file_bytes)
         monkeypatch.setattr(C, "CARVE_MAX_TOTAL_BYTES", file_bytes)
         body = "ab:" * (file_bytes - 1) + "ab"
-        line = f"1700000000.0\t3\tapplication/octet-stream\t{file_bytes}\t{body}\n"
+        if fused:
+            fields = {
+                "frame.time_epoch": "1700000000.0",
+                "tcp.stream": "3",
+                "http.content_type": "application/octet-stream",
+                "http.content_length": str(file_bytes),
+                "http.file_data": body,
+            }
+            line = "|".join(f'"{fields[name]}"' if name in fields else "" for name in FUSED_FIELDS) + "\n"
+        else:
+            line = f"1700000000.0\t3\tapplication/octet-stream\t{file_bytes}\t{body}\n"
         expected_sha = hashlib.sha256(b"\xab" * file_bytes).hexdigest()
         fake = FakePopen([line])
 
@@ -404,14 +416,21 @@ class TestCarveStreaming:
                 patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
                 patch("subprocess.Popen", return_value=fake),
             ):
-                results = carve_http_payloads("dummy.pcap", str(tmp_path))
+                if fused:
+                    session = FusedSession("dummy.pcap", str(tmp_path))
+                    session.run_once()
+                    results = session.carved
+                else:
+                    results = carve_http_payloads("dummy.pcap", str(tmp_path))
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
 
         assert len(results) == 1
         assert results[0]["sha256"] == expected_sha
-        assert peak < 2.5 * len(line), f"carve allocated {peak} bytes for a {len(line)}-byte encoded line"
+        # The encoded line already exists when tracing starts. Decoding needs
+        # only a few chunks of scratch space, independent of the body length.
+        assert peak < 6 * 1024**2, f"carve allocated {peak} bytes for a {len(line)}-byte encoded line"
         assert read_carved(results[0]["path"]) == b"\xab" * file_bytes
 
     def test_carve_timeout_keeps_partial_results_and_flags_timeout(self, tmp_path, monkeypatch):

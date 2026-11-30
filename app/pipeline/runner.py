@@ -608,20 +608,23 @@ def run_pipeline(
     # TLS and an already-expired deadline leave the standalone paths in place.
     fused_token = None
     deadline_open = options.deadline is None or not options.deadline.expired()
-    if tls_phase is not None and carve_phase is not None and deadline_open:
-        if deep_certificate_extraction_reason(zeek_full) is not None:
-            wrapped_carve = (
-                DeadlinePhaseHandle(carve_phase, options.deadline) if options.deadline is not None else carve_phase
+    if (
+        tls_phase is not None
+        and carve_phase is not None
+        and deadline_open
+        and not tls_phase.should_skip()
+        and not carve_phase.should_skip()
+        and deep_certificate_extraction_reason(zeek_full) is not None
+    ):
+        fused_token = activate_fused_session(
+            FusedSession(
+                str(pcap_path),
+                str(carve_run_dir),
+                deadline=options.deadline,
+                tls_phase=tls_phase,
+                carve_phase=carve_phase,
             )
-            fused_token = activate_fused_session(
-                FusedSession(
-                    str(pcap_path),
-                    str(carve_run_dir),
-                    deadline=options.deadline,
-                    tls_phase=tls_phase,
-                    carve_phase=wrapped_carve,
-                )
-            )
+        )
 
     # Detector outputs are plain dicts. The frames themselves must not be named
     # here: the coverage test weakrefs the full tables and expects them gone

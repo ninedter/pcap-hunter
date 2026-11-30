@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -23,12 +25,14 @@ from app.pipeline.carve import (
     CarveError,
     CarveResults,
     _bounded_tshark_lines,
+    carve_http_payloads,
 )
-from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
+from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline
 from app.pipeline.tls_certs import (
     TSHARK_CERT_FIELDS,
     CertificateResults,
     certificate_from_tshark_line,
+    extract_certificates_tshark,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,7 +46,6 @@ _CARVE_FIELDS = (
     "tcp.stream",
     "http.content_type",
     "http.content_length",
-    "http.file_data",
     "ip.src",
     "ip.dst",
     "ipv6.src",
@@ -99,44 +102,58 @@ def fused_tshark_command(tshark: str, pcap_path: str) -> list[str]:
     return command
 
 
-def _unquote_fields(line: str) -> list[str]:
-    """Remove TShark's quoting while retaining its unquoted field escapes."""
-    fields = []
+def _field_bounds(line: str) -> list[tuple[int, int]]:
+    """Locate the quoted TShark fields without copying their contents."""
+    line_end = len(line)
+    while line_end and line[line_end - 1] in "\r\n":
+        line_end -= 1
+    bounds = []
     start = 0
     for _ in FUSED_FIELDS:
         if line.startswith('"', start):
-            end = line.find('"', start + 1)
+            end = line.find('"', start + 1, line_end)
             while end >= 0 and line.startswith('"', end + 1):
-                end = line.find('"', end + 2)
-            if end < 0 or (end + 1 < len(line) and line[end + 1] != "|"):
+                end = line.find('"', end + 2, line_end)
+            if end < 0 or (end + 1 < line_end and line[end + 1] != "|"):
                 return []
-            fields.append(line[start + 1 : end].replace('""', '"'))
-            start = end + 2
+            end += 1
         else:
-            end = line.find("|", start)
+            end = line.find("|", start, line_end)
             if end < 0:
-                end = len(line)
-            fields.append(line[start:end])
-            start = end + 1
-    return fields
+                end = line_end
+        if start > end:
+            return []
+        bounds.append((start, end))
+        start = end + 1
+    return bounds
 
 
-def carve_tab_line(line: str) -> str | None:
-    """Rebuild one standalone carve line from a fused tshark line.
+def _has_http_body(line: str) -> bool:
+    return not line.endswith(("|", "|\n", "|\r", "|\r\n"))
 
-    Args:
-        line: One fused ``-T fields`` line, without requiring a trailing newline.
 
-    Returns:
-        A tab-separated carve line, or None when the packet has no HTTP body.
-    """
-    line = line.rstrip("\r\n")
-    if line.endswith("|"):
-        return None
-    fields = _unquote_fields(line)
-    if not fields or not fields[-1]:
-        return None
-    return "\t".join(fields[index] for index in _CARVE_COLUMNS)
+def _consume_carve(line: str, fields: list[tuple[int, int]], acc: CarveAccumulator) -> None:
+    acc.lines_read += 1
+    metadata = []
+    for index in _CARVE_COLUMNS:
+        start, end = fields[index]
+        quoted = line.startswith('"', start)
+        if end - start > 2 * _MAX_CARVE_METADATA_CHARS + 2:
+            acc.truncated = True
+            return
+        value = line[start + 1 : end - 1].replace('""', '"') if quoted else line[start:end]
+        if len(value) > _MAX_CARVE_METADATA_CHARS:
+            acc.truncated = True
+            return
+        metadata.append(value)
+    start, end = fields[-1]
+    # The byte-array column contains hex and occurrence separators. Strip its
+    # outer quotes by offset and leave decoding to the bounded body writer.
+    if line.startswith('"', start):
+        start += 1
+        end -= 1
+    if start < end:
+        acc.consume_body(line, start, end, tuple(metadata[:4]), metadata[4:])
 
 
 def _has_certificate(line: str) -> bool:
@@ -171,6 +188,8 @@ class FusedSession:
         self.certificates = CertificateResults()
         self.carved = CarveResults()
         self.carve_error: CarveError | None = None
+        self.tls_skipped = False
+        self._carve_finished = False
         self.command: list[str] = []
         self._missing_tshark = False
         self._lock = threading.Lock()
@@ -201,7 +220,7 @@ class FusedSession:
                 phase.done("Tshark missing." if self._missing_tshark else "tshark failed.")
             raise self.carve_error
         carved = self.carved
-        if phase:
+        if phase and not self._carve_finished:
             if carved.timed_out:
                 phase.done(
                     f"HTTP carving stopped: job deadline reached (kept {len(carved)} bodies)."
@@ -220,21 +239,25 @@ class FusedSession:
     def _ingest(
         self, raw_line: str, acc: CarveAccumulator, certs: list, *, accept_cert: bool, accept_carve: bool
     ) -> None:
-        if accept_cert and _has_certificate(raw_line):
+        accept_cert = accept_cert and _has_certificate(raw_line)
+        accept_carve = accept_carve and _has_http_body(raw_line)
+        if not (accept_cert or accept_carve):
+            return
+        fields = _field_bounds(raw_line)
+        if not fields:
+            return
+        if accept_cert:
             if self.tls_phase and len(certs) % 10 == 0:
                 self.tls_phase.set(min(70, 10 + len(certs) // 10), f"Processing certificate {len(certs) + 1}...")
             try:
-                cert = certificate_from_tshark_line(raw_line)
+                cert = certificate_from_tshark_line(raw_line[: fields[len(TSHARK_CERT_FIELDS) - 1][1]])
             except Exception as exc:
                 logger.debug("Failed to parse certificate line: %s", exc)
             else:
                 if cert is not None:
                     certs.append(cert)
-        if not accept_carve or raw_line.rstrip("\r\n").endswith("|"):
-            return
-        tab = carve_tab_line(raw_line)
-        if tab is not None:
-            acc.consume_line(tab + "\n")
+        if accept_carve:
+            _consume_carve(raw_line, fields, acc)
 
     def _consume_timeout_output(self, exc: subprocess.TimeoutExpired, acc: CarveAccumulator, certs: list) -> None:
         if acc.lines_read or certs or not exc.output:
@@ -246,11 +269,46 @@ class FusedSession:
                 continue
             self._ingest(raw_line, acc, certs, accept_cert=True, accept_carve=True)
 
+    def _prepare_consumers(self) -> bool:
+        """Return whether both stages can share the read, or run the remaining stage."""
+        # Skip can change between the runner's scheduling decision and launch.
+        if self.tls_phase and self.tls_phase.should_skip():
+            self.tls_skipped = True
+            phase = self.carve_phase
+            if phase and self.deadline is not None:
+                phase = DeadlinePhaseHandle(phase, self.deadline)
+            token = _FUSED.set(None)
+            try:
+                self.carved = carve_http_payloads(
+                    self.pcap_path, self.out_dir, phase=phase, warnings=self.warnings, deadline=self.deadline
+                )
+                self._carve_finished = True
+            except (CarveError, OSError) as exc:
+                self.carve_error = CarveError(str(exc))
+            finally:
+                _FUSED.reset(token)
+            return False
+        deadline_expired = self.deadline is not None and self.deadline.expired()
+        if deadline_expired or (self.carve_phase and self.carve_phase.should_skip()):
+            self.certificates = extract_certificates_tshark(self.pcap_path, self.tls_phase)
+            if deadline_expired:
+                self.carved = CarveResults(deadline_hit=True)
+                self.warnings.append(WARNING_JOB_DEADLINE)
+            return False
+        try:
+            Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.carve_error = CarveError(f"Could not create the carve output directory: {exc}")
+            self.certificates = extract_certificates_tshark(self.pcap_path, self.tls_phase)
+            return False
+        return True
+
     def _execute(self) -> None:
         from app.security.parser_exec import parser_command
         from app.utils.common import find_bin
 
-        Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+        if not self._prepare_consumers():
+            return
         tshark = find_bin("tshark", cfg_key="cfg_tshark_bin")
         if not tshark:
             logger.warning("Tshark binary not found for carving.")
@@ -265,27 +323,30 @@ class FusedSession:
         if self.carve_phase:
             self.carve_phase.set(5, "Running tshark…")
 
-        started = time.monotonic()
         tls_limit = float(C.TLS_EXTRACT_TIMEOUT_SECONDS)
-        if self.deadline is not None:
-            carve_limit = min(float(C.CARVE_TIMEOUT_SECONDS), self.deadline.remaining_seconds())
-        else:
-            carve_limit = float(C.CARVE_TIMEOUT_SECONDS)
-        deadline_limited = self.deadline is not None and carve_limit < float(C.CARVE_TIMEOUT_SECONDS)
-        overall = max(tls_limit, carve_limit, 0.0)
+        carve_limit = float(C.CARVE_TIMEOUT_SECONDS)
         acc = CarveAccumulator(self.out_dir, self.carve_phase)
         certs: list = []
         tls_timed_out = False
         carve_timed_out = False
         carve_capped = False
         carve_skipped = False
+        carve_waiting_at_watchdog = False
         skipped_early = False
         timed_out = threading.Event()
         stderr_lines: list[str] = []
+        use_process_group = os.name == "posix"
 
         try:
             argv, env = parser_command(self.command)
-            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen(
+                argv,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=use_process_group,
+            )
         except subprocess.TimeoutExpired as exc:
             timed_out.set()
             tls_timed_out = True
@@ -300,10 +361,26 @@ class FusedSession:
 
         stderr_thread: threading.Thread | None = None
         if proc is not None:
+            started = time.monotonic()
+            if self.deadline is not None:
+                carve_limit = min(carve_limit, self.deadline.remaining_seconds())
+            overall = max(tls_limit, carve_limit, 0.0)
+            group_id = getattr(proc, "pid", None) if use_process_group else None
+
+            def _terminate() -> None:
+                try:
+                    if group_id is not None:
+                        os.killpg(group_id, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
 
             def _kill() -> None:
+                nonlocal carve_waiting_at_watchdog
+                carve_waiting_at_watchdog = not (carve_capped or carve_skipped)
                 timed_out.set()
-                proc.kill()
+                _terminate()
 
             watchdog = threading.Timer(overall, _kill)
             watchdog.daemon = True
@@ -321,17 +398,24 @@ class FusedSession:
                 stderr_thread.start()
 
             unterminated: tuple[str, bool, bool] | None = None
-            max_line_chars = 3 * C.CARVE_MAX_FILE_BYTES + 8 * _MAX_CARVE_METADATA_CHARS + 10
+            max_line_chars = 3 * C.CARVE_MAX_FILE_BYTES + 16 * _MAX_CARVE_METADATA_CHARS + 3 * len(FUSED_FIELDS)
             try:
                 for raw_line in _bounded_tshark_lines(proc.stdout, max_line_chars):
                     elapsed = time.monotonic() - started
-                    accept_cert = elapsed < tls_limit
-                    if not carve_capped and not carve_skipped and elapsed >= carve_limit:
+                    # A shorter consumer stops accepting rows while its peer keeps
+                    # reading. The final watchdog stops the producer, so consumers
+                    # still open at that point can drain complete buffered rows.
+                    if tls_limit < overall and elapsed >= tls_limit:
+                        tls_timed_out = True
+                    carve_deadline = self.deadline is not None and self.deadline.expired()
+                    if not (carve_capped or carve_skipped) and (
+                        carve_deadline or (carve_limit < overall and elapsed >= carve_limit)
+                    ):
                         carve_timed_out = True
                     if not carve_timed_out and self.carve_phase and self.carve_phase.should_skip():
                         carve_skipped = True
+                    accept_cert = not tls_timed_out
                     accept_carve = not (carve_capped or carve_skipped or carve_timed_out)
-                    tls_timed_out = not accept_cert
                     if not accept_cert and not accept_carve:
                         skipped_early = True
                         break
@@ -341,7 +425,7 @@ class FusedSession:
                             acc.truncated = True
                         continue
                     if accept_carve and len(acc.results) >= C.CARVE_MAX_FILES:
-                        carve_capped = not raw_line.rstrip("\r\n").endswith("|")
+                        carve_capped = _has_http_body(raw_line)
                         if carve_capped:
                             acc.truncated = True
                             accept_carve = False
@@ -372,8 +456,10 @@ class FusedSession:
                 self._consume_timeout_output(exc, acc, certs)
             finally:
                 watchdog.cancel()
-                if proc.poll() is None:
-                    proc.kill()
+                pipes_open = skipped_early or (stderr_thread is not None and stderr_thread.is_alive())
+                if proc.poll() is None or (group_id is not None and pipes_open):
+                    _terminate()
+                if proc.returncode is None:
                     try:
                         proc.wait(timeout=5)
                     except Exception:  # pragma: no cover - unkillable child / mocked wait
@@ -382,17 +468,10 @@ class FusedSession:
                 stderr_thread.join(timeout=5)
 
         if timed_out.is_set():
-            # The shared process can be killed for the longer budget after the other
-            # stage already stopped for a cap or a skip. Only a stage still waiting
-            # on the read is a timeout.
-            elapsed = time.monotonic() - started
-            if elapsed >= tls_limit:
-                tls_timed_out = True
-            carve_still_open = not (carve_capped or carve_skipped)
-            if elapsed >= carve_limit and carve_still_open:
-                carve_timed_out = True
+            tls_timed_out = True
+            carve_timed_out |= carve_waiting_at_watchdog
 
-        deadline_hit = self.deadline is not None and (self.deadline.expired() or (carve_timed_out and deadline_limited))
+        deadline_hit = self.deadline is not None and self.deadline.expired()
         if deadline_hit and WARNING_JOB_DEADLINE not in self.warnings:
             self.warnings.append(WARNING_JOB_DEADLINE)
         if acc.truncated and WARNING_CARVE_TRUNCATED not in self.warnings:

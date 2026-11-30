@@ -32,6 +32,7 @@ from app.utils.common import find_bin
 try:
     from cryptography import x509
     from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    from cryptography.x509.oid import NameOID
 
     HAS_CRYPTOGRAPHY = True
 except ImportError:
@@ -126,6 +127,8 @@ class Certificate:
     cert_role: str = "server"  # "client" for a client certificate (mutual TLS)
     chain_length: int = 1
     frame_number: int | None = None
+    source: str = "tshark"
+    zeek_uid: str | None = None
 
 
 def parse_datetime(dt_str: str) -> datetime | None:
@@ -939,16 +942,21 @@ def _zeek_time(value: Any) -> datetime | None:
     return parsed if parsed is not None else parse_datetime(text)
 
 
-def _rdn(dn: str, attr: str) -> str:
-    """First ``ATTR=`` value in a Zeek certificate DN."""
-    if not dn:
-        return ""
-    prefix = attr.upper() + "="
-    for part in dn.split(","):
-        piece = part.strip()
-        if piece.upper().startswith(prefix):
-            return piece[len(prefix) :].strip()
-    return ""
+def _zeek_name(value: Any) -> tuple[str, str] | None:
+    """Read unambiguous CN and O values from Zeek's RFC 2253 name."""
+    if not HAS_CRYPTOGRAPHY or not isinstance(value, str):
+        return None
+    try:
+        name = x509.Name.from_rfc4514_string(value)
+    except ValueError:
+        return None
+    cn = name.get_attributes_for_oid(NameOID.COMMON_NAME)
+    org = name.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
+    if len(cn) > 1 or len(org) > 1:
+        # The rendering cannot guarantee the attribute order used by the
+        # DER parser when a scoring attribute occurs more than once.
+        return None
+    return (cn[0].value if cn else "", org[0].value if org else "")
 
 
 def _fingerprint_text(value: Any) -> str:
@@ -1011,6 +1019,9 @@ def deep_certificate_extraction_reason(zeek_tables: dict[str, pd.DataFrame] | No
         for column, validate in columns.items():
             if any(not validate(value) for value in zeek_tables[log_name][column]):
                 return f"invalid-field:{log_name}:{column}"
+    for column in ("certificate.subject", "certificate.issuer"):
+        if any(_zeek_name(value) is None for value in zeek_tables["x509.log"][column]):
+            return f"invalid-field:x509.log:{column}"
     for key_type, key_length in zeek_tables["x509.log"][["certificate.key_type", "certificate.key_length"]].itertuples(
         index=False, name=None
     ):
@@ -1034,25 +1045,27 @@ def certificates_from_zeek(
     Returns:
         One certificate per ssl.log row whose ``fingerprint_sha256`` is in x509.log.
     """
+    from app.services.lineage import clean_uid
+
     by_fingerprint: dict[str, dict[str, Any]] = {}
     for row in zeek_tables["x509.log"].to_dict(orient="records"):
         fingerprint = _fingerprint_text(row.get("fingerprint"))
         if fingerprint:
             by_fingerprint[fingerprint] = row
+            row["certificate.subject"] = _zeek_name(row["certificate.subject"])
+            row["certificate.issuer"] = _zeek_name(row["certificate.issuer"])
     certificates: list[Certificate] = []
     for row in zeek_tables["ssl.log"].to_dict(orient="records"):
         fingerprint = _fingerprint_text(row.get("fingerprint_sha256"))
         info = by_fingerprint.get(fingerprint)
         if info is None:
             continue
-        subject = _zeek_text(info.get("certificate.subject"))
-        issuer = _zeek_text(info.get("certificate.issuer"))
         cert = Certificate(
             serial=_fingerprint_text(info["certificate.serial"]).lstrip("0") or "0",
-            subject_cn=_rdn(subject, "CN"),
-            subject_o=_rdn(subject, "O"),
-            issuer_cn=_rdn(issuer, "CN"),
-            issuer_o=_rdn(issuer, "O"),
+            subject_cn=info["certificate.subject"][0],
+            subject_o=info["certificate.subject"][1],
+            issuer_cn=info["certificate.issuer"][0],
+            issuer_o=info["certificate.issuer"][1],
             not_before=_zeek_time(info.get("certificate.not_valid_before")),
             not_after=_zeek_time(info.get("certificate.not_valid_after")),
             fingerprint_sha256=fingerprint,
@@ -1069,6 +1082,8 @@ def certificates_from_zeek(
             cert_role=_zeek_text(row["cert_role"]),
             chain_length=_zeek_int(row["chain_length"]),
             frame_number=_zeek_int(row["frame.number"]),
+            source="zeek",
+            zeek_uid=clean_uid(row.get("uid")),
         )
         _analyze_certificate(cert, reference_time=reference_time)
         certificates.append(cert)
@@ -1122,6 +1137,10 @@ def analyze_certificates(
         session = current_fused_session()
         if session is not None:
             session.run_once()
+            if session.tls_skipped:
+                if phase:
+                    phase.done("Certificate analysis skipped.")
+                return {"skipped": True}
             certificates = session.certificates
         elif deep_certificate_extraction_reason(zeek_tables) is None and zeek_tables is not None:
             certificates = certificates_from_zeek(zeek_tables, reference_time=reference_time)
@@ -1148,12 +1167,15 @@ def analyze_certificates(
     unique_certs = []
     seen_fingerprints = set()
     servers_by_fp: dict[str, list[str]] = {}
+    zeek_by_endpoint: dict[tuple[str, str], Certificate] = {}
     for c in certificates:
         if not c.server_name:
             c.server_name = zeek_names.get((c.dst_ip, c.dst_port), "")
         servers = servers_by_fp.setdefault(c.fingerprint_sha256, [])
         if c.cert_role == "server" and c.dst_ip and c.dst_ip not in servers and len(servers) < MAX_SERVER_IPS_PER_CERT:
             servers.append(c.dst_ip)
+            if c.source == "zeek":
+                zeek_by_endpoint[c.fingerprint_sha256, c.dst_ip] = c
         if c.fingerprint_sha256 not in seen_fingerprints:
             unique_certs.append(c)
             seen_fingerprints.add(c.fingerprint_sha256)
@@ -1204,9 +1226,27 @@ def analyze_certificates(
         if type(cert.frame_number) is int and cert.frame_number > 0:
             payload["frame_number"] = cert.frame_number
 
+    from app.contracts.findings import EvidenceRef
+
     certificate_alerts: list[dict[str, Any]] = []
     for cert_dict in cert_dicts:
-        certificate_alerts.extend(_certificate_alerts_for(cert_dict))
+        for alert in _certificate_alerts_for(cert_dict):
+            evidence_cert = zeek_by_endpoint.get((alert["fingerprint_sha256"], alert["dst_ip"]))
+            if evidence_cert is not None:
+                observed = evidence_cert.observed_at.timestamp() if evidence_cert.observed_at else None
+                alert["source"] = "zeek"
+                alert["evidence"] = [
+                    EvidenceRef(
+                        source="zeek.ssl",
+                        uid=evidence_cert.zeek_uid,
+                        frames=[evidence_cert.frame_number] if evidence_cert.frame_number is not None else [],
+                        t0=observed,
+                        t1=observed,
+                        src=evidence_cert.src_ip,
+                        dst=evidence_cert.dst_ip,
+                    ).to_dict()
+                ]
+            certificate_alerts.append(alert)
     alerted = {(a["type"], a["dst_ip"]) for a in certificate_alerts}
     certificate_alerts.extend(_zeek_certificate_alerts(zeek_certs, alerted))
 

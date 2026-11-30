@@ -130,8 +130,6 @@ class CarveAccumulator:
 
     def consume_line(self, raw_line: str) -> None:
         """Ingest one standalone carve line (tab-separated, unquoted)."""
-        import hashlib
-
         self.lines_read += 1
         if len(self.results) >= C.CARVE_MAX_FILES:
             self.truncated = True
@@ -153,12 +151,7 @@ class CarveAccumulator:
         body_end = raw_line.find("\t", cursor, line_end)
         if body_end < 0:
             body_end = line_end
-        separators = raw_line.count(":", cursor, body_end) + raw_line.count(" ", cursor, body_end)
-        digits = body_end - cursor - separators
-        if digits > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
-            self.truncated = True
-            return
-        ts, stream_id, ctype, clen = (raw_line[start:end] for start, end in metadata_bounds)
+        metadata = tuple(raw_line[start:end] for start, end in metadata_bounds)
         extra = [""] * 4
         if body_end < line_end:
             extra_cursor = body_end + 1
@@ -173,10 +166,30 @@ class CarveAccumulator:
                 if end == line_end:
                     break
                 extra_cursor = end + 1
+        self.consume_body(raw_line, cursor, body_end, metadata, extra)
+
+    def consume_body(
+        self,
+        raw_line: str,
+        start: int,
+        end: int,
+        metadata: tuple[str, ...],
+        endpoints: list[str],
+    ) -> None:
+        """Write one body from offsets in the original parser line."""
+        import hashlib
+
+        separators = raw_line.count(":", start, end) + raw_line.count(" ", start, end)
+        digits = end - start - separators
+        if digits > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
+            self.truncated = True
+            return
+        ts, stream_id, ctype, clen = metadata
+        src_v4, dst_v4, src_v6, dst_v6 = endpoints
         # Tunnelled frames list several addresses comma-joined; the first is the outer header.
-        src_ip = (extra[0] or extra[2]).split(",")[0].strip()
-        dst_ip = (extra[1] or extra[3]).split(",")[0].strip()
-        hex_body = _body_is_hex(raw_line, cursor, body_end, digits)
+        src_ip = (src_v4 or src_v6).split(",")[0].strip()
+        dst_ip = (dst_v4 or dst_v6).split(",")[0].strip()
+        hex_body = _body_is_hex(raw_line, start, end, digits)
         candidate: Path | None = None
         decoded_size = 0
         digest = hashlib.sha256()
@@ -186,7 +199,7 @@ class CarveAccumulator:
             with os.fdopen(descriptor, "wb") as output:
                 output.write(WRAPPED_CARVE_HEADER)
                 with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as wrapped:
-                    for chunk in _carve_body_chunks(raw_line, cursor, body_end, hex_body=hex_body):
+                    for chunk in _carve_body_chunks(raw_line, start, end, hex_body=hex_body):
                         decoded_size += len(chunk)
                         if decoded_size > C.CARVE_MAX_FILE_BYTES:
                             raise _CarveSizeExceeded
@@ -247,6 +260,13 @@ def carve_http_payloads(
 
     logger = logging.getLogger(__name__)
 
+    from app.pipeline.tshark_fused import current_fused_session
+
+    session = current_fused_session()
+    if session is not None:
+        session.run_once()
+        return session.finish_carve(phase)
+
     pathlib.Path(out_dir).mkdir(parents=True, exist_ok=True)
 
     tshark_bin = find_bin("tshark", cfg_key="cfg_tshark_bin")
@@ -266,13 +286,6 @@ def carve_http_payloads(
         if phase:
             phase.done("HTTP carving skipped: job deadline reached.")
         return CarveResults(deadline_hit=True)
-
-    from app.pipeline.tshark_fused import current_fused_session
-
-    session = current_fused_session()
-    if session is not None:
-        session.run_once()
-        return session.finish_carve(phase)
 
     if phase:
         phase.set(5, "Running tshark…")

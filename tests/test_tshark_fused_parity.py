@@ -5,6 +5,9 @@ from __future__ import annotations
 import shutil
 import struct
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +20,7 @@ from app.pipeline.tls_certs import (
     certificate_from_tshark_line,
     extract_certificates_tshark,
 )
-from app.pipeline.tshark_fused import FUSED_FIELDS, FusedSession, carve_tab_line, fused_tshark_command
+from app.pipeline.tshark_fused import FUSED_FIELDS, FusedSession, fused_tshark_command
 from scripts.make_bench_capture import _tcp_session, write_capture
 
 pytestmark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark is not installed")
@@ -42,7 +45,7 @@ def test_fused_command_reads_the_capture_once_and_keeps_the_launcher():
     assert FUSED_FIELDS[-1] == "http.file_data"
 
 
-def test_fused_line_demux_matches_the_legacy_parsers(tmp_path):
+def test_fused_line_demux_matches_the_legacy_parsers(tmp_path, monkeypatch):
     """One quoted fused line feeds the existing certificate and carve parsers."""
     from datetime import datetime, timedelta, timezone
 
@@ -95,16 +98,16 @@ def test_fused_line_demux_matches_the_legacy_parsers(tmp_path):
     assert cert.server_name == "fused.example"
     assert cert.chain_length == 1
 
-    tab = carve_tab_line(fused_line)
-    assert tab is not None
-    from app.pipeline.carve import CarveAccumulator
+    from tests.test_carve_streaming import FakePopen
 
-    acc = CarveAccumulator(str(tmp_path))
-    acc.consume_line(tab + "\n")
-    assert len(acc.results) == 1
-    assert acc.results[0]["sha256"] == __import__("hashlib").sha256(b"hello").hexdigest()
-    assert acc.results[0]["src_ip"] == "198.51.100.8"
-    assert acc.results[0]["time"] == "1700000000.050000000"
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakePopen([fused_line + "\n"]))
+    session = FusedSession("capture.pcap", str(tmp_path))
+    session.run_once()
+    assert session.certificates == [cert]
+    assert len(session.carved) == 1
+    assert session.carved[0]["sha256"] == __import__("hashlib").sha256(b"hello").hexdigest()
+    assert session.carved[0]["src_ip"] == "198.51.100.8"
+    assert session.carved[0]["time"] == "1700000000.050000000"
 
 
 def test_fused_pass_matches_separate_tls_alerts_and_carve_manifest(tmp_path):
@@ -174,7 +177,18 @@ def test_zeek_first_exact_fields_reproduce_fixture_tls_records(tmp_path):
     expected = analyze_certificates(pcap_path=capture, zeek_tables=tables, extracted=extracted)
     assert expected["certificate_alerts"]
     with patch("app.pipeline.tls_certs.extract_certificates_tshark", side_effect=AssertionError("unexpected read")):
-        assert analyze_certificates(pcap_path=capture, zeek_tables=tables) == expected
+        actual = analyze_certificates(pcap_path=capture, zeek_tables=tables)
+    expected_by_ip = {cert.dst_ip: cert for cert in extracted}
+    for actual_alert, expected_alert in zip(actual["certificate_alerts"], expected["certificate_alerts"], strict=True):
+        assert actual_alert.pop("source") == "zeek"
+        assert expected_alert.pop("source") == "tshark"
+        evidence = actual_alert.pop("evidence")[0]
+        expected_alert.pop("evidence")
+        cert = expected_by_ip[actual_alert["dst_ip"]]
+        assert evidence["source"] == "zeek.ssl"
+        assert evidence["frames"] == [cert.frame_number]
+        assert evidence["t0"] == cert.observed_at.timestamp()
+    assert actual == expected
 
 
 def test_fused_carve_preserves_multiple_http_occurrences(tmp_path):
@@ -259,6 +273,190 @@ def test_fused_carve_cap_keeps_tls_coverage(tmp_path, monkeypatch):
     assert _manifest(session.carved) == _manifest(separate)
     assert session.warnings == warnings == [WARNING_CARVE_TRUNCATED]
     assert len(session.certificates) == 12
+
+
+def test_fused_watchdog_drains_complete_rows_and_drops_partial_tail(tmp_path, monkeypatch):
+    from app import config as C
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    output = subprocess.check_output(fused_tshark_command(shutil.which("tshark"), str(capture)), text=True)
+    lines = output.splitlines(keepends=True)
+    certificate = next(line for line in lines if line.rstrip().endswith("|"))
+    bodies = [line for line in lines if not line.rstrip().endswith("|")]
+    separate = carve_http_payloads(str(capture), str(tmp_path / "separate"))
+    payload = bodies[0] + bodies[1] + certificate + bodies[2].rstrip("\n")
+    script = (
+        f"import sys, time; sys.stdout.write({payload!r}); sys.stdout.flush(); "
+        "print('ready', file=sys.stderr, flush=True); time.sleep(10)"
+    )
+    killed = threading.Event()
+    real_popen = subprocess.Popen
+    real_timer = threading.Timer
+
+    def child(_argv, **kwargs):
+        proc = real_popen([sys.executable, "-c", script], **kwargs)
+        assert proc.stderr.readline() == "ready\n"
+        return proc
+
+    def timer(interval, callback):
+        def fire():
+            callback()
+            killed.set()
+
+        return real_timer(interval, fire)
+
+    class PausedCarve:
+        def should_skip(self):
+            return False
+
+        def set(self, _percent, message):
+            if message == "Carved 1":
+                assert killed.wait(5)
+
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 0.25)
+    session = FusedSession(str(capture), str(tmp_path / "fused"), carve_phase=PausedCarve())
+    with patch("subprocess.Popen", side_effect=child), patch("threading.Timer", side_effect=timer):
+        session.run_once()
+
+    assert killed.is_set()
+    assert session.certificates.timed_out and session.carved.timed_out
+    assert [cert.frame_number for cert in session.certificates] == [
+        certificate_from_tshark_line(certificate).frame_number
+    ]
+    assert len(session.carved) == len(list((tmp_path / "fused").glob("*.carved.gz"))) == 2
+    assert _manifest(session.carved) == _manifest(separate[:2])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX process group")
+def test_fused_watchdog_closes_pipes_inherited_by_parser_descendant(tmp_path, monkeypatch):
+    from app import config as C
+
+    helper = "import sys, time; print('ready', file=sys.stderr, flush=True); time.sleep(4)"
+    wrapper = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {helper!r}])"
+    real_popen = subprocess.Popen
+    children = []
+
+    def child(_argv, **kwargs):
+        proc = real_popen([sys.executable, "-c", wrapper], **kwargs)
+        children.append(proc)
+        assert proc.stderr.readline() == "ready\n"
+        assert proc.wait(timeout=2) == 0
+        return proc
+
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 0.25)
+    session = FusedSession("dummy.pcap", str(tmp_path / "fused"))
+    with patch("subprocess.Popen", side_effect=child):
+        start = time.monotonic()
+        session.run_once()
+
+    assert time.monotonic() - start < 3
+    assert session.certificates.timed_out and session.carved.timed_out
+    assert children[0].stdout.read() == children[0].stderr.read() == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX process group and pipe selection")
+def test_fused_early_exit_closes_stdout_from_descendant_of_exited_wrapper(tmp_path, monkeypatch):
+    from select import select
+
+    from app import config as C
+    from tests.test_carve_streaming import FakePhase
+
+    helper = "import time; print('first row', flush=True); time.sleep(4)"
+    wrapper = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {helper!r}], stderr=subprocess.DEVNULL)"
+    real_popen = subprocess.Popen
+    children = []
+
+    def child(_argv, **kwargs):
+        proc = real_popen([sys.executable, "-c", wrapper], **kwargs)
+        assert proc.wait(timeout=2) == 0
+        proc.stderr.close()
+        proc.stderr = None
+        children.append(proc)
+        return proc
+
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 3)
+    session = FusedSession("dummy.pcap", str(tmp_path / "fused"), carve_phase=FakePhase(skip_after=1))
+    with patch("subprocess.Popen", side_effect=child):
+        session.run_once()
+
+    with children[0].stdout as stdout:
+        assert select([stdout], [], [], 2)[0]
+        assert stdout.read() == ""
+    assert session.certificates.timed_out and not session.carved.timed_out
+
+
+def _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, progress):
+    import pandas as pd
+
+    import app.pipeline.runner as R
+
+    monkeypatch.setattr(R.C, "ZEEK_DIR", tmp_path / "zeek")
+    monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"ssl.log": "ssl.log"})
+    monkeypatch.setattr(R, "load_zeek_any", lambda _path, max_rows=None: pd.DataFrame({"server_name": ["a.example"]}))
+    monkeypatch.setattr(R, "analyze_dns", lambda *_args, **_kwargs: {})
+    return R.run_pipeline(
+        str(capture),
+        "review-fixture",
+        R.PipelineOptions(osint_enabled=False, llm_enabled=False, do_pyshark=False, do_yara=False, pre_count=False),
+        progress,
+    )
+
+
+def test_runner_keeps_tls_when_carve_output_directory_is_unavailable(tmp_path, monkeypatch):
+    from app import config as C
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import WARNING_CARVE_FAILED, WARNING_TLS_CERTS_FAILED
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    unavailable = tmp_path / "carved"
+    unavailable.touch()
+    monkeypatch.setattr(C, "CARVE_DIR", unavailable)
+    result = _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, CallbackProgress(lambda _event: None))
+
+    assert WARNING_CARVE_FAILED in result.warnings
+    assert WARNING_TLS_CERTS_FAILED not in result.warnings
+    assert result.tls_analysis["total_certificates"] == 1
+    assert result.tls_analysis["certificate_alerts"]
+    assert result.carved_items == []
+
+
+@pytest.mark.parametrize("skip_after", [0, 1], ids=["pre-skipped", "skipped-at-launch"])
+def test_runner_skipped_tls_uses_carve_filter_and_timeout(tmp_path, monkeypatch, skip_after):
+    from app import config as C
+    from app.pipeline.runner import WARNING_CARVE_TIMEOUT, WARNING_TLS_CERTS_TIMEOUT
+    from tests.test_carve_streaming import FakePhase
+
+    class SkipTLS:
+        def start_phase(self, title):
+            return FakePhase(skip_after=skip_after if title == "TLS Certificate Analysis" else None)
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    monkeypatch.setattr(C, "CARVE_DIR", tmp_path / "carved")
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 3)
+    real_popen = subprocess.Popen
+    commands = []
+
+    def silent_child(argv, **kwargs):
+        commands.append(argv)
+        return real_popen([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+
+    with patch("subprocess.Popen", side_effect=silent_child):
+        start = time.monotonic()
+        result = _run_with_uncovered_zeek(capture, tmp_path, monkeypatch, SkipTLS())
+
+    assert result.tls_analysis == {"skipped": True}
+    assert WARNING_CARVE_TIMEOUT in result.warnings
+    assert WARNING_TLS_CERTS_TIMEOUT not in result.warnings
+    assert len(commands) == 1 and "tls.handshake.certificate" not in commands[0]
+    assert "http && http.file_data" in commands[0]
+    assert time.monotonic() - start < 2
 
 
 def test_runner_fused_session_launches_one_tshark(tmp_path, monkeypatch):
@@ -361,5 +559,5 @@ def test_runner_keeps_a_separate_carve_when_zeek_covers_tls(tmp_path, monkeypatc
     assert "http.file_data" in tshark_reads[0]
     assert "tls.handshake.certificate" not in tshark_reads[0]
     assert result.tls_analysis["certificate_alerts"][0]["dst_ip"] == "203.0.113.9"
-    assert result.tls_analysis["certificate_alerts"][0]["source"] == "tshark"
+    assert result.tls_analysis["certificate_alerts"][0]["source"] == "zeek"
     assert result.carved_items

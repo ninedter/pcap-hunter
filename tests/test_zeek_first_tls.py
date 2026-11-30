@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -12,6 +14,7 @@ from app.pipeline.tls_certs import (
     ZEEK_TLS_REQUIRED_FIELDS,
     analyze_certificates,
     deep_certificate_extraction_reason,
+    extract_certificates_tshark,
 )
 
 
@@ -120,7 +123,13 @@ def test_covered_zeek_logs_skip_tshark_and_keep_the_alert_record():
     assert result["certificate_alerts"][0]["dst_port"] == 443
     assert result["certificate_alerts"][0]["server_name"] == "evil.example"
     assert result["certificate_alerts"][0]["fingerprint_sha256"] == "ab" * 32
-    assert result["certificate_alerts"][0]["source"] == "tshark"
+    alert = result["certificate_alerts"][0]
+    assert alert["source"] == "zeek"
+    evidence = alert["evidence"][0]
+    assert evidence["source"] == "zeek.ssl"
+    assert evidence["uid"] == "Czeek1"
+    assert evidence["frames"] == [12]
+    assert evidence["t0"] == 1700000000.0
     assert result["timed_out"] is False
 
 
@@ -155,6 +164,88 @@ def test_nullable_zeek_key_type_requires_deep_extraction():
     tables = _covered_tables()
     tables["x509.log"]["certificate.key_type"] = pd.Series([pd.NA], dtype="string")
     assert deep_certificate_extraction_reason(tables) == "invalid-field:x509.log:certificate-key"
+
+
+@pytest.mark.parametrize("subject", ["CN=bad\\", "CN=first+CN=second", "CN=first,CN=second"])
+def test_ambiguous_zeek_names_require_deep_extraction(subject):
+    tables = _covered_tables()
+    tables["x509.log"].loc[0, "certificate.subject"] = subject
+    reason = "invalid-field:x509.log:certificate.subject"
+    assert deep_certificate_extraction_reason(tables) == reason
+    with patch("app.pipeline.tls_certs.extract_certificates_tshark", return_value=[]) as extract:
+        analyze_certificates(pcap_path="capture.pcap", zeek_tables=tables)
+    extract.assert_called_once()
+
+
+@pytest.mark.skipif(not (shutil.which("zeek") and shutil.which("tshark")), reason="requires real Zeek and TShark")
+def test_real_zeek_multivalued_escaped_names_match_der(tmp_path, monkeypatch):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from app.pipeline.zeek import load_zeek_any, run_zeek
+    from scripts import make_bench_capture
+
+    def name(common_name):
+        return x509.Name(
+            [
+                x509.RelativeDistinguishedName(
+                    [
+                        x509.NameAttribute(NameOID.COMMON_NAME, common_name),
+                        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "ACME + Partners"),
+                    ]
+                )
+            ]
+        )
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name("ACME, East"))
+        .issuer_name(name("ACME, West"))
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(datetime(2024, 1, 1, tzinfo=timezone.utc))
+        .not_valid_after(datetime(2034, 1, 1, tzinfo=timezone.utc))
+        .sign(key, hashes.SHA256())
+    )
+    der = certificate.public_bytes(serialization.Encoding.DER)
+    monkeypatch.setattr(make_bench_capture, "CERT_DER", der)
+    capture = tmp_path / "escaped.pcap"
+    make_bench_capture.write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    logs = run_zeek(str(capture), str(tmp_path / "zeek"))
+    tables = {log: load_zeek_any(logs[log]) for log in ("ssl.log", "x509.log")}
+    ssl = tables["ssl.log"]
+    xe = tables["x509.log"]
+    assert r"ACME\, East" in xe["certificate.subject"].iat[0]
+    assert r"ACME\, West" in xe["certificate.issuer"].iat[0]
+    assert r"ACME \+ Partners" in xe["certificate.subject"].iat[0]
+
+    # Stock Zeek omits the frame and SHA-1 fields. Supply only those and the
+    # additional columns required by the enriched log contract.
+    extracted = extract_certificates_tshark(capture)
+    by_server = {cert.dst_ip: cert for cert in extracted}
+    assert len(ssl) == len(extracted) == 12
+    ssl["frame.number"] = [by_server[server].frame_number for server in ssl["id.resp_h"]]
+    ssl["frame.time_epoch"] = [by_server[server].observed_at.timestamp() for server in ssl["id.resp_h"]]
+    ssl["fingerprint_sha256"] = hashlib.sha256(der).hexdigest()
+    ssl["cert_role"] = "server"
+    ssl["chain_length"] = 1
+    xe["fingerprint_sha1"] = hashlib.sha1(der).hexdigest()
+    if "san.dns" not in xe.columns:
+        xe["san.dns"] = "-"
+    xe["certificate.key_type"] = "ec"
+
+    expected = analyze_certificates(pcap_path=capture, zeek_tables=tables, extracted=extracted)
+    assert expected["alerts"]["self_signed_count"] == 0
+    assert deep_certificate_extraction_reason(tables) is None
+    with patch("app.pipeline.tls_certs.extract_certificates_tshark", side_effect=AssertionError("unexpected read")):
+        actual = analyze_certificates(pcap_path=capture, zeek_tables=tables)
+    for field in ("subject_cn", "issuer_cn", "subject_o", "issuer_o"):
+        assert actual["certificates"][0][field] == expected["certificates"][0][field]
+    assert actual["alerts"] == expected["alerts"]
+    assert actual["certificate_alerts"] == expected["certificate_alerts"]
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,6 @@
 import gzip
 import io
+import logging
 import os
 import re
 import tempfile
@@ -7,6 +8,8 @@ from pathlib import Path
 
 from app import config as C
 from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
+
+logger = logging.getLogger(__name__)
 
 WRAPPED_CARVE_HEADER = b"PCAP-HUNTER-CARVED\x00\x01"
 WARNING_CARVE_TRUNCATED = "carve_truncated"
@@ -115,6 +118,134 @@ def read_carved(path: str | Path) -> bytes:
     return original
 
 
+class CarveAccumulator:
+    """Stream tshark carve lines into wrapped files and a manifest."""
+
+    def __init__(self, out_dir: str, phase=None) -> None:
+        self.out_dir = out_dir
+        self.phase = phase
+        self.results: list[dict] = []
+        self.stored: dict[str, Path] = {}
+        self.stored_bytes = 0
+        self.truncated = False
+        self.processed = 0
+        self.lines_read = 0
+
+    def consume_line(self, raw_line: str) -> None:
+        """Ingest one standalone carve line (tab-separated, unquoted)."""
+        self.lines_read += 1
+        if len(self.results) >= C.CARVE_MAX_FILES:
+            self.truncated = True
+            return
+        line_end = len(raw_line)
+        while line_end and raw_line[line_end - 1] in "\r\n":
+            line_end -= 1
+        cursor = 0
+        metadata_bounds = []
+        for _ in range(4):
+            end = raw_line.find("\t", cursor, line_end)
+            if end < 0:
+                return
+            if end - cursor > _MAX_CARVE_METADATA_CHARS:
+                self.truncated = True
+                return
+            metadata_bounds.append((cursor, end))
+            cursor = end + 1
+        body_end = raw_line.find("\t", cursor, line_end)
+        if body_end < 0:
+            body_end = line_end
+        metadata = tuple(raw_line[start:end] for start, end in metadata_bounds)
+        extra = [""] * 4
+        if body_end < line_end:
+            extra_cursor = body_end + 1
+            for index in range(4):
+                end = raw_line.find("\t", extra_cursor, line_end) if index < 3 else -1
+                if end < 0:
+                    end = line_end
+                if end - extra_cursor > _MAX_CARVE_METADATA_CHARS:
+                    self.truncated = True
+                    return
+                extra[index] = raw_line[extra_cursor:end]
+                if end == line_end:
+                    break
+                extra_cursor = end + 1
+        self.consume_body(raw_line, cursor, body_end, metadata, extra)
+
+    def consume_body(
+        self,
+        raw_line: str,
+        start: int,
+        end: int,
+        metadata: tuple[str, ...],
+        endpoints: list[str],
+    ) -> None:
+        """Write one body from offsets in the original parser line."""
+        import hashlib
+
+        separators = raw_line.count(":", start, end) + raw_line.count(" ", start, end)
+        digits = end - start - separators
+        if digits > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
+            self.truncated = True
+            return
+        ts, stream_id, ctype, clen = metadata
+        src_v4, dst_v4, src_v6, dst_v6 = endpoints
+        # Tunnelled frames list several addresses comma-joined; the first is the outer header.
+        src_ip = (src_v4 or src_v6).split(",")[0].strip()
+        dst_ip = (dst_v4 or dst_v6).split(",")[0].strip()
+        hex_body = _body_is_hex(raw_line, start, end, digits)
+        candidate: Path | None = None
+        decoded_size = 0
+        digest = hashlib.sha256()
+        try:
+            descriptor, candidate_name = tempfile.mkstemp(prefix=".carve-", suffix=".tmp", dir=self.out_dir)
+            candidate = Path(candidate_name)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(WRAPPED_CARVE_HEADER)
+                with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as wrapped:
+                    for chunk in _carve_body_chunks(raw_line, start, end, hex_body=hex_body):
+                        decoded_size += len(chunk)
+                        if decoded_size > C.CARVE_MAX_FILE_BYTES:
+                            raise _CarveSizeExceeded
+                        digest.update(chunk)
+                        wrapped.write(chunk)
+                os.fchmod(output.fileno(), 0o400)
+            file_hash = digest.hexdigest()
+            fpath = self.stored.get(file_hash)
+            if fpath is None:
+                if self.stored_bytes + decoded_size > C.CARVE_MAX_TOTAL_BYTES:
+                    self.truncated = True
+                    return
+                fpath = Path(self.out_dir) / f"{file_hash}.carved.gz"
+                os.link(candidate, fpath)
+                self.stored[file_hash] = fpath
+                self.stored_bytes += decoded_size
+        except _CarveSizeExceeded:
+            self.truncated = True
+            return
+        except OSError as exc:
+            logger.warning("Failed to write carved file %s: %s", candidate, exc)
+            return
+        finally:
+            if candidate is not None:
+                candidate.unlink(missing_ok=True)
+        self.results.append(
+            {
+                "time": ts,
+                "tcp_stream": stream_id,
+                "content_type": ctype,
+                "content_length": clen,
+                "sha256": file_hash,
+                "path": str(fpath),
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+            }
+        )
+        self.processed += 1
+        if self.phase:
+            # Total line count is unknown while streaming: capped monotone progression.
+            self.phase.set(min(90, 10 + self.processed), f"Carved {self.processed}")
+
+
 def carve_http_payloads(
     pcap_path: str,
     out_dir: str,
@@ -122,7 +253,6 @@ def carve_http_payloads(
     warnings: list[str] | None = None,
     deadline: JobDeadline | None = None,
 ) -> CarveResults:
-    import hashlib
     import logging
     import pathlib
     import subprocess
@@ -132,6 +262,13 @@ def carve_http_payloads(
     from app.utils.common import find_bin
 
     logger = logging.getLogger(__name__)
+
+    from app.pipeline.tshark_fused import current_fused_session
+
+    session = current_fused_session()
+    if session is not None:
+        session.run_once()
+        return session.finish_carve(phase)
 
     pathlib.Path(out_dir).mkdir(parents=True, exist_ok=True)
 
@@ -185,115 +322,14 @@ def carve_http_payloads(
         "-e",
         "ipv6.dst",
     ]
-    results: list[dict] = []
-    stored: dict[str, pathlib.Path] = {}
-    stored_bytes = 0
-    truncated = False
-    processed = 0
-    lines_read = 0
+    acc = CarveAccumulator(out_dir, phase)
     skipped_early = False
 
     def _consume_line(raw_line: str) -> None:
-        nonlocal processed, lines_read, stored_bytes, truncated
-        lines_read += 1
-        if len(results) >= C.CARVE_MAX_FILES:
-            truncated = True
-            return
-        line_end = len(raw_line)
-        while line_end and raw_line[line_end - 1] in "\r\n":
-            line_end -= 1
-        cursor = 0
-        metadata_bounds = []
-        for _ in range(4):
-            end = raw_line.find("\t", cursor, line_end)
-            if end < 0:
-                return
-            if end - cursor > _MAX_CARVE_METADATA_CHARS:
-                truncated = True
-                return
-            metadata_bounds.append((cursor, end))
-            cursor = end + 1
-        body_end = raw_line.find("\t", cursor, line_end)
-        if body_end < 0:
-            body_end = line_end
-        separators = raw_line.count(":", cursor, body_end) + raw_line.count(" ", cursor, body_end)
-        digits = body_end - cursor - separators
-        if digits > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
-            truncated = True
-            return
-        ts, stream_id, ctype, clen = (raw_line[start:end] for start, end in metadata_bounds)
-        extra = [""] * 4
-        if body_end < line_end:
-            extra_cursor = body_end + 1
-            for index in range(4):
-                end = raw_line.find("\t", extra_cursor, line_end) if index < 3 else -1
-                if end < 0:
-                    end = line_end
-                if end - extra_cursor > _MAX_CARVE_METADATA_CHARS:
-                    truncated = True
-                    return
-                extra[index] = raw_line[extra_cursor:end]
-                if end == line_end:
-                    break
-                extra_cursor = end + 1
-        # Tunnelled frames list several addresses comma-joined; the first is the outer header.
-        src_ip = (extra[0] or extra[2]).split(",")[0].strip()
-        dst_ip = (extra[1] or extra[3]).split(",")[0].strip()
-        hex_body = _body_is_hex(raw_line, cursor, body_end, digits)
-        candidate: pathlib.Path | None = None
-        decoded_size = 0
-        digest = hashlib.sha256()
-        try:
-            descriptor, candidate_name = tempfile.mkstemp(prefix=".carve-", suffix=".tmp", dir=out_dir)
-            candidate = pathlib.Path(candidate_name)
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(WRAPPED_CARVE_HEADER)
-                with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as wrapped:
-                    for chunk in _carve_body_chunks(raw_line, cursor, body_end, hex_body=hex_body):
-                        decoded_size += len(chunk)
-                        if decoded_size > C.CARVE_MAX_FILE_BYTES:
-                            raise _CarveSizeExceeded
-                        digest.update(chunk)
-                        wrapped.write(chunk)
-                os.fchmod(output.fileno(), 0o400)
-            h = digest.hexdigest()
-            fpath = stored.get(h)
-            if fpath is None:
-                if stored_bytes + decoded_size > C.CARVE_MAX_TOTAL_BYTES:
-                    truncated = True
-                    return
-                fpath = pathlib.Path(out_dir) / f"{h}.carved.gz"
-                os.link(candidate, fpath)
-                stored[h] = fpath
-                stored_bytes += decoded_size
-        except _CarveSizeExceeded:
-            truncated = True
-            return
-        except OSError as e:
-            logger.warning("Failed to write carved file %s: %s", candidate, e)
-            return
-        finally:
-            if candidate is not None:
-                candidate.unlink(missing_ok=True)
-        results.append(
-            {
-                "time": ts,
-                "tcp_stream": stream_id,
-                "content_type": ctype,
-                "content_length": clen,
-                "sha256": h,
-                "path": str(fpath),
-                "src_ip": src_ip,
-                "dst_ip": dst_ip,
-            }
-        )
-        processed += 1
-        if phase:
-            # Total line count is unknown while streaming: capped monotone progression.
-            phase.set(min(90, 10 + processed), f"Carved {processed}")
+        acc.consume_line(raw_line)
 
     def _consume_timeout_output(exc: subprocess.TimeoutExpired) -> None:
-        if lines_read > 0 or not exc.output:
+        if acc.lines_read > 0 or not exc.output:
             return
         partial = exc.output.decode("utf-8", errors="surrogateescape") if isinstance(exc.output, bytes) else exc.output
         for raw_line in partial.splitlines(keepends=True):
@@ -344,13 +380,13 @@ def carve_http_payloads(
                 if phase and phase.should_skip():
                     skipped_early = True
                     break
-                if len(results) >= C.CARVE_MAX_FILES:
-                    truncated = True
+                if len(acc.results) >= C.CARVE_MAX_FILES:
+                    acc.truncated = True
                     skipped_early = True
                     break
                 if raw_line is None:
-                    lines_read += 1
-                    truncated = True
+                    acc.lines_read += 1
+                    acc.truncated = True
                     continue
                 if not raw_line.endswith(("\n", "\r")):
                     # Hold an unterminated trailing fragment until we know tshark
@@ -390,24 +426,24 @@ def carve_http_payloads(
     deadline_hit = deadline is not None and (deadline.expired() or (timed_out.is_set() and deadline_limited))
     if deadline_hit and warnings is not None and WARNING_JOB_DEADLINE not in warnings:
         warnings.append(WARNING_JOB_DEADLINE)
-    if truncated and warnings is not None and WARNING_CARVE_TRUNCATED not in warnings:
+    if acc.truncated and warnings is not None and WARNING_CARVE_TRUNCATED not in warnings:
         warnings.append(WARNING_CARVE_TRUNCATED)
 
     if timed_out.is_set():
         logger.warning(
             "tshark carve timed out after %ss; keeping %d carved payload(s)",
             timeout_s,
-            len(results),
+            len(acc.results),
         )
         if phase:
             phase.done(
-                f"HTTP carving stopped: job deadline reached (kept {len(results)} bodies)."
+                f"HTTP carving stopped: job deadline reached (kept {len(acc.results)} bodies)."
                 if deadline_hit
-                else f"tshark carve timed out (kept {len(results)} bodies)."
+                else f"tshark carve timed out (kept {len(acc.results)} bodies)."
             )
-        return CarveResults(results, timed_out=True, deadline_hit=deadline_hit)
+        return CarveResults(acc.results, timed_out=True, deadline_hit=deadline_hit)
 
-    if proc is not None and not skipped_early and proc.returncode not in (0, None) and not results:
+    if proc is not None and not skipped_early and proc.returncode not in (0, None) and not acc.results:
         if phase:
             phase.done("tshark failed.")
         if proc.returncode == 127:
@@ -420,6 +456,6 @@ def carve_http_payloads(
         elif phase.should_skip():
             phase.done("HTTP carving skipped.")
         else:
-            phase.done(f"Carved {len(results)} bodies{' (limit reached)' if truncated else ''}.")
+            phase.done(f"Carved {len(acc.results)} bodies{' (limit reached)' if acc.truncated else ''}.")
     scan_complete = proc is not None and not skipped_early and proc.returncode == 0
-    return CarveResults(results, deadline_hit=deadline_hit, scan_complete=scan_complete)
+    return CarveResults(acc.results, deadline_hit=deadline_hit, scan_complete=scan_complete)

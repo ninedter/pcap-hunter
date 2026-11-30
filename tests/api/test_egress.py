@@ -327,7 +327,14 @@ def test_offline_real_parser_pipeline_and_worker_stages_make_no_python_network_c
     children = {
         tool: [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()] for tool, log in logs.items()
     }
-    assert len(children["tshark"]) >= 4  # count fallback, flow pass, TLS certificates, carve
+    # Packet count fallback, flow pass, and one capture read for TLS and carve.
+    assert len(children["tshark"]) == 3
+    assert (
+        sum(
+            "tls.handshake.certificate" in row["argv"] and "http.file_data" in row["argv"] for row in children["tshark"]
+        )
+        == 1
+    )
     assert children["zeek"]  # the JSON path ran with the real parser
     assert all("-n" in row["argv"] for row in children["tshark"]), children["tshark"]
     assert all("-r" in row["argv"] for row in children["zeek"]), children["zeek"]

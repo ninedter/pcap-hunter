@@ -387,14 +387,26 @@ class TestCarveStreaming:
         assert read_carved(results[0]["path"]) == b"hello"
         assert warnings == ["carve_truncated"]
 
-    def test_accepted_colon_hex_body_keeps_peak_memory_near_encoded_line(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("fused", [False, True], ids=["standalone", "fused"])
+    def test_accepted_colon_hex_body_keeps_peak_memory_near_encoded_line(self, tmp_path, monkeypatch, fused):
         from app import config as C
+        from app.pipeline.tshark_fused import FUSED_FIELDS, FusedSession
 
         file_bytes = 8 * 1024 * 1024
         monkeypatch.setattr(C, "CARVE_MAX_FILE_BYTES", file_bytes)
         monkeypatch.setattr(C, "CARVE_MAX_TOTAL_BYTES", file_bytes)
         body = "ab:" * (file_bytes - 1) + "ab"
-        line = f"1700000000.0\t3\tapplication/octet-stream\t{file_bytes}\t{body}\n"
+        if fused:
+            fields = {
+                "frame.time_epoch": "1700000000.0",
+                "tcp.stream": "3",
+                "http.content_type": "application/octet-stream",
+                "http.content_length": str(file_bytes),
+                "http.file_data": body,
+            }
+            line = "|".join(f'"{fields[name]}"' if name in fields else "" for name in FUSED_FIELDS) + "\n"
+        else:
+            line = f"1700000000.0\t3\tapplication/octet-stream\t{file_bytes}\t{body}\n"
         expected_sha = hashlib.sha256(b"\xab" * file_bytes).hexdigest()
         fake = FakePopen([line])
 
@@ -404,14 +416,21 @@ class TestCarveStreaming:
                 patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
                 patch("subprocess.Popen", return_value=fake),
             ):
-                results = carve_http_payloads("dummy.pcap", str(tmp_path))
+                if fused:
+                    session = FusedSession("dummy.pcap", str(tmp_path))
+                    session.run_once()
+                    results = session.carved
+                else:
+                    results = carve_http_payloads("dummy.pcap", str(tmp_path))
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
 
         assert len(results) == 1
         assert results[0]["sha256"] == expected_sha
-        assert peak < 2.5 * len(line), f"carve allocated {peak} bytes for a {len(line)}-byte encoded line"
+        # The encoded line already exists when tracing starts. Decoding needs
+        # only a few chunks of scratch space, independent of the body length.
+        assert peak < 6 * 1024**2, f"carve allocated {peak} bytes for a {len(line)}-byte encoded line"
         assert read_carved(results[0]["path"]) == b"\xab" * file_bytes
 
     def test_carve_timeout_keeps_partial_results_and_flags_timeout(self, tmp_path, monkeypatch):
@@ -822,6 +841,36 @@ class TestRunnerTimeoutWarnings:
         cert_line = f"1|10.0.0.1|93.184.216.34|443|{der.hex()}|runner-timeout.example\n"
         carve_line = "1700000000.0\t4\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t198.51.100.7\t\t\n"
 
+        def _fused_line(values: dict[str, str]) -> str:
+            from app.pipeline.tshark_fused import FUSED_FIELDS
+
+            parts = []
+            for field in FUSED_FIELDS:
+                raw = values.get(field, "")
+                parts.append(f'"{raw}"' if raw else "")
+            return "|".join(parts) + "\n"
+
+        fused_output = _fused_line(
+            {
+                "frame.number": "1",
+                "ip.src": "10.0.0.1",
+                "ip.dst": "93.184.216.34",
+                "tcp.dstport": "443",
+                "tls.handshake.certificate": der.hex(),
+                "tls.handshake.extensions_server_name": "runner-timeout.example",
+            }
+        ) + _fused_line(
+            {
+                "frame.time_epoch": "1700000000.0",
+                "tcp.stream": "4",
+                "http.content_type": "text/plain",
+                "http.content_length": "5",
+                "http.file_data": "68656c6c6f",
+                "ip.src": "10.0.0.5",
+                "ip.dst": "198.51.100.7",
+            }
+        )
+
         class _TimeoutPopen(FakePopen):
             def __init__(self, output):
                 super().__init__([])
@@ -830,7 +879,12 @@ class TestRunnerTimeoutWarnings:
             def wait(self, timeout=None):
                 raise subprocess.TimeoutExpired(cmd=["tshark"], timeout=300, output=self._output)
 
+        popen_calls: list[list[str]] = []
+
         def fake_popen(cmd, **kwargs):
+            popen_calls.append(list(cmd))
+            if "tls.handshake.certificate" in cmd and "http.file_data" in cmd:
+                return _TimeoutPopen(fused_output)
             if "tls.handshake.certificate" in cmd:
                 return _TimeoutPopen(cert_line)
             return _TimeoutPopen(carve_line)
@@ -860,6 +914,7 @@ class TestRunnerTimeoutWarnings:
                 progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
             )
 
+        assert len(popen_calls) == 1
         assert WARNING_TLS_CERTS_TIMEOUT in result.warnings
         assert WARNING_CARVE_TIMEOUT in result.warnings
         assert "tls_certs" in result.stages_run

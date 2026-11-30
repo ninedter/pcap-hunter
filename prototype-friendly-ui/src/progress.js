@@ -49,6 +49,7 @@ export function buildStageCoverage(stages) {
   const recorded = new Set((Array.isArray(stages) ? stages : []).map((stage) => String(stage || "").trim().toLowerCase()));
   return PIPELINE_STAGES.map((label) => {
     const key = PIPELINE_STAGE_KEYS[label];
+    /** @type {"available"|"skipped"|"missing"|"optional"} */
     let status = "missing";
     if (recorded.has(key)) status = "available";
     else if (recorded.has(`${key}_skipped`)) status = "skipped";

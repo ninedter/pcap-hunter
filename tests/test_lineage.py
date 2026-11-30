@@ -406,7 +406,7 @@ def test_runner_attaches_conn_uids_without_raising_the_display_loader_cap(tmp_pa
 
     monkeypatch.setattr(R, "load_zeek_any", recording_load)
     monkeypatch.setattr(zeek, "load_zeek_any", spy_load)
-    monkeypatch.setattr(R, "count_packets_fast", lambda _path: 8)
+    monkeypatch.setattr(R, "count_packets_fast", lambda _path, **_kwargs: 8)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda _path, **_kwargs: features)
     monkeypatch.setattr(
         R,
@@ -454,7 +454,7 @@ def test_broken_conn_log_does_not_fail_the_pipeline(tmp_path, monkeypatch):
         "artifacts": {key: [] for key in ("ips", "domains", "urls", "hashes", "ja3", "macs")},
         "parse_stats": {"error": None},
     }
-    monkeypatch.setattr(R, "count_packets_fast", lambda _path: 4)
+    monkeypatch.setattr(R, "count_packets_fast", lambda _path, **_kwargs: 4)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda _path, **_kwargs: features)
     monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"conn.log": str(conn_dir)})
     monkeypatch.setattr(R, "analyze_certificates", lambda **_kwargs: {})

@@ -1,8 +1,6 @@
 # PCAP Hunter User Manual
 
-> **Current v3 React workbench:** [Read the workbench manual](workbench-manual.md).
-
-> ⚠️ **This manual documents the optional legacy Streamlit interface** (`make run`, tab-based layout; install the optional `legacy` extra via `pip install -e '.[legacy]'`, outside `requirements-runtime.txt` and the Docker image). It has not been rewritten for the version 3 React workbench that `make docker-up` serves. For the current workbench, read the [v3 workbench manual](workbench-manual.md) or follow the [visual tour](../../README.md#visual-tour) and [usage guide](../../README.md#usage-guide) in the README. The pipeline, detections, thresholds and export formats described below are shared across both interfaces; the screens, tab names and navigation are not.
+> **Optional legacy Streamlit interface.** Install it with `pip install -e '.[legacy]'` and run `make run` on a socket-free host. This manual covers the legacy tab-based interface. Docker runs the React workbench and its isolated jobs service. [v3 workbench manual](workbench-manual.md) · [README visual tour](../../README.md#visual-tour)
 
 **PCAP Hunter** is an AI-enhanced threat hunting workbench that bridges the gap between manual packet analysis and automated security monitoring. It combines industry-standard tools (**Zeek**, **TShark**) with **LLMs** and **OSINT** threat intelligence to rapidly ingest, analyze, and extract actionable intelligence from network traffic.
 
@@ -12,8 +10,7 @@ This manual walks through the application the way a new SOC analyst would: insta
 
 ## 📚 Table of Contents
 1. [Getting Started](#getting-started)
-   - [Option A — Docker (recommended)](#option-a--docker-recommended)
-   - [Option B — Standalone install](#option-b--standalone-install)
+   - [Standalone install](#standalone-install)
    - [First Launch](#first-launch)
 2. [Loading PCAPs](#loading-pcaps)
 3. [The Analysis Pipeline & Progress Tab](#the-analysis-pipeline--progress-tab)
@@ -32,26 +29,7 @@ This manual walks through the application the way a new SOC analyst would: insta
 
 ## Getting Started
 
-### Option A — Docker (recommended)
-
-The Docker image bakes in tshark, Zeek, the WeasyPrint PDF libraries, and all Python dependencies — nothing to install on the host but Docker itself.
-
-```bash
-git clone https://github.com/ninedter/pcap-hunter.git
-cd pcap-hunter
-make docker-up        # build + start the UI → http://localhost:8501
-make docker-down      # stop when finished
-```
-
-Good to know:
-
-- **`./data` is mounted into the container** — PCAPs, carved files, Zeek logs, and the case database live on the host and survive container restarts. Put YARA rules under `./data/yara_rules`. On Linux hosts, ensure `./data` (or `PCAP_HUNTER_DATA_BIND`) is writable by `uid 1000` (if your host UID is not 1000, run `sudo chown -R 1000:1000 ./data` or grant equivalent write access).
-- **API keys you save in the UI persist** in the `pcap-hunter-home` Docker volume, encrypted with a random key file stored in the separate `pcap-hunter-config-keys` volume (back up both volumes together). The compose file still pins `hostname:` only so older machine-derived configs can migrate on first start.
-- **Want a prebuilt image?** Pull a signed multi-arch release from GHCR: see [Install the prebuilt image](../install-prebuilt-image.md).
-- **LM Studio on the host is reachable from the container** — `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
-- A second compose service (`pcap-hunter-api`) serves the Integrations API on port 8000 from the same image.
-
-### Option B — Standalone install
+### Standalone install
 
 A single cross-platform installer detects your OS and package manager, installs system binaries (tshark, Zeek, YARA, the WeasyPrint libraries) and Python packages, then verifies everything:
 
@@ -64,7 +42,7 @@ make run              # → http://localhost:8501
 
 `make install` (macOS/Linux) and `.\scripts\install.ps1` (Windows PowerShell) are wrappers around the same script. Useful flags: `--check-only`, `--skip-system`, `--skip-python`, `--dry-run`, `--yes`.
 
-> **Windows note:** Zeek has no native Windows build. Native installs run the tshark pipeline but skip the Zeek stage — use Docker or WSL2 for the complete pipeline.
+> **Windows note:** Zeek has no native Windows build. Native Windows installs run TShark and skip Zeek. Install on WSL2 for the complete legacy pipeline. Docker serves the v3 workbench.
 
 ### First Launch
 
@@ -254,7 +232,7 @@ Click **Generate PDF Report** in the LLM Analysis tab. The PDF includes:
 - A cover page with configurable **TLP classification** and analyst metadata.
 - **Numbered sections with a matching table of contents** — both are generated from one section registry, so numbering and the TOC always agree.
 - The full AI narrative, with the **Risk Matrix and IOC Summary as real tables**, plus YARA results and TLS findings.
-- **Embedded dashboard charts** (protocol distribution, top talkers, flow timeline, network graph, world map) rendered to PNG.
+- **Embedded dashboard charts** (protocol distribution, top talkers, flow timeline, network graph, world map) embedded as SVG. The PDF lists how many charts were omitted if rendering fails.
 - **Timezone-aware timestamps** throughout.
 
 ### Data exports

@@ -13,10 +13,11 @@ make docker-up
 # 開啟 http://localhost:8501
 ```
 
-Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API（`http://localhost:8000`）繫結在本機 loopback 位址。
+Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會啟動工作台及工作服務。若也要在本機 8000 連接埠使用整合 API，請另行啟動 `pcap-hunter-api`。[API 啟動方式](../API.md#quick-start)
 
 - **資料目錄：** 主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。在 Linux 主機上，請確認實際綁定掛載目錄對容器內的 `uid 1000` 具備寫入權限（若您的主機 UID 不是 1000，請以提權方式變更擁有者，例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`，或授予 `uid 1000` 等效寫入權限）。
 - **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
+- **Docker 存取權限：** Linux 主機的 Docker socket 群組若不是 `0`，請將其群組 ID 設為 `DOCKER_GID`。工作服務使用 socket 建立暫用的解析容器，並為每個執行中的擷取分析暫存一份快照。[工作服務設定](README.md#執行工作服務)
 - **停止服務：** `make docker-down`。
 
 ### 選用的 UI 啟動權杖（共用主機與跳板主機）
@@ -28,7 +29,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 3. 透過本機連接埠轉送開啟該網址。伺服器會將權杖交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie，並從網址列移除權杖；之後所有 `/api/ui/*` 請求都需要該 Cookie。
 4. **重複使用與輪替：** 交換 Cookie 並**不會**消耗該權杖——只要該金鑰仍有效，啟動網址即可**重複使用**，因此請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重新啟動或重建 `pcap-hunter-ui` 都會產生新的隨機啟動權杖；使用 `PCAP_HUNTER_UI_TOKEN` 時，啟動金鑰會維持不變，直到修改環境變數並執行 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，內部工作階段 Cookie 金鑰都會在每次 UI 重啟時輪替）。
 
-若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台。`make run` 啟動的是舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
+若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再於無 Docker socket 的主機執行 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台。`make run` 啟動的是舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
 
 ## 使用內附擷取檔完成第一次分析
 
@@ -64,22 +65,26 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 | **Full** | 允許（有上限） | 允許 | 允許 | 允許 |
 
 - **升級提醒：** 只有在尚未明確保存 `cfg_egress_policy`，**且**已保存設定中包含至少一組既有對外連線憑證——任一 OSINT 金鑰（`cfg_otx_key`、`cfg_vt_key`、`cfg_abuseipdb_key`、`cfg_greynoise_key`、`cfg_shodan_key`）、`cfg_openai_cloud_key`（OpenAI 雲端）、`cfg_anthropic_key`（Anthropic），或雲端訂閱模式（`openai`／`anthropic` 設為 `subscription`）——時，工作台才會顯示升級提醒；一旦明確保存任何 `cfg_egress_policy`，提醒即不再顯示。唯一排除在觸發條件外的是 `cfg_openai_key`（舊版欄位名稱，對應本機 **LM Studio** 金鑰，在 **Offline** 下仍可使用）；另請留意，僅由環境變數提供而未保存於設定檔中的金鑰不會觸發這項設定檔升級提醒。
-- **略過項目與稽核記錄：** 在 **Offline** 政策下，OSINT 與 PTR 查詢會被略過；在 **Offline** 或 **Intel only** 下，雲端 LLM 報告（包含 OpenAI／Anthropic 訂閱模式 CLI）會被封鎖並記錄 `cloud_llm_blocked_by_egress_policy` 警告。**Run setup**、**Findings** 與 **Coverage & gaps** 會明確列出被政策略過的階段，而非留下無聲空白。每筆已保存的分析皆會記錄對外連線收據（實際套用的政策、PTR 查詢次數、各 OSINT 供應商請求數，以及 LLM 端點類別與呼叫狀態）。
+- **略過項目與稽核記錄：** 在 **Offline** 政策下，OSINT 與 PTR 查詢會被略過；在 **Offline** 或 **Intel only** 下，雲端 LLM 報告（包含 OpenAI／Anthropic 訂閱模式 CLI）會被封鎖並記錄 `cloud_llm_blocked_by_egress_policy` 警告。**Run setup**、**Findings** 與 **Coverage & gaps** 會明確列出被政策略過的階段，而非留下無聲空白。新的工作台與 API 分析會儲存對外連線收據，記錄生效的政策、PTR 查詢次數、各 OSINT 供應商請求數、LLM 端點類別與呼叫狀態，以及 `capture_metrics.egress.capture_execution`（`container` 或 `in-process`）。
 
 手動執行 WHOIS／RDAP 查詢、載入模型清單或檢查訂閱時，會套用 **Settings → Threat intelligence** 中已保存的預設政策。若未保存，則使用部署環境變數 `PCAP_HUNTER_EGRESS_POLICY`。**Offline** 會封鎖這些操作。**Intel only** 允許 WHOIS／RDAP 查詢及載入本機端點的模型清單。載入雲端模型清單或檢查訂閱前，請先保存 **Full** 政策。
-- **解析器邊界：** 每次呼叫 TShark 皆加上 `-n`，每個 Zeek 子程序皆帶入 `ZEEK_DNS_FAKE=1`，並以清理後的環境變數與資源上限（`RLIMIT_AS`、`RLIMIT_FSIZE`、`RLIMIT_NOFILE`）執行。
+離線分析仍可使用已設定的本機 LLM 產生報告。
+
+### 擷取解析隔離
+
+預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析子程序的環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。無 Docker socket 的開發環境可明確選用行程內模式。代理程式擷取分析使用獨立的離線啟動器。
 
 ### 封包深度設定、工作期限與涵蓋範圍
 
 在 **Settings → Analysis pipeline**，**Fast triage** 解析前 50,000 個封包，**Balanced** 解析前 200,000 個，**Deep inspection** 則取消封包數量上限（`0`）。可編輯的 **PyShark packet limit** 設定相同的解析深度；其他階段不一定只檢查相同範圍。每條流的時間戳記與長度樣本最多保留 5,000 筆，但實際流量筆數及起訖時間仍會保留。較深的解析需要更多時間和記憶體。
 
-- **工作期限與部分結果：** 每個分析工作都有總執行時間上限（`JOB_DEADLINE_SECONDS`，預設 **1,800 秒／30 分鐘**）。若中途達到期限，剩餘的選用階段（如酬載提取、YARA、OSINT 或 LLM 報告）會平順略過，已完成的分析結果仍會保存，並附上 `job_deadline` 警告。
+- **工作期限與部分結果：** 每個分析工作都有總執行時間上限（`JOB_DEADLINE_SECONDS`，預設 **1,800 秒／30 分鐘**）。達到期限時，工作服務會停止隔離解析容器，保留可通過驗證的已完成檢查點，並略過剩餘的選用階段。完成的部分結果會附上 `job_deadline` 警告。解析提前結束且有可用檢查點時，可能顯示 `parser_result_incomplete`。
 - **階段資源上限：** HTTP 酬載提取每次執行最多保留 1,000 個檔案、單檔上限 100 MiB、總計上限 1 GiB，會依 SHA256 去重複，並以加上標頭的 gzip 格式（`.carved.gz`）包裝儲存，避免原始惡意檔案直接以可執行形式留在磁碟上。YARA 掃描有 600 秒的總時間預算。反向 DNS 僅查詢前 50 個熱門公開 IP，每筆逾時 2 秒、總計 10 秒，連續 3 次逾時即啟動熔斷。
 - **涵蓋範圍回報：** **Run queue** 會顯示失敗或取消的擷取檔及其原因。分析完成後，**Investigate → MITRE ATT&CK → Coverage & gaps** 會區分已執行、被政策略過、逾時及未記錄的階段。部分封包解析或被略過的階段，會限制「未發現結果」所能代表的意義。
 
 ## 分析管道階段
 
-佇列會顯示以下十個階段。計數之後，封包解析與 Zeek 會平行執行；準備好輸入資料後，DNS、TLS、beacon 與酬載提取也可同時執行。若受對外連線政策、工作期限、缺少工具、資料來源、規則、金鑰或模型影響，階段可能被略過或產生警告。
+佇列會顯示以下十個階段。計數之後，封包解析與 Zeek 會平行執行；準備好輸入資料後，DNS、TLS、信標偵測與酬載提取也可同時執行。TLS 優先使用 Zeek 憑證資料；需深入擷取且同時啟用 HTTP 酬載提取時，兩個階段共用一次 TShark 讀取。若受對外連線政策、工作期限、缺少工具、資料來源、規則、金鑰或模型影響，階段可能被略過或產生警告。
 
 | 階段 | 主要可檢視結果 |
 | --- | --- |
@@ -104,13 +109,19 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 
 ### 證據、流量與威脅情資
 
-在 **Investigate** 使用 **Saved analysis** 選取較早完成的分析；預設顯示最新分析。**Evidence** 可依指標值與類型完全比對查詢*已保存的完整清單*（包含 IP、網域、URL、JA3 指紋，以及酬載提取與 Zeek `files.log` 的檔案雜湊），每頁顯示 100 筆，並提供符合筆數、前後翻頁及紀錄詳細內容。**Raw data** 提供已保存的流量清單、Zeek 記錄樣本（包含出現時的 `notice.log`、`http.log` 與 `files.log`）與持久化保存的 JA3／JA3S 紀錄，並可依來源 IP 與通訊協定完全比對篩選。由於 JA3 證據已存入分析紀錄中，即使過期的 Zeek 執行目錄已被清除，重新開啟既有分析仍保有完整的 JA3 資訊。即使已保存清單完整，原始封包也可能只經過部分解析；查無資料不能證明原始擷取檔沒有該項活動。
+在 **Investigate** 使用 **Saved analysis** 選取較早完成的分析；預設顯示最新分析。**Evidence** 可依指標值與類型完全比對查詢*已保存的完整清單*（包含 IP、網域、URL、JA3 指紋，以及酬載提取與 Zeek `files.log` 的檔案雜湊），每頁顯示 100 筆，並提供符合筆數、前後翻頁及紀錄詳細內容。**Raw data** 提供已保存的流量清單、Zeek 記錄樣本（包含出現時的 `notice.log`、`http.log` 與 `files.log`）與持久化保存的 JA3／JA3S 紀錄，並可依來源 IP 與通訊協定完全比對篩選。重新開啟分析時使用已儲存的 JA3 證據。預設的隔離工作會在 SQLite 保留 Zeek 摘要與樣本，並在工作結束時丟棄完整記錄。即使已保存清單完整，原始封包也可能只經過部分解析；查無資料不能證明原始擷取檔沒有該項活動。
 
 **Traffic** 將整份擷取檔已解析的通訊協定位元組數，與有上限的封包樣本重播並列。可以依 IP、通訊協定、時間範圍或排除私有位址來篩選重播，並播放、暫停、逐筆查看事件。樣本數與截斷標示可解釋重播總量為何不同於整份擷取檔。**Threat intel** 將供應商設定狀態與僅觀測到、或已取得情資的指標分開顯示。選取 IP 或網域可查詢 WHOIS/RDAP；這項互動查詢本身可能使用網路。
 
 ### ATT&CK 假設與案件註記
 
 **MITRE ATT&CK → Findings** 列出從網路證據推得的技術假設、信心分數及已有的處置狀態。開啟一列可查看支持證據與限制；在 **Coverage & gaps** 檢查缺少哪些輸入資料或因政策略過的階段。目前工作台**只顯示**處置狀態，沒有編輯控制項。請到 **Cases → Notes** 記下驗證、誤報判斷及處理決定。單憑網路證據不能證明端點執行了某項技術。
+
+### 封包溯源與偵測處置
+
+在支援的偵測項目或證據列開啟 **Packet lineage**，可複製篩選條件或下載支持證據的 PCAP ZIP。ZIP 內含 `supporting.pcapng` 與清單，記錄擷取檔雜湊、顯示篩選器、封包數及截斷或搜尋不完整的標記。原始擷取檔必須仍可存取，而且雜湊須與已儲存紀錄相符。[支持證據 PCAP 匯出](../API.md#supporting-pcap-export)
+
+可在主 **Findings** 畫面對偵測項目選取 **Mark benign**，並記錄理由與套用範圍。工作台會顯示抑制狀態並保留原始偵測紀錄。ATT&CK 技術處置與案件註記是個別功能。
 
 ## 案件與資料保留
 
@@ -121,7 +132,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 **Settings → Data & retention** 只顯示保留數量，不提供刪除功能。自動清理分別在兩個不同位置觸發：
 
 - **整合 API 每小時清理（僅限 `pcap-hunter-api`）：** 每小時保留期限掃描**僅**由整合 API 的生命週期排程。若為**純 UI 部署**（例如 `make run-web` 或僅啟動 `pcap-hunter-ui` 而未啟動 `pcap-hunter-api`），舊的上傳擷取檔、快取 PDF、已完成工作與過期案件**不會**有每小時自動清理，只會執行分析管道的單次執行目錄清理。
-- **分析管道單次執行目錄清理（每次 Zeek／酬載提取執行時）：** 獨立於 API 清理之外，每次啟用 Zeek 的分析都會清除超過 7 天的原始單次執行 Zeek log 目錄，每次啟用酬載提取的分析都會清除超過保存期限的提取目錄。在 Compose 中，請在 `pcap-hunter-api` 和 `pcap-hunter-jobs` 設定相同的 `PCAP_HUNTER_CARVED_TTL_DAYS`。
+- **分析管道清理：** 隔離工作結束時會丟棄完整的 Zeek 記錄。以行程內模式執行 Zeek 時會清除超過 7 天的本機 Zeek 目錄。重新執行酬載提取時，也會清除到期的提取目錄。在 Compose 中，請在 `pcap-hunter-api` 和 `pcap-hunter-jobs` 設定相同的 `PCAP_HUNTER_CARVED_TTL_DAYS`。
 
 將下列任一可設定的 TTL 環境變數設為 `0`，即可永久保留該類別（Zeek 單次執行目錄則固定為 7 天）：
 
@@ -130,14 +141,14 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 | 持久化案件與證據 | `PCAP_HUNTER_CASE_TTL_DAYS` | `0`（永久） | API 每小時清理 | `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`（Compose 預設啟用）**只**保護 API 清理中的已保存案件不會過期。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3／JA3S 證據、關聯分析、時間軸與 IOC）保存在 SQLite 中。 |
 | 上傳的原始擷取檔 | `PCAP_HUNTER_CAPTURE_TTL_DAYS` | `7` 天 | API 每小時清理 | 未設定時回退至 `PCAP_HUNTER_API_PCAP_TTL_DAYS`；執行中或佇列中的工作檔案不會刪除。純 UI 部署不會自動清理。 |
 | 提取檔與執行目錄 | `PCAP_HUNTER_CARVED_TTL_DAYS` | `30` 天 | API 每小時清理＋下次酬載提取 | 未設定時回退至 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`；不受 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 影響。 |
-| 原始單次執行 Zeek log 目錄 | *（固定 7 天）* | `7` 天 | 下次啟用 Zeek 的分析 | **不會**被 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 保留——不論該旗標是否啟用，每次執行 Zeek 時皆會清除超過 7 天的原始目錄。持久化案件證據（含 JA3 紀錄與 Zeek 顯示樣本）仍留在 SQLite。 |
+| 主機的原始 Zeek 記錄目錄 | *（固定 7 天）* | `7` 天 | 下次以行程內模式執行 Zeek 時 | 隔離工作結束時會丟棄完整記錄。已儲存的案件證據保留於 SQLite。 |
 | 快取 PDF 與已完成工作 | `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`／`PCAP_HUNTER_API_JOB_TTL_DAYS` | `30` 天 | API 每小時清理 | 快取 PDF 可依需要重新產生。純 UI 部署不會自動清理。 |
 
-在 Docker Compose 部署中，`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 只保護 **SQLite 中的已保存案件**（即使設定了 `PCAP_HUNTER_CASE_TTL_DAYS`），並**不會**阻止磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔過期清除。若要明確刪除案件，具有 `full` 權限的維運人員可呼叫經驗證的整合 API `DELETE /api/v1/cases/{case_id}`。若該案件有正在執行的工作，會回傳 HTTP `409` 阻止刪除；否則端點會先刪除案件的資料庫紀錄，並回傳 HTTP `204` 確認**資料庫刪除完成**。隨後的磁碟檔案清理採**盡力而為（best effort）**模式：系統會嘗試刪除上傳目錄下的擷取檔（預設為 `data/api_uploads/`，可用 `PCAP_HUNTER_API_UPLOADS_DIR` 調整）（`<case_id>.pcap` 與 `<case_id>_<n>.pcap|pcapng`）、快取 PDF（`data/reports/<case_id>.pdf` 與 `.pdf.findings`），以及符合名稱的 `data/zeek/<case_id>_<hex8>/` 與 `data/carved/<case_id>_<hex8>/` 執行目錄。回傳 `204` 並不保證所有檔案都已自磁碟移除（例如權限不足時可能殘留），而透過既有容器路徑提交的擷取檔（`POST /api/ui/paths`）亦不在此清理範圍內。操作前請閱讀[案件刪除規格](../API.md#case-management)。代理程式憑證不能刪除案件。
+在 Docker Compose 部署中，`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 只保護 **SQLite 中的已保存案件**（即使設定了 `PCAP_HUNTER_CASE_TTL_DAYS`）。原始上傳檔及提取檔仍採用各自的保存期限。若要明確刪除案件，具有 `full` 權限的維運人員可呼叫經驗證的整合 API `DELETE /api/v1/cases/{case_id}`。若該案件有正在執行的工作，會回傳 HTTP `409` 阻止刪除；否則端點會先刪除案件的資料庫紀錄，並回傳 HTTP `204` 確認**資料庫刪除完成**。隨後的磁碟檔案清理採**盡力而為（best effort）**模式：系統會嘗試刪除上傳目錄下的擷取檔（預設為 `data/api_uploads/`，可用 `PCAP_HUNTER_API_UPLOADS_DIR` 調整）（`<case_id>.pcap` 與 `<case_id>_<n>.pcap|pcapng`）、快取 PDF（`data/reports/<case_id>.pdf` 與 `.pdf.findings`），以及符合名稱的 `data/zeek/<case_id>_<hex8>/` 與 `data/carved/<case_id>_<hex8>/` 執行目錄。回傳 `204` 並不保證所有檔案都已自磁碟移除（例如權限不足時可能殘留），而透過既有容器路徑提交的擷取檔（`POST /api/ui/paths`）亦不在此清理範圍內。操作前請閱讀[案件刪除規格](../API.md#case-management)。代理程式憑證不能刪除案件。
 
 ## 報告與匯出
 
-**Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。
+**Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。若模型回傳通過驗證的引用式報告，可依引用項目查對已儲存的證據。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。
 
 - **Download PDF：** 會以**該案件最新的一筆分析**產生或取得快取的 PDF；若先前在 Investigate 選了較舊的分析，下載前請核對案件。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。PDF 產生器會直接嵌入 SVG 圖表。若有圖表轉換成 SVG 時失敗，**視覺化總覽（Visual Overview）** 會顯示省略的圖表數量，報告的其他內容仍可產生。
 - **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。

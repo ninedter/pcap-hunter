@@ -1,8 +1,6 @@
 # PCAP Hunter 使用手冊
 
-> **目前的 v3 React 工作台：**[閱讀工作台使用手冊](workbench-manual.md)。
-
-> ⚠️ **本手冊說明的是選用的舊版 Streamlit 介面**（`make run`、分頁式版面；需另行安裝選用的 `legacy` 套件組 `pip install -e '.[legacy]'`，未包含於 `requirements-runtime.txt` 與 Docker 映像檔中），尚未針對 `make docker-up` 所提供的第 3 版 React 工作台改寫。目前的工作台請閱讀 [v3 工作台使用手冊](workbench-manual.md)或參閱 README 的[視覺導覽](README.md#視覺導覽)與[使用指南](README.md#使用指南)。以下所述的分析管道、偵測邏輯、門檻值與匯出格式在兩種介面中相同；畫面、分頁名稱與操作動線則不同。
+> **選用的舊版 Streamlit 介面。** 請在無 Docker socket 的主機執行 `pip install -e '.[legacy]'`，再用 `make run` 啟動。本手冊說明舊版分頁式介面。Docker 部署使用 React 工作台與隔離工作服務。請參閱 [v3 工作台使用手冊](workbench-manual.md)或 [README 視覺導覽](README.md#視覺導覽)。
 
 **PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它結合業界標準工具（**Zeek**、**TShark**）與 **LLM** 及 **OSINT** 威脅情資，從網路流量中快速攝取、分析並提取可執行的情資。
 
@@ -12,7 +10,6 @@
 
 ## 📚 目錄
 1. [快速入門](#快速入門)
-   - [Docker 安裝（建議）](#docker-安裝建議)
    - [獨立安裝](#獨立安裝)
    - [初次啟動](#初次啟動)
 2. [載入 PCAP](#載入-pcap)
@@ -32,25 +29,6 @@
 
 ## 快速入門
 
-### Docker 安裝（建議）
-
-Docker 映像檔已內建 tshark、Zeek、WeasyPrint PDF 函式庫與所有 Python 相依套件——主機上只需要安裝 Docker。
-
-```bash
-git clone https://github.com/ninedter/pcap-hunter.git
-cd pcap-hunter
-make docker-up        # 建置 + 啟動 UI → http://localhost:8501
-make docker-down      # 結束時停止服務
-```
-
-注意事項：
-
-- **`./data` 會掛載進容器** — PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上，容器重啟後依然存在。YARA 規則請放在 `./data/yara_rules`。在 Linux 主機上，請確保 `./data`（或 `PCAP_HUNTER_DATA_BIND`）可由 `uid 1000` 寫入（若主機 UID 不是 1000，請執行 `sudo chown -R 1000:1000 ./data` 或授予等效寫入權限）。
-- **在 UI 中儲存的 API 金鑰會持久保存**在 `pcap-hunter-home` Docker volume 中，並以獨立的 `pcap-hunter-config-keys` volume 內的隨機金鑰檔加密（請將兩個 volume 一併備份）。compose 檔仍固定 `hostname:`，僅供較舊版本的機器衍生設定在首次啟動時自動遷移。
-- **想使用預先建置的映像檔？** 可從 GHCR 拉取已簽署的多架構發佈映像檔：請見[預先建置映像檔安裝指南](install-prebuilt-image.md)。
-- **主機上執行的 LM Studio 從容器內即可連線** — `LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
-- 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
-
 ### 獨立安裝
 
 單一跨平台安裝程式會偵測你的作業系統與套件管理器、安裝系統執行檔（tshark、Zeek、YARA、WeasyPrint 函式庫）與 Python 套件，最後驗證一切就緒：
@@ -64,7 +42,7 @@ make run              # → http://localhost:8501
 
 `make install`（macOS/Linux）與 `.\scripts\install.ps1`（Windows PowerShell）是同一個腳本的包裝指令。實用參數：`--check-only`、`--skip-system`、`--skip-python`、`--dry-run`、`--yes`。
 
-> **Windows 注意：** Zeek 沒有原生 Windows 版本。原生安裝可執行 tshark 管道，但會跳過 Zeek 階段——若要完整管道，請使用 Docker 或 WSL2。
+> **Windows 注意：** Zeek 沒有原生 Windows 版本。原生安裝可執行 tshark 管道，但會跳過 Zeek 階段——若要在舊版介面執行完整流程，請在 WSL2 中安裝。Docker 提供 v3 工作台。
 
 ### 初次啟動
 
@@ -251,7 +229,7 @@ PCAP Hunter 執行 10 階段管道：
 - 封面頁，附可設定的 **TLP 分級**與分析師中繼資料。
 - **帶編號的章節與相符的目錄**——兩者由同一份章節登錄產生，編號與目錄永遠一致。
 - 完整的 AI 敘事報告，**風險矩陣與 IOC 摘要以真正的表格呈現**，外加 YARA 結果與 TLS 發現。
-- **內嵌儀表板圖表**（協定分佈、流量大戶、流量時間軸、網路圖、世界地圖），轉為 PNG 呈現。
+- **內嵌儀表板圖表**（協定分佈、流量大戶、流量時間軸、網路圖、世界地圖）以內嵌 SVG 呈現。若圖表無法轉譯，PDF 會註明省略的圖表數。
 - 全文使用**具時區資訊的時間戳記**。
 
 ### 資料匯出

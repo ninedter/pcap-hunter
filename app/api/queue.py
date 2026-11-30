@@ -635,6 +635,7 @@ def _persist_analysis(
     """
     # Mirrors app/ui/cases_tab.py:_quick_save_analysis. Persistence failures
     # must not lose the pipeline result -> warn, keep analysis_id None.
+    from app.analysis.narrator import build_saved_findings
     from app.analysis.visibility import build_capture_metrics
     from app.database.models import Analysis
     from app.threat_intel.attack_mapping import ATTACKMapper
@@ -664,6 +665,14 @@ def _persist_analysis(
         )
         from app.agents.provenance import capture_provenance
 
+        correlations, attack_timeline = build_saved_findings(
+            features=result.features,
+            osint=osint_data,
+            beacon_records=result.beacon_df_records,
+            dns_analysis=result.dns_analysis,
+            tls_analysis=result.tls_analysis,
+            yara_results=yara_results,
+        )
         analysis = Analysis(
             case_id=job.case_id,
             pcap_path=pcap_path,
@@ -677,6 +686,8 @@ def _persist_analysis(
             tls_analysis=result.tls_analysis or None,
             attack_mapping=result.attack_mapping,
             capture_metrics=result.capture_metrics,
+            correlations=correlations,
+            attack_timeline=attack_timeline,
             session_artifacts={
                 "evidence_provenance": capture_provenance(job, json.loads(job.options_json or "{}")),
                 "zeek_tables": {name: _json_safe_records(table) for name, table in (result.zeek_tables or {}).items()},

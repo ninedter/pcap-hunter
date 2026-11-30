@@ -63,6 +63,47 @@ def test_broker_saves_evidence_before_completing_job(tmp_path, monkeypatch):
     assert source.is_file()
 
 
+def test_broker_saved_analysis_renders_beacon_table_and_findings(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api.routers.cases import build_case_report_response
+    from app.reports.pdf_generator import PDFReportGenerator
+
+    repo, root, source, job = setup_job(tmp_path, monkeypatch)
+    beacon = {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "score": 0.9, "pkts": 20, "first_ts": 1700000000}
+    atomic_json(
+        root / "results" / (job.id + ".json"),
+        {
+            "ok": True,
+            "input_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "result": {
+                "features": {"flows": [], "artifacts": {"ips": ["8.8.8.8"]}},
+                "beacon_df_records": [beacon],
+            },
+        },
+    )
+    collect(repo)
+    analysis = repo.get_analysis(job.id + "_analysis")
+    assert analysis.features["beacon_records"] == [beacon]
+    assert analysis.correlations[0]["signals"][0]["name"] == "beacon_score"
+    assert analysis.attack_timeline[0]["event_type"] == "c2_beacon"
+
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    rendered = {}
+
+    def fake_generate(self, **kwargs):
+        self.config.include_charts = False
+        rendered["html"] = self._build_html(case_info=None, **kwargs)
+        return SimpleNamespace(content=b"%PDF-1.4 fake")
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+    build_case_report_response(job.case_id, repo)
+    assert 'id="beacons"' in rendered["html"]
+    assert "8.8.8.8" in rendered["html"]
+    assert 'id="correlations"' in rendered["html"]
+
+
 def test_trusted_heartbeat_starts_queued_job_without_losing_completion(tmp_path, monkeypatch):
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     atomic_json(root / "results" / (job.id + ".heartbeat"), {"heartbeat": time.time()})

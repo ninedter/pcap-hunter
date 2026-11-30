@@ -181,6 +181,38 @@ def test_worker_persists_analysis_and_iocs(tmp_path):
     assert analysis.iocs, "heuristic IOC extraction must run on the API path"
 
 
+def test_persist_analysis_saves_correlation_signals_and_timeline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.pipeline.runner import PipelineResult
+    from app.web.state import _dashboard_state
+
+    source = tmp_path / "capture.pcap"
+    source.write_bytes(FIXTURE_PCAP.read_bytes())
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    repo.create_case(Case(id="saved-findings", title="saved findings"))
+    job = Job(id="saved-job", case_id="saved-findings", pcap_path=str(source), options_json="{}")
+    beacon = {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "score": 0.9, "pkts": 20, "first_ts": 1700000000}
+    result = PipelineResult(
+        packet_count=20,
+        features={"flows": [], "artifacts": {"ips": ["8.8.8.8"]}},
+        beacon_df_records=[beacon],
+    )
+
+    queue_mod._persist_analysis(result, job, str(source), {}, None, repo)
+
+    analysis = repo.get_analysis(result.analysis_id)
+    assert analysis.correlations[0]["signals"][0]["name"] == "beacon_score"
+    assert analysis.attack_timeline[0]["event_type"] == "c2_beacon"
+    monkeypatch.setattr("app.web.state.get_config_manager", lambda: SimpleNamespace(load=lambda: {}))
+    chart_rows = _dashboard_state(analysis)["attack_timeline"]
+    assert len(chart_rows) == 1
+    assert chart_rows[0]["time"] == 0  # earliest observed event anchors a capture with no flow timestamps
+    assert chart_rows[0]["severity"] == 4
+    assert chart_rows[0]["size"] > 0
+    assert analysis.attack_timeline[0]["severity"] == "critical"  # canonical PDF record remains unchanged
+
+
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")
 def test_worker_runs_osint_when_enabled(tmp_path, monkeypatch):
     """osint_enabled=True with keys configured must enrich and persist osint."""

@@ -158,6 +158,8 @@ class Analysis:
     tls_analysis: dict | None = None
     attack_mapping: dict | None = None
     capture_metrics: dict | None = None
+    correlations: list[dict] = field(default_factory=list)
+    attack_timeline: list[dict] = field(default_factory=list)
     # UI-only evidence that is expensive to regenerate (bounded Zeek tables,
     # carved-file metadata, beacon rows, stage warnings, and run log paths).
     # Keeping it separate from ``features`` avoids leaking persistence details
@@ -193,6 +195,8 @@ class Analysis:
             "tls_analysis": self.tls_analysis,
             "attack_mapping": self.attack_mapping,
             "capture_metrics": self.capture_metrics,
+            "correlations": self.correlations,
+            "attack_timeline": self.attack_timeline,
             "session_artifacts": self.session_artifacts,
             "iocs": [ioc.to_dict() for ioc in self.iocs],
             "report_updated_at": self.report_updated_at.isoformat() if self.report_updated_at else None,
@@ -224,6 +228,8 @@ class Analysis:
             tls_analysis=data.get("tls_analysis"),
             attack_mapping=data.get("attack_mapping"),
             capture_metrics=data.get("capture_metrics"),
+            correlations=data.get("correlations") or [],
+            attack_timeline=data.get("attack_timeline") or [],
             session_artifacts=data.get("session_artifacts"),
             iocs=iocs,
             report_updated_at=report_updated_at,

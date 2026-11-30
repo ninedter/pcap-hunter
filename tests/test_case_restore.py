@@ -19,7 +19,12 @@ import streamlit as st
 
 from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
-from app.ui.cases_tab import _quick_save_analysis, _render_case_detail, _restore_analysis_to_session
+from app.ui.cases_tab import (
+    _quick_save_analysis,
+    _render_case_detail,
+    _restore_analysis_to_session,
+    restore_analyses_to_session,
+)
 
 
 def _make_analysis(**overrides) -> Analysis:
@@ -87,6 +92,66 @@ class TestRestoreAnalysisToSession:
         _restore_analysis_to_session(_make_analysis(correlations=[correlation], attack_timeline=[event]))
         assert st.session_state["correlations"] == [correlation]
         assert st.session_state["attack_timeline"] == [event]
+
+    def test_saved_asymmetry_correlation_survives_restore_with_session_artifacts(self):
+        from app.analysis.narrator import build_saved_findings
+
+        flow = {
+            "src": "10.0.0.1",
+            "dst": "8.8.8.8",
+            "sport": "55000",
+            "dport": "443",
+            "proto": "tcp",
+            "count": 100,
+            "bytes": 2_000_000,
+            "first_ts": 1_700_000_000,
+            "last_ts": 1_700_000_100,
+        }
+        features = {"flows": [flow], "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"]}}
+        saved, _ = build_saved_findings(features=features)
+        assert saved and saved[0]["signals"][0]["name"] == "flow_asymmetry"
+        analysis = _make_analysis(
+            features=features,
+            correlations=saved,
+            session_artifacts={"pipeline_stages": ["pyshark_pass"]},
+            osint={},
+            dns_analysis={},
+            tls_analysis={},
+            yara_results={},
+        )
+
+        with patch("app.analysis.correlation.correlate_indicators") as correlate_mock:
+            _restore_analysis_to_session(analysis)
+
+        assert st.session_state["correlations"] == saved
+        assert st.session_state["flow_asymmetry"][0].dst == "8.8.8.8"
+        correlate_mock.assert_not_called()
+
+    def test_legacy_findings_recompute_with_asymmetry_results(self):
+        flow = {
+            "src": "10.0.0.1",
+            "dst": "8.8.8.8",
+            "sport": "55000",
+            "dport": "443",
+            "proto": "tcp",
+            "count": 100,
+            "bytes": 2_000_000,
+            "first_ts": 1_700_000_000,
+            "last_ts": 1_700_000_100,
+        }
+        _restore_analysis_to_session(
+            _make_analysis(
+                features={"flows": [flow], "artifacts": {"ips": ["8.8.8.8"]}},
+                correlations=[],
+                session_artifacts={"pipeline_stages": ["pyshark_pass"]},
+                osint={},
+                dns_analysis={},
+                tls_analysis={},
+                yara_results={},
+            )
+        )
+
+        assert any(signal.name == "flow_asymmetry" for signal in st.session_state["correlations"][0].signals)
 
     def test_empty_report_normalized_to_none(self):
         """Model default is "" but the app's no-report sentinel is None."""
@@ -181,6 +246,50 @@ class TestRestoreAnalysisToSession:
         _restore_analysis_to_session(_make_analysis(dns_analysis=None, tls_analysis=None))
         assert st.session_state["dns_analysis"] is None
         assert st.session_state["tls_analysis"] is None
+
+
+def test_batch_restore_replaces_prior_timeline_with_bounded_chronological_events():
+    from datetime import timedelta, timezone
+
+    from app.analysis.narrator import MAX_TIMELINE_EVENTS, TimelineEvent
+
+    st.session_state.clear()
+    st.session_state["attack_timeline"] = [
+        TimelineEvent(datetime(2025, 1, 1, tzinfo=timezone.utc), "old_case", "Old case", "critical").to_dict()
+    ]
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def analysis_with_events(analysis_id: str, offset: int) -> Analysis:
+        return _make_analysis(
+            id=analysis_id,
+            pcap_path=f"/tmp/{analysis_id}.pcap",
+            features={"flows": [], "artifacts": {"ips": [], "domains": [], "ja3": []}},
+            osint={},
+            dns_analysis={},
+            tls_analysis={},
+            yara_results={},
+            attack_timeline=[
+                TimelineEvent(start + timedelta(minutes=offset + minute), "c2_beacon", analysis_id, "high").to_dict()
+                for minute in range(30)
+            ],
+        )
+
+    # Input order differs from event chronology, as it can for a restored batch.
+    restore_analyses_to_session([analysis_with_events("later", 60), analysis_with_events("earlier", 0)])
+
+    timeline = st.session_state["attack_timeline"]
+    assert len(timeline) == MAX_TIMELINE_EVENTS
+    assert [event["timestamp"] for event in timeline] == sorted(event["timestamp"] for event in timeline)
+    assert timeline[0]["description"] == "earlier"
+    assert timeline[-1]["description"] == "later"
+    assert all(event["event_type"] != "old_case" for event in timeline)
+
+    empty_one = analysis_with_events("empty-one", 0)
+    empty_two = analysis_with_events("empty-two", 0)
+    empty_one.attack_timeline = []
+    empty_two.attack_timeline = []
+    restore_analyses_to_session([empty_one, empty_two])
+    assert st.session_state["attack_timeline"] == []
 
 
 class TestDetailViewAutoRestoreGuard:

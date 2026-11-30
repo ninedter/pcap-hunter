@@ -757,6 +757,45 @@ def _histogram(values: list[float], buckets: int = 8) -> list[dict[str, int | st
     return [{"bucket": str(round(low + index * width, 2)), "count": count} for index, count in enumerate(counts)]
 
 
+def _attack_timeline_chart_rows(events: list[dict], capture_start: float | None) -> list[dict[str, Any]]:
+    """Project saved timeline evidence onto the React scatter chart's numeric axes."""
+    from app.analysis.narrator import parse_observed_time
+
+    if capture_start is None:
+        # Beacon-only analyses may have observed event times but no saved flow
+        # bounds. Anchor their chart to the earliest observed event.
+        observed_times = []
+        for event in events:
+            if isinstance(event, dict) and event.get("time_observed") is not False:
+                observed = parse_observed_time(event.get("timestamp"))
+                if observed is not None:
+                    observed_times.append(observed.timestamp())
+        capture_start = min(observed_times, default=None)
+        if capture_start is None:
+            return []
+    severity_levels = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+    rows = []
+    for event in events:
+        if not isinstance(event, dict) or event.get("time_observed") is False:
+            continue
+        observed = parse_observed_time(event.get("timestamp"))
+        severity_label = str(event.get("severity") or "").lower()
+        severity = severity_levels.get(severity_label)
+        if observed is None or severity is None:
+            continue
+        rows.append(
+            {
+                **event,
+                "time": round(max(0, observed.timestamp() - capture_start) / 60, 2),
+                "severity_label": severity_label,
+                "severity": severity,
+                "size": severity + 1,
+            }
+        )
+    rows.sort(key=lambda row: (row["time"], -row["severity"]))
+    return rows
+
+
 def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     config = get_config_manager().load()
     home = {
@@ -885,7 +924,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "heatmap": heatmap,
         "sankey": _sankey(flows),
         "network": _network(flows),
-        "attack_timeline": analysis.attack_timeline or [],
+        "attack_timeline": _attack_timeline_chart_rows(analysis.attack_timeline or [], capture_summary["first_seen"]),
         "report": analysis.report or "",
         "stages": artifacts.get("pipeline_stages") or [],
         "warnings": artifacts.get("pipeline_warnings") or [],

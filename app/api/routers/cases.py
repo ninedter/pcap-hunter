@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import tempfile
+from itertools import islice
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -58,17 +59,20 @@ def _report_source_timestamp(analysis) -> float:
     return stamp
 
 
-def _findings_cache_key(analysis) -> str | None:
-    """Identify report inputs added after the original PDF cache format."""
+def _public_report_ips(analysis) -> list[str]:
+    """Select the first 200 public capture IPs for both GeoIP and cache identity."""
     from app.utils.common import is_public_ipv4
 
     features = analysis.features or {}
+    ips = (features.get("artifacts") or {}).get("ips") or []
+    return list(islice((ip for ip in ips if isinstance(ip, str) and is_public_ipv4(ip)), 200))
+
+
+def _findings_cache_key(analysis) -> str | None:
+    """Identify report inputs added after the original PDF cache format."""
+    features = analysis.features or {}
     beacons = features.get("beacon_records") or (analysis.session_artifacts or {}).get("beacon_records") or []
-    public_ips = [
-        ip
-        for ip in ((features.get("artifacts") or {}).get("ips") or [])[:200]
-        if isinstance(ip, str) and is_public_ipv4(ip)
-    ]
+    public_ips = _public_report_ips(analysis)
     if not (beacons or analysis.correlations or analysis.attack_timeline or public_ips):
         return None
     payload = {
@@ -140,13 +144,11 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
         geoip_data = []
         try:
             from app.pipeline.geoip import GeoIP
-            from app.utils.common import is_public_ipv4
 
-            for ip in ((latest.features or {}).get("artifacts") or {}).get("ips", [])[:200]:
-                if is_public_ipv4(ip):
-                    location = GeoIP.lookup(ip)
-                    if location:
-                        geoip_data.append(location)
+            for ip in _public_report_ips(latest):
+                location = GeoIP.lookup(ip)
+                if location:
+                    geoip_data.append(location)
         except Exception as exc:
             logger.warning("GeoIP lookup for case %s report failed: %s", case_id, exc)
         report = generator.generate(

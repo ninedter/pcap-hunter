@@ -382,6 +382,60 @@ def test_report_pdf_uses_saved_findings_and_legacy_beacon_fallback(client, tmp_p
     assert not (reports_dir / "saved-report.pdf.findings").exists()
 
 
+def test_report_pdf_selects_200_public_ips_after_private_prefix(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+    from app.api.routers.cases import _findings_cache_key
+    from app.database.models import Analysis, Case
+    from app.pipeline.geoip import GeoIP
+    from app.reports.pdf_generator import PDFReportGenerator
+
+    private_ips = [f"10.0.0.{number}" for number in range(1, 201)]
+    public_ips = [f"8.8.0.{number}" for number in range(1, 202)]
+    repo = get_repo()
+    repo.create_case(Case(id="private-first", title="Private first"))
+    repo.save_analysis(
+        Analysis(
+            case_id="private-first",
+            pcap_path="capture.pcap",
+            features={"flows": [], "artifacts": {"ips": private_ips + public_ips}},
+        )
+    )
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    cached = reports_dir / "private-first.pdf"
+    cached.write_bytes(b"%PDF-old-without-geo")
+    future = time.time() + 3600
+    os.utime(cached, (future, future))
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports_dir))
+    looked_up: list[str] = []
+
+    def fake_lookup(ip):
+        looked_up.append(ip)
+        return {"ip": ip, "country": "Testland", "city": "Test City", "lat": 1.0, "lon": 2.0}
+
+    monkeypatch.setattr(GeoIP, "lookup", fake_lookup)
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    captured = {}
+
+    def fake_generate(self, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(content=b"%PDF-new-with-geo")
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+
+    response = client.get("/api/v1/cases/private-first/report.pdf", headers={"Authorization": "Bearer MAIN"})
+
+    assert response.status_code == 200
+    assert response.content == b"%PDF-new-with-geo"
+    assert looked_up == public_ips[:200]
+    assert [location["ip"] for location in captured["geoip_data"]] == public_ips[:200]
+    saved = repo.get_case("private-first").analyses[0]
+    key = _findings_cache_key(saved)
+    assert key == (reports_dir / "private-first.pdf.findings").read_text()
+    saved.features["artifacts"]["ips"][-1] = "9.9.9.9"
+    assert _findings_cache_key(saved) == key
+
+
 def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     """DELETE must clean up the uploaded pcap, cached pdf, and per-run zeek/carve dirs."""
     from app import config as config_module

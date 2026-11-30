@@ -205,7 +205,12 @@ def test_persist_analysis_saves_correlation_signals_and_timeline(tmp_path, monke
     assert analysis.correlations[0]["signals"][0]["name"] == "beacon_score"
     assert analysis.attack_timeline[0]["event_type"] == "c2_beacon"
     monkeypatch.setattr("app.web.state.get_config_manager", lambda: SimpleNamespace(load=lambda: {}))
-    assert _dashboard_state(analysis)["attack_timeline"] == analysis.attack_timeline
+    chart_rows = _dashboard_state(analysis)["attack_timeline"]
+    assert len(chart_rows) == 1
+    assert chart_rows[0]["time"] == 0  # earliest observed event anchors a capture with no flow timestamps
+    assert chart_rows[0]["severity"] == 4
+    assert chart_rows[0]["size"] > 0
+    assert analysis.attack_timeline[0]["severity"] == "critical"  # canonical PDF record remains unchanged
 
 
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")

@@ -217,9 +217,12 @@ class RunSettings:
                 raise ValueError("Subscription mode cannot use an API endpoint")
             endpoint = ""
             model = str(llm_pick("llm_model", f"cfg_{provider}_subscription_model", None, ""))
-            from app.llm.subscription_cli import validate_model
+            from app.llm.subscription_cli import SubscriptionCliError, validate_model
 
-            validate_model(model)
+            try:
+                model = validate_model(model)
+            except SubscriptionCliError as exc:
+                raise ValueError("Invalid subscription model") from exc
             api_key = None
         else:
             if provider == "openai":

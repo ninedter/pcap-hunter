@@ -159,6 +159,19 @@ def test_invalid_provider_or_active_endpoint_fails_closed(saved):
         RunSettings.resolve(explicit={}, saved=saved, environ={})
 
 
+def test_invalid_subscription_model_is_a_settings_validation_error():
+    with pytest.raises(ValueError, match="model"):
+        RunSettings.resolve(
+            explicit={},
+            saved={
+                "cfg_llm_provider": "openai",
+                "cfg_openai_auth_mode": "subscription",
+                "cfg_openai_subscription_model": "--unsafe-flag",
+            },
+            environ={},
+        )
+
+
 def test_legacy_session_keeps_explicit_zero_limits(tmp_path, monkeypatch):
     import streamlit as st
 

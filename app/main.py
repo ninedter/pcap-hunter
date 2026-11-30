@@ -81,6 +81,7 @@ from app.ui.layout import (
     render_zeek,
 )
 from app.ui.mitre_page import build_attack_mapping, render_mitre_page
+from app.ui.report_synthesis import synthesize_session_report
 from app.ui.upload import UploadValidationError, save_uploaded_pcaps
 from app.utils.common import ensure_dir, find_bin, is_public_ipv4, make_slug, uniq_sorted
 from app.utils.network_utils import is_public_ip, pick_top_public_ips
@@ -728,6 +729,8 @@ with tab_progress:
             _precompute_dash_aggregates((st.session_state.get("features") or {}).get("flows"))
             # a fresh run supersedes any restored case
             st.session_state.pop("restored_analysis_id", None)
+            st.session_state.pop("restored_analysis_ids", None)
+            st.session_state.pop("llm_preview", None)
 
             # rDNS for merged IPs
             from app.utils.network_utils import bulk_resolve_ips
@@ -837,6 +840,8 @@ with tab_progress:
             _precompute_dash_aggregates(features.get("flows"))
             # a fresh run supersedes any restored case
             st.session_state.pop("restored_analysis_id", None)
+            st.session_state.pop("restored_analysis_ids", None)
+            st.session_state.pop("llm_preview", None)
 
             # rDNS map for dashboard hostname display — already resolved once
             # inside the pipeline; reuse it instead of re-resolving.
@@ -911,7 +916,7 @@ with tab_progress:
         zeek_tables = st.session_state.get("zeek_tables") or {}
         beacon_df = get_df_state("beacon_df")
         osint_data = st.session_state.get("osint") or {"ips": {}, "domains": {}, "ja3": {}}
-        report_md = st.session_state.get("report")
+        report_md = st.session_state.get("report") if st.session_state.get("restored_analysis_id") else None
 
         llm_tracker = PhaseTracker(1, progress_container=progress_panel)
         # Keep the phase KEY "LLM report" (stable slug / skip-state) but show a
@@ -923,6 +928,7 @@ with tab_progress:
         llm_skip = st.session_state.get(f"skip_{llm_slug}", False)
 
         if not llm_done:
+            st.session_state.pop("llm_preview", None)
             if not llm_skip:
                 with st.spinner(f"Generating LLM report via {provider_label}\u2026"):
                     from app.pipeline.zeek import redact_zeek_tables
@@ -981,8 +987,10 @@ with tab_progress:
                         logger.debug("Generating report via provider='%s' language='%s'", llm_provider, current_lang)
                         st.toast(f"Generating report in {current_lang}...", icon="\U0001f4dd")
 
-                        report_md = llm_providers.synthesize_report(
+                        report_md, preview = synthesize_session_report(
                             llm_provider,
+                            analysis_id=st.session_state.get("restored_analysis_id"),
+                            repo=st.session_state.get("case_repo"),
                             base_url=base_url,
                             api_key=api_key,
                             model=model,
@@ -991,9 +999,9 @@ with tab_progress:
                             context_window_tokens=llm_context_window,
                             unlimited_context=llm_unlimited_context,
                         )
+                        st.session_state["llm_preview"] = preview
                     except Exception as e:
                         st.error(f"LLM call failed: {e}")
-                        report_md = "_LLM generation failed. Check server/model settings._"
             else:
                 # Skipping the optional narrative must not replace the
                 # deterministic evidence with a placeholder report.
@@ -1002,9 +1010,13 @@ with tab_progress:
             if not llm_skip and report_md:
                 st.session_state["llm_status"] = "generated"
             p.done(
-                "LLM report generated."
-                if not st.session_state.get(f"skip_{make_slug('LLM report')}", False)
-                else "LLM skipped."
+                "LLM skipped."
+                if llm_skip
+                else "LLM preview generated."
+                if st.session_state.get("llm_preview")
+                else "LLM report generated."
+                if report_md
+                else "LLM report unavailable."
             )
         st.session_state["report"] = report_md
 
@@ -1575,6 +1587,9 @@ with tab_llm:
         st.session_state.get("report"),
         status=st.session_state.get("llm_status"),
     )
+    if st.session_state.get("llm_preview") and not st.session_state.get("restored_analysis_id"):
+        with st.expander("Unsaved AI preview (not evidence-checked)"):
+            st.text(st.session_state["llm_preview"])
     if not st.session_state.get("report") and analysis_has_run():
         render_analysis_snapshot(st.container(), st.session_state)
 

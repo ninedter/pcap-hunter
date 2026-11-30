@@ -969,7 +969,7 @@ def _save_current_analysis(case_id: str, repo: CaseRepository) -> Analysis:
         stages_run=artifacts["pipeline_stages"],
         warnings=artifacts["pipeline_warnings"],
         duration_seconds=artifacts.get("duration_seconds"),
-        report=st.session_state.get("report") or "",
+        report="",
         provenance=None,
         rdns_map=artifacts["rdns_map"],
     )

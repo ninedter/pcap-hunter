@@ -85,7 +85,12 @@ def resolve_claims(
             prompted_evidence_count=len(records),
             dropped_claims=dropped,
         )
-    summary = response.summary if not dropped else "Evidence-supported claims: " + " ".join(c.statement for c in claims)
+    narrative = ["Model-generated claims linked to saved evidence."]
+    for claim in claims:
+        statement = " ".join(claim.statement.split())
+        ids = ", ".join(claim.evidence_ids)
+        narrative.append(f"- {statement} (Evidence IDs: {ids})")
+    summary = "\n\n".join(narrative)
     return CitedReport(
         outcome="resolved",
         summary=summary,

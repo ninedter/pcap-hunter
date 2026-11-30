@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
+import shutil
+import struct
+import subprocess
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pandas as pd
@@ -26,6 +30,7 @@ from app.pipeline.tls_certs import TSHARK_CERT_FIELDS, Certificate, _parse_tshar
 from app.services.lineage import (
     LineageError,
     LineageQuery,
+    _copy_bounded_pcapng,
     attach_conn_uids,
     build_lineage_filters,
     evidence_from_zeek_row,
@@ -591,27 +596,102 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
         build_lineage_filters(analysis, LineageQuery(dport=443))
     with pytest.raises(LineageError):
         build_lineage_filters(analysis, LineageQuery(uid="bad uid", log="conn.log"))
+    with pytest.raises(LineageError):
+        build_lineage_filters(analysis, LineageQuery(src="fe80::1%en0"))
+    with pytest.raises(LineageError) as inverted:
+        build_lineage_filters(analysis, LineageQuery(src=CLIENT, proto="tcp", sport=1, t0=2, t1=1))
+    assert inverted.value.detail == "inverted_time"
+    outward = build_lineage_filters(
+        analysis,
+        LineageQuery(src=CLIENT, proto="tcp", sport=1, t0=1700000000.0000004, t1=1700000000.0000004),
+    )
+    assert "frame.time_epoch >= 1700000000.000000" in outward.filter
+    assert "frame.time_epoch <= 1700000000.000001" in outward.filter
 
 
-def _completed(argv, stdout: bytes = b"") -> CompletedProcess:
-    return CompletedProcess(argv, 0, stdout, b"")
+def _pcapng_block(block_type: int, body: bytes) -> bytes:
+    pad = (4 - len(body) % 4) % 4
+    padded = body + (b"\x00" * pad)
+    length = 12 + len(padded)
+    return struct.pack("<II", block_type, length) + padded + struct.pack("<I", length)
 
 
-def _fake_tshark(calls, *, payload: bytes = b"pcapng-data", count_stdout: bytes = b"1\n2\n"):
-    def _run(argv, env=None, **kwargs):
-        calls.append((list(argv), env, kwargs))
+def _pcapng(packets: int) -> bytes:
+    section = _pcapng_block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    interface = _pcapng_block(1, struct.pack("<HHI", 1, 0, 65535))
+    packet = b"\x00" * 60
+    blocks = [section, interface]
+    for _ in range(packets):
+        body = struct.pack("<IIIII", 0, 0, 0, len(packet), len(packet)) + packet
+        blocks.append(_pcapng_block(6, body))
+    return b"".join(blocks)
+
+
+class _FakeProcess:
+    def __init__(self, stdout: bytes, code: int = 0) -> None:
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(b"")
+        self.code = code
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.code
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def poll(self) -> int:
+        return self.code
+
+
+def _install_export_fake(
+    monkeypatch,
+    *,
+    pcapng: bytes | None = None,
+    verify: bytes | None = None,
+    write_code: int = 0,
+    verify_code: int = 0,
+    on_write=None,
+):
+    written = pcapng if pcapng is not None else _pcapng(1)
+    counted = verify if verify is not None else b"1\n"
+    calls = []
+    procs = []
+
+    def _spawn(argv, env, *, pass_fds=()):
+        calls.append((list(argv), env, pass_fds))
         if "-w" in argv:
-            Path(argv[argv.index("-w") + 1]).write_bytes(payload)
-            return _completed(argv)
-        return _completed(argv, count_stdout)
+            if on_write is not None:
+                on_write(argv, pass_fds)
+            proc = _FakeProcess(written, write_code)
+        else:
+            proc = _FakeProcess(counted, verify_code)
+        procs.append(proc)
+        return proc
 
-    return _run
+    monkeypatch.setattr("app.services.lineage._spawn_parser", _spawn)
+    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    return calls, procs
+
+
+def _use_capture_roots(monkeypatch, tmp_path: Path) -> dict[str, Path]:
+    root = tmp_path / "data"
+    uploads = root / "api_uploads"
+    inbox = root / "inbox"
+    uploads.mkdir(parents=True)
+    inbox.mkdir()
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(uploads))
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_INPUT", str(inbox))
+    return {"root": root, "uploads": uploads, "inbox": inbox}
+
+
+def _sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
 
 
 def test_export_rejects_injection_and_non_capture_paths_before_tshark(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     _analysis(repo, Path("/etc/passwd"))
     analysis = repo.get_analysis("analysis1")
@@ -620,9 +700,10 @@ def test_export_rejects_injection_and_non_capture_paths_before_tshark(tmp_path, 
     assert rejected.value.status_code == 422
     assert calls == []
 
+    roots = _use_capture_roots(monkeypatch, tmp_path)
     real = tmp_path / "notes.txt"
     real.write_text("nope", encoding="utf-8")
-    link = tmp_path / "escape.pcap"
+    link = roots["uploads"] / "escape.pcap"
     link.symlink_to(real)
     analysis.pcap_path = str(link)
     with pytest.raises(LineageError):
@@ -635,68 +716,336 @@ def test_export_rejects_injection_and_non_capture_paths_before_tshark(tmp_path, 
     assert calls == []
 
 
-def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
-    pcap = tmp_path / "demo.pcap"
-    pcap.write_bytes(b"pcap-bytes")
+def test_export_containment_rejects_an_outside_capture_with_a_valid_suffix(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    digest = _sha256(payload)
+    inside = roots["uploads"] / "demo.pcap"
+    inside.write_bytes(payload)
+    inbox = roots["inbox"] / "capture.pcap"
+    inbox.write_bytes(payload)
+    outside = tmp_path / "outside.pcap"
+    outside.write_bytes(payload)
+    linked = roots["uploads"] / "linked.pcap"
+    linked.symlink_to(outside)
     repo = CaseRepository(str(tmp_path / "cases.db"))
-    analysis = _analysis(repo, pcap)
-    calls = []
+    analysis = _analysis(repo, inside, pcap_hash=digest)
+    calls, _procs = _install_export_fake(monkeypatch)
+
+    def export_manifest(path: Path) -> dict:
+        calls.clear()
+        analysis.pcap_path = str(path)
+        zip_path = export_supporting_zip(analysis, LineageQuery(frames=[1]))
+        try:
+            with zipfile.ZipFile(zip_path) as bundle:
+                return json.loads(bundle.read("manifest.json"))
+        finally:
+            shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+    absolute = export_manifest(inside)
+    assert absolute["capture_sha256"] == digest
+    source = calls[0][0][calls[0][0].index("-r") + 1]
+    assert source.startswith("/dev/fd/")
+    assert calls[0][2] == (int(source.removeprefix("/dev/fd/")),)
+
+    assert export_manifest(inbox)["capture_sha256"] == digest
+
+    alias = tmp_path / "platform-alias"
+    alias.symlink_to(roots["uploads"], target_is_directory=True)
+    assert export_manifest(alias / "demo.pcap")["capture_sha256"] == digest
+    private = str(inside)
+    if private.startswith("/private/var/"):
+        assert export_manifest(Path("/var" + private.removeprefix("/private/var")))["capture_sha256"] == digest
+
+    monkeypatch.chdir(roots["uploads"])
+    analysis.pcap_path = "demo.pcap"
+    calls.clear()
+    relative = export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    shutil.rmtree(relative.parent, ignore_errors=True)
+    assert calls[0][0][calls[0][0].index("-r") + 1].startswith("/dev/fd/")
+
+    calls.clear()
+    analysis.pcap_path = str(outside)
+    with pytest.raises(LineageError) as rejected:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert rejected.value.status_code == 422
+    assert calls == []
+
+    calls.clear()
+    analysis.pcap_path = str(linked)
+    with pytest.raises(LineageError):
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert calls == []
+
+
+def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(payload))
     monkeypatch.setenv("PCAP_HUNTER_API_KEY", "supersecret")
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch, pcapng=_pcapng(2), verify=b"1\n2\n")
 
     zip_path = export_supporting_zip(analysis, LineageQuery(frames=[4, 5]))
-    argv, env, kwargs = calls[0]
-    assert any(str(part).endswith("rlimit_exec.py") for part in argv)
-    assert "-n" in argv
-    assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
-    assert "-c" in argv
-    assert "PCAP_HUNTER_API_KEY" not in env
-    assert kwargs.get("shell") in (None, False)
-    with zipfile.ZipFile(zip_path) as bundle:
-        manifest = json.loads(bundle.read("manifest.json"))
-        assert "supporting.pcapng" in bundle.namelist()
-    assert manifest["filter"] == "frame.number in {4 5}"
-    assert manifest["capture_sha256"] == "ab" * 32
-    assert manifest["packet_count"] == 2
-    assert manifest["byte_count"] == len(b"pcapng-data")
-    assert manifest["truncated"] is False
-    assert "tshark -r demo.pcap -n -Y" in manifest["tshark"]
-    zip_path.parent and zip_path.unlink()
+    try:
+        argv, env, pass_fds = calls[0]
+        assert any(str(part).endswith("rlimit_exec.py") for part in argv)
+        assert "-n" in argv
+        assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
+        assert argv[argv.index("-w") + 1] == "-"
+        assert "-c" not in argv
+        assert pass_fds
+        assert "PCAP_HUNTER_API_KEY" not in env
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert "supporting.pcapng" in bundle.namelist()
+        assert manifest["filter"] == "frame.number in {4 5}"
+        assert manifest["capture_sha256"] == _sha256(payload)
+        assert manifest["packet_count"] == 2
+        assert manifest["byte_count"] == len(_pcapng(2))
+        assert manifest["truncated"] is False
+        assert manifest["incomplete_search"] is False
+        assert "tshark -r demo.pcap -n -Y" in manifest["tshark"]
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
 
 
-def test_export_hashes_the_capture_when_no_stored_digest_and_refuses_oversize_output(tmp_path, monkeypatch):
-    pcap = tmp_path / "demo.pcap"
-    pcap.write_bytes(b"pcap-bytes")
+def test_export_hashes_the_open_capture_and_stops_before_the_byte_ceiling(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     analysis = _analysis(repo, pcap, pcap_hash="")
-    calls = []
-    monkeypatch.setattr(
-        "app.services.lineage.subprocess.run",
-        _fake_tshark(calls, payload=b"x" * 40, count_stdout=b"1\n"),
-    )
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, procs = _install_export_fake(monkeypatch, pcapng=b"x" * 40, verify=b"1\n")
     monkeypatch.setattr("app.services.lineage.MAX_EXPORT_BYTES", 8)
-    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
 
     with pytest.raises(LineageError) as rejected:
         export_supporting_zip(analysis, LineageQuery(frames=[1]))
     assert rejected.value.status_code == 413
-    written = Path(calls[0][0][calls[0][0].index("-w") + 1])
-    assert not written.exists()
+    assert procs[0].killed is True
 
     monkeypatch.setattr("app.services.lineage.MAX_EXPORT_BYTES", 32 * 1024 * 1024)
     calls.clear()
-    monkeypatch.setattr(
-        "app.services.lineage.subprocess.run",
-        _fake_tshark(calls, payload=b"ok", count_stdout=b"1\n"),
-    )
+    _install_export_fake(monkeypatch, pcapng=_pcapng(1), verify=b"1\n")
     zip_path = export_supporting_zip(analysis, LineageQuery(frames=[1]))
-    with zipfile.ZipFile(zip_path) as bundle:
-        manifest = json.loads(bundle.read("manifest.json"))
-    digest = __import__("hashlib").sha256(b"pcap-bytes").hexdigest()
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+        assert manifest["capture_sha256"] == _sha256(payload)
+        assert manifest["truncated"] is False
+        assert manifest["byte_count"] <= 32 * 1024 * 1024
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
+def test_bounded_writer_never_exceeds_the_byte_ceiling():
+    ceiling = 8
+    dest = io.BytesIO()
+    with pytest.raises(LineageError) as rejected:
+        _copy_bounded_pcapng(io.BytesIO(_pcapng(1)), dest, ceiling, 10)
+    assert rejected.value.status_code == 413
+    assert dest.tell() == 0
+
+    limit = len(_pcapng(1))
+
+    class _Spy(io.BytesIO):
+        def write(self, data):
+            if self.tell() + len(data) > limit:
+                raise AssertionError("writer passed the byte ceiling")
+            return super().write(data)
+
+    kept = _Spy()
+    stats = _copy_bounded_pcapng(io.BytesIO(_pcapng(3)), kept, limit, 10)
+    assert kept.tell() == limit
+    assert stats.byte_count == limit
+    assert stats.packet_blocks == 1
+    assert stats.truncated is True
+
+
+def test_export_rejects_a_stored_hash_mismatch_before_reading_frames(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"original-capture-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    digest = _sha256(payload)
+    seen = {}
+
+    def _on_write(argv, pass_fds):
+        fd = pass_fds[0]
+        os.lseek(fd, 0, os.SEEK_SET)
+        seen["bytes"] = os.read(fd, 4096)
+        seen["source"] = argv[argv.index("-r") + 1]
+        pcap.write_bytes(b"swapped-after-open")
+
+    calls, _procs = _install_export_fake(monkeypatch, on_write=_on_write)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=digest)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[4]))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+    assert seen["bytes"] == payload
+    assert seen["source"].startswith("/dev/fd/")
     assert manifest["capture_sha256"] == digest
+    assert pcap.read_bytes() == b"swapped-after-open"
+
+    calls.clear()
+    pcap.write_bytes(payload)
+    analysis.pcap_hash = "ab" * 32
+    with pytest.raises(LineageError) as mismatch:
+        export_supporting_zip(analysis, LineageQuery(frames=[4]))
+    assert mismatch.value.status_code == 422
+    assert mismatch.value.detail == "capture_hash_mismatch"
+    assert calls == []
+
+
+def test_export_checks_parser_exit_codes_and_does_not_trust_a_partial_file(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(payload))
+    _install_export_fake(monkeypatch, pcapng=_pcapng(1), write_code=1)
+    with pytest.raises(LineageError) as failed:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert failed.value.detail == "supporting_export_failed"
+
+    _install_export_fake(monkeypatch, pcapng=_pcapng(1), verify_code=1)
+    with pytest.raises(LineageError) as recounted:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert recounted.value.detail == "supporting_export_failed"
+
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
+    _calls, procs = _install_export_fake(monkeypatch, pcapng=_pcapng(2), verify=b"1\n", write_code=9)
+    zip_path = export_supporting_zip(analysis, LineageQuery(src=CLIENT, dst=SERVER, proto="tcp", dport=80))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert len(bundle.read("supporting.pcapng")) == len(_pcapng(1))
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+    assert procs[0].killed is True
     assert manifest["truncated"] is True
+    assert manifest["incomplete_search"] is True
+    assert manifest["packet_count"] == 1
+
+
+def _write_indexed_pcap(path: Path, count: int) -> None:
+    from scapy.all import IP, UDP, Ether, wrpcap
+
+    packets = [
+        Ether() / IP(src="10.0.0.5", dst="203.0.113.9") / UDP(sport=50000, dport=80) / struct.pack("!H", number)
+        for number in range(1, count + 1)
+    ]
+    wrpcap(str(path), packets)
+
+
+def test_export_output_cap_keeps_a_match_past_the_old_input_cap(tmp_path, monkeypatch):
+    tshark = shutil.which("tshark")
+    if tshark is None:
+        pytest.skip("tshark is required")
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    pcap = roots["uploads"] / "many.pcap"
+    _write_indexed_pcap(pcap, 25)
+    digest = _sha256(pcap.read_bytes())
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=digest)
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 10)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[20]))
+    extracted = zip_path.parent / "supporting.pcapng"
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            extracted.write_bytes(bundle.read("supporting.pcapng"))
+    finally:
+        pass
+    try:
+        assert manifest["truncated"] is False
+        assert manifest["incomplete_search"] is False
+        assert manifest["packet_count"] == 1
+        shown = subprocess.run(
+            [tshark, "-n", "-r", str(extracted), "-T", "fields", "-e", "udp.payload"],
+            capture_output=True,
+            check=False,
+        )
+        assert shown.returncode == 0, shown.stderr
+        assert shown.stdout.strip().lower() == b"0014"
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
+def test_export_scan_limit_reports_an_incomplete_search(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    pcap = roots["uploads"] / "many.pcap"
+    _write_indexed_pcap(pcap, 25)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(pcap.read_bytes()))
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_SCAN_PACKETS", 10)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[20]))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+    assert manifest["packet_count"] == 0
+    assert manifest["truncated"] is False
+    assert manifest["incomplete_search"] is True
+
+
+def test_export_failed_real_parser_is_not_a_successful_zip(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"this is not a capture"
+    pcap = roots["uploads"] / "broken.pcap"
+    pcap.write_bytes(payload)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(payload))
+    with pytest.raises(LineageError) as failed:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert failed.value.status_code == 422
+    assert failed.value.detail == "supporting_export_failed"
+
+
+def test_display_filter_grammar_matches_tshark_and_bounds_the_serialized_text(tmp_path, monkeypatch):
+    tshark = shutil.which("tshark")
+    if tshark is None:
+        pytest.skip("tshark is required")
+    pcap = tmp_path / "one.pcap"
+    _write_indexed_pcap(pcap, 1)
+    analysis = Analysis(pcap_path="one.pcap", pcap_hash="ab" * 32)
+    built = build_lineage_filters(
+        analysis,
+        LineageQuery(src="10.0.0.5", dst="203.0.113.9", proto="udp", sport=50000, dport=80, t0=1, t1=2),
+    )
+    accepted = subprocess.run([tshark, "-n", "-r", str(pcap), "-Y", built.filter, "-c", "1"], capture_output=True)
+    assert accepted.returncode == 0, accepted.stderr
+    largest = build_lineage_filters(analysis, LineageQuery(frames=[2**32 - 1]))
+    bounded = subprocess.run([tshark, "-n", "-r", str(pcap), "-Y", largest.filter, "-c", "1"], capture_output=True)
+    assert bounded.returncode == 0, bounded.stderr
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        LineageQuery(frames=[2**32])
+    with pytest.raises(LineageError):
+        build_lineage_filters(analysis, LineageQuery(dst="fe80::1%en0"))
+    rejected = subprocess.run(
+        [tshark, "-n", "-r", str(pcap), "-Y", "ipv6.dst == fe80::1%en0", "-c", "1"],
+        capture_output=True,
+    )
+    assert rejected.returncode != 0
+    monkeypatch.setattr("app.services.lineage.MAX_FILTER_CHARS", 16)
+    with pytest.raises(LineageError) as oversized:
+        build_lineage_filters(analysis, LineageQuery(frames=[2**32 - 1]))
+    assert oversized.value.detail == "filter_too_large"
 
 
 def _save(repo: CaseRepository, pcap: Path) -> None:
@@ -705,10 +1054,12 @@ def _save(repo: CaseRepository, pcap: Path) -> None:
 
 @pytest.fixture
 def web_client(monkeypatch, tmp_path):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
     repo = CaseRepository(str(tmp_path / "cases.db"))
-    pcap = tmp_path / "demo.pcap"
-    pcap.write_bytes(b"pcap-bytes")
-    _save(repo, pcap)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    _analysis(repo, pcap, pcap_hash=_sha256(payload))
     from app.api.deps import get_repo
     from app.web.app import create_app
 
@@ -754,14 +1105,12 @@ def test_workbench_rejects_free_text_filters_and_extra_fields(web_client, route)
 
 def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_client, monkeypatch):
     client, repo, _pcap = web_client
-    calls = []
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch)
     monkeypatch.setenv("PCAP_HUNTER_API_KEY", "supersecret")
     response = client.post("/api/ui/analyses/analysis1/supporting.zip", json={"frames": [4, 5]})
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/zip")
-    argv, env, _kwargs = calls[0]
+    argv, env, _pass_fds = calls[0]
     assert any(str(part).endswith("rlimit_exec.py") for part in argv)
     assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
     assert "PCAP_HUNTER_API_KEY" not in env
@@ -780,9 +1129,7 @@ def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_c
 
 def test_integrations_api_requires_full_scope_and_rejects_filter_injection(api_client, monkeypatch):
     client, repo, _pcap = api_client
-    calls = []
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch)
     route = "/api/v1/analyses/analysis1/lineage-filters"
     assert client.post(route, json={"frames": [1]}).status_code == 401
     headers = {"Authorization": "Bearer MAIN"}

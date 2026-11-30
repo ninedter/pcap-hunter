@@ -253,6 +253,37 @@ def test_worker_persists_analysis_and_iocs(tmp_path):
     assert analysis.iocs, "heuristic IOC extraction must run on the API path"
 
 
+def test_worker_job_warns_when_existing_ja3_log_is_corrupt(tmp_path, monkeypatch):
+    import app.pipeline.runner as runner_mod
+    from app.pipeline.runner import PipelineResult
+
+    log = tmp_path / "ssl.log"
+    log.write_text("{broken json\n")
+    capture = tmp_path / "capture.pcap"
+    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="corrupt JA3"))
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(capture), options_json="{}"))
+    monkeypatch.setattr(
+        runner_mod,
+        "run_pipeline",
+        lambda **_kwargs: PipelineResult(
+            case_id=case_id,
+            features={"flows": [], "artifacts": {"ips": [], "domains": [], "ja3": []}},
+            zeek_log_paths={"ssl.log": str(log)},
+        ),
+    )
+
+    _worker_run(job_id, str(repo._db_path), str(capture), {"egress_policy": "offline", "osint_enabled": False})
+
+    result = json.loads(repo.get_job(job_id).result_json)
+    saved = repo.get_analysis(result["analysis_id"])
+    assert saved.session_artifacts["ja3_coverage"] == "unavailable"
+    assert saved.session_artifacts["ja3_analysis"] == {}
+    assert "ja3_unavailable" in saved.session_artifacts["pipeline_warnings"]
+    assert "ja3_unavailable" in result["warnings"]
+
+
 def test_persist_analysis_saves_correlation_signals_and_timeline(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -541,16 +572,22 @@ def test_worker_beacon_records_round_trip(tmp_path, monkeypatch):
     assert persisted.session_artifacts["zeek_tables"] == {"conn": [{"uid": "x"}]}
 
 
-def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial_log", [True, False])
+def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path, monkeypatch, partial_log):
     import app.pipeline.runner as runner_mod
     from app.pipeline.progress import JobDeadline
     from app.pipeline.runner import PipelineResult
+
+    ssl_log = tmp_path / "ssl.log"
+    if partial_log:
+        ssl_log.write_text('{"id.orig_h":"10.0.0.1","ja3":"51c64c77e60f3980eea90869b68c58a8"}\n{broken json\n')
 
     def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
         assert isinstance(options.deadline, JobDeadline)
         return PipelineResult(
             case_id=case_id,
             features={"flows": [], "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []}},
+            zeek_log_paths={"ssl.log": str(ssl_log)},
             carved_items=[{"path": "must-not-scan.bin", "sha256": "ab" * 32}],
         )
 
@@ -575,7 +612,7 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     job = repo.get_job(job_id)
     assert job.status == JobStatus.DONE
     result = json.loads(job.result_json)
-    assert result["warnings"] == ["job_deadline"]
+    assert result["warnings"] == ["job_deadline", "ja3_unavailable"]
     assert result["analysis_id"]
     egress = result["capture_metrics"]["egress"]
     assert egress["policy"] == "intel-only"
@@ -584,6 +621,9 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     assert egress["llm"]["attempted"] is False
     persisted = repo.get_analysis(result["analysis_id"])
     assert persisted.session_artifacts["evidence_provenance"]["egress"] == egress
+    assert persisted.session_artifacts["ja3_coverage"] == "unavailable"
+    assert len(persisted.session_artifacts["ja3_records"]) == int(partial_log)
+    assert "ja3_unavailable" in persisted.session_artifacts["pipeline_warnings"]
 
 
 def test_osint_expiring_mid_stage_keeps_partial_data_and_skips_rdns(monkeypatch):
@@ -785,7 +825,8 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     assert repo.get_case(case_id).analysis_count == 1
 
 
-def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeypatch):
+@pytest.mark.parametrize("coverage", ["complete", "unavailable"])
+def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeypatch, coverage):
     import app.llm.providers as provider_mod
     from app.pipeline.runner import PipelineResult
 
@@ -811,6 +852,9 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
         )
         + "\n"
     )
+    if coverage == "unavailable":
+        with ssl_log.open("a", encoding="utf-8") as output:
+            output.write("{broken json\n")
     result = PipelineResult(
         case_id=case_id,
         packet_count=1,
@@ -823,7 +867,7 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
     monkeypatch.setattr("app.agents.provenance.capture_provenance", lambda *args: {"schema_version": "1"})
     queue_mod._persist_analysis(result, job, str(pcap), {}, None, repo)
     original = repo.get_analysis(result.analysis_id)
-    assert original.session_artifacts["ja3_coverage"] == "complete"
+    assert original.session_artifacts["ja3_coverage"] == coverage
     assert original.session_artifacts["ja3_records"][0]["server_name"] == "example.com"
     summary = original.session_artifacts["ja3_analysis"]
 
@@ -848,9 +892,10 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
     refreshed = repo.get_analysis(original.id)
     assert repo.get_job(report_job.id).status == JobStatus.DONE
     assert context["ja3_analysis"] == summary
-    assert context["ja3_coverage"] == "complete"
+    assert context["ja3_coverage"] == coverage
     assert refreshed.session_artifacts["ja3_records"] == original.session_artifacts["ja3_records"]
     assert refreshed.report == "# Refreshed"
+    assert ("ja3_unavailable" in context["pipeline_warnings"]) is (coverage == "unavailable")
 
 
 def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
@@ -1446,6 +1491,260 @@ def test_worker_rechecks_egress_policy_for_snapshotted_cloud_llm(tmp_path, monke
     assert result["capture_metrics"]["egress"]["llm"]["blocked"] is True
 
 
+def test_worker_applies_saved_policy_tightened_after_llm_enqueue(tmp_path, monkeypatch):
+    queued = {
+        "cfg_egress_policy": "full",
+        "cfg_llm_provider": "openai",
+        "cfg_openai_base_url": "https://api.openai.com/v1",
+        "cfg_openai_model": "queued-model",
+        "cfg_openai_cloud_key": "test-api-key-12345",
+    }
+    from app.services.settings import RunSettings, effective_option_snapshot
+
+    snapshot = effective_option_snapshot(
+        RunSettings.resolve(
+            explicit={"egress_policy": "full", "osint_enabled": False, "llm_enabled": True},
+            saved=queued,
+            environ={},
+        )
+    ) | {"do_yara": False, "_llm_snapshot_required": True}
+    live = queued | {"cfg_egress_policy": "offline"}
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    result, calls = _run_llm_worker(tmp_path, monkeypatch, None, options=snapshot, saved_config=live)
+
+    assert calls == []
+    assert "cloud_llm_blocked_by_egress_policy" in result["warnings"]
+    assert result["capture_metrics"]["egress"]["policy"] == "offline"
+    assert result["capture_metrics"]["egress"]["llm"]["attempted"] is False
+
+
+def test_worker_applies_saved_policy_tightened_after_osint_enqueue(monkeypatch):
+    from app.pipeline.runner import PipelineResult
+
+    live = {"cfg_egress_policy": "full"}
+
+    class Config:
+        def load_saved(self):
+            return dict(live)
+
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
+    monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "inert-test-key"})
+    monkeypatch.setattr(queue_mod, "osint_enrich", lambda *_a, **_kw: pytest.fail("OSINT ran after policy tightened"))
+    monkeypatch.setattr(queue_mod, "_bounded_rdns", lambda *_a: pytest.fail("PTR ran after policy tightened"))
+    monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *_a, **_kw: None)
+    queued_options = {"osint_enabled": True, "egress_policy": "full"}
+    live["cfg_egress_policy"] = "offline"
+    result = PipelineResult(features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": [], "ja3": []}})
+
+    output = queue_mod._run_osint_stage(result, queued_options, "waiting-job", None)
+
+    assert output == {"ips": {}, "domains": {}, "ja3": {}}
+    assert result.capture_metrics["egress"]["policy"] == "offline"
+    assert result.capture_metrics["egress"]["rdns"]["skipped"] == 1
+
+
+def test_trusted_policy_read_does_not_decrypt_unrelated_saved_secrets(tmp_path, monkeypatch):
+    from app.utils.config_manager import ConfigManager
+
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "_explicit_keys": ["cfg_egress_policy", "cfg_openai_cloud_key"],
+                "cfg_egress_policy": "full",
+                "cfg_openai_cloud_key": "ENC[unreadable-test-ciphertext]",
+            }
+        )
+    )
+    manager = ConfigManager(path)
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+
+    assert queue_mod._effective_egress_policy({"egress_policy": "full"}).value == "full"
+
+
+def test_waiting_job_rechecks_saved_policy_before_any_external_stage(tmp_path, monkeypatch):
+    import app.llm.providers as providers_mod
+    import app.pipeline.runner as runner_mod
+    from app.pipeline.runner import PipelineResult
+
+    class FakeExecutor:
+        def __init__(self, **_kwargs):
+            self.submitted = []
+
+        def submit(self, *args):
+            self.submitted.append(args)
+
+        def shutdown(self, **_kwargs):
+            pass
+
+    saved = {
+        "cfg_egress_policy": "full",
+        "cfg_llm_provider": "openai",
+        "cfg_openai_base_url": "https://api.openai.com/v1",
+        "cfg_openai_model": "queued-model",
+        "cfg_openai_cloud_key": "test-api-key-12345",
+    }
+
+    class Config:
+        def load_saved(self):
+            return dict(saved)
+
+    monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
+    monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: Config())
+    monkeypatch.setattr(
+        runner_mod,
+        "run_pipeline",
+        lambda **kwargs: PipelineResult(
+            case_id=kwargs["case_id"],
+            features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": [], "ja3": []}},
+        ),
+    )
+    monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "inert-test-key"})
+    monkeypatch.setattr(queue_mod, "osint_enrich", lambda *_a, **_kw: pytest.fail("OSINT left a tightened queue"))
+    monkeypatch.setattr(queue_mod, "_bounded_rdns", lambda *_a: pytest.fail("PTR left a tightened queue"))
+    monkeypatch.setattr(
+        providers_mod, "synthesize_report", lambda *_a, **_kw: pytest.fail("LLM left a tightened queue")
+    )
+    capture = tmp_path / "capture.pcap"
+    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
+    case_id = repo.create_case(Case(title="waiting policy"))
+    queue = InProcessJobQueue(repo, max_workers=1)
+    try:
+        job_id = queue.enqueue(
+            JobSubmission(
+                case_id=case_id,
+                pcap_path=str(capture),
+                options={
+                    "egress_policy": "full",
+                    "osint_enabled": True,
+                    "llm_enabled": True,
+                    "do_yara": False,
+                },
+            )
+        )
+        queued = repo.get_job(job_id)
+        options = json.loads(queued.options_json)
+        assert queued.status == JobStatus.QUEUED
+        assert options["egress_policy"] == "full"
+        assert options["_llm_snapshot_required"] is True
+
+        saved["cfg_egress_policy"] = "offline"
+        _worker_run(job_id, str(repo._db_path), str(capture), options)
+
+        completed = repo.get_job(job_id)
+        assert completed.status == JobStatus.DONE
+        result = json.loads(completed.result_json)
+        assert result["capture_metrics"]["egress"]["policy"] == "offline"
+        assert result["capture_metrics"]["egress"]["rdns"]["lookups"] == 0
+        assert "osint" not in result["stages_run"]
+        assert "llm" not in result["stages_run"]
+    finally:
+        queue.shutdown(wait=False)
+
+
+def test_new_llm_jobs_without_snapshot_fail_closed_but_preupgrade_jobs_warn(tmp_path, monkeypatch):
+    (tmp_path / "modern").mkdir()
+    (tmp_path / "legacy").mkdir()
+    modern, modern_calls = _run_llm_worker(
+        tmp_path / "modern",
+        monkeypatch,
+        None,
+        options={"_llm_snapshot_required": True, "egress_policy": "full", "llm_enabled": True, "do_yara": False},
+        saved_config={},
+    )
+    assert modern_calls == []
+    assert "llm_snapshot_mismatch" in modern["warnings"]
+
+    legacy, legacy_calls = _run_llm_worker(
+        tmp_path / "legacy",
+        monkeypatch,
+        ("lmstudio", "http://localhost:1234/v1", "", "legacy-model", "en", 32000, False, "api_key"),
+        options={"egress_policy": "full", "llm_enabled": True, "do_yara": False},
+    )
+    assert len(legacy_calls) == 1
+    assert "llm_legacy_live_settings" in legacy["warnings"]
+
+
+def test_workbench_and_legacy_enqueues_persist_effective_llm_snapshots(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.ui import background_analysis as bg
+    from app.web import app as web_app
+
+    class FakeExecutor:
+        def __init__(self, **_kwargs):
+            self.submitted = []
+
+        def submit(self, *args):
+            self.submitted.append(args)
+
+        def shutdown(self, **_kwargs):
+            pass
+
+    saved = {
+        "cfg_egress_policy": "full",
+        "cfg_llm_provider": "lmstudio",
+        "cfg_llm_endpoint": "http://localhost:1234/v1/queued",
+        "cfg_llm_model": "queued-model",
+        "cfg_llm_language": "zh-TW",
+        "cfg_openai_key": "test-secret-do-not-persist",
+    }
+
+    class Config:
+        def load(self):
+            return dict(saved)
+
+        def load_saved(self):
+            return dict(saved)
+
+    monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: Config())
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
+    queue = InProcessJobQueue(repo, max_workers=1)
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+    monkeypatch.setattr(bg, "get_background_repo", lambda: repo)
+    monkeypatch.setattr(bg, "get_background_queue", lambda: queue)
+    capture = b"\xd4\xc3\xb2\xa1" + b"\x00" * 20
+    legacy_path = tmp_path / "legacy.pcap"
+    legacy_path.write_bytes(capture)
+    try:
+        response = TestClient(web_app.create_app(), base_url="http://localhost").post(
+            "/api/ui/uploads", files={"files": ("workbench.pcap", capture)}
+        )
+        assert response.status_code == 202, response.text
+        workbench_id = response.json()["jobs"][0]["job_id"]
+        legacy_run = bg.submit_background_analysis([str(legacy_path)], {"llm_enabled": True, "do_yara": False})
+        legacy_id = legacy_run["job_ids"][0]
+        report_source = Analysis(case_id=legacy_run["case_id"], pcap_path=str(legacy_path))
+        repo.save_analysis(report_source)
+        report_id = bg.submit_background_report([report_source.id])["job_ids"][0]
+
+        for job_id in (workbench_id, legacy_id, report_id):
+            options = json.loads(repo.get_job(job_id).options_json)
+            assert options["_llm_snapshot_required"] is True
+            assert options["_llm_provider"] == "lmstudio"
+            assert options["_llm_model"] == "queued-model"
+            assert options["_llm_language"] == "zh-TW"
+            assert options["_llm_endpoint_identity"]["path_sha256"]
+            assert "test-secret-do-not-persist" not in repo.get_job(job_id).options_json
+
+        saved["cfg_llm_provider"] = "openai"
+        saved["cfg_llm_model"] = "changed-live-model"
+        for job_id in (workbench_id, legacy_id, report_id):
+            options = json.loads(repo.get_job(job_id).options_json)
+            settings, _warnings = queue_mod._queued_llm_settings(options)
+            assert (settings[0], settings[3], settings[4]) == ("lmstudio", "queued-model", "zh-TW")
+    finally:
+        queue.shutdown(wait=False)
+
+
 # ---------------------------------------------------------------------------
 # B16: explicit multiprocessing start method
 # ---------------------------------------------------------------------------
@@ -1524,3 +1823,174 @@ def test_worker_run_and_dispatch_args_are_picklable():
     restored = pickle.loads(pickle.dumps(payload))
     assert restored[0] is _worker_run
     assert restored[1:] == payload[1:]
+
+
+@pytest.mark.parametrize("contents, expected", [(None, "full"), ('{"cfg_egress_policy":"offline"', "offline")])
+def test_trusted_policy_distinguishes_missing_from_truncated_config(tmp_path, monkeypatch, caplog, contents, expected):
+    from app.utils.config_manager import ConfigManager
+
+    path = tmp_path / "settings.json"
+    if contents is not None:
+        path.write_text(contents)
+    monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: ConfigManager(path))
+
+    assert queue_mod._effective_egress_policy({"egress_policy": "full"}).value == expected
+    assert ("trusted_egress_config_unreadable" in caplog.text) is (contents is not None)
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_bad_unrelated_enc2_allows_policy_read_and_llm_enqueue(tmp_path, monkeypatch, caplog, cold):
+    from app.utils.config_manager import ConfigManager
+
+    path = tmp_path / "settings.json"
+    manager = ConfigManager(path)
+    manager.save({"cfg_egress_policy": "intel-only", "cfg_llm_provider": "lmstudio"})
+    saved = json.loads(path.read_text())
+    saved["cfg_openai_cloud_key"] = "ENC2[unreadable-test-ciphertext]"
+    saved["_explicit_keys"].append("cfg_openai_cloud_key")
+    path.write_text(json.dumps(saved))
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: ConfigManager(path) if cold else manager)
+
+    assert queue_mod._effective_egress_policy({"egress_policy": "full"}).value == "intel-only"
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Local report"))
+    queue = queue_mod.InProcessJobQueue(repo, max_workers=1)
+    monkeypatch.setattr(queue, "_submit", lambda *_a, **_kw: None)
+    try:
+        job_id = queue.enqueue(queue_mod.JobSubmission(case_id, "test.pcap", {"llm_enabled": True}))
+        assert json.loads(repo.get_job(job_id).options_json)["_llm_provider"] == "lmstudio"
+        assert "saved_credential_unreadable" in caplog.text
+    finally:
+        queue.shutdown(wait=False)
+
+
+def test_worker_rechecks_ptr_policy_after_osint(tmp_path, monkeypatch):
+    from app.pipeline.runner import PipelineResult
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": "full"})
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "inert-test-key"})
+    monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *_a, **_kw: None)
+    monkeypatch.setattr(queue_mod, "_bounded_rdns", lambda *_a: pytest.fail("PTR ran after policy tightened"))
+
+    def enrich(*_args, on_request, **_kwargs):
+        on_request("virustotal")
+        manager.save({"cfg_egress_policy": "offline"})
+        return {"ips": {"8.8.8.8": {"virustotal": {"malicious": 1}}}}
+
+    monkeypatch.setattr(queue_mod, "osint_enrich", enrich)
+    result = PipelineResult(features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": [], "ja3": []}})
+    options = {"egress_policy": "full", "osint_enabled": True}
+    queue_mod._egress_metrics(result, queue_mod._effective_egress_policy(options))
+    assert queue_mod._run_osint_stage(result, options, "running-job", None)["ips"]["8.8.8.8"]
+    receipt = result.capture_metrics["egress"]
+    assert receipt["initial_policy"] == "full"
+    assert receipt["policy"] == "offline"
+    assert receipt["osint_requests"] == {"virustotal": 1}
+    assert receipt["rdns"]["skipped"] == 1
+
+
+def test_trusted_policy_fails_closed_for_unreadable_config(tmp_path, monkeypatch, caplog):
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": "offline"})
+    monkeypatch.setenv("PCAP_HUNTER_EGRESS_POLICY", "full")
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    read_bytes = pathlib.Path.read_bytes
+
+    def denied(path):
+        if path == manager.config_path:
+            raise PermissionError("fixture denies policy read")
+        return read_bytes(path)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", denied)
+    assert queue_mod._effective_egress_policy({"egress_policy": "full"}).value == "offline"
+    assert "trusted_egress_config_unreadable" in caplog.text
+
+
+def test_worker_rechecks_llm_policy_after_context_preparation(tmp_path, monkeypatch):
+    from app.analysis import correlation
+    from app.pipeline.runner import PipelineResult
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": "full"})
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        queue_mod,
+        "_queued_llm_settings",
+        lambda _opts: (("openai", "", "inert-test-key", "test-model", "US English", 4096, False, "api_key"), ()),
+    )
+    monkeypatch.setattr(
+        "app.llm.providers.synthesize_report",
+        lambda *_a, **_kw: pytest.fail("LLM started after policy tightened"),
+    )
+    correlate = correlation.correlate_indicators
+
+    def tighten_during_context(**kwargs):
+        manager.save({"cfg_egress_policy": "offline"})
+        return correlate(**kwargs)
+
+    monkeypatch.setattr(correlation, "correlate_indicators", tighten_during_context)
+    result = PipelineResult(features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": [], "ja3": []}})
+    queue_mod._run_llm_stage(result, {"egress_policy": "full", "llm_enabled": True}, "running-job", None, {}, None)
+    receipt = result.capture_metrics["egress"]
+    assert receipt["initial_policy"] == "full"
+    assert receipt["policy"] == "offline"
+    assert receipt["llm"]["blocked"] is True
+    assert receipt["llm"]["attempted"] is False
+
+
+def test_cited_report_rechecks_egress_after_loading_saved_evidence(tmp_path, monkeypatch):
+    from app.agents.evidence import EvidenceService
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": "full"})
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("openai", "", "inert-test-key", "test-model", "US English", 4096, False, "api_key"),
+    )
+    monkeypatch.setattr(
+        "app.llm.providers.synthesize_cited_report",
+        lambda *_args, **_kwargs: pytest.fail("Cited synthesis started after the ceiling tightened"),
+    )
+    query = EvidenceService.query
+    snapshots = []
+
+    def tighten_during_evidence_query(self, *args, **kwargs):
+        page = query(self, *args, **kwargs)
+        snapshots.append(page["snapshot_id"])
+        manager.save({"cfg_egress_policy": "offline"})
+        return page
+
+    monkeypatch.setattr(EvidenceService, "query", tighten_during_evidence_query)
+    pcap = pathlib.Path("tests/fixtures/tiny.pcap").resolve()
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Cited report policy"))
+    analysis_id = repo.save_analysis(
+        Analysis(case_id=case_id, pcap_path=str(pcap), features={"artifacts": {"ips": ["8.8.8.8"]}})
+    )
+    options = {"_analysis_id": analysis_id, "_job_type": "llm_report", "llm_enabled": True, "egress_policy": "full"}
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(pcap), kind=JobKind.LLM_REPORT, options_json=json.dumps(options))
+    )
+
+    _worker_run(job_id, str(repo._db_path), str(pcap), options)
+
+    assert len(snapshots) == 1 and snapshots[0]
+    assert repo.get_job(job_id).status == JobStatus.DONE
+    saved = repo.get_analysis(analysis_id)
+    receipt = saved.capture_metrics["report_egress"]
+    assert receipt["initial_policy"] == "full"
+    assert receipt["policy"] == "offline"
+    assert receipt["llm"]["blocked"] is True
+    assert receipt["llm"]["attempted"] is False
+    assert queue_mod.WARNING_CLOUD_LLM_BLOCKED in saved.session_artifacts["report_warnings"]

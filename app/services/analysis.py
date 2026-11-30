@@ -12,6 +12,7 @@ from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asym
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
 from app.database.models import Analysis
+from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE
 from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.threat_intel.attack_mapping import ATTACKMapper
 
@@ -41,7 +42,13 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     beacons = list(source.beacon_records or [])
     features["beacon_records"] = beacons
     osint = dict(source.osint or {})
+    if set(osint) <= {"ips", "domains", "ja3"} and not any(osint.values()):
+        # The API worker's skipped stage returns three empty buckets; agent and
+        # legacy adapters use {}. Both mean there was no enrichment evidence.
+        osint = {}
     warnings = list(source.warnings or [])
+    if source.ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in warnings:
+        warnings.append(WARNING_JA3_UNAVAILABLE)
     flows = features.get("flows") or []
     zeek_tables = redact_zeek_tables(source.zeek_tables)
     scrub_password_logs(source.zeek_log_paths)

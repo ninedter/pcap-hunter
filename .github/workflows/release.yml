@@ -26,9 +26,6 @@ jobs:
       tag: ${{ steps.validate.outputs.tag }}
       source-sha: ${{ steps.source.outputs.sha }}
       image: ${{ steps.source.outputs.image }}
-      minor: ${{ steps.source.outputs.minor }}
-      publish-minor: ${{ steps.source.outputs.publish-minor }}
-      publish-latest: ${{ steps.source.outputs.publish-latest }}
     steps:
       - name: Validate release tag
         id: validate
@@ -37,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           # SemVer release and prerelease tags are valid Docker tags; build metadata (+) is not.
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
             echo "Expected a vMAJOR.MINOR.PATCH release tag, optionally with a prerelease suffix" >&2
             exit 1
           fi
@@ -53,7 +50,7 @@ jobs:
           ref: ${{ steps.validate.outputs.ref }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Resolve immutable source and moving tags
+      - name: Resolve immutable source and image
         id: source
         env:
           RELEASE_TAG: ${{ steps.validate.outputs.tag }}
@@ -63,30 +60,11 @@ jobs:
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           source_sha=$(git rev-parse HEAD)
           test "$source_sha" = "$(git rev-parse "$EVENT_SHA^{commit}")"
-          version=${RELEASE_TAG#v}
-          core=${version%%-*}
-          minor=${core%.*}
           # Docker image names must be lowercase, including an organization owner.
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pcap-hunter"
-          publish_minor=false
-          publish_latest=false
-          if [[ "$RELEASE_TAG" != *-* ]]; then
-            # A retry of an older release must not roll stable aliases backwards.
-            latest_stable=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-            latest_minor=$(git tag --list 'v*' | grep -E "^v${minor//./\.}\.[0-9]+$" | sort -V | tail -n 1)
-            if [[ "$RELEASE_TAG" == "$latest_minor" ]]; then
-              publish_minor=true
-            fi
-            if [[ "$RELEASE_TAG" == "$latest_stable" ]]; then
-              publish_latest=true
-            fi
-          fi
           {
             echo "sha=$source_sha"
             echo "image=$image"
-            echo "minor=$minor"
-            echo "publish-minor=$publish_minor"
-            echo "publish-latest=$publish_latest"
           } >> "$GITHUB_OUTPUT"
 
   publish:
@@ -150,13 +128,13 @@ jobs:
           cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
           cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
       - name: Python checks and offline PDF/security tests
-        run: docker run --rm --network none --no-healthcheck pcap-hunter:test
-      - name: Check the release workflow inside the test image
         run: |
           docker run --rm --network none --no-healthcheck \
             -v "$GITHUB_WORKSPACE/.github/workflows/release.yml:/release.yml:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/release_tagging.py:/release-tagging.py:ro" \
             -e PCAP_HUNTER_RELEASE_WORKFLOW=/release.yml \
-            --entrypoint python pcap-hunter:test -m pytest tests/test_release_workflow.py -q
+            -e PCAP_HUNTER_RELEASE_TAGGING=/release-tagging.py \
+            pcap-hunter:test
       - name: Build frontend and test browser logic
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -277,10 +255,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  merge:
+  assemble:
     needs: [prepare, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -301,14 +281,10 @@ jobs:
           pattern: release-digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
-      - name: Create and verify multi-arch manifest
+      - name: Create and verify staged multi-arch manifest
         id: manifest
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          MINOR: ${{ needs.prepare.outputs.minor }}
-          PUBLISH_MINOR: ${{ needs.prepare.outputs.publish-minor }}
-          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish-latest }}
         run: |
           set -euo pipefail
           amd64=$(cat "$RUNNER_TEMP/digests/digest-amd64.txt")
@@ -316,18 +292,19 @@ jobs:
           [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
           test "$amd64" != "$arm64"
-          tags=(--tag "$IMAGE:$TAG")
-          if [[ "$PUBLISH_MINOR" == true ]]; then tags+=(--tag "$IMAGE:$MINOR"); fi
-          if [[ "$PUBLISH_LATEST" == true ]]; then tags+=(--tag "$IMAGE:latest"); fi
-          docker buildx imagetools create "${tags[@]}" "$IMAGE@$amd64" "$IMAGE@$arm64"
-          docker buildx imagetools inspect --raw "$IMAGE:$TAG" | jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+          stage="staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx imagetools create --tag "$IMAGE:$stage" \
+            --metadata-file "$RUNNER_TEMP/index-metadata.json" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          index=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/index-metadata.json")
+          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]
+          staged=$(docker buildx imagetools inspect "$IMAGE:$stage" | awk '$1 == "Digest:" {print $2; exit}')
+          test "$staged" = "$index"
+          docker buildx imagetools inspect --raw "$IMAGE@$index" | jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
             [.manifests[] | select(.platform.os == "linux") | {arch: .platform.architecture, digest}] |
             length == 2 and
             any(.[]; .arch == "amd64" and .digest == $amd64) and
             any(.[]; .arch == "arm64" and .digest == $arm64)
           '
-          index=$(docker buildx imagetools inspect "$IMAGE:$TAG" | awk '$1 == "Digest:" {print $2; exit}')
-          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$index" >> "$GITHUB_OUTPUT"
       - name: Attest multi-arch release provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -335,3 +312,99 @@ jobs:
           subject-name: ${{ needs.prepare.outputs.image }}
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true
+
+  promote:
+    needs: [prepare, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    # One promotion lock for every release tag. Keep all queued releases so each
+    # version gets its own tag even when multiple native builds finish together.
+    concurrency:
+      group: pcap-hunter-ghcr-promotion
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Buildx for promotion
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Promote attested version tag
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DIGEST: ${{ needs.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # A single index source is copied byte-for-byte to the version tag.
+          docker buildx imagetools create --tag "$IMAGE:$TAG" \
+            --metadata-file "$RUNNER_TEMP/version-metadata.json" "$IMAGE@$DIGEST"
+          test "$(jq -r '."containerimage.descriptor".digest' "$RUNNER_TEMP/version-metadata.json")" = "$DIGEST"
+          actual=$(docker buildx imagetools inspect "$IMAGE:$TAG" | awk '$1 == "Digest:" {print $2; exit}')
+          test "$actual" = "$DIGEST"
+      - name: Read published version tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          owner_type=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.owner.type')
+          case "$owner_type" in
+            User) package_owner=users ;;
+            Organization) package_owner=orgs ;;
+            *) echo "Unexpected repository owner type: $owner_type" >&2; exit 1 ;;
+          esac
+          package_path="$package_owner/$GITHUB_REPOSITORY_OWNER/packages/container/pcap-hunter/versions?per_page=100"
+          # GHCR's package API may lag the just-promoted version tag briefly.
+          # Missing tag data must fail closed rather than move an alias backwards.
+          for attempt in 1 2 3 4 5 6; do
+            if gh api --paginate "$package_path" --jq '.[].metadata.container.tags[]?' > "$RUNNER_TEMP/published-tags.txt" \
+              && grep -Fxq "$TAG" "$RUNNER_TEMP/published-tags.txt"; then
+              exit 0
+            fi
+            if [[ "$attempt" == 6 ]]; then
+              echo "GHCR did not list the published version tag; aliases were not changed" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+      - name: Decide current stable aliases
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/release_tagging.py --candidate "$TAG" \
+            --published-tags-file "$RUNNER_TEMP/published-tags.txt" > "$RUNNER_TEMP/aliases.txt"
+      - name: Promote eligible aliases
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ needs.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mapfile -t aliases < "$RUNNER_TEMP/aliases.txt"
+          if ((${#aliases[@]} == 0)); then
+            echo "No moving alias is eligible for this release"
+            exit 0
+          fi
+          tags=()
+          for alias in "${aliases[@]}"; do
+            [[ "$alias" =~ ^([0-9]+\.[0-9]+|latest)$ ]]
+            tags+=(--tag "$IMAGE:$alias")
+          done
+          docker buildx imagetools create "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/aliases-metadata.json" "$IMAGE@$DIGEST"
+          test "$(jq -r '."containerimage.descriptor".digest' "$RUNNER_TEMP/aliases-metadata.json")" = "$DIGEST"
+          for alias in "${aliases[@]}"; do
+            actual=$(docker buildx imagetools inspect "$IMAGE:$alias" | awk '$1 == "Digest:" {print $2; exit}')
+            test "$actual" = "$DIGEST"
+          done

@@ -52,6 +52,14 @@ jobs:
           "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
           "$RUNNER_TEMP/uv-venv/bin/uv" --version
           make lock-check UV="$RUNNER_TEMP/uv-venv/bin/uv"
+      - name: Check release workflow and tag promotion
+        run: |
+          # Install only PyYAML from the reviewed test lock; the tests use stdlib assertions.
+          awk '/^pyyaml==/{found=1} found{print} found && !/\\$/{exit}' requirements-test.lock > "$RUNNER_TEMP/pyyaml.lock"
+          grep -q '^pyyaml==' "$RUNNER_TEMP/pyyaml.lock"
+          "$RUNNER_TEMP/ruff-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/pyyaml.lock"
+          "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_workflow.py
+          "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_tagging.py
       - name: Frontend build and unit tests
         working-directory: prototype-friendly-ui
         run: |
@@ -113,7 +121,13 @@ jobs:
           cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
           cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
       - name: Python checks and offline PDF/security tests
-        run: docker run --rm --network none --no-healthcheck pcap-hunter:test
+        run: |
+          docker run --rm --network none --no-healthcheck \
+            -v "$GITHUB_WORKSPACE/.github/workflows/release.yml:/release.yml:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/release_tagging.py:/release-tagging.py:ro" \
+            -e PCAP_HUNTER_RELEASE_WORKFLOW=/release.yml \
+            -e PCAP_HUNTER_RELEASE_TAGGING=/release-tagging.py \
+            pcap-hunter:test
       - name: Build frontend and test browser logic
         run: |
           docker buildx build --load --platform ${{ matrix.platform }} --target web-builder -t pcap-hunter:web-test .

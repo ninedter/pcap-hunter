@@ -6,6 +6,10 @@ target-version = "py311"
 select = ["E", "F", "G", "I", "W"]
 ignore = []
 
+[tool.ruff.lint.isort]
+# Fixed so import grouping does not depend on which directories a build context contains.
+known-first-party = ["app", "docker", "scripts", "tests"]
+
 [tool.ruff.lint.per-file-ignores]
 # Translation strings exceed line length
 "app/llm/client.py" = ["E501"]

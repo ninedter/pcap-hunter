@@ -33,7 +33,7 @@ class TestCheckSchemeDowngrade:
 
         try:
             _check_scheme_downgrade(response)
-            assert False, "Should have raised ValueError"
+            raise AssertionError("Should have raised ValueError")
         except ValueError as e:
             assert "downgrade" in str(e).lower()
 

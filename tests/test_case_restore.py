@@ -11,7 +11,7 @@ mode, so these tests exercise the real helper without a script run context.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -288,15 +288,15 @@ class TestRestoreAnalysisToSession:
 
 
 def test_batch_restore_replaces_prior_timeline_with_bounded_chronological_events():
-    from datetime import timedelta, timezone
+    from datetime import timedelta
 
     from app.analysis.narrator import MAX_TIMELINE_EVENTS, TimelineEvent
 
     st.session_state.clear()
     st.session_state["attack_timeline"] = [
-        TimelineEvent(datetime(2025, 1, 1, tzinfo=timezone.utc), "old_case", "Old case", "critical").to_dict()
+        TimelineEvent(datetime(2025, 1, 1, tzinfo=UTC), "old_case", "Old case", "critical").to_dict()
     ]
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
 
     def analysis_with_events(analysis_id: str, offset: int) -> Analysis:
         return _make_analysis(

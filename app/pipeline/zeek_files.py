@@ -8,6 +8,7 @@ that transferred the file. Those hashes are exported beside carved hashes.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from typing import Any
 
 import pandas as pd
@@ -134,9 +135,10 @@ def _blank_record(row: dict[str, Any], hashes: dict[str, str]) -> dict[str, Any]
     # Multiple senders/receivers in a single log row cannot be paired to a UID.
     src = tx_hosts[0] if len(tx_hosts) == 1 else None
     dst = rx_hosts[0] if len(rx_hosts) == 1 else None
+    connection_ids: Iterable[str | None] = conn_uids or [None]
     refs = (
         ref
-        for uid in conn_uids or [None]
+        for uid in connection_ids
         if (ref := zeek_observation("zeek.files", uid=uid, ts=row.get("ts"), src=src, dst=dst))
     )
     record.update(cap_observation_evidence(refs))

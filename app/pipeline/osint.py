@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, TypedDict, cast
 from urllib.parse import quote
 
 from app import config as C
@@ -104,9 +105,7 @@ def _credential_values(*sources: Mapping | None, extra: Iterable[str] | None = N
         for name, value in source.items():
             if isinstance(value, str) and value.strip() and _CREDENTIAL_NAME_RE.search(str(name)):
                 found.append(value.strip())
-    for value in extra or ():
-        if isinstance(value, str) and value.strip():
-            found.append(value.strip())
+    found.extend(value.strip() for value in extra or () if isinstance(value, str) and value.strip())
     return found
 
 
@@ -228,7 +227,7 @@ def resolve_cache_enabled(explicit: bool | None = None) -> bool:
             if state is not None and "cfg_osint_cache_enabled" in state:
                 return bool(state["cfg_osint_cache_enabled"])
         except Exception:
-            pass
+            logger.debug("Could not read the OSINT cache setting from the Streamlit session")
     try:
         from app.utils.config_manager import get_config_manager
 
@@ -431,6 +430,11 @@ def _circuit_open_result(provider: str, guard: ProviderGuard) -> dict:
     }
 
 
+class _DeadlineRequestOptions(TypedDict, total=False):
+    timeout: float
+    deadline: JobDeadline | None
+
+
 def _j_with_retry(url, headers=None, params=None, *, provider: str = "", guard: ProviderGuard | None = None) -> dict:
     """``_j`` plus bounded retry for throttling (429) and server errors (5xx).
 
@@ -462,7 +466,11 @@ def _j_with_retry(url, headers=None, params=None, *, provider: str = "", guard: 
             return {"_error": "job deadline reached", "_skipped": True}
         if guard is not None:
             guard.note_call(provider)
-        request_options = {"timeout": min(12.0, remaining), "deadline": guard.deadline} if remaining is not None else {}
+        request_options: _DeadlineRequestOptions = (
+            {"timeout": min(12.0, remaining), "deadline": cast(ProviderGuard, guard).deadline}
+            if remaining is not None
+            else {}
+        )
         result = _j(url, headers=headers, params=params, **request_options)
         if guard is not None and guard.skip_requested():
             return {"_error": "job deadline or phase skip reached", "_skipped": True}
@@ -565,10 +573,8 @@ def _j_once(
         body_text = None
         if deadline is not None:
             body_bytes = _read_deadline_response(r, deadline)
-            try:
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
                 parsed_body = json.loads(body_bytes)
-            except (ValueError, UnicodeDecodeError):
-                pass
             body_text = body_bytes.decode(getattr(r, "encoding", None) or "utf-8", errors="replace")
         if r.status_code == 200:
             if deadline is not None:
@@ -628,14 +634,10 @@ def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline
     cancelled = threading.Event()
 
     def close_socket(sock: socket.socket) -> None:
-        try:
+        with contextlib.suppress(OSError):
             sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
+        with contextlib.suppress(OSError):
             sock.close()
-        except OSError:
-            pass
 
     def register_socket(sock: socket.socket) -> None:
         with active_lock:

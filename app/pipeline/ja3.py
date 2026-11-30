@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
 
@@ -380,7 +380,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
                     if len(values) != len(columns):
                         malformed = True
                         continue
-                    record = dict(zip(columns, values))
+                    record = dict(zip(columns, values, strict=False))
 
                 ja3, ja3s = record.get("ja3"), record.get("ja3s")
                 if any(value is not None and not isinstance(value, str) for value in (ja3, ja3s)):
@@ -494,7 +494,7 @@ def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
         logger.warning("JA3 evidence unavailable: the Zeek TLS log is missing")
         return Ja3Evidence(records=[], summary={}, coverage="unavailable")
 
-    coverage = "complete"
+    coverage: Literal["complete", "unavailable"] = "complete"
     try:
         frame = extract_ja3_from_zeek(ssl_log, strict=True)
     except Ja3ExtractionError as exc:

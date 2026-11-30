@@ -7,7 +7,7 @@ import hashlib
 import io
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import format_datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -97,7 +97,7 @@ def _http_date(iso_ts: str | None) -> str | None:
     if dt.tzinfo is None:
         # Rows are written by naive-local datetime.now() — interpret as local time.
         dt = dt.astimezone()
-    return format_datetime(dt.astimezone(timezone.utc), usegmt=True)
+    return format_datetime(dt.astimezone(UTC), usegmt=True)
 
 
 def _conditional_response(request: Request, body: bytes, media_type: str, last_modified: str | None) -> Response:

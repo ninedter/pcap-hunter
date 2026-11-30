@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import threading
-from typing import Any
+from typing import IO, Any, cast
 
 from app import config as C
 from app.pipeline.progress import PhaseHandle
@@ -157,7 +158,7 @@ def parse_pcap_pyshark(
 
     def _drain_stderr() -> None:
         try:
-            for err_line in proc.stderr:
+            for err_line in cast("IO[str]", proc.stderr):
                 stderr_lines.append(err_line)
                 if len(stderr_lines) > 200:  # keep the tail only
                     del stderr_lines[:100]
@@ -170,7 +171,7 @@ def parse_pcap_pyshark(
         stderr_thread.start()
 
     try:
-        for line in proc.stdout:
+        for line in cast("IO[str]", proc.stdout):
             if phase and phase.should_skip():
                 stopped_early = True
                 break
@@ -253,7 +254,7 @@ def parse_pcap_pyshark(
             idx = flow_index.get(key, -1)
 
             if idx < 0:
-                flow = {
+                flow: dict[str, Any] = {
                     "src": src,
                     "dst": dst,
                     "sport": str(sport),
@@ -317,7 +318,7 @@ def parse_pcap_pyshark(
             try:
                 proc.wait(timeout=5)
             except Exception:  # pragma: no cover - unkillable child
-                pass
+                logging.getLogger(__name__).debug("Could not reap the stopped packet parser process")
 
     # The process is dead here (waited or killed), so stderr has hit EOF and the
     # drain thread is finishing; the timeout is a guard against pathological pipes.

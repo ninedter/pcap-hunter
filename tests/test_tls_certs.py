@@ -1,6 +1,6 @@
 """Tests for TLS certificate extraction and analysis."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 
@@ -52,8 +52,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="example.com",  # Same as subject = self-signed
             issuer_o="Example Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=30),
-            not_after=datetime.now(timezone.utc) + timedelta(days=365),
+            not_before=datetime.now(UTC) - timedelta(days=30),
+            not_after=datetime.now(UTC) + timedelta(days=365),
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
         )
@@ -68,8 +68,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="CA",
             issuer_o="CA Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=365),
-            not_after=datetime.now(timezone.utc) - timedelta(days=30),  # Expired
+            not_before=datetime.now(UTC) - timedelta(days=365),
+            not_after=datetime.now(UTC) - timedelta(days=30),  # Expired
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
         )
@@ -84,8 +84,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="CA",
             issuer_o="CA Inc",
-            not_before=datetime.now(timezone.utc) + timedelta(days=30),  # Future
-            not_after=datetime.now(timezone.utc) + timedelta(days=365),
+            not_before=datetime.now(UTC) + timedelta(days=30),  # Future
+            not_after=datetime.now(UTC) + timedelta(days=365),
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
         )
@@ -100,8 +100,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="CA",
             issuer_o="CA Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=30),
-            not_after=datetime.now(timezone.utc) + timedelta(days=15),  # Expires soon
+            not_before=datetime.now(UTC) - timedelta(days=30),
+            not_after=datetime.now(UTC) + timedelta(days=15),  # Expires soon
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
         )
@@ -117,8 +117,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="CA",
             issuer_o="CA Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=30),
-            not_after=datetime.now(timezone.utc) + timedelta(days=365),
+            not_before=datetime.now(UTC) - timedelta(days=30),
+            not_after=datetime.now(UTC) + timedelta(days=365),
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
             key_type="RSA",
@@ -134,8 +134,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="CA",
             issuer_o="CA Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=30),
-            not_after=datetime.now(timezone.utc) + timedelta(days=365),
+            not_before=datetime.now(UTC) - timedelta(days=30),
+            not_after=datetime.now(UTC) + timedelta(days=365),
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
             signature_algorithm="sha1WithRSAEncryption",  # Weak
@@ -150,8 +150,8 @@ class TestCertificateAnalysis:
             subject_o="",
             issuer_cn="CA",
             issuer_o="CA Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=30),
-            not_after=datetime.now(timezone.utc) + timedelta(days=365),
+            not_before=datetime.now(UTC) - timedelta(days=30),
+            not_after=datetime.now(UTC) + timedelta(days=365),
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
         )
@@ -165,8 +165,8 @@ class TestCertificateAnalysis:
             subject_o="Example Inc",
             issuer_cn="DigiCert",  # Different issuer
             issuer_o="DigiCert Inc",
-            not_before=datetime.now(timezone.utc) - timedelta(days=30),
-            not_after=datetime.now(timezone.utc) + timedelta(days=365),
+            not_before=datetime.now(UTC) - timedelta(days=30),
+            not_after=datetime.now(UTC) + timedelta(days=365),
             fingerprint_sha256="abc123",
             fingerprint_sha1="def456",
             key_type="RSA",

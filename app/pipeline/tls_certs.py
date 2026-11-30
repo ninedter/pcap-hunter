@@ -14,10 +14,11 @@ import logging
 import re
 import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, cast
 
 import pandas as pd
 
@@ -152,7 +153,7 @@ def parse_datetime(dt_str: str) -> datetime | None:
     dt_str = dt_str.strip()
     for fmt in formats:
         try:
-            return datetime.strptime(dt_str, fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(dt_str, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
 
@@ -234,7 +235,7 @@ def _parse_epoch(value: str) -> datetime | None:
     if not first:
         return None
     try:
-        return datetime.fromtimestamp(float(first), tz=timezone.utc)
+        return datetime.fromtimestamp(float(first), tz=UTC)
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -468,7 +469,7 @@ def extract_certificates_tshark(
         # buffer and stall the stdout loop; the collected text feeds the rc!=0 warning.
         def _drain_stderr() -> None:
             try:
-                for err_line in proc.stderr:
+                for err_line in cast("IO[str]", proc.stderr):
                     stderr_lines.append(err_line)
             except (OSError, ValueError):  # pragma: no cover - pipe closed during kill
                 pass
@@ -478,7 +479,7 @@ def extract_certificates_tshark(
             stderr_thread.start()
 
         try:
-            for raw_line in proc.stdout:
+            for raw_line in cast("IO[str]", proc.stdout):
                 _consume_line(raw_line)
 
             # Watchdog is still armed here, so a child that closed stdout but
@@ -494,7 +495,7 @@ def extract_certificates_tshark(
                 try:
                     proc.wait(timeout=5)
                 except Exception:  # pragma: no cover - unkillable child / mocked wait
-                    pass
+                    logger.debug("Could not reap the stopped certificate extractor process")
 
         # The process is dead here (waited or killed), so stderr has hit EOF and the
         # drain thread is finishing; the timeout is a guard against pathological pipes.
@@ -566,8 +567,8 @@ def _parse_cert_with_cryptography(cert_der: bytes) -> dict[str, Any]:
             result["not_after"] = cert.not_valid_after_utc
         except AttributeError:
             # Fallback for older cryptography versions
-            result["not_before"] = cert.not_valid_before.replace(tzinfo=timezone.utc)
-            result["not_after"] = cert.not_valid_after.replace(tzinfo=timezone.utc)
+            result["not_before"] = cert.not_valid_before.replace(tzinfo=UTC)
+            result["not_after"] = cert.not_valid_after.replace(tzinfo=UTC)
 
         # Key info
         public_key = cert.public_key()
@@ -700,13 +701,13 @@ def _analyze_certificate(cert: Certificate, reference_time: datetime | None = No
             time is used only when neither is available.
     """
     if reference_time is not None:
-        now = reference_time if reference_time.tzinfo else reference_time.replace(tzinfo=timezone.utc)
+        now = reference_time if reference_time.tzinfo else reference_time.replace(tzinfo=UTC)
         cert.validity_reference = "explicit"
     elif cert.observed_at is not None:
         now = cert.observed_at
         cert.validity_reference = "capture"
     else:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         cert.validity_reference = "now"
     reasons = []
     score = 0.0
@@ -717,11 +718,10 @@ def _analyze_certificate(cert: Certificate, reference_time: datetime | None = No
             cert.is_self_signed = True
             score += 0.3
             reasons.append("self-signed")
-    elif cert.subject_o and cert.issuer_o:
-        if cert.subject_o.lower() == cert.issuer_o.lower():
-            cert.is_self_signed = True
-            score += 0.3
-            reasons.append("self-signed")
+    elif cert.subject_o and cert.issuer_o and cert.subject_o.lower() == cert.issuer_o.lower():
+        cert.is_self_signed = True
+        score += 0.3
+        reasons.append("self-signed")
 
     # Check validity period
     if cert.not_after:
@@ -748,13 +748,14 @@ def _analyze_certificate(cert: Certificate, reference_time: datetime | None = No
             reasons.append(f"unusually long validity ({duration} days)")
 
     # Check weak key
-    if cert.key_bits > 0:
-        if cert.key_type.lower() == "rsa" and cert.key_bits < WEAK_RSA_KEY_BITS:
-            score += 0.3
-            reasons.append(f"weak {cert.key_type} key ({cert.key_bits} bits)")
-        elif cert.key_type.lower() in ("ec", "ecdsa") and cert.key_bits < WEAK_EC_KEY_BITS:
-            score += 0.3
-            reasons.append(f"weak {cert.key_type} key ({cert.key_bits} bits)")
+    if cert.key_bits > 0 and (
+        cert.key_type.lower() == "rsa"
+        and cert.key_bits < WEAK_RSA_KEY_BITS
+        or cert.key_type.lower() in ("ec", "ecdsa")
+        and cert.key_bits < WEAK_EC_KEY_BITS
+    ):
+        score += 0.3
+        reasons.append(f"weak {cert.key_type} key ({cert.key_bits} bits)")
 
     # Check weak signature algorithm
     weak_sigs = ["md5", "sha1"]
@@ -865,7 +866,7 @@ def _zeek_certificate_alerts(
     Returns:
         Additional alerts and whether the finding limit omitted a new alert.
     """
-    alerts = []
+    alerts: list[dict[str, Any]] = []
     for entry in zeek_certs:
         dst = entry.get("dst", "")
         for issue, alert_type, severity in (("self-signed", "self_signed", "medium"), ("expired", "expired", "low")):
@@ -975,7 +976,8 @@ def _zeek_name(value: Any) -> tuple[str, str] | None:
         # The rendering cannot guarantee the attribute order used by the
         # DER parser when a scoring attribute occurs more than once.
         return None
-    return (cn[0].value if cn else "", org[0].value if org else "")
+    # RFC 4514 COMMON_NAME and ORGANIZATION_NAME are text attributes.
+    return cast("tuple[str, str]", (cn[0].value if cn else "", org[0].value if org else ""))
 
 
 def _fingerprint_text(value: Any) -> str:
@@ -1016,7 +1018,7 @@ def deep_certificate_extraction_reason(zeek_tables: dict[str, pd.DataFrame] | No
         return "fingerprint-not-sha256"
     if not referenced <= fingerprints:
         return "leaf-certificate-not-found"
-    validators = {
+    validators: dict[str, dict[str, Callable[[Any], object]]] = {
         "ssl.log": {
             "frame.time_epoch": _zeek_time,
             "frame.number": lambda value: _zeek_int(value) > 0,
@@ -1034,8 +1036,8 @@ def deep_certificate_extraction_reason(zeek_tables: dict[str, pd.DataFrame] | No
             "certificate.sig_alg": _zeek_text,
         },
     }
-    for log_name, columns in validators.items():
-        for column, validate in columns.items():
+    for log_name, field_validators in validators.items():
+        for column, validate in field_validators.items():
             if any(not validate(value) for value in zeek_tables[log_name][column]):
                 return f"invalid-field:{log_name}:{column}"
     for column in ("certificate.subject", "certificate.issuer"):
@@ -1266,7 +1268,7 @@ def analyze_certificates(
     certificate_alerts.extend(fallback_alerts)
     alerts_truncated = observed_alerts_truncated or fallback_alerts_truncated
 
-    result = {
+    result: dict[str, Any] = {
         "total_certificates": len(unique_certs),
         "unique_fingerprints": len(seen_fingerprints),
         "self_signed": self_signed_count,

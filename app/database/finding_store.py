@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -38,8 +38,8 @@ class FindingStore:
         if expires_at is not None:
             if expires_at.tzinfo is None or expires_at.utcoffset() is None:
                 raise ValueError("Suppression expiry must include a timezone")
-            expires_at = expires_at.astimezone(timezone.utc)
-            if expires_at <= datetime.now(timezone.utc):
+            expires_at = expires_at.astimezone(UTC)
+            if expires_at <= datetime.now(UTC):
                 raise ValueError("Suppression expiry must be in the future")
         analysis = self.get_analysis(analysis_id)
         if analysis is None:
@@ -47,10 +47,11 @@ class FindingStore:
         finding = next((item for item in analysis.findings if item.id == finding_id), None)
         if finding is None:
             raise LookupError("Finding not found")
-        if scope != "finding":
-            if not entity_type or not entity_value or entity_value not in finding.entities.get(entity_type, []):
-                raise ValueError("Suppression entity must belong to the finding")
-        now = datetime.now(timezone.utc).isoformat()
+        if scope != "finding" and (
+            not entity_type or not entity_value or entity_value not in finding.entities.get(entity_type, [])
+        ):
+            raise ValueError("Suppression entity must belong to the finding")
+        now = datetime.now(UTC).isoformat()
         values = (
             scope,
             analysis_id if scope == "finding" else None,
@@ -125,7 +126,7 @@ class FindingStore:
         """Overlay matching active rules without changing persisted detector verdicts."""
         if not findings:
             return findings
-        now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        now = (at or datetime.now(UTC)).astimezone(UTC).isoformat()
         rows = conn.execute(
             "SELECT * FROM finding_suppressions WHERE expires_at IS NULL OR expires_at > ? ORDER BY id DESC",
             (now,),

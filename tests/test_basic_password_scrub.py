@@ -292,22 +292,22 @@ def test_tsv_timestamps_drive_periodic_posts_and_notice_order(tmp_path):
         "status_code",
     ]
     rows = []
-    for index in range(8):
-        rows.append(
-            [
-                f"{1_700_000_000.0 + index * 60:.6f}",
-                f"P{index}",
-                "10.1.0.5",
-                "93.184.216.34",
-                "POST",
-                "sync.test",
-                "/sync",
-                "curl/8.5.0",
-                "-",
-                "-",
-                "200",
-            ]
-        )
+    rows.extend(
+        [
+            f"{1_700_000_000.0 + index * 60:.6f}",
+            f"P{index}",
+            "10.1.0.5",
+            "93.184.216.34",
+            "POST",
+            "sync.test",
+            "/sync",
+            "curl/8.5.0",
+            "-",
+            "-",
+            "200",
+        ]
+        for index in range(8)
+    )
     rows.append(["-", "Bad1", "10.1.0.5", "93.184.216.34", "POST", "sync.test", "/sync", "curl/8.5.0", "-", "-", "200"])
     rows.append(
         ["not-a-time", "Bad2", "10.1.0.5", "93.184.216.34", "POST", "sync.test", "/sync", "curl/8.5.0", "-", "-", "200"]

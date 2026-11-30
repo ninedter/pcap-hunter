@@ -12,7 +12,8 @@ from enum import Enum
 from urllib.parse import urlsplit
 
 
-class EgressPolicy(str, Enum):
+# Preserve str() and formatting of these enum members.
+class EgressPolicy(str, Enum):  # noqa: UP042
     """Network destinations allowed during an analysis."""
 
     OFFLINE = "offline"
@@ -20,7 +21,8 @@ class EgressPolicy(str, Enum):
     FULL = "full"
 
 
-class EgressKind(str, Enum):
+# Preserve str() and formatting of these enum members.
+class EgressKind(str, Enum):  # noqa: UP042
     """Network operation controlled by the policy."""
 
     RDNS = "rdns"

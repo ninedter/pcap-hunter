@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -113,7 +113,7 @@ def test_covered_zeek_logs_skip_tshark_and_keep_the_alert_record():
         result = analyze_certificates(
             pcap_path="capture.pcap",
             zeek_tables=tables,
-            reference_time=datetime.fromtimestamp(1700000000, tz=timezone.utc),
+            reference_time=datetime.fromtimestamp(1700000000, tz=UTC),
         )
 
     assert result["alerts"]["self_signed_count"] == 1
@@ -163,7 +163,7 @@ def test_reused_zeek_certificate_alert_uses_its_own_server_observation():
     alert = alerts["203.0.113.10"]
     assert alert["dst_port"] == 8443
     assert alert["server_name"] == "other.example"
-    assert alert["timestamp"] == datetime.fromtimestamp(1700000060, tz=timezone.utc).isoformat()
+    assert alert["timestamp"] == datetime.fromtimestamp(1700000060, tz=UTC).isoformat()
     assert alert["evidence"][0]["uid"] == "Czeek2"
     assert alert["evidence"][0]["frames"] == [29]
     assert alert["evidence"][0]["t0"] == 1700000060.0
@@ -235,8 +235,8 @@ def test_real_zeek_multivalued_escaped_names_match_der(tmp_path, monkeypatch):
         .issuer_name(name("ACME, West"))
         .public_key(key.public_key())
         .serial_number(1)
-        .not_valid_before(datetime(2024, 1, 1, tzinfo=timezone.utc))
-        .not_valid_after(datetime(2034, 1, 1, tzinfo=timezone.utc))
+        .not_valid_before(datetime(2024, 1, 1, tzinfo=UTC))
+        .not_valid_after(datetime(2034, 1, 1, tzinfo=UTC))
         .sign(key, hashes.SHA256())
     )
     der = certificate.public_bytes(serialization.Encoding.DER)

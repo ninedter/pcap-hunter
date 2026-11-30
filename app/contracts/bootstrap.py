@@ -45,7 +45,7 @@ def packet_sample_charts(flows: list[dict[str, Any]]) -> dict[str, Any]:
         packet_lengths.extend(as_number(value) for value in sample_sequence(flow.get("pkt_lens")))
         times = sorted(as_number(value) for value in sample_sequence(flow.get("pkt_times")))
         timestamps.extend(times)
-        inter_arrivals.extend(max(0, b - a) for a, b in zip(times, times[1:]))
+        inter_arrivals.extend(max(0, b - a) for a, b in zip(times, times[1:], strict=False))
     if timestamps:
         start, end = min(timestamps), max(timestamps)
         span = max(1, end - start)

@@ -20,13 +20,14 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
+from typing import Literal
 
 from app.contracts.perf import JsonValue, perf_block
 
 try:
     import resource
 except ImportError:  # Native Windows has no resource module.
-    resource = None
+    resource = None  # type: ignore[assignment]  # Windows has no replacement module.
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +181,7 @@ class _StageTimer:
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         traceback: TracebackType | None,
-    ) -> bool:
+    ) -> Literal[False]:
         if not self._broken:
             try:
                 end_cpu = child_cpu_seconds()

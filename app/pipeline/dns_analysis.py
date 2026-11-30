@@ -55,10 +55,7 @@ def validate_domain(domain: str) -> bool:
         return False
 
     # Check for valid characters (alphanumeric, hyphen, dot, underscore for DNS)
-    if not VALID_DOMAIN_PATTERN.match(domain):
-        return False
-
-    return True
+    return bool(VALID_DOMAIN_PATTERN.match(domain))
 
 
 # Known legitimate suffixes (CDNs, cloud providers) that often have high entropy
@@ -150,12 +147,128 @@ MULTI_PART_SUFFIXES = frozenset(
 # brand names alike) are built largely from these; uniformly random strings hit
 # them only ~18% of the time (the set covers 120 of the 676 possible pairs).
 COMMON_BIGRAMS = frozenset(
-    (
-        "th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se ha as ou io le "
-        "ve co me de hi ri ro ic ne ea ra ce li ch ll be ma si om ur ca el ta la ns di fo ho pe ec "
-        "pr no ct us ac ot il tr ly nc et ut ss so rs un lo wa ge ie wh ee wi em ad ol rt po we na "
-        "ul ni ts mo ow pa im mi ai sh ir su id os iv ia am fi ci vi pl ig tu ev ld ry mp fe bl ab"
-    ).split()
+    [
+        "th",
+        "he",
+        "in",
+        "er",
+        "an",
+        "re",
+        "on",
+        "at",
+        "en",
+        "nd",
+        "ti",
+        "es",
+        "or",
+        "te",
+        "of",
+        "ed",
+        "is",
+        "it",
+        "al",
+        "ar",
+        "st",
+        "to",
+        "nt",
+        "ng",
+        "se",
+        "ha",
+        "as",
+        "ou",
+        "io",
+        "le",
+        "ve",
+        "co",
+        "me",
+        "de",
+        "hi",
+        "ri",
+        "ro",
+        "ic",
+        "ne",
+        "ea",
+        "ra",
+        "ce",
+        "li",
+        "ch",
+        "ll",
+        "be",
+        "ma",
+        "si",
+        "om",
+        "ur",
+        "ca",
+        "el",
+        "ta",
+        "la",
+        "ns",
+        "di",
+        "fo",
+        "ho",
+        "pe",
+        "ec",
+        "pr",
+        "no",
+        "ct",
+        "us",
+        "ac",
+        "ot",
+        "il",
+        "tr",
+        "ly",
+        "nc",
+        "et",
+        "ut",
+        "ss",
+        "so",
+        "rs",
+        "un",
+        "lo",
+        "wa",
+        "ge",
+        "ie",
+        "wh",
+        "ee",
+        "wi",
+        "em",
+        "ad",
+        "ol",
+        "rt",
+        "po",
+        "we",
+        "na",
+        "ul",
+        "ni",
+        "ts",
+        "mo",
+        "ow",
+        "pa",
+        "im",
+        "mi",
+        "ai",
+        "sh",
+        "ir",
+        "su",
+        "id",
+        "os",
+        "iv",
+        "ia",
+        "am",
+        "fi",
+        "ci",
+        "vi",
+        "pl",
+        "ig",
+        "tu",
+        "ev",
+        "ld",
+        "ry",
+        "mp",
+        "fe",
+        "bl",
+        "ab",
+    ]
 )
 
 # Common benign long domain patterns (pre-compiled for performance)
@@ -371,10 +484,7 @@ def is_whitelisted_domain(domain: str) -> bool:
     for tld in ENTROPY_WHITELIST_TLDS:
         if domain_lower.endswith(f".{tld}") or domain_lower == tld:
             return True
-    for pattern in BENIGN_PATTERNS:
-        if pattern.match(domain_lower):
-            return True
-    return False
+    return any(pattern.match(domain_lower) for pattern in BENIGN_PATTERNS)
 
 
 _VOWELS = frozenset("aeiou")
@@ -1181,7 +1291,7 @@ def analyze_dns(
 
     # Build result
     record_times = [r.ts for r in records if r.ts]
-    result = {
+    result: dict[str, Any] = {
         "total_records": len(records),
         # Observed capture span of the DNS records (epoch seconds), so consumers
         # can place findings in time without inventing timestamps.

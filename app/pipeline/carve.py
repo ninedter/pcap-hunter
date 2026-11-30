@@ -421,7 +421,7 @@ def carve_http_payloads(
                 try:
                     proc.wait(timeout=5)
                 except Exception:  # pragma: no cover - unkillable child / mocked wait
-                    pass
+                    logger.debug("Could not reap the stopped HTTP carving process")
 
     deadline_hit = deadline is not None and (deadline.expired() or (timed_out.is_set() and deadline_limited))
     if deadline_hit and warnings is not None and WARNING_JOB_DEADLINE not in warnings:

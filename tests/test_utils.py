@@ -157,9 +157,12 @@ def test_rdap_allows_a_trusted_registry_referral():
     redirect.headers["Location"] = "https://rdap.apnic.net/ip/1.1.1.1"
     record = MagicMock(status_code=200, is_redirect=False)
     record.json.return_value = {"handle": "TEST-APNIC", "name": "Example network"}
-    with Session() as session, patch.object(session, "get", side_effect=[redirect, record]) as get:
-        with patch("app.security.opsec.hardened_session", return_value=session):
-            info = get_whois_info("1.1.1.1")
+    with (
+        Session() as session,
+        patch.object(session, "get", side_effect=[redirect, record]) as get,
+        patch("app.security.opsec.hardened_session", return_value=session),
+    ):
+        info = get_whois_info("1.1.1.1")
 
     assert info["domain_name"] == "TEST-APNIC"
     assert [call.args[0] for call in get.call_args_list] == [
@@ -185,9 +188,12 @@ def test_rdap_rejects_a_referral_outside_trusted_https_origins(destination):
     redirect = Response()
     redirect.status_code = 302
     redirect.headers["Location"] = destination
-    with Session() as session, patch.object(session, "get", return_value=redirect) as get:
-        with patch("app.security.opsec.hardened_session", return_value=session):
-            info = get_whois_info("1.1.1.1")
+    with (
+        Session() as session,
+        patch.object(session, "get", return_value=redirect) as get,
+        patch("app.security.opsec.hardened_session", return_value=session),
+    ):
+        info = get_whois_info("1.1.1.1")
 
     assert "untrusted RDAP referral" in info
     get.assert_called_once_with("https://rdap.arin.net/registry/ip/1.1.1.1", allow_redirects=False)

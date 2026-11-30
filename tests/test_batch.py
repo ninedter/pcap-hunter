@@ -16,12 +16,12 @@ from app.pipeline.batch import (
 
 def create_pcap_result(
     filename: str,
-    ips: list[str] = None,
-    domains: list[str] = None,
-    ja3: list[str] = None,
-    flows: list[dict] = None,
+    ips: list[str] | None = None,
+    domains: list[str] | None = None,
+    ja3: list[str] | None = None,
+    flows: list[dict] | None = None,
     packet_count: int = 100,
-    error: str = None,
+    error: str | None = None,
 ) -> PCAPResult:
     """Helper to create test PCAPResult."""
     return PCAPResult(

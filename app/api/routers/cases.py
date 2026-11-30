@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -51,10 +52,8 @@ def _report_source_timestamp(analysis) -> float:
     stamp = analysis.sort_timestamp
     updated = getattr(analysis, "report_updated_at", None)
     if updated is not None:
-        try:
+        with contextlib.suppress(OverflowError, OSError, ValueError):
             stamp = max(stamp, updated.timestamp())
-        except (OverflowError, OSError, ValueError):
-            pass
     return stamp
 
 
@@ -218,13 +217,12 @@ def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(g
                 status_code=409,
                 detail={"code": "case_has_running_job", "job_id": row[0]},
             )
-        if row[1] == "queued":
-            if not cancel_queued_job(repo, row[0]):
-                # Lost the race: the job started between our SELECT and the CAS.
-                raise HTTPException(
-                    status_code=409,
-                    detail={"code": "case_has_running_job", "job_id": row[0]},
-                )
+        if row[1] == "queued" and not cancel_queued_job(repo, row[0]):
+            # Lost the race: the job started between our SELECT and the CAS.
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "case_has_running_job", "job_id": row[0]},
+            )
 
     if not repo.delete_case(case_id):
         if repo.get_case(case_id) is None:

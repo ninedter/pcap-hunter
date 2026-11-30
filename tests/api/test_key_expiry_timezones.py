@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -76,7 +76,7 @@ def test_offset_expiry_is_stored_as_the_same_instant(client):
 
     stored = get_key_repo().get_key_by_id(key["id"]).expires_at
     assert stored.tzinfo is None, "one stored form: naive local time"
-    assert as_aware(stored) == datetime(2099, 6, 1, 4, 0, tzinfo=timezone.utc)
+    assert as_aware(stored) == datetime(2099, 6, 1, 4, 0, tzinfo=UTC)
 
 
 @pytest.mark.parametrize("expires_at", ["tomorrow", "2027-13-45", "", "2027-01-01T25:00:00Z"])
@@ -125,7 +125,7 @@ def test_counts_and_expiring_window_mix_naive_and_aware_rows(tmp_path):
 
     repo = KeyRepository(db_path=str(tmp_path / "k.db"))
     now_local = datetime.now()
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     rows = {
         "naive-soon": now_local + timedelta(days=2),
         "aware-soon": now_utc + timedelta(days=3),
@@ -145,15 +145,15 @@ def test_counts_and_expiring_window_mix_naive_and_aware_rows(tmp_path):
 
 
 def test_status_properties_accept_both_forms():
-    soon = datetime.now(timezone.utc) + timedelta(days=1)
+    soon = datetime.now(UTC) + timedelta(days=1)
     assert APIKey(expires_at=soon).status == "expiring_soon"
     assert APIKey(expires_at=soon.astimezone().replace(tzinfo=None)).status == "expiring_soon"
-    assert APIKey(expires_at=datetime.now(timezone.utc) - timedelta(seconds=5)).is_active is False
+    assert APIKey(expires_at=datetime.now(UTC) - timedelta(seconds=5)).is_active is False
     assert APIKey(expires_at=datetime.now() + timedelta(days=30)).status == "active"
 
 
 def test_boundary_helpers_round_trip():
-    aware = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    aware = datetime(2030, 1, 1, tzinfo=UTC)
     assert as_aware(to_stored_local(aware)) == aware
     assert parse_key_timestamp("2030-01-01T00:00:00Z") == to_stored_local(aware)
     naive = datetime(2030, 1, 1, 9, 30)
@@ -236,7 +236,7 @@ def test_bad_row_already_in_the_database_expires_only_that_key(host_timezone, cl
 
 
 def test_in_memory_key_with_an_unrepresentable_expiry_reads_as_expired(host_timezone):
-    for value in (datetime(9999, 12, 31, 23, 59, 59), datetime(1, 1, 1), datetime(9999, 12, 31, tzinfo=timezone.utc)):
+    for value in (datetime(9999, 12, 31, 23, 59, 59), datetime(1, 1, 1), datetime(9999, 12, 31, tzinfo=UTC)):
         key = APIKey(expires_at=value)
         assert key.is_active is False and key.status == "expired"
         assert key.to_dict()["status"] == "expired"

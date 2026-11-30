@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import IO, cast
 
 from app import config as C
 from app.pipeline.carve import (
@@ -30,6 +31,7 @@ from app.pipeline.carve import (
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline
 from app.pipeline.tls_certs import (
     TSHARK_CERT_FIELDS,
+    Certificate,
     CertificateResults,
     certificate_from_tshark_line,
     extract_certificates_tshark,
@@ -185,7 +187,7 @@ class FusedSession:
         self.tls_phase = tls_phase
         self.carve_phase = carve_phase
         self.warnings: list[str] = []
-        self.certificates = CertificateResults()
+        self.certificates: list[Certificate] = CertificateResults()
         self.carved = CarveResults()
         self.carve_error: CarveError | None = None
         self.tls_skipped = False
@@ -411,7 +413,7 @@ class FusedSession:
 
             def _drain_stderr() -> None:
                 try:
-                    for err_line in proc.stderr:
+                    for err_line in cast("IO[str]", proc.stderr):
                         stderr_lines.append(err_line)
                 except (OSError, ValueError):  # pragma: no cover - pipe closed during kill
                     pass
@@ -488,7 +490,7 @@ class FusedSession:
                     try:
                         proc.wait(timeout=5)
                     except Exception:  # pragma: no cover - unkillable child / mocked wait
-                        pass
+                        logger.debug("Could not reap the stopped fused parser process")
             if stderr_thread is not None:
                 stderr_thread.join(timeout=5)
 

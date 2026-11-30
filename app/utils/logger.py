@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 class JSONFormatter(logging.Formatter):
@@ -23,7 +23,7 @@ class JSONFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         log_obj: dict = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
@@ -178,4 +178,4 @@ def log_runtime_error(msg: str):
         timestamp = datetime.now().strftime("%H:%M:%S")
         state["runtime_logs"].append(f"[{timestamp}] {msg}")
     except Exception:
-        pass  # session state unavailable from this thread — the log record above stands
+        logging.getLogger(__name__).debug("Could not append the runtime log to the Streamlit session")

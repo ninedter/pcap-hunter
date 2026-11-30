@@ -1,3 +1,4 @@
+import contextlib
 import ipaddress
 import json
 import logging
@@ -38,10 +39,8 @@ def _normalize_base_url(base_url: str, *, local_compatible: bool = False) -> str
         hostname = parsed.hostname or ""
         is_local = hostname.lower() in {"localhost", "host.docker.internal"}
         if not is_local:
-            try:
+            with contextlib.suppress(ValueError):
                 is_local = ipaddress.ip_address(hostname).is_private
-            except ValueError:
-                pass
         if is_local and hostname.lower() != "host.docker.internal":
             # Preserve credentials, port, path, and query while replacing only
             # the host component. IPv6 literals need brackets in netloc.
@@ -448,15 +447,15 @@ def _extract_yara_summary(yara_results: dict | None, max_items: int = 10) -> dic
         matches = []
         for r in yara_results.get("results", []):
             if r.get("has_matches"):
-                for m in r.get("matches", []):
-                    matches.append(
-                        {
-                            "file": r.get("file_name", ""),
-                            "rule": m.get("rule_name", ""),
-                            "severity": r.get("severity", "unknown"),
-                            "tags": m.get("rule_tags", []),
-                        }
-                    )
+                matches.extend(
+                    {
+                        "file": r.get("file_name", ""),
+                        "rule": m.get("rule_name", ""),
+                        "severity": r.get("severity", "unknown"),
+                        "tags": m.get("rule_tags", []),
+                    }
+                    for m in r.get("matches", [])
+                )
         summary["match_details"] = matches[:max_items]
 
     return summary
@@ -1500,15 +1499,17 @@ def generate_report(
                 break
             request_options = {"timeout": min(120.0, remaining)} if deadline_monotonic is not None else {}
             resp = call_until_deadline(
-                lambda: client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": fitted.system},
-                        {"role": "user", "content": fitted.user},
-                    ],
-                    max_tokens=output_token_budget(context_window_tokens, max_tokens),
-                    temperature=0.0,
-                    **request_options,
+                lambda fitted=fitted, max_tokens=max_tokens, request_options=request_options: (
+                    client.chat.completions.create(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": fitted.system},
+                            {"role": "user", "content": fitted.user},
+                        ],
+                        max_tokens=output_token_budget(context_window_tokens, max_tokens),
+                        temperature=0.0,
+                        **request_options,
+                    )
                 ),
                 deadline_monotonic,
                 close=getattr(client, "close", http_client.close),

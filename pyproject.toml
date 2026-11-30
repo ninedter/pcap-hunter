@@ -35,8 +35,11 @@ line-length = 120
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "G", "I", "W"]
-ignore = []
+select = ["E", "F", "G", "I", "W", "UP", "B", "SIM", "S110", "B904", "B905", "RUF013", "PERF401"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI uses marker objects as parameter defaults to register injection and uploads.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File"]
 
 [tool.ruff.lint.isort]
 # Fixed so import grouping does not depend on which directories a build context contains.
@@ -48,8 +51,64 @@ known-first-party = ["app", "docker", "scripts", "tests"]
 # Import after sys.path modification
 "tests/test_llm_client.py" = ["E402"]
 
+# TODO(p3-lint-pass2): remove after p5-sec1b
+"app/agents/provenance.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/agents/supervisor.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/contracts/analysis.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/contracts/ui.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/pipeline/runner.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/pipeline/yara_scan.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/services/capture_job.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/services/capture_transfer.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/services/job_container.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/services/job_worker.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/services/jobs.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"app/services/upload_attempts.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/acceptance/test_native_job_container.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/api/test_job_recovery.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/api/test_queue.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/test_capture_transfer.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/test_finalize_analysis.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/test_job_container.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/test_jobs_service.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+"tests/test_ui_openapi.py" = ["UP", "B", "SIM", "S110", "RUF013", "PERF401"]
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
 skip-magic-trailing-comma = false
 line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.13"
+files = ["app/pipeline", "app/api"]
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+# Resolve types from local dependencies while reporting diagnostics only in the selected packages.
+follow_imports = "silent"
+# Third-party stubs are optional. Installed typed packages are still checked.
+ignore_missing_imports = true
+# TODO(p3-lint-pass2): remove after p5-sec1b
+exclude = [
+    '^app/agents/provenance\.py$',
+    '^app/agents/supervisor\.py$',
+    '^app/contracts/analysis\.py$',
+    '^app/contracts/ui\.py$',
+    '^app/pipeline/runner\.py$',
+    '^app/pipeline/yara_scan\.py$',
+    '^app/services/capture_job\.py$',
+    '^app/services/capture_transfer\.py$',
+    '^app/services/job_container\.py$',
+    '^app/services/job_worker\.py$',
+    '^app/services/jobs\.py$',
+    '^app/services/upload_attempts\.py$',
+    '^tests/acceptance/test_native_job_container\.py$',
+    '^tests/api/test_job_recovery\.py$',
+    '^tests/api/test_queue\.py$',
+    '^tests/test_capture_transfer\.py$',
+    '^tests/test_finalize_analysis\.py$',
+    '^tests/test_job_container\.py$',
+    '^tests/test_jobs_service\.py$',
+    '^tests/test_ui_openapi\.py$',
+]

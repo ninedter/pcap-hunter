@@ -10,8 +10,9 @@ via the ``Progress`` protocol.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol
+from typing import Literal, Protocol
 
 EventKind = Literal["phase_start", "phase_set", "phase_done", "overall"]
 WARNING_JOB_DEADLINE = "job_deadline"

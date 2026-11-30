@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -235,7 +236,7 @@ def create_app() -> FastAPI:
             code = detail.get("code", "http_error")
             title = detail.get("title", _title_for_status(exc.status_code))
             detail_text = detail.get("detail", "")
-            extras = {k: v for k, v in detail.items() if k not in {"code", "title", "detail"}}
+            extras: dict[str, Any] = {k: v for k, v in detail.items() if k not in {"code", "title", "detail"}}
         else:
             code = (
                 re.sub(r"[^a-z0-9_.\-]+", "_", detail.lower()).strip("_") if isinstance(detail, str) else "http_error"

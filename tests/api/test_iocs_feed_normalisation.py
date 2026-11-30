@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -69,7 +69,7 @@ def test_stix_timestamps_are_utc_z_for_aware_and_legacy_naive_rows():
     assert _stix_timestamp("2026-08-01T02:00:00Z") == "2026-08-01T02:00:00.000Z"
     # Legacy rows were written by naive datetime.now(): local time.
     local = datetime(2026, 8, 1, 10, 0, 0)
-    expected = local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    expected = local.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     assert _stix_timestamp(local.isoformat()) == expected
     assert _stix_timestamp(None) == "1970-01-01T00:00:00.000Z"
     assert _stix_timestamp("garbage") == "1970-01-01T00:00:00.000Z"
@@ -113,7 +113,7 @@ def test_invalid_cursor_is_rejected_with_422(client, path, cursor):
 
 def test_legacy_numeric_cursor_still_pages(client):
     for index in range(3):
-        _seed(datetime(2026, 4, 27, 12, index, tzinfo=timezone.utc), f"d{index}.example")
+        _seed(datetime(2026, 4, 27, 12, index, tzinfo=UTC), f"d{index}.example")
 
     first = client.get("/api/v1/iocs.json", params={"limit": 2}, headers=FEED).json()
     assert first["next_cursor"].startswith("v1.")
@@ -132,7 +132,7 @@ def test_unparseable_since_is_rejected_with_422(client, since):
 
 
 def test_since_compares_instants_across_naive_and_offset_rows(client):
-    cutoff = datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc)
+    cutoff = datetime(2026, 8, 1, 12, 0, tzinfo=UTC)
     # Aware row one hour BEFORE the cutoff, written with a +14:00 offset: as
     # text ("2026-08-02T01:00...") it sorts after the cutoff and used to leak in.
     _seed((cutoff - timedelta(hours=1)).astimezone(timezone(timedelta(hours=14))), "before-aware.example")
@@ -159,7 +159,7 @@ def test_query_iocs_rejects_a_bad_since_instead_of_ignoring_it(client):
 
 
 def test_cursor_keeps_original_page_membership_during_inserts(client):
-    at = datetime(2026, 4, 27, tzinfo=timezone.utc)
+    at = datetime(2026, 4, 27, tzinfo=UTC)
     _seed(at, "tie.example", IOCType.DOMAIN)
     _seed(at, "tie.example", IOCType.URL)
     _seed(at, "z.example")

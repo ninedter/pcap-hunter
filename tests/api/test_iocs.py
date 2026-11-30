@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -177,14 +177,14 @@ def test_iocs_pagination(client):
 
 
 def test_http_date_treats_naive_as_local():
-    from datetime import datetime, timezone
+    from datetime import datetime
     from email.utils import parsedate_to_datetime
 
     from app.api.routers.iocs import _http_date
 
     naive = datetime(2026, 6, 11, 13, 12, 46)
     out = _http_date(naive.isoformat())
-    expected = naive.astimezone(timezone.utc)  # local -> utc
+    expected = naive.astimezone(UTC)  # local -> utc
     assert parsedate_to_datetime(out) == expected
 
 

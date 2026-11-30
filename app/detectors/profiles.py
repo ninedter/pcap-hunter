@@ -9,7 +9,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import yaml
 
@@ -57,6 +57,43 @@ class DetectionProfile:
     thresholds: dict[str, Any]
     sha256: str
     path: Path
+
+    @overload
+    def get(self, name: Literal["c2_ports"]) -> list[int]: ...
+
+    @overload
+    def get(
+        self,
+        name: Literal[
+            "dns_tunnel_min_subdomains",
+            "fast_flux_unique_ips",
+            "beacon_min_samples",
+            "flow_asymmetry_min_bytes",
+            "http_rare_user_agent_max_uses",
+        ],
+    ) -> int: ...
+
+    @overload
+    def get(
+        self,
+        name: Literal[
+            "dga_score_threshold",
+            "dga_confirmed_threshold",
+            "dga_entropy_ratio_threshold",
+            "dns_tunnel_score_threshold",
+            "dns_tunnel_confirmed_threshold",
+            "fast_flux_score_threshold",
+            "fast_flux_confirmed_threshold",
+            "beacon_min_interval_seconds",
+            "beacon_web_port_prior",
+            "beacon_finding_score",
+            "flow_asymmetry_ratio",
+            "flow_asymmetry_elevated_ratio",
+        ],
+    ) -> float: ...
+
+    @overload
+    def get(self, name: str) -> int | float | list[int]: ...
 
     def get(self, name: str) -> int | float | list[int]:
         return self.thresholds[name]

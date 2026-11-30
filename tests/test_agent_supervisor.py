@@ -185,7 +185,7 @@ def test_image_volume_and_seccomp_requirements_fail_closed(monkeypatch):
         engine = Engine()
         original = engine.json
 
-        def altered(method, path, payload=None):
+        def altered(method, path, payload=None, *, original=original, changed=changed):
             result = original(method, path, payload)
             if changed == "volume" and path.startswith("/volumes/"):
                 return {"Labels": {"com.docker.compose.project": "other"}}

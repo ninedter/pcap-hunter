@@ -106,8 +106,10 @@ def apply_isolated_environment(runtime_root: Path, source: str | None = None) ->
 def install_isolated_app(repo_root: Path, runtime_root: Path, dist_index: Path | None = None) -> None:
     """Copy the application into ``runtime_root`` and overlay the built bundle.
 
-    The copy does not include the worktree ``data`` directory, and it replaces
-    ``app/web/static`` so a developer's currently served files stay untouched.
+    The copy does not include the worktree ``data`` directory. It does include
+    ``config/detection-profiles``, which the isolated application loads from
+    its own tree, and it replaces ``app/web/static`` so a developer's currently
+    served files stay untouched.
 
     Args:
         repo_root: Checkout that contains ``app`` and the frontend bundle.
@@ -139,6 +141,7 @@ def install_isolated_app(repo_root: Path, runtime_root: Path, dist_index: Path |
     if static_dir.exists():
         shutil.rmtree(static_dir)
     shutil.copytree(index.parent, static_dir)
+    _install_detection_profiles(repo_root, runtime_root)
     nested_data = runtime_root / "data"
     if nested_data.exists():
         for child in nested_data.iterdir():
@@ -146,6 +149,26 @@ def install_isolated_app(repo_root: Path, runtime_root: Path, dist_index: Path |
                 child.unlink()
             else:
                 shutil.rmtree(child)
+
+
+def _install_detection_profiles(repo_root: Path, runtime_root: Path) -> None:
+    """Copy detector profiles next to the isolated application.
+
+    ``load_detection_profile`` reads ``<app parent>/config/detection-profiles``.
+    The parent of the copied package is the runtime root, so the worktree file
+    is not visible after the server changes directory.
+
+    Args:
+        repo_root: Checkout that contains ``config/detection-profiles``.
+        runtime_root: Directory that will contain the copied ``app`` package.
+    """
+    source = repo_root / "config" / "detection-profiles"
+    target = runtime_root / "config" / "detection-profiles"
+    if target.exists():
+        shutil.rmtree(target)
+    if not source.is_dir():
+        return
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), symlinks=False)
 
 
 def assert_loaded_paths_are_isolated(runtime_root: Path) -> None:
@@ -212,6 +235,10 @@ def main() -> None:
     apply_isolated_environment(runtime_root, source)
     logger.info("Using isolated runtime %s", runtime_root)
     install_isolated_app(_REPO_ROOT, runtime_root, _DIST_INDEX)
+    profile = runtime_root / "config" / "detection-profiles" / "default.yaml"
+    if not profile.is_file():
+        logger.error("Detection profile is missing at %s", profile)
+        raise SystemExit(1)
     os.chdir(runtime_root)
     sys.path.insert(0, str(runtime_root))
     assert_loaded_paths_are_isolated(runtime_root)

@@ -39,7 +39,11 @@ test.describe("workbench smokes", () => {
 
     const completed = page.getByText("Analysis completed and was autosaved to its case.");
     const failed = page.getByText("Analysis failed", { exact: true });
-    await expect(completed.or(failed)).toBeVisible({ timeout: 150_000 });
+    const rejected = page.getByText("invalid_run_settings");
+    await expect(completed.or(failed).or(rejected)).toBeVisible({ timeout: 150_000 });
+    if (await rejected.isVisible()) {
+      throw new Error("Upload was rejected: invalid_run_settings");
+    }
     if (await failed.isVisible()) {
       throw new Error(`Analysis failed:\n${await page.locator(".run-layout").innerText()}`);
     }

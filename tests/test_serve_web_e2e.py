@@ -124,6 +124,9 @@ def test_isolated_copy_does_not_use_or_replace_worktree_data(tmp_path: Path, mon
         conn.execute("CREATE TABLE cases (id TEXT)")
         conn.execute("INSERT INTO cases (id) VALUES ('live')")
 
+    profile = repo / "config" / "detection-profiles"
+    profile.mkdir(parents=True)
+    (profile / "default.yaml").write_text("name: default\n", encoding="utf-8")
     dist = repo / "prototype-friendly-ui" / "dist" / "client"
     dist.mkdir(parents=True)
     (dist / "index.html").write_text("<html>bundle</html>", encoding="utf-8")
@@ -134,6 +137,7 @@ def test_isolated_copy_does_not_use_or_replace_worktree_data(tmp_path: Path, mon
 
     assert (runtime / "app" / "web" / "static" / "index.html").read_text(encoding="utf-8") == "<html>bundle</html>"
     assert not (runtime / "app" / "web" / "static" / "old.js").exists()
+    assert (runtime / "config" / "detection-profiles" / "default.yaml").read_text(encoding="utf-8") == "name: default\n"
     assert not (runtime / "data" / "cases.db").exists()
     assert (static / "old.js").read_text(encoding="utf-8") == "developer bundle"
     assert database.is_file()

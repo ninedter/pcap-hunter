@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test as playwrightTest } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +6,16 @@ import { fileURLToPath } from "node:url";
 import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js";
 
 const tinyPcap = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/tiny.pcap");
+
+const test = playwrightTest.extend({
+  baseURL: async ({}, use) => {
+    const port = Number(process.env.PCAP_HUNTER_E2E_BOUND_PORT);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("The smoke server did not announce its bound loopback port.");
+    }
+    await use(`http://127.0.0.1:${port}`);
+  },
+});
 
 let uploadedAnalysisId = "";
 

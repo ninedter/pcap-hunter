@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import socket
 import sqlite3
 import sys
 from pathlib import Path
@@ -250,3 +251,21 @@ def test_missing_bundle_exits_before_serving(tmp_path: Path) -> None:
         serve.install_isolated_app(repo, runtime, tmp_path / "missing" / "index.html")
     assert raised.value.code == 1
     assert not (runtime / "app").exists()
+
+
+def test_preferred_port_stays_bound_and_a_second_server_falls_back() -> None:
+    with serve.bind_loopback_socket(None) as probe:
+        preferred = probe.getsockname()[1]
+
+    with serve.bind_loopback_socket(str(preferred)) as first:
+        assert first.getsockname() == ("127.0.0.1", preferred)
+        with serve.bind_loopback_socket(str(preferred)) as second:
+            alternate = second.getsockname()[1]
+            assert second.getsockname()[0] == "127.0.0.1"
+            assert alternate != preferred
+            for port in (preferred, alternate):
+                with socket.socket() as competing_socket, pytest.raises(OSError):
+                    competing_socket.bind(("127.0.0.1", port))
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", preferred))

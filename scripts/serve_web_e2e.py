@@ -17,9 +17,11 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 
@@ -188,17 +190,31 @@ def assert_loaded_paths_are_isolated(runtime_root: Path) -> None:
     resolved.assert_safe_database_locations()
 
 
-def free_loopback_port() -> int:
-    """Return an unused 127.0.0.1 port.
+@contextmanager
+def bind_loopback_socket(preferred: str | None) -> Iterator[socket.socket]:
+    """Keep the socket bound until Uvicorn takes ownership.
 
-    Returns:
-        A port number the kernel just released. The caller binds it promptly.
+    Args:
+        preferred: Requested port, or None for a kernel-assigned port.
+
+    Yields:
+        The bound loopback socket. An unusable preference falls back to port 0.
     """
-    import socket
+    try:
+        port = int(preferred or "0")
+    except ValueError:
+        port = 0
+    if not 0 <= port <= 65535:
+        port = 0
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            if not port:
+                raise
+            sock.bind(("127.0.0.1", 0))
+        yield sock
 
 
 def main() -> None:
@@ -225,12 +241,19 @@ def serve_workbench(runtime_root: Path) -> None:
     os.chdir(runtime_root)
     sys.path.insert(0, str(runtime_root))
     assert_loaded_paths_are_isolated(runtime_root)
-    preferred = os.environ.get("PCAP_HUNTER_E2E_PORT")
-    port = int(preferred) if preferred else free_loopback_port()
-    logger.info("Serving PCAP Hunter workbench at http://127.0.0.1:%s/", port)
     import uvicorn
 
-    uvicorn.run("app.web.app:create_app", factory=True, host="127.0.0.1", port=port, log_level="info")
+    class SmokeServer(uvicorn.Server):
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started:
+                logger.info("PCAP Hunter smoke server listening on http://127.0.0.1:%s", self.config.port)
+
+    with bind_loopback_socket(os.environ.get("PCAP_HUNTER_E2E_PORT")) as listener:
+        config = uvicorn.Config(
+            "app.web.app:create_app", factory=True, host="127.0.0.1", port=listener.getsockname()[1], log_level="info"
+        )
+        SmokeServer(config).run(sockets=[listener])
 
 
 def _exit_on_term(signum: int, _frame: FrameType | None) -> None:

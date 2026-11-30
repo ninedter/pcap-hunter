@@ -16,6 +16,12 @@ expected:
     dst: 93.184.216.34
     ja3: 6734f37431670b3ab4292b8f60f29984
   exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
 limitations:
 - Tests detector reachability beyond early samples, not UI payload rendering or packet
   lineage.

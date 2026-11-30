@@ -572,13 +572,15 @@ def test_worker_beacon_records_round_trip(tmp_path, monkeypatch):
     assert persisted.session_artifacts["zeek_tables"] == {"conn": [{"uid": "x"}]}
 
 
-def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial_log", [True, False])
+def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path, monkeypatch, partial_log):
     import app.pipeline.runner as runner_mod
     from app.pipeline.progress import JobDeadline
     from app.pipeline.runner import PipelineResult
 
     ssl_log = tmp_path / "ssl.log"
-    ssl_log.write_text('{"id.orig_h":"10.0.0.1","ja3":"51c64c77e60f3980eea90869b68c58a8"}\n{broken json\n')
+    if partial_log:
+        ssl_log.write_text('{"id.orig_h":"10.0.0.1","ja3":"51c64c77e60f3980eea90869b68c58a8"}\n{broken json\n')
 
     def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
         assert isinstance(options.deadline, JobDeadline)
@@ -620,7 +622,7 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     persisted = repo.get_analysis(result["analysis_id"])
     assert persisted.session_artifacts["evidence_provenance"]["egress"] == egress
     assert persisted.session_artifacts["ja3_coverage"] == "unavailable"
-    assert len(persisted.session_artifacts["ja3_records"]) == 1
+    assert len(persisted.session_artifacts["ja3_records"]) == int(partial_log)
     assert "ja3_unavailable" in persisted.session_artifacts["pipeline_warnings"]
 
 

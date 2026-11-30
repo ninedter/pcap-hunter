@@ -246,6 +246,11 @@ class STIXExporter:
                 "id": sco_id,
                 "hashes": {hash_type: ioc.value},
             }
+            # files.log context (conn uids and hosts) is not a STIX file field.
+            # Keep it on the observable so a consumer that drops indicator
+            # descriptions still sees which transfer the digest came from.
+            if ioc.context.startswith("Zeek files.log"):
+                sco["x_pcap_hunter_context"] = ioc.context
 
         return sco
 

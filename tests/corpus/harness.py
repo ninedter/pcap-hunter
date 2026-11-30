@@ -13,16 +13,33 @@ import yaml
 
 from app import config as C
 from app.analysis.correlation import correlate_indicators
-from app.analysis.flow_analysis import detect_flow_asymmetry
+from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.dns_analysis import analyze_dns
+from app.pipeline.http_analysis import analyze_http
 from app.pipeline.runner import ZEEK_ANALYZED_LOGS
 from app.pipeline.tls_certs import analyze_certificates, certificate_alerts_from_analysis
 from app.pipeline.zeek import extract_ja3_from_zeek_tables, load_zeek_any, merge_zeek_dns
+from app.pipeline.zeek_files import extract_file_hashes, preferred_hash
+from app.pipeline.zeek_notice import analyze_notices
 from app.threat_intel.attack_mapping import ATTACKMapper
 
 CORPUS_ROOT = Path(__file__).resolve().parent
-DETECTORS = ("beacon", "dga", "dns_tunnel", "fast_flux", "tls_cert_alerts", "ja3_malware", "exfil")
+DETECTORS = (
+    "beacon",
+    "dga",
+    "dns_tunnel",
+    "fast_flux",
+    "tls_cert_alerts",
+    "ja3_malware",
+    "exfil",
+    "zeek_notice",
+    "zeek_file_hash",
+    "http_ip_host",
+    "http_suspicious_ua",
+    "http_periodic_post",
+    "http_basic_auth",
+)
 _FIELD_ORDER = {
     "beacon": ("src", "dst", "port"),
     "dga": ("domain",),
@@ -31,7 +48,14 @@ _FIELD_ORDER = {
     "tls_cert_alerts": ("dst_ip", "type"),
     "ja3_malware": ("src", "dst", "ja3"),
     "exfil": ("src", "dst"),
+    "zeek_notice": ("note", "src", "dst"),
+    "zeek_file_hash": ("hash",),
+    "http_ip_host": ("src", "dst", "host"),
+    "http_suspicious_ua": ("src", "dst", "user_agent"),
+    "http_periodic_post": ("src", "dst", "uri"),
+    "http_basic_auth": ("src", "dst", "host"),
 }
+_LOWER_FIELDS = {"domain", "ja3", "host", "user_agent", "uri", "hash", "username"}
 
 
 @dataclass(frozen=True)
@@ -62,7 +86,7 @@ def _identity(detector: str, item: Any) -> tuple[str, ...]:
         return (item.lower(),)
     if not isinstance(item, dict) or set(item) != set(fields):
         raise ValueError(f"{detector} label must contain exactly {fields}: {item!r}")
-    return tuple(str(item[field]).lower() if field in {"domain", "ja3"} else str(item[field]) for field in fields)
+    return tuple(str(item[field]).lower() if field in _LOWER_FIELDS else str(item[field]) for field in fields)
 
 
 def _expected(labels: dict[str, Any]) -> dict[str, frozenset[tuple[str, ...]]]:
@@ -152,8 +176,11 @@ def evaluate_case(labels_path: Path) -> CaseResult:
     dns_analysis = analyze_dns(zeek_tables)
     tls_analysis = analyze_certificates(pcap_path=None, zeek_tables=zeek_tables)
     beacon_df = rank_beaconing(features["flows"], top_n=20)
-    asymmetry = detect_flow_asymmetry(features["flows"])
+    asymmetry = detect_flow_asymmetry(features["flows"], http_rows=http_rows_for_asymmetry(features, zeek_tables))
     _, ja3_analysis = extract_ja3_from_zeek_tables(log_paths)
+    notice_analysis = analyze_notices(zeek_tables.get("notice.log"))
+    file_analysis = extract_file_hashes(zeek_tables.get("files.log"))
+    http_analysis = analyze_http(zeek_tables.get("http.log"))
 
     observed = {
         "beacon": frozenset(
@@ -175,6 +202,25 @@ def evaluate_case(labels_path: Path) -> CaseResult:
             (str(row["src"]), str(row["dst"]), str(row["ja3"]).lower()) for row in ja3_analysis.get("malware_ja3", [])
         ),
         "exfil": frozenset((row.src, row.dst) for row in asymmetry if row.is_suspicious),
+        "zeek_notice": frozenset(
+            (str(row["note"]), str(row["src"]), str(row["dst"])) for row in notice_analysis.get("findings", [])
+        ),
+        "zeek_file_hash": frozenset(
+            (preferred_hash(row).lower(),) for row in file_analysis.get("files", []) if preferred_hash(row)
+        ),
+        "http_ip_host": frozenset(
+            (str(row["src"]), str(row["dst"]), str(row["host"]).lower()) for row in http_analysis["ip_literal_hosts"]
+        ),
+        "http_suspicious_ua": frozenset(
+            (str(row["src"]), str(row["dst"]), str(row["user_agent"]).lower())
+            for row in http_analysis["suspicious_user_agents"]
+        ),
+        "http_periodic_post": frozenset(
+            (str(row["src"]), str(row["dst"]), str(row["uri"]).lower()) for row in http_analysis["periodic_posts"]
+        ),
+        "http_basic_auth": frozenset(
+            (str(row["src"]), str(row["dst"]), str(row["host"]).lower()) for row in http_analysis["basic_auth"]
+        ),
     }
 
     # These are not scored as independent detectors, but passing the real stage
@@ -185,6 +231,8 @@ def evaluate_case(labels_path: Path) -> CaseResult:
         dns_analysis=dns_analysis,
         tls_analysis=tls_analysis,
         asymmetry_results=asymmetry,
+        http_analysis=http_analysis,
+        notice_analysis=notice_analysis,
     )
     attack = ATTACKMapper().map_analysis(
         features=features,

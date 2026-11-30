@@ -225,11 +225,13 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
     st.session_state["port_anomalies"] = None
     try:
         from app.analysis.correlation import correlate_indicators
-        from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+        from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
 
         flows = features.get("flows") or []
         if flows:
-            st.session_state["flow_asymmetry"] = detect_flow_asymmetry(flows)
+            st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
+                flows, http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables"))
+            )
             st.session_state["port_anomalies"] = detect_port_anomalies(flows)
         rebuilt = []
         for analysis in analyses:
@@ -237,11 +239,18 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
                 continue
             analysis_features = analysis.features or {}
             analysis_flows = analysis_features.get("flows") or []
+            artifacts = analysis.session_artifacts or {}
             if len(analyses) == 1:
                 asymmetry = st.session_state["flow_asymmetry"] or []
             else:
-                asymmetry = detect_flow_asymmetry(analysis_flows) if analysis_flows else []
-            artifacts = analysis.session_artifacts or {}
+                asymmetry = (
+                    detect_flow_asymmetry(
+                        analysis_flows,
+                        http_rows=http_rows_for_asymmetry(analysis_features, artifacts.get("zeek_tables")),
+                    )
+                    if analysis_flows
+                    else []
+                )
             beacons = artifacts.get("beacon_records") or analysis_features.get("beacon_records") or []
             rebuilt.extend(
                 correlate_indicators(

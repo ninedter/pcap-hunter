@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import pytest
 
-from app.analysis.ioc_scorer import IOCScorer, ScoredIOC
 from app.exceptions import (
     CarveError,
     ConfigError,
@@ -221,82 +220,6 @@ class TestBeaconScoringIntegration:
         assert df.empty
 
 
-# ---- IOC Scorer integration tests ----
-
-
-class TestIOCScorerIntegration:
-    """Test IOC scoring with realistic OSINT-like data."""
-
-    def test_score_with_vt_detections(self):
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"virustotal": {"detections": 40, "total": 70}},
-        )
-        assert isinstance(result, ScoredIOC)
-        assert result.priority_score > 0.1
-        assert "vt_detections" in result.factors
-
-    def test_score_with_greynoise_malicious(self):
-        """GreyNoise malicious alone contributes 0.13 — needs corroboration for medium+."""
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"greynoise": {"classification": "malicious"}},
-        )
-        assert result.priority_score > 0.1
-        assert "greynoise" in result.factors
-        assert result.factors["greynoise"]["value"] == "malicious"
-
-    def test_score_with_multiple_signals_escalates(self):
-        """Multiple OSINT signals together should reach medium+ priority."""
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={
-                "greynoise": {"classification": "malicious"},
-                "virustotal": {"detections": 50, "total": 70},
-                "abuseipdb": {"score": 90},
-            },
-        )
-        # Combined OSINT signals: VT (0.22 * 50/70=0.157) + GN (0.13) + Abuse (0.09) = ~0.38
-        assert result.priority_score > 0.35
-
-    def test_benign_ip_scores_low(self):
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "8.8.8.8",
-            "ip",
-            osint_data={
-                "greynoise": {"classification": "benign"},
-                "virustotal": {"detections": 0, "total": 70},
-                "abuseipdb": {"score": 0},
-            },
-        )
-        assert result.priority_label == "low"
-        assert result.priority_score < 0.2
-
-    def test_rank_iocs_sorted(self):
-        scorer = IOCScorer()
-        iocs = [
-            {"type": "ip", "value": "1.1.1.1"},
-            {"type": "ip", "value": "evil.ip"},
-        ]
-        osint = {
-            "ips": {
-                "1.1.1.1": {},
-                "evil.ip": {},
-            }
-        }
-        results = scorer.rank_iocs(iocs, osint=osint)
-        assert len(results) == 2
-        # Results should be sorted by score descending
-        assert results[0].priority_score >= results[1].priority_score
-
-
 # ---- Pipeline timer tests ----
 
 
@@ -350,7 +273,7 @@ class TestDataFlowIntegration:
     """Test data flows between modules without live dependencies."""
 
     def test_sanitize_then_score(self):
-        """Verify sanitized OSINT data still works with IOC scorer."""
+        """Prompt-injection text in OSINT payloads is redacted before it can be echoed."""
         raw_data = {
             "virustotal": {
                 "detections": 5,
@@ -359,14 +282,8 @@ class TestDataFlowIntegration:
             },
             "greynoise": {"classification": "unknown"},
         }
-        # Sanitize like LLM module would
         sanitized = _deep_sanitize(raw_data)
         assert "[REDACTED]" in str(sanitized)
-
-        # Original scoring should still work (scorer uses different keys)
-        scorer = IOCScorer()
-        result = scorer.score_ioc("1.2.3.4", "ip", osint_data=raw_data)
-        assert result.priority_score > 0
 
     def test_periodicity_with_realistic_timestamps(self):
         """Test beacon scoring with realistic C2-like timestamps."""

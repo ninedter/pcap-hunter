@@ -11,6 +11,12 @@ expected:
   tls_cert_alerts: []
   ja3_malware: []
   exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
 limitations:
-- Only five sessions are present; the current score may stay below the 0.5 consumer
-  gate.
+- Five sessions over four days. The long window, not the packet count, is what clears
+  the 0.5 consumer gate.

@@ -8,5 +8,13 @@ expected:
   tls_cert_alerts: []
   ja3_malware: []
   exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
 limitations:
-- The .test name is synthetic and has no real CDN allowlist entry.
+- The pool is recycled across more responses than it has addresses, so the stable-pool
+  penalty applies. A single pass that introduces a fixed set and then stops is not
+  suppressed. The penalty does not use a CDN name list.

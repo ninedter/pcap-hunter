@@ -164,6 +164,87 @@ def test_finalization_persists_findings_even_without_an_llm(tmp_path):
     assert saved.iocs
 
 
+def _finalize(tmp_path, name: str, flows: list[dict], features: dict):
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.database.models import Case
+    from app.database.repository import CaseRepository
+    from app.services.analysis import finalize_analysis
+
+    repo = CaseRepository(db_path=str(tmp_path / f"{name}.db"))
+    case_id = repo.create_case(Case(title=name))
+    source = FinalizationInput(
+        case_id=case_id,
+        pcap_path="capture.pcap",
+        pcap_hash="d" * 64,
+        packet_count=10,
+        features=features | {"flows": flows},
+        osint={},
+        yara_results=None,
+        dns_analysis=None,
+        tls_analysis=None,
+        beacon_records=[],
+        zeek_tables={},
+        zeek_log_paths={},
+        ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
+        carved_items=[],
+        stages_run=["pyshark_pass"],
+        warnings=[],
+        duration_seconds=1.0,
+        report="",
+        provenance=None,
+        rdns_map={},
+    )
+    analysis = finalize_analysis(source, repo=repo)
+    return repo.get_analysis(analysis.id)
+
+
+def _asymmetry(saved, destination: str) -> list[dict]:
+    return [
+        signal
+        for result in saved.correlations or []
+        if result["indicator"] == destination
+        for signal in result["signals"]
+        if signal["name"] == "flow_asymmetry"
+    ]
+
+
+def test_saved_named_upload_discount_does_not_hide_a_large_theft(tmp_path):
+    """The corpus harness is not the saved path. Finalization has to see the HTTP rows."""
+    client = "10.17.0.5"
+    backup = "93.184.216.34"
+    theft = "93.184.216.36"
+
+    def pair(dst: str, outbound: int) -> list[dict]:
+        return [
+            {"src": client, "dst": dst, "count": 3, "bytes": outbound, "pkt_lens": [120, 120, 120]},
+            {"src": dst, "dst": client, "count": 2, "bytes": 10_000, "pkt_lens": [80, 80]},
+        ]
+
+    named = {
+        "id.orig_h": client,
+        "id.resp_h": backup,
+        "method": "POST",
+        "host": "backup.service.test",
+        "status_code": 200,
+        "uri": "/archive",
+    }
+    huge = dict(named, **{"id.resp_h": theft, "host": "drop.unknown.test", "uri": "/put"})
+    artifacts = {"artifacts": {"ips": [backup, theft], "domains": []}}
+
+    saved_backup = _finalize(tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]})
+    assert _asymmetry(saved_backup, backup) == []
+
+    saved_raw = _finalize(tmp_path, "raw", pair(backup, 48_000_000), dict(artifacts))
+    raw_signals = _asymmetry(saved_raw, backup)
+    assert len(raw_signals) == 1
+    assert raw_signals[0]["score"] > 0.3
+
+    saved_theft = _finalize(tmp_path, "theft", pair(theft, 180_000_000), artifacts | {"http_exfil_rows": [huge]})
+    theft_signals = _asymmetry(saved_theft, theft)
+    assert len(theft_signals) == 1
+    assert theft_signals[0]["score"] > 0.5
+
+
 def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
     from app.contracts.analysis import FinalizationInput, Ja3Evidence
     from app.services.analysis import finalize_analysis, update_analysis_report

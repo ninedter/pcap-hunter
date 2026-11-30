@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import subprocess
+import sys
 import threading
 import time
 from unittest.mock import MagicMock, patch
 
 import plotly.graph_objects as go
+import pytest
 
 from app import config as C
 from app.reports import chart_images
@@ -19,12 +23,18 @@ def _fresh_cache() -> None:
     chart_images._kaleido_available.cache_clear()
 
 
+def _assert_process_group_dead(pgid: int) -> None:
+    """Assert no process remains alive in process group ``pgid`` (POSIX)."""
+    if os.name != "posix":
+        return
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pgid, 0)
+
+
 class TestKaleidoAvailability:
     def test_charts_available_when_kaleido_missing(self):
         _fresh_cache()
         with patch.dict("sys.modules", {"kaleido": None}):
-            # With kaleido patched to None, the import inside _kaleido_available
-            # should raise ImportError and return False.
             with patch.object(chart_images, "_kaleido_available", return_value=False):
                 assert chart_images.charts_available() is False
 
@@ -33,28 +43,24 @@ class TestKaleidoAvailability:
         with patch.object(chart_images, "_kaleido_available", return_value=True):
             assert chart_images.charts_available() is True
 
-    def test_availability_probe_is_bounded_when_chrome_startup_hangs(self, monkeypatch):
-        """_kaleido_available() must never hang indefinitely if Chrome startup stalls."""
-        import kaleido
-
+    def test_availability_probe_is_bounded_when_worker_hangs(self, monkeypatch):
+        """_kaleido_available() must bound startup and kill the hung worker process group."""
         _fresh_cache()
-        closed = []
+        pgids: list[int] = []
+        hang_script = (
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "time.sleep(60)\n"
+        )
+        real_popen = subprocess.Popen
 
-        class _HangingKaleido:
-            def __init__(self, **kwargs):
-                self.subprocess = MagicMock()
-                self.subprocess.poll.return_value = None
+        def spy_popen(cmd, **kwargs):
+            proc = real_popen([sys.executable, "-I", "-c", hang_script], **kwargs)
+            pgids.append(proc.pid)
+            return proc
 
-            async def __aenter__(self):
-                await asyncio.sleep(10)
-                return self
-
-            async def close(self):
-                closed.append(True)
-
-        monkeypatch.setattr(C, "KALEIDO_START_TIMEOUT_SECONDS", 0.15)
-        monkeypatch.setattr(C, "KALEIDO_CLOSE_TIMEOUT_SECONDS", 0.2)
-        monkeypatch.setattr(kaleido, "Kaleido", _HangingKaleido)
+        monkeypatch.setattr(C, "KALEIDO_BATCH_TIMEOUT_SECONDS", 0.25)
+        monkeypatch.setattr(chart_images.subprocess, "Popen", spy_popen)
 
         t0 = time.monotonic()
         available = chart_images.charts_available()
@@ -62,8 +68,9 @@ class TestKaleidoAvailability:
         _fresh_cache()
 
         assert available is False
-        assert elapsed < 1.5, f"availability probe hung for {elapsed:.2f}s"
-        assert closed == [True]
+        assert elapsed < 2.0, f"availability probe hung for {elapsed:.2f}s"
+        assert len(pgids) == 1
+        _assert_process_group_dead(pgids[0])
 
 
 class TestFigureToDataUri:
@@ -127,199 +134,35 @@ class TestFigureToImgTag:
         assert 'class="my-chart"' in tag
 
 
-class _FakeSubprocess:
-    """Minimal Popen stand-in verifying Chrome is killed when still alive."""
+class TestSubprocessChartRendering:
+    """Isolated child-process chart rendering with OS process-group kill on timeout (B15)."""
 
-    def __init__(self, *, alive: bool = True) -> None:
-        self._alive = alive
-        self.killed = False
-
-    def poll(self):
-        return None if self._alive else 0
-
-    def kill(self):
-        self.killed = True
-        self._alive = False
-
-    def wait(self, timeout=None):
-        return -9 if self.killed else 0
-
-
-class TestPrivateKaleidoBatchRendering:
-    """Private per-PDF Kaleido instance with bounded timeouts and zero global singleton."""
-
-    def test_chrome_launched_once_per_pdf_for_n_charts(self, monkeypatch):
-        """A full PDF with N>=5 charts opens and closes exactly one private Kaleido instance."""
+    def test_one_worker_process_and_one_chrome_per_pdf_for_n_charts(self, monkeypatch):
+        """A PDF spawns exactly one worker child and the worker opens one Kaleido(n=1) instance."""
         import kaleido
 
+        from app.reports import chart_render_worker
         from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
 
-        instances: list[object] = []
+        # 1) Verify PDFReportGenerator spawns exactly ONE child worker for all N>=5 charts.
+        spawn_calls: list[list[str]] = []
+        fake_worker_script = (
+            "import base64, json, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "for item in payload['charts']:\n"
+            "    raw = f'PNG-chart-{item[\"index\"]}'.encode()\n"
+            "    b64 = base64.b64encode(raw).decode()\n"
+            "    sys.stdout.write(json.dumps({'index': item['index'], 'png_b64': b64}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        real_popen = subprocess.Popen
 
-        class _CountingKaleido:
-            def __init__(self, **kwargs):
-                self.kwargs = kwargs
-                self.enters = 0
-                self.closes = 0
-                self.renders = 0
-                self.subprocess = _FakeSubprocess(alive=False)
-                instances.append(self)
+        def spy_popen(cmd, **kwargs):
+            spawn_calls.append(list(cmd))
+            assert kwargs.get("start_new_session") is (os.name == "posix")
+            return real_popen([sys.executable, "-I", "-c", fake_worker_script], **kwargs)
 
-            async def __aenter__(self):
-                self.enters += 1
-                return self
-
-            async def calc_fig(self, fig, opts=None, topojson=None):
-                self.renders += 1
-                return f"\x89PNG-chart-{self.renders}".encode()
-
-            async def close(self):
-                self.closes += 1
-
-        monkeypatch.setattr(kaleido, "Kaleido", _CountingKaleido)
-        # Global sync server must NEVER be touched.
-        with (
-            patch.object(kaleido, "start_sync_server", side_effect=AssertionError("must not use global server")),
-            patch.object(kaleido, "stop_sync_server", side_effect=AssertionError("must not use global server")),
-        ):
-            features = {
-                "flows": [
-                    {
-                        "src": "10.0.0.1",
-                        "dst": "8.8.8.8",
-                        "dport": 443,
-                        "proto": "TCP",
-                        "count": 10,
-                        "ts": 1_700_000_000,
-                    },
-                    {
-                        "src": "10.0.0.2",
-                        "dst": "1.1.1.1",
-                        "dport": 53,
-                        "proto": "UDP",
-                        "count": 5,
-                        "ts": 1_700_000_060,
-                    },
-                ],
-                "artifacts": {"ips": ["8.8.8.8", "1.1.1.1"], "domains": [], "urls": [], "hashes": [], "ja3": []},
-            }
-            gen = PDFReportGenerator(ReportConfig(include_charts=True))
-            html = gen._build_html(
-                report_md="# Test",
-                features=features,
-                osint=None,
-                yara_results=None,
-                dns_analysis=None,
-                tls_analysis=None,
-                case_info=None,
-                beacon_df=None,
-                correlations=None,
-            )
-
-        assert len(instances) == 1, f"expected 1 private Kaleido instance for PDF, got {len(instances)}"
-        inst = instances[0]
-        assert inst.kwargs.get("n") == 1
-        assert inst.enters == 1
-        assert inst.closes == 1
-        assert inst.renders >= 5
-        charts_section = html[
-            html.index('<section id="charts">') : html.index("</section>", html.index('<section id="charts">'))
-        ]
-        assert charts_section.count("data:image/png;base64,") == inst.renders
-        assert "omitted" not in charts_section.lower()
-
-    def test_hang_at_chrome_startup_times_out_kills_chrome_and_emits_pdf_note(self, monkeypatch):
-        """A hang in Kaleido.__aenter__ times out, kills Chrome, never calls fig.to_image, and notes omission."""
-        import kaleido
-
-        from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
-
-        created: list[object] = []
-
-        class _StartupHangKaleido:
-            def __init__(self, **kwargs):
-                self.subprocess = _FakeSubprocess(alive=True)
-                self.closed = False
-                created.append(self)
-
-            async def __aenter__(self):
-                await asyncio.sleep(10)
-                return self
-
-            async def close(self):
-                self.closed = True
-                # Leave subprocess alive during close to verify the safety kill path too.
-
-        monkeypatch.setattr(C, "KALEIDO_START_TIMEOUT_SECONDS", 0.15)
-        monkeypatch.setattr(C, "KALEIDO_CLOSE_TIMEOUT_SECONDS", 0.2)
-        monkeypatch.setattr(kaleido, "Kaleido", _StartupHangKaleido)
-
-        features = {
-            "flows": [
-                {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "proto": "TCP", "count": 10, "ts": 1_700_000_000},
-            ],
-            "artifacts": {"ips": ["8.8.8.8"], "domains": [], "urls": [], "hashes": [], "ja3": []},
-        }
-
-        t0 = time.monotonic()
-        with patch.object(go.Figure, "to_image", side_effect=AssertionError("must never call unbounded fig.to_image")):
-            gen = PDFReportGenerator(ReportConfig(include_charts=True))
-            html = gen._build_html(
-                report_md="# Test",
-                features=features,
-                osint=None,
-                yara_results=None,
-                dns_analysis=None,
-                tls_analysis=None,
-                case_info=None,
-                beacon_df=None,
-                correlations=None,
-            )
-        elapsed = time.monotonic() - t0
-
-        assert elapsed < 1.5, f"PDF hung on Chrome startup for {elapsed:.2f}s"
-        assert len(created) == 1
-        assert created[0].closed is True
-        assert created[0].subprocess.killed is True
-        assert '<section id="charts">' in html
-        charts_section = html[
-            html.index('<section id="charts">') : html.index("</section>", html.index('<section id="charts">'))
-        ]
-        assert charts_section.count("data:image/png;base64,") == 0
-        assert "omitted" in charts_section.lower()
-
-    def test_hang_in_render_keeps_completed_omits_rest_and_kills_chrome(self, monkeypatch):
-        """If chart 2 hangs, chart 1 is kept, Chrome is killed, remaining charts are omitted with a visible PDF note."""
-        import kaleido
-
-        from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
-
-        created: list[object] = []
-
-        class _MidBatchHangKaleido:
-            def __init__(self, **kwargs):
-                self.subprocess = _FakeSubprocess(alive=True)
-                self.closed = False
-                self.calls = 0
-                created.append(self)
-
-            async def __aenter__(self):
-                return self
-
-            async def calc_fig(self, fig, opts=None, topojson=None):
-                self.calls += 1
-                if self.calls == 1:
-                    return b"\x89PNG-first-chart-ok"
-                await asyncio.sleep(10)
-                return b"\x89PNG-never"
-
-            async def close(self):
-                self.closed = True
-
-        monkeypatch.setattr(C, "KALEIDO_START_TIMEOUT_SECONDS", 1.0)
-        monkeypatch.setattr(C, "KALEIDO_RENDER_TIMEOUT_SECONDS", 0.15)
-        monkeypatch.setattr(C, "KALEIDO_CLOSE_TIMEOUT_SECONDS", 0.2)
-        monkeypatch.setattr(kaleido, "Kaleido", _MidBatchHangKaleido)
+        monkeypatch.setattr(chart_images.subprocess, "Popen", spy_popen)
 
         features = {
             "flows": [
@@ -328,117 +171,275 @@ class TestPrivateKaleidoBatchRendering:
             ],
             "artifacts": {"ips": ["8.8.8.8", "1.1.1.1"], "domains": [], "urls": [], "hashes": [], "ja3": []},
         }
+        gen = PDFReportGenerator(ReportConfig(include_charts=True))
+        html = gen._build_html(
+            report_md="# Test",
+            features=features,
+            osint=None,
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            case_info=None,
+            beacon_df=None,
+            correlations=None,
+        )
 
-        t0 = time.monotonic()
-        with patch.object(go.Figure, "to_image", side_effect=AssertionError("must never call unbounded fig.to_image")):
-            gen = PDFReportGenerator(ReportConfig(include_charts=True))
-            html = gen._build_html(
-                report_md="# Test",
-                features=features,
-                osint=None,
-                yara_results=None,
-                dns_analysis=None,
-                tls_analysis=None,
-                case_info=None,
-                beacon_df=None,
-                correlations=None,
-            )
-        elapsed = time.monotonic() - t0
-
-        assert elapsed < 1.5, f"PDF hung on chart render for {elapsed:.2f}s"
-        assert len(created) == 1
-        assert created[0].closed is True
-        assert created[0].subprocess.killed is True
+        assert len(spawn_calls) == 1
+        assert "-I" in spawn_calls[0]
         charts_section = html[
             html.index('<section id="charts">') : html.index("</section>", html.index('<section id="charts">'))
         ]
-        assert charts_section.count("data:image/png;base64,") == 1
-        assert "omitted" in charts_section.lower()
+        assert charts_section.count("data:image/png;base64,") >= 5
+        assert "omitted" not in charts_section.lower()
 
-    def test_timed_out_report_followed_by_normal_report_still_renders(self, monkeypatch):
-        """A timed-out first report must never poison a subsequent report's private Kaleido instance."""
-        import kaleido
-
-        run_index = {"n": 0}
+        # 2) Verify chart_render_worker._render_all opens exactly ONE Kaleido(n=1) for N charts.
         instances: list[object] = []
 
-        class _FlakyThenHealthyKaleido:
+        class _CountingKaleido:
             def __init__(self, **kwargs):
-                run_index["n"] += 1
-                self.run_no = run_index["n"]
-                self.subprocess = _FakeSubprocess(alive=True)
-                self.closed = False
+                self.kwargs = kwargs
+                self.entered = 0
+                self.exited = 0
+                self.renders = 0
                 instances.append(self)
 
             async def __aenter__(self):
+                self.entered += 1
                 return self
 
+            async def __aexit__(self, *exc_info):
+                self.exited += 1
+
             async def calc_fig(self, fig, opts=None, topojson=None):
-                if self.run_no == 1:
-                    await asyncio.sleep(10)
-                title = fig.get("layout", {}).get("title", {}).get("text", "chart")
-                return f"PNG-run{self.run_no}-{title}".encode()
+                self.renders += 1
+                return f"PNG-{self.renders}".encode()
 
-            async def close(self):
-                self.closed = True
-                if self.run_no == 1:
-                    # Simulate a slow close on the wedged first instance too.
-                    await asyncio.sleep(10)
+        emitted: list[dict] = []
+        monkeypatch.setattr(kaleido, "Kaleido", _CountingKaleido)
+        monkeypatch.setattr(chart_render_worker, "_emit", emitted.append)
 
-        monkeypatch.setattr(C, "KALEIDO_START_TIMEOUT_SECONDS", 1.0)
-        monkeypatch.setattr(C, "KALEIDO_RENDER_TIMEOUT_SECONDS", 0.15)
-        monkeypatch.setattr(C, "KALEIDO_CLOSE_TIMEOUT_SECONDS", 0.15)
-        monkeypatch.setattr(kaleido, "Kaleido", _FlakyThenHealthyKaleido)
+        rc = asyncio.run(
+            chart_render_worker._render_all(
+                {
+                    "kaleido_kwargs": {"n": 1, "mathjax": False},
+                    "topojson": None,
+                    "charts": [
+                        {"index": i, "fig": {"data": [], "layout": {}}, "opts": {"format": "png"}} for i in range(6)
+                    ],
+                }
+            )
+        )
+        assert rc == 0
+        assert len(instances) == 1
+        assert instances[0].kwargs.get("n") == 1
+        assert instances[0].entered == 1
+        assert instances[0].exited == 1
+        assert instances[0].renders == 6
+        assert [row["index"] for row in emitted] == [0, 1, 2, 3, 4, 5]
 
-        specs1 = [chart_images.ChartSpec(title="A", fig=go.Figure(layout={"title": "first"}))]
-        specs2 = [
-            chart_images.ChartSpec(title="B1", fig=go.Figure(layout={"title": "second-1"})),
-            chart_images.ChartSpec(title="B2", fig=go.Figure(layout={"title": "second-2"})),
+    @pytest.mark.parametrize(
+        ("phase_name", "worker_code", "expected_rendered"),
+        [
+            (
+                "startup_hang",
+                (
+                    "import subprocess, sys, time\n"
+                    "sys.stdin.read()\n"
+                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    "time.sleep(60)\n"
+                ),
+                0,
+            ),
+            (
+                "mid_render_hang",
+                (
+                    "import base64, json, subprocess, sys, time\n"
+                    "sys.stdin.read()\n"
+                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    "b64 = base64.b64encode(b'PNG-0').decode()\n"
+                    "sys.stdout.write(json.dumps({'index': 0, 'png_b64': b64}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "time.sleep(60)\n"
+                ),
+                1,
+            ),
+            (
+                "synchronous_close_hang",
+                (
+                    "import base64, json, subprocess, sys, time\n"
+                    "payload = json.loads(sys.stdin.read())\n"
+                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    "for item in payload['charts']:\n"
+                    "    raw = f'PNG-{item[\"index\"]}'.encode()\n"
+                    "    b64 = base64.b64encode(raw).decode()\n"
+                    "    sys.stdout.write(json.dumps({'index': item['index'], 'png_b64': b64}) + '\\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "# Simulate synchronous stall inside Kaleido.close() with Chrome still alive.\n"
+                    "time.sleep(60)\n"
+                ),
+                2,
+            ),
+        ],
+    )
+    def test_child_hang_kills_entire_process_group_and_returns_bounded(
+        self, monkeypatch, phase_name, worker_code, expected_rendered
+    ):
+        """Startup, mid-render, or synchronous close hang returns within timeout with whole process group dead."""
+        pgids: list[int] = []
+        real_popen = subprocess.Popen
+
+        def spawn_hanging_worker(cmd, **kwargs):
+            proc = real_popen([sys.executable, "-I", "-c", worker_code], **kwargs)
+            pgids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(C, "KALEIDO_BATCH_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(chart_images.subprocess, "Popen", spawn_hanging_worker)
+
+        specs = [
+            chart_images.ChartSpec(title="Chart 0", fig=go.Figure(layout={"title": "c0"})),
+            chart_images.ChartSpec(title="Chart 1", fig=go.Figure(layout={"title": "c1"})),
+            chart_images.ChartSpec(title="Chart 2", fig=go.Figure(layout={"title": "c2"})),
         ]
 
-        res1 = chart_images.render_charts_batch(specs1)
+        t0 = time.monotonic()
+        batch = chart_images.render_charts_batch(specs)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.5, f"{phase_name} hung for {elapsed:.2f}s"
+        assert len(pgids) == 1
+        _assert_process_group_dead(pgids[0])
+        assert batch.error is not None
+        rendered = [uri for uri in batch.data_uris if uri is not None]
+        if expected_rendered == 0:
+            assert rendered == []
+            assert batch.omitted_count == 3
+        elif expected_rendered == 1:
+            assert len(rendered) == 1
+            assert base64.b64decode(rendered[0].split(",", 1)[1]) == b"PNG-0"
+            assert batch.omitted_count == 2
+        else:
+            # All 3 charts flushed before close() hung; batch timed out during close,
+            # process group is dead, and already-flushed charts are retained.
+            assert len(rendered) == 3
+            assert batch.omitted_count == 0
+
+    def test_pdf_renders_omitted_note_on_worker_timeout(self, monkeypatch):
+        """When the chart worker times out, PDFReportGenerator renders a visible omission note."""
+        from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
+
+        hang_script = (
+            "import subprocess, sys, time\n"
+            "sys.stdin.read()\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "time.sleep(60)\n"
+        )
+        pgids: list[int] = []
+        real_popen = subprocess.Popen
+
+        def spawn_hanging_worker(cmd, **kwargs):
+            proc = real_popen([sys.executable, "-I", "-c", hang_script], **kwargs)
+            pgids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(C, "KALEIDO_BATCH_TIMEOUT_SECONDS", 0.25)
+        monkeypatch.setattr(chart_images.subprocess, "Popen", spawn_hanging_worker)
+
+        features = {
+            "flows": [
+                {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "proto": "TCP", "count": 10, "ts": 1_700_000_000},
+            ],
+            "artifacts": {"ips": ["8.8.8.8"], "domains": [], "urls": [], "hashes": [], "ja3": []},
+        }
+        gen = PDFReportGenerator(ReportConfig(include_charts=True))
+        html = gen._build_html(
+            report_md="# Test",
+            features=features,
+            osint=None,
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            case_info=None,
+            beacon_df=None,
+            correlations=None,
+        )
+
+        assert len(pgids) == 1
+        _assert_process_group_dead(pgids[0])
+        charts_section = html[
+            html.index('<section id="charts">') : html.index("</section>", html.index('<section id="charts">'))
+        ]
+        assert charts_section.count("data:image/png;base64,") == 0
+        assert "omitted" in charts_section.lower()
+
+    def test_timed_out_report_followed_by_healthy_report_renders_cleanly(self, monkeypatch):
+        """A killed worker from report 1 cannot affect report 2."""
+        run_no = {"n": 0}
+        pgids: list[int] = []
+        real_popen = subprocess.Popen
+
+        hang_script = "import sys, time; sys.stdin.read(); time.sleep(60)\n"
+        ok_script = (
+            "import base64, json, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "for item in payload['charts']:\n"
+            "    title = item['fig']['layout']['title']['text']\n"
+            "    b64 = base64.b64encode(f'PNG-{title}'.encode()).decode()\n"
+            "    sys.stdout.write(json.dumps({'index': item['index'], 'png_b64': b64}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+
+        def spawn_worker(cmd, **kwargs):
+            run_no["n"] += 1
+            script = hang_script if run_no["n"] == 1 else ok_script
+            proc = real_popen([sys.executable, "-I", "-c", script], **kwargs)
+            pgids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(C, "KALEIDO_BATCH_TIMEOUT_SECONDS", 0.25)
+        monkeypatch.setattr(chart_images.subprocess, "Popen", spawn_worker)
+
+        res1 = chart_images.render_charts_batch(
+            [chart_images.ChartSpec(title="A", fig=go.Figure(layout={"title": "first"}))]
+        )
         assert res1.data_uris == [None]
         assert res1.omitted_count == 1
-        assert res1.error is not None
-        assert instances[0].subprocess.killed is True
+        _assert_process_group_dead(pgids[0])
 
-        res2 = chart_images.render_charts_batch(specs2)
+        res2 = chart_images.render_charts_batch(
+            [
+                chart_images.ChartSpec(title="B1", fig=go.Figure(layout={"title": "second-1"})),
+                chart_images.ChartSpec(title="B2", fig=go.Figure(layout={"title": "second-2"})),
+            ]
+        )
         assert res2.omitted_count == 0
         assert res2.error is None
         decoded = [base64.b64decode(uri.split(",", 1)[1]) for uri in res2.data_uris if uri]
-        assert decoded == [b"PNG-run2-second-1", b"PNG-run2-second-2"]
-        assert instances[1].closed is True
+        assert decoded == [b"PNG-second-1", b"PNG-second-2"]
 
-    def test_two_concurrent_reports_use_private_instances_and_never_swap_charts(self, monkeypatch):
-        """Concurrent PDFs each get their own private Kaleido instance and receive only their own charts."""
-        import kaleido
+    def test_two_concurrent_reports_are_isolated_in_separate_processes(self, monkeypatch):
+        """Concurrent PDFs run in independent child processes and never swap charts."""
+        worker_script = (
+            "import base64, json, sys, time\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "for item in payload['charts']:\n"
+            "    title = item['fig']['layout']['title']['text']\n"
+            "    time.sleep(0.03 if title.startswith('A') else 0.01)\n"
+            "    b64 = base64.b64encode(f'PNG-{title}'.encode()).decode()\n"
+            "    sys.stdout.write(json.dumps({'index': item['index'], 'png_b64': b64}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        pids: list[int] = []
+        pid_lock = threading.Lock()
+        real_popen = subprocess.Popen
 
-        barrier = threading.Barrier(2)
-        instances: list[object] = []
-        inst_lock = threading.Lock()
+        def spawn_worker(cmd, **kwargs):
+            proc = real_popen([sys.executable, "-I", "-c", worker_script], **kwargs)
+            with pid_lock:
+                pids.append(proc.pid)
+            return proc
 
-        class _ConcurrentPrivateKaleido:
-            def __init__(self, **kwargs):
-                self.subprocess = _FakeSubprocess(alive=False)
-                self.closed = False
-                with inst_lock:
-                    instances.append(self)
-
-            async def __aenter__(self):
-                return self
-
-            async def calc_fig(self, fig, opts=None, topojson=None):
-                label = fig["layout"]["title"]["text"]
-                # Force both concurrent reports to overlap inside calc_fig simultaneously.
-                if label.endswith("-0"):
-                    await asyncio.to_thread(barrier.wait, 2.0)
-                await asyncio.sleep(0.02 if label.startswith("A") else 0.005)
-                return f"PNG-{label}".encode()
-
-            async def close(self):
-                self.closed = True
-
-        monkeypatch.setattr(kaleido, "Kaleido", _ConcurrentPrivateKaleido)
+        monkeypatch.setattr(chart_images.subprocess, "Popen", spawn_worker)
 
         results: dict[str, list[bytes]] = {}
         errors: list[BaseException] = []
@@ -459,13 +460,30 @@ class TestPrivateKaleidoBatchRendering:
         t_b = threading.Thread(target=_render_report, args=("B",))
         t_a.start()
         t_b.start()
-        t_a.join(timeout=5)
-        t_b.join(timeout=5)
+        t_a.join(timeout=10)
+        t_b.join(timeout=10)
 
         assert errors == []
-        assert len(instances) == 2, "each concurrent PDF must have its own private Kaleido instance"
-        assert all(inst.closed for inst in instances)
+        assert len(set(pids)) == 2
         assert results == {
             "A": [b"PNG-A-0", b"PNG-A-1", b"PNG-A-2"],
             "B": [b"PNG-B-0", b"PNG-B-1", b"PNG-B-2"],
         }
+
+    def test_no_private_kaleido_attributes_in_chart_modules(self):
+        """Neither chart_images.py nor chart_render_worker.py may access Kaleido private attributes."""
+        from pathlib import Path
+
+        forbidden = (
+            "_global_server",
+            "_initialized",
+            "_main_render_coroutines",
+            "_watch_dog_task",
+            "_html_tmp_dir",
+            "start_sync_server",
+            "stop_sync_server",
+        )
+        for rel in ("app/reports/chart_images.py", "app/reports/chart_render_worker.py"):
+            source = Path(rel).read_text(encoding="utf-8")
+            for token in forbidden:
+                assert token not in source, f"{rel} still references forbidden Kaleido internal {token!r}"

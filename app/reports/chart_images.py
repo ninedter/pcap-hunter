@@ -1,23 +1,28 @@
 """Render Plotly figures to base64-encoded PNG images for PDF embedding.
 
-WeasyPrint can embed ``<img src="data:image/png;base64,..." />`` directly,
-which lets us include the dashboard's charts in the PDF report. Rendering uses
-private per-batch ``kaleido.Kaleido(n=1)`` instances running on dedicated
-threads with isolated event loops and bounded ``asyncio.wait_for`` timeouts:
+Each PDF batch is rendered inside an isolated child process
+(``chart_render_worker.py``) placed in its own OS process group
+(``start_new_session=True`` on POSIX):
 
-* Each PDF launches at most one headless Chrome process for all of its charts.
-* Concurrent PDF requests own separate instances (no shared queues or locks).
-* Startup, per-chart rendering, and teardown are strictly bounded; on any
-  timeout or failure the private instance is cancelled and Chrome is killed,
-  and callers omit remaining charts instead of calling unbounded ``fig.to_image()``.
+* One child launches one ``kaleido.Kaleido(n=1)`` Chrome instance for all charts
+  in that PDF using only Kaleido's public API.
+* Concurrent PDF requests run in independent child processes (zero shared state).
+* On timeout or error, the parent kills the entire child process group
+  (``os.killpg(..., SIGKILL)`` on POSIX, ``proc.kill()`` elsewhere) so Chrome
+  and its helper processes cannot survive even a synchronous stall during
+  startup, rendering, or teardown.
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import html as _html
-import threading
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -31,6 +36,8 @@ if TYPE_CHECKING:
     import plotly.graph_objects as go
 
 logger = get_logger(__name__)
+
+_WORKER_SCRIPT = Path(__file__).resolve().with_name("chart_render_worker.py")
 
 
 def _configure_offline_rendering() -> None:
@@ -51,7 +58,7 @@ _configure_offline_rendering()
 
 @dataclass(frozen=True)
 class ChartSpec:
-    """One chart to render as part of a private Kaleido batch."""
+    """One chart to render as part of a child-process Kaleido batch."""
 
     title: str
     fig: "go.Figure | dict[str, Any] | None"
@@ -64,7 +71,7 @@ class ChartSpec:
 
 @dataclass(frozen=True)
 class ChartBatchResult:
-    """Result of rendering a sequence of charts in one private Kaleido instance."""
+    """Result of rendering a sequence of charts in one child-process batch."""
 
     data_uris: list[str | None]
     img_tags: list[str]
@@ -80,7 +87,7 @@ def _build_img_tag(uri: str | None, *, alt: str = "", css_class: str = "report-c
 
 
 # ---------------------------------------------------------------------------
-# Private Kaleido instance execution (isolated event loop + bounded timeouts)
+# Child-process batch rendering
 # ---------------------------------------------------------------------------
 
 
@@ -93,68 +100,70 @@ def kaleido_installed() -> bool:
     return True
 
 
-async def _close_kaleido_safely(instance: Any, close_timeout_s: float) -> None:
-    """Cancel lingering tasks, close the private Kaleido instance, and kill Chrome if alive."""
-    for task in list(getattr(instance, "_main_render_coroutines", ()) or ()):
-        if hasattr(task, "done") and not task.done():
-            task.cancel()
-    watchdog = getattr(instance, "_watch_dog_task", None)
-    if watchdog is not None and hasattr(watchdog, "done") and not watchdog.done():
-        watchdog.cancel()
+def _worker_command() -> list[str]:
+    """Isolated Python command invoking the standalone chart render worker."""
+    return [sys.executable, "-I", str(_WORKER_SCRIPT)]
 
-    close_fn = getattr(instance, "close", None)
-    if close_fn is not None:
-        try:
-            await asyncio.wait_for(close_fn(), timeout=close_timeout_s)
-        except BaseException as exc:  # noqa: BLE001
-            logger.warning("Private Kaleido close did not finish cleanly within %ss: %s", close_timeout_s, exc)
 
-    # Guarantee Chrome cannot survive a cancelled open() or hung close().
-    subproc = getattr(instance, "subprocess", None)
-    if subproc is not None and getattr(subproc, "poll", lambda: 0)() is None:
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the worker and every descendant in its process group, then reap."""
+    pgid: int | None = None
+    if os.name == "posix":
+        pgid = proc.pid  # start_new_session=True makes proc.pid the process group id
         try:
-            subproc.kill()
-            subproc.wait(timeout=2)
-        except Exception:  # pragma: no cover - best-effort OS cleanup
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
             pass
 
-    tmp_dir = getattr(instance, "_html_tmp_dir", None)
-    if tmp_dir is not None and hasattr(tmp_dir, "clean"):
-        try:
-            tmp_dir.clean()
-        except Exception:  # pragma: no cover - already cleaned by close()
-            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child
+        pass
+
+    if os.name == "posix" and pgid is not None:
+        # Wait briefly for killed grandchildren (Chrome helpers) to clear the group
+        # so no process from this batch remains alive when we return. On macOS/BSD,
+        # killpg(pgid, 0) can transiently raise PermissionError while a killed
+        # grandchild is exiting / being reaped by PID 1; keep polling until ESRCH.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                time.sleep(0.02)
+                continue
+            except OSError:
+                break
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                break
+            except OSError:
+                pass
+            time.sleep(0.02)
 
 
-def _coerce_fig_dict(fig: Any) -> dict[str, Any]:
-    from plotly.io._utils import validate_coerce_fig_to_dict
-
-    return validate_coerce_fig_to_dict(fig, True)
-
-
-async def _render_specs_async(
-    specs: Sequence[ChartSpec],
-    *,
-    start_timeout_s: float,
-    render_timeout_s: float,
-    close_timeout_s: float,
-) -> tuple[list[str | None], int, str | None]:
-    """Render all non-None specs through one private ``kaleido.Kaleido(n=1)`` instance."""
-    import kaleido
+def _serialize_batch_payload(specs: Sequence[ChartSpec], non_none_indices: list[int]) -> bytes:
+    """Encode the chart batch request as UTF-8 JSON using Plotly's JSON encoder."""
     import plotly.io as pio
-
-    uris: list[str | None] = [None] * len(specs)
-    non_none_indices = [idx for idx, spec in enumerate(specs) if spec.fig is not None]
-    if not non_none_indices:
-        return uris, 0, None
-
-    kaleido_cls = getattr(kaleido, "Kaleido", None)
-    if kaleido_cls is None:
-        return uris, len(non_none_indices), "kaleido.Kaleido is unavailable"
+    from plotly.io._utils import validate_coerce_fig_to_dict
+    from plotly.utils import PlotlyJSONEncoder
 
     kaleido_kwargs: dict[str, Any] = {
         "n": 1,
-        "timeout": render_timeout_s,
+        "timeout": float(C.KALEIDO_RENDER_TIMEOUT_SECONDS),
         "mathjax": pio.defaults.mathjax if pio.defaults.mathjax else False,
     }
     if pio.defaults.plotlyjs:
@@ -162,93 +171,82 @@ async def _render_specs_async(
     if pio.defaults.headers:
         kaleido_kwargs["headers"] = pio.defaults.headers
 
-    try:
-        instance = kaleido_cls(**kaleido_kwargs)
-    except Exception as exc:
-        logger.warning("Could not initialize private Kaleido instance: %s", exc)
-        return uris, len(non_none_indices), f"chart renderer unavailable: {exc}"
+    charts = [
+        {
+            "index": idx,
+            "fig": validate_coerce_fig_to_dict(specs[idx].fig, True),
+            "opts": {
+                "format": "png",
+                "width": specs[idx].width,
+                "height": specs[idx].height,
+                "scale": specs[idx].scale,
+            },
+        }
+        for idx in non_none_indices
+    ]
+    payload = {
+        "kaleido_kwargs": kaleido_kwargs,
+        "topojson": pio.defaults.topojson,
+        "charts": charts,
+    }
+    return json.dumps(payload, cls=PlotlyJSONEncoder).encode("utf-8")
 
-    omitted = 0
-    error_msg: str | None = None
-    try:
+
+def _parse_worker_stdout(
+    stdout_bytes: bytes | None,
+    *,
+    uris: list[str | None],
+    require_newline: bool,
+) -> str | None:
+    """Parse newline-delimited JSON chart records from worker stdout."""
+    if not stdout_bytes:
+        return None
+    worker_error: str | None = None
+    for raw_line in stdout_bytes.splitlines(keepends=True):
+        if require_newline and not raw_line.endswith(b"\n"):
+            continue
+        text = raw_line.strip()
+        if not text:
+            continue
         try:
-            await asyncio.wait_for(instance.__aenter__(), timeout=start_timeout_s)
-        except TimeoutError:
-            error_msg = f"chart renderer startup timed out after {start_timeout_s}s"
-            logger.warning(
-                "Private Kaleido startup timed out after %ss; omitting %d chart(s)",
-                start_timeout_s,
-                len(non_none_indices),
-            )
-            return uris, len(non_none_indices), error_msg
-        except Exception as exc:
-            error_msg = f"chart renderer startup failed: {exc}"
-            logger.warning("Private Kaleido startup failed; omitting %d chart(s): %s", len(non_none_indices), exc)
-            return uris, len(non_none_indices), error_msg
-
-        topojson = pio.defaults.topojson
-        for pos, idx in enumerate(non_none_indices):
-            spec = specs[idx]
-            try:
-                fig_dict = _coerce_fig_dict(spec.fig)
-                opts = {
-                    "format": "png",
-                    "width": spec.width,
-                    "height": spec.height,
-                    "scale": spec.scale,
-                }
-                png_bytes = await asyncio.wait_for(
-                    instance.calc_fig(fig_dict, opts=opts, topojson=topojson),
-                    timeout=render_timeout_s,
-                )
-                b64 = base64.b64encode(png_bytes).decode("ascii")
-                uris[idx] = f"data:image/png;base64,{b64}"
-            except TimeoutError:
-                omitted = len(non_none_indices) - pos
-                error_msg = f"chart render timed out after {render_timeout_s}s"
-                logger.warning(
-                    "Chart '%s' timed out after %ss; stopping private Kaleido instance and omitting %d chart(s)",
-                    spec.title or spec.alt or f"#{idx}",
-                    render_timeout_s,
-                    omitted,
-                )
-                break
-            except Exception as exc:
-                omitted = len(non_none_indices) - pos
-                error_msg = f"chart render failed: {exc}"
-                logger.warning(
-                    "Chart '%s' failed (%s); stopping private Kaleido instance and omitting %d chart(s)",
-                    spec.title or spec.alt or f"#{idx}",
-                    exc,
-                    omitted,
-                )
-                break
-    finally:
-        await _close_kaleido_safely(instance, close_timeout_s)
-
-    return uris, omitted, error_msg
+            record = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        idx = record.get("index")
+        if not isinstance(idx, int) or not (0 <= idx < len(uris)):
+            continue
+        png_b64 = record.get("png_b64")
+        if isinstance(png_b64, str) and png_b64:
+            uris[idx] = f"data:image/png;base64,{png_b64}"
+        elif record.get("error"):
+            worker_error = str(record["error"])
+    return worker_error
 
 
 def render_charts_batch(specs: Sequence[ChartSpec]) -> ChartBatchResult:
-    """Render a batch of figures through one private Kaleido browser instance.
+    """Render a batch of figures in one isolated child process.
 
-    Runs the private ``kaleido.Kaleido(n=1)`` async context manager on a
-    dedicated thread with its own event loop. Startup, each chart render, and
-    shutdown are bounded by ``app.config.KALEIDO_*_TIMEOUT_SECONDS``.
+    Spawns ``chart_render_worker.py`` in its own process group with a bounded
+    total timeout (``app.config.KALEIDO_BATCH_TIMEOUT_SECONDS``). On timeout or
+    worker failure, kills the entire process group so Chrome cannot leak, keeps
+    any complete charts already emitted, and reports ``omitted_count`` +
+    ``error`` for the caller.
 
     Args:
         specs: Ordered chart specifications to render.
 
     Returns:
         ``ChartBatchResult`` with parallel ``data_uris`` and ``img_tags``,
-        plus ``omitted_count`` and ``error`` when startup or rendering failed.
+        plus ``omitted_count`` and ``error`` when any chart failed or timed out.
     """
     specs_list = list(specs)
     if not specs_list:
         return ChartBatchResult(data_uris=[], img_tags=[], omitted_count=0, error=None)
 
-    non_none_count = sum(1 for s in specs_list if s.fig is not None)
-    if non_none_count == 0:
+    non_none_indices = [idx for idx, spec in enumerate(specs_list) if spec.fig is not None]
+    if not non_none_indices:
         return ChartBatchResult(
             data_uris=[None] * len(specs_list),
             img_tags=[""] * len(specs_list),
@@ -260,60 +258,84 @@ def render_charts_batch(specs: Sequence[ChartSpec]) -> ChartBatchResult:
         return ChartBatchResult(
             data_uris=[None] * len(specs_list),
             img_tags=[""] * len(specs_list),
-            omitted_count=non_none_count,
+            omitted_count=len(non_none_indices),
             error="kaleido not installed",
         )
 
-    start_timeout_s = float(C.KALEIDO_START_TIMEOUT_SECONDS)
-    render_timeout_s = float(C.KALEIDO_RENDER_TIMEOUT_SECONDS)
-    close_timeout_s = float(C.KALEIDO_CLOSE_TIMEOUT_SECONDS)
-
-    box: dict[str, Any] = {}
-
-    def _runner() -> None:
-        try:
-            box["result"] = asyncio.run(
-                _render_specs_async(
-                    specs_list,
-                    start_timeout_s=start_timeout_s,
-                    render_timeout_s=render_timeout_s,
-                    close_timeout_s=close_timeout_s,
-                )
-            )
-        except BaseException as exc:  # noqa: BLE001
-            box["error"] = exc
-
-    worker = threading.Thread(target=_runner, name="kaleido-batch", daemon=True)
-    worker.start()
-    outer_timeout = start_timeout_s + (render_timeout_s * non_none_count) + close_timeout_s + 5.0
-    worker.join(timeout=outer_timeout)
-
-    if worker.is_alive():
-        logger.warning("Private Kaleido batch thread exceeded outer budget (%.1fs)", outer_timeout)
+    uris: list[str | None] = [None] * len(specs_list)
+    try:
+        payload_bytes = _serialize_batch_payload(specs_list, non_none_indices)
+    except Exception as exc:
+        logger.warning("Could not serialize chart batch payload: %s", exc)
         return ChartBatchResult(
-            data_uris=[None] * len(specs_list),
+            data_uris=uris,
             img_tags=[""] * len(specs_list),
-            omitted_count=non_none_count,
-            error=f"chart batch timed out after {outer_timeout:.1f}s",
+            omitted_count=len(non_none_indices),
+            error=f"chart serialization failed: {exc}",
         )
 
-    if "error" in box:
-        exc = box["error"]
-        logger.warning("Private Kaleido batch failed unexpectedly: %s", exc)
+    total_timeout_s = float(C.KALEIDO_BATCH_TIMEOUT_SECONDS)
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(_worker_command(), **popen_kwargs)
+    except Exception as exc:
+        logger.warning("Could not launch chart render worker: %s", exc)
         return ChartBatchResult(
-            data_uris=[None] * len(specs_list),
+            data_uris=uris,
             img_tags=[""] * len(specs_list),
-            omitted_count=non_none_count,
-            error=f"chart batch failed: {exc}",
+            omitted_count=len(non_none_indices),
+            error=f"chart worker launch failed: {exc}",
         )
 
-    uris, omitted, error_msg = box["result"]
+    timed_out = False
+    stdout_bytes: bytes | None = None
+    stderr_bytes: bytes | None = None
+    error_msg: str | None = None
+
+    try:
+        stdout_bytes, stderr_bytes = proc.communicate(input=payload_bytes, timeout=total_timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout_bytes = exc.output if isinstance(exc.output, bytes) else None
+        error_msg = f"chart renderer timed out after {total_timeout_s}s"
+        logger.warning("Chart render worker timed out after %ss; killing process group %s", total_timeout_s, proc.pid)
+        _kill_process_group(proc)
+    except Exception as exc:
+        error_msg = f"chart worker failed: {exc}"
+        logger.warning("Chart render worker failed unexpectedly: %s", exc)
+        _kill_process_group(proc)
+    finally:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    worker_error = _parse_worker_stdout(stdout_bytes, uris=uris, require_newline=timed_out)
+    if error_msg is None and worker_error:
+        error_msg = f"chart render failed: {worker_error}"
+    elif error_msg is None and proc.returncode not in (0, None):
+        stderr_tail = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()[-400:]
+        logger.warning("Chart render worker exited with code %s: %s", proc.returncode, stderr_tail or "no stderr")
+        error_msg = f"chart renderer exited with code {proc.returncode}"
+
+    omitted = sum(1 for idx in non_none_indices if uris[idx] is None)
     tags = [_build_img_tag(uri, alt=spec.alt, css_class=spec.css_class) for spec, uri in zip(specs_list, uris)]
     return ChartBatchResult(data_uris=uris, img_tags=tags, omitted_count=omitted, error=error_msg)
 
 
 # ---------------------------------------------------------------------------
-# Availability check — bounded through the private Kaleido path
+# Availability check — bounded through the child-process worker
 # ---------------------------------------------------------------------------
 
 

@@ -107,9 +107,8 @@ TLS_EXTRACT_TIMEOUT_SECONDS = 300
 LLM_PROBE_TIMEOUT_SECONDS = 15.0  # test_connection / fetch_models quick probes
 
 # Kaleido headless-Chrome chart rendering timeouts (seconds).
-KALEIDO_START_TIMEOUT_SECONDS = 20.0
-KALEIDO_RENDER_TIMEOUT_SECONDS = 30.0
-KALEIDO_CLOSE_TIMEOUT_SECONDS = 5.0
+KALEIDO_BATCH_TIMEOUT_SECONDS = 60.0  # Total wall-clock budget for one PDF's chart worker process
+KALEIDO_RENDER_TIMEOUT_SECONDS = 30.0  # Per-figure timeout passed to Kaleido(timeout=...)
 
 # Per-flow cap on stored packet timestamps/lengths. Beacon statistics are stable far
 # below this; keep-first preserves true inter-arrival deltas (sampling would not).

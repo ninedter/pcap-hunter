@@ -10,9 +10,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from app.api import app as api_app
-from app.api.settings import APISettings
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OPENAPI_OUTPUT = REPO_ROOT / "docs/api/openapi.json"
 API_DOC = REPO_ROOT / "docs/API.md"
@@ -45,8 +42,10 @@ class _DummyKeyRepo:
         return 1
 
 
-def _export_settings() -> APISettings:
+def _export_settings() -> Any:
     """Return deterministic settings for schema generation without reading live env."""
+    from app.api.settings import APISettings
+
     return APISettings(
         main_key="openapi-export-placeholder",
         feed_key=None,
@@ -66,6 +65,8 @@ def _export_settings() -> APISettings:
 
 def build_openapi_schema() -> dict[str, Any]:
     """Build the current Integrations API OpenAPI document from app.api.app:create_app."""
+    from app.api import app as api_app
+
     with (
         patch.object(api_app, "get_settings", _export_settings),
         patch.object(api_app, "get_key_repo", _DummyKeyRepo),
@@ -329,7 +330,7 @@ def render_markdown_reference(schema: dict[str, Any] | None = None) -> str:
                             ]
                         )
                         req_fields = set(body_schema.get("required") or [])
-                        for prop_name, prop_schema in body_schema["properties"].items():
+                        for prop_name, prop_schema in sorted(body_schema["properties"].items()):
                             notes = _extract_constraints(prop_schema)
                             if prop_schema.get("description"):
                                 notes.append(prop_schema["description"])
@@ -375,7 +376,7 @@ def render_markdown_reference(schema: dict[str, Any] | None = None) -> str:
                         "|-------|------|----------|---------|-------|",
                     ]
                 )
-                for prop_name, prop_schema in props.items():
+                for prop_name, prop_schema in sorted(props.items()):
                     notes = _extract_constraints(prop_schema)
                     if prop_schema.get("description"):
                         notes.append(prop_schema["description"])
@@ -419,7 +420,34 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="fail if docs/api/openapi.json or the generated section in docs/API.md is out of date",
     )
+    parser.add_argument(
+        "--check-rendered",
+        action="store_true",
+        help="stdlib-only check that docs/api/openapi.json is canonical JSON and docs/API.md matches it",
+    )
     args = parser.parse_args(argv)
+
+    if args.check_rendered:
+        ok = True
+        if not OPENAPI_OUTPUT.is_file():
+            sys.stderr.write(f"drift: {OPENAPI_OUTPUT} is missing\n")
+            return 1
+        raw_bytes = OPENAPI_OUTPUT.read_bytes()
+        try:
+            schema = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"drift: {OPENAPI_OUTPUT} is not valid UTF-8 JSON: {exc}\n")
+            return 1
+        if render_openapi_json(schema) != raw_bytes:
+            sys.stderr.write(f"drift: {OPENAPI_OUTPUT} is not canonically formatted\n")
+            ok = False
+        rendered_md = render_markdown_reference(schema)
+        current_doc = API_DOC.read_text(encoding="utf-8")
+        expected_doc = update_api_doc(current_doc, rendered_md)
+        if current_doc != expected_doc:
+            sys.stderr.write(f"drift: generated OpenAPI section in {API_DOC} is out of date\n")
+            ok = False
+        return 0 if ok else 1
 
     schema = build_openapi_schema()
     rendered_json = render_openapi_json(schema)

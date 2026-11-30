@@ -76,6 +76,35 @@ def test_cli_check_passes_when_current_and_fails_on_drift(monkeypatch, tmp_path,
     assert "openapi.json" in capsys.readouterr().err
 
 
+def test_cli_check_rendered_verifies_docs_without_importing_app(monkeypatch, tmp_path, capsys):
+    openapi_copy = tmp_path / "openapi.json"
+    doc_copy = tmp_path / "API.md"
+    openapi_copy.write_bytes(exporter.OPENAPI_OUTPUT.read_bytes())
+    doc_copy.write_text(exporter.API_DOC.read_text(encoding="utf-8"), encoding="utf-8")
+
+    monkeypatch.setattr(exporter, "OPENAPI_OUTPUT", openapi_copy)
+    monkeypatch.setattr(exporter, "API_DOC", doc_copy)
+    monkeypatch.setattr(
+        exporter, "build_openapi_schema", lambda: (_ for _ in ()).throw(AssertionError("should not run"))
+    )
+
+    assert exporter.main(["--check-rendered"]) == 0
+
+    # Non-canonical JSON formatting must fail --check-rendered
+    openapi_copy.write_text(openapi_copy.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert exporter.main(["--check-rendered"]) == 1
+    assert "openapi.json" in capsys.readouterr().err
+
+    # Restore canonical JSON, then corrupt docs/API.md
+    openapi_copy.write_bytes(exporter.OPENAPI_OUTPUT.read_bytes())
+    doc_copy.write_text(
+        doc_copy.read_text(encoding="utf-8").replace("OpenAPI Route Index", "Stale Route Index"),
+        encoding="utf-8",
+    )
+    assert exporter.main(["--check-rendered"]) == 1
+    assert "API.md" in capsys.readouterr().err
+
+
 def test_update_api_doc_preserves_narrative_and_rejects_missing_markers():
     original = (
         "# Intro\n\n"

@@ -351,13 +351,13 @@ Request body (required): `multipart/form-data`
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `pcap` | binary file | yes | — | — |
-| `name` | string | no | — | — |
-| `tags` | string | no | — | — |
-| `severity_hint` | string | no | — | — |
-| `osint_enabled` | boolean | no | `false` | — |
 | `egress_policy` | string | no | — | enum: `offline`, `intel-only`, `full` |
+| `name` | string | no | — | — |
+| `osint_enabled` | boolean | no | `false` | — |
+| `pcap` | binary file | yes | — | — |
 | `pyshark_packet_limit` | integer | no | — | — |
+| `severity_hint` | string | no | — | — |
+| `tags` | string | no | — | — |
 
 Responses: `202` (Successful Response: `application/json` (`PcapSubmissionResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
@@ -715,32 +715,32 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `name` | string | yes | — | length: 1..100 |
-| `permissions` | array[string] | no | `["cases:read", "evidence:read", "jobs:read"]` | items: 1..6; items enum: `cases:read`, `evidence:read`, `jobs:read`, `captures:submit`, `notes:append`, `reports:read` |
 | `case_ids` | array[string] | no | — | maxItems: 100 |
-| `expires_in_days` | integer | no | `7` | range: 1..90 |
-| `requests_per_minute` | integer | no | `60` | range: 1..600 |
 | `daily_requests` | integer | no | `2000` | range: 1..100000 |
 | `daily_submissions` | integer | no | `5` | range: 0..100 |
+| `expires_in_days` | integer | no | `7` | range: 1..90 |
+| `name` | string | yes | — | length: 1..100 |
+| `permissions` | array[string] | no | `["cases:read", "evidence:read", "jobs:read"]` | items: 1..6; items enum: `cases:read`, `evidence:read`, `jobs:read`, `captures:submit`, `notes:append`, `reports:read` |
+| `requests_per_minute` | integer | no | `60` | range: 1..600 |
 
 **`CreateKeyRequest`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `name` | string | yes | — | length: 1..100 |
-| `scope` | string | no | `"feed"` | pattern: `^(full\|feed)$` |
 | `description` | string | no | `""` | maxLength: 500 |
-| `rate_limit_rpm` | integer (nullable) | no | — | min: 1 |
 | `expires_in_days` | integer (nullable) | no | — | min: 1 |
+| `name` | string | yes | — | length: 1..100 |
+| `rate_limit_rpm` | integer (nullable) | no | — | min: 1 |
+| `scope` | string | no | `"feed"` | pattern: `^(full\|feed)$` |
 
 **`Draft`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
 | `analysis_id` | string | yes | — | length: 1..128 |
-| `snapshot_id` | string | yes | — | pattern: `^[a-f0-9]{64}$` |
 | `content` | string | yes | — | length: 1..20000 |
 | `evidence_ids` | array[string] | yes | — | items: 1..100 |
+| `snapshot_id` | string | yes | — | pattern: `^[a-f0-9]{64}$` |
 
 **`HTTPValidationError`**
 
@@ -759,60 +759,60 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `status` | string | yes | — | — |
-| `result` | string | yes | — | — |
 | `case` | string | yes | — | — |
+| `result` | string | yes | — | — |
+| `status` | string | yes | — | — |
 
 **`JobProgress`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
+| `percent` | integer | no | `0` | — |
 | `stage` | string (nullable) | no | — | — |
 | `stages_done` | integer | no | `0` | — |
 | `stages_total` | integer | no | `10` | — |
-| `percent` | integer | no | `0` | — |
 
 **`JobStatusResponse`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `job_id` | string | yes | — | — |
 | `case_id` | string | yes | — | — |
-| `status` | string | yes | — | — |
-| `progress` | `JobProgress` | yes | — | — |
-| `submitted_at` | string (nullable) | yes | — | — |
-| `started_at` | string (nullable) | yes | — | — |
-| `finished_at` | string (nullable) | yes | — | — |
 | `error` | `JobError` (nullable) | yes | — | — |
+| `finished_at` | string (nullable) | yes | — | — |
+| `job_id` | string | yes | — | — |
+| `progress` | `JobProgress` | yes | — | — |
+| `started_at` | string (nullable) | yes | — | — |
+| `status` | string | yes | — | — |
+| `submitted_at` | string (nullable) | yes | — | — |
 
 **`PcapSubmissionResponse`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `job_id` | string | yes | — | — |
 | `case_id` | string | yes | — | — |
-| `status` | string | yes | — | — |
+| `job_id` | string | yes | — | — |
 | `links` | `JobLinks` | yes | — | — |
+| `status` | string | yes | — | — |
 
 **`UpdateKeyRequest`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
-| `name` | string (nullable) | no | — | length: 1..100 |
-| `scope` | string (nullable) | no | — | pattern: `^(full\|feed)$` |
 | `description` | string (nullable) | no | — | maxLength: 500 |
-| `rate_limit_rpm` | integer (nullable) | no | — | min: 0 |
 | `expires_at` | string (nullable) | no | — | — |
+| `name` | string (nullable) | no | — | length: 1..100 |
+| `rate_limit_rpm` | integer (nullable) | no | — | min: 0 |
+| `scope` | string (nullable) | no | — | pattern: `^(full\|feed)$` |
 
 **`ValidationError`**
 
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
+| `ctx` | object | no | — | — |
+| `input` | any | no | — | — |
 | `loc` | array[string \| integer] | yes | — | — |
 | `msg` | string | yes | — | — |
 | `type` | string | yes | — | — |
-| `input` | any | no | — | — |
-| `ctx` | object | no | — | — |
 
 <!-- END GENERATED OPENAPI REFERENCE -->
 

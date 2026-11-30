@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -173,7 +174,55 @@ def _iter_api_routes(routes):
                     yield candidate
 
 
-def test_documented_auth_mapping_matches_actual_router_dependencies():
+def _documented_operations(text: str, actual_auth: dict[tuple[str, str], str]) -> set[tuple[str, str]]:
+    """Expand Markdown route references and trailing wildcards against mounted operations."""
+    access = re.split(r"\*\*Not\*\*|Cannot|Passing a ", text, maxsplit=1)[0]
+    operations = set()
+    for methods, path in re.findall(r"`(?:(GET`/`DELETE|GET|POST|PUT|PATCH|DELETE) )?(/[^\s`]+)`", access):
+        matches = {
+            (method, mounted_path)
+            for method, mounted_path in actual_auth
+            if (not methods or method in methods.split("`/`"))
+            and (mounted_path.startswith(path[:-1]) if path.endswith("*") else mounted_path == path)
+        }
+        # FastAPI serves these outside the OpenAPI route index.
+        if path not in {"/docs", "/redoc", "/api/v1/openapi.json"}:
+            assert matches, f"No mounted operation matches {methods} {path}"
+        operations.update(matches)
+    return operations
+
+
+def _verify_prose_auth_contract(doc_text: str, actual_auth: dict[tuple[str, str], str]) -> None:
+    prose = doc_text.partition(exporter.BEGIN_MARKER)[0]
+    scopes = prose.split("### Credential Scopes & Access\n", 1)[1].split("\n### ", 1)[0]
+    contract = prose.split("### Authentication & Runtime Error Contract\n", 1)[1]
+    rows = dict(re.findall(r"^\| (.+?) \| (.+?) \|", scopes, re.MULTILINE))
+    bullets = dict(re.findall(r"^  - \*\*(.+?):\*\* (.+)$", contract, re.MULTILINE))
+
+    full = "`full`"
+    feed = "`feed` or `full`"
+    agent = "case-scoped agent (`pha_`)"
+    for label, access in {
+        "Unauthenticated": "none",
+        "`full`-scope API key": full,
+        "`feed` or `full` API key": feed,
+        "Case-scoped agent credential (`pha_`)": agent,
+    }.items():
+        assert _documented_operations(bullets[label], actual_auth) == {
+            operation for operation, auth in actual_auth.items() if auth == access
+        }, label
+
+    for label, access in {full: {full, feed}, "`feed`": {feed}, "Case-scoped agent (`pha_`)": {agent}}.items():
+        assert _documented_operations(rows[label], actual_auth) == {
+            operation for operation, auth in actual_auth.items() if auth in access
+        }, label
+
+    assert bullets["Case-scoped agent credential (`pha_`)"].endswith(
+        "Passing a `full` or `phk_` key to any of these returns `401 invalid_agent_key`."
+    ), "The case-scoped route contract must state that integration keys are rejected"
+
+
+def _actual_mounted_auth() -> dict[tuple[str, str], str]:
     from unittest.mock import patch
 
     from app.api import app as api_app
@@ -185,7 +234,6 @@ def test_documented_auth_mapping_matches_actual_router_dependencies():
         app = api_app.create_app()
 
     actual_auth: dict[tuple[str, str], str] = {}
-    non_agent_prefix_actor_paths: set[str] = set()
     for route in _iter_api_routes(app.routes):
         if not route.include_in_schema:
             continue
@@ -194,9 +242,11 @@ def test_documented_auth_mapping_matches_actual_router_dependencies():
         for method in route.methods:
             if method.lower() in {"get", "post", "put", "patch", "delete"}:
                 actual_auth[(method.upper(), route.path)] = label
-                if label == "case-scoped agent (`pha_`)" and not route.path.startswith("/api/v1/agent/"):
-                    non_agent_prefix_actor_paths.add(route.path)
+    return actual_auth
 
+
+def test_documented_auth_mapping_matches_actual_router_dependencies():
+    actual_auth = _actual_mounted_auth()
     doc_text = exporter.API_DOC.read_text(encoding="utf-8")
     prose_before_generated, _, generated_section = doc_text.partition(exporter.BEGIN_MARKER)
 
@@ -213,17 +263,85 @@ def test_documented_auth_mapping_matches_actual_router_dependencies():
 
     assert len(actual_auth) >= 35
     assert documented_auth == actual_auth
-    # Every agent-authenticated route outside /api/v1/agent/* must be called out in the prose contract
-    assert non_agent_prefix_actor_paths == {
-        "/api/v1/cases/{case_id}/analyses",
-        "/api/v1/analyses/{analysis_id}/manifest",
-        "/api/v1/analyses/{analysis_id}/evidence",
-        "/api/v1/analyses/{analysis_id}/flows",
-        "/api/v1/analyses/{analysis_id}/evidence/{evidence_id}",
-        "/api/v1/analyses/{analysis_id}/indicator",
-    }
-    for path in non_agent_prefix_actor_paths:
-        assert path in prose_before_generated, f"Missing agent-auth route {path} in docs/API.md prose"
+    _verify_prose_auth_contract(doc_text, actual_auth)
     assert "case_not_found" in prose_before_generated
     assert "json_request_too_large" in prose_before_generated
     assert "agent_audit_unavailable" in prose_before_generated
+
+
+def test_prose_auth_verifier_rejects_full_key_claim_on_agent_routes():
+    actual_auth = _actual_mounted_auth()
+    doc_text = exporter.API_DOC.read_text(encoding="utf-8")
+
+    # Widen the full-scope case path to include the agent-only analyses listing.
+    bad_wildcard = doc_text.replace("`GET`/`DELETE /api/v1/cases/{case_id}`", "`/api/v1/cases/*`", 1)
+    assert bad_wildcard != doc_text
+    with pytest.raises(AssertionError, match="full"):
+        _verify_prose_auth_contract(bad_wildcard, actual_auth)
+
+    # Assign an agent-mounted analysis route to the `full` row in the scope table.
+    bad_manifest = doc_text.replace(
+        "POST /api/v1/analyses/{analysis_id}/supporting.zip`",
+        "POST /api/v1/analyses/{analysis_id}/supporting.zip`, `GET /api/v1/analyses/{analysis_id}/manifest`",
+        1,
+    )
+    assert bad_manifest != doc_text
+    with pytest.raises(AssertionError, match="full"):
+        _verify_prose_auth_contract(bad_manifest, actual_auth)
+
+    # Keep the route lists intact but reverse the prose claim about integration keys.
+    bad_credential = doc_text.replace(
+        "Passing a `full` or `phk_` key to any of these returns `401 invalid_agent_key`.",
+        "Passing a `full` key to any of these is accepted.",
+        1,
+    )
+    assert bad_credential != doc_text
+    with pytest.raises(AssertionError, match="integration keys"):
+        _verify_prose_auth_contract(bad_credential, actual_auth)
+
+
+def test_request_tracing_distinguishes_problem_documents_from_middleware_json(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api import app as api_app
+
+    monkeypatch.setattr(api_app, "get_settings", exporter._export_settings)
+    monkeypatch.setattr(api_app, "get_key_repo", exporter._DummyKeyRepo)
+    client = TestClient(api_app.create_app())
+    headers = {"X-Request-ID": "recheck"}
+    problem = client.get("/unknown-route", headers=headers)
+    oversized = client.post("/api/v1/pcaps", content=b"x" * 65_537, headers={**headers, "Content-Type": "text/plain"})
+
+    assert problem.status_code == 404
+    assert problem.headers["Content-Type"] == "application/problem+json"
+    assert problem.headers["X-Request-ID"] == problem.json()["request_id"] == "recheck"
+    assert oversized.status_code == 413
+    assert oversized.headers["X-Request-ID"] == "recheck"
+    assert oversized.json() == {"detail": "json_request_too_large"}
+
+    tracing = exporter.API_DOC.read_text(encoding="utf-8").split("### Request Tracing\n", 1)[1].split("\n---", 1)[0]
+    assert "Every response includes an `X-Request-ID` header" in tracing
+    assert "Problem documents include the same ID in their `request_id` field." in tracing
+    assert "The two bare JSON middleware errors carry it only in the response header." in tracing
+
+
+def test_startup_requirement_documents_agent_mode_exception(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from app.api import app as api_app
+    from app.api.key_repository import KeyRepository
+
+    settings = replace(exporter._export_settings(), main_key=None, feed_key=None)
+    monkeypatch.setattr(api_app, "get_settings", lambda: settings)
+    key_repo = KeyRepository(db_path=str(tmp_path / "api-keys.db"))
+    monkeypatch.setattr(api_app, "get_key_repo", lambda: key_repo)
+    monkeypatch.delenv("PCAP_HUNTER_AGENT_MODE", raising=False)
+    with pytest.raises(api_app.NoKeysConfiguredError):
+        api_app.create_app()
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_MODE", "1")
+    api_app.create_app()
+
+    startup = (
+        exporter.API_DOC.read_text(encoding="utf-8").split("### Startup Requirement\n", 1)[1].split("\n### ", 1)[0]
+    )
+    assert "With `PCAP_HUNTER_AGENT_MODE=1`, the API can start without integration keys." in startup

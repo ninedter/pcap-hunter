@@ -125,6 +125,7 @@ class Certificate:
     validity_reference: str = ""  # "capture", "explicit" or "now" - what expiry was judged against
     cert_role: str = "server"  # "client" for a client certificate (mutual TLS)
     chain_length: int = 1
+    frame_number: int | None = None
 
 
 def parse_datetime(dt_str: str) -> datetime | None:
@@ -210,6 +211,15 @@ def _parse_port(value: str) -> int:
     return int(first) if first.isdigit() else 0
 
 
+def _parse_frame_number(value: str) -> int | None:
+    """Positive ``frame.number``; missing or malformed values stay unset."""
+    first = _first_occurrence(value)
+    if not first.isdigit():
+        return None
+    number = int(first)
+    return number if number > 0 else None
+
+
 def _parse_epoch(value: str) -> datetime | None:
     """Parse ``frame.time_epoch`` (first occurrence) into an aware UTC datetime."""
     first = _first_occurrence(value)
@@ -280,6 +290,7 @@ def _parse_tshark_cert_line(line: str) -> dict[str, Any] | None:
         "cert_role": role,
         "server_name": _first_occurrence(get("tls.handshake.extensions_server_name")),
         "observed_at": _parse_epoch(get("frame.time_epoch")),
+        "frame_number": _parse_frame_number(get("frame.number")),
     }
 
 
@@ -387,6 +398,7 @@ def extract_certificates_tshark(
                 observed_at=parsed["observed_at"],
                 cert_role=parsed["cert_role"],
                 chain_length=parsed["chain_length"],
+                frame_number=parsed.get("frame_number"),
             )
 
             # Analyze certificate
@@ -770,6 +782,8 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
     if ssl_df is None or ssl_df.empty:
         return []
 
+    from app.services.lineage import clean_uid
+
     certs = []
     # to_dict("records") is much faster than iterrows(); the body only uses
     # row.get(...), which behaves identically on dicts (NaN values still
@@ -790,6 +804,9 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
                 "cipher": str(row.get("cipher", "")),
                 "curve": str(row.get("curve", "")),
             }
+            uid = clean_uid(row.get("uid"))
+            if uid:
+                cert["uid"] = uid
 
             # Check for issues
             issues = []
@@ -959,6 +976,9 @@ def analyze_certificates(
         }
         for c in unique_certs
     ]
+    for cert, payload in zip(unique_certs, cert_dicts, strict=True):
+        if type(cert.frame_number) is int and cert.frame_number > 0:
+            payload["frame_number"] = cert.frame_number
 
     certificate_alerts: list[dict[str, Any]] = []
     for cert_dict in cert_dicts:
@@ -1007,4 +1027,7 @@ def analyze_certificates(
             summary += " (timed out, partial results)"
         phase.done(summary)
 
+    from app.services.lineage import attach_tls_lineage
+
+    attach_tls_lineage(result)
     return result

@@ -255,6 +255,8 @@ The generated OpenAPI tables below list **schema-declared** FastAPI responses on
 |-------|--------|------|------|---------|--------------------------|
 | Health | `GET` | `/healthz` | none | Healthz | `200` |
 | Health | `GET` | `/readyz` | none | Readyz | `200` |
+| Ingress (PCAPs, Jobs & Cases) | `POST` | `/api/v1/analyses/{analysis_id}/lineage-filters` | `full` | Lineage Filters | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `POST` | `/api/v1/analyses/{analysis_id}/supporting.zip` | `full` | Supporting Capture | `200`, `422` |
 | Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}` | `full` | Get Case | `200`, `422` |
 | Ingress (PCAPs, Jobs & Cases) | `DELETE` | `/api/v1/cases/{case_id}` | `full` | Delete Case | `204`, `422` |
 | Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}/report.pdf` | `full` | Get Case Report | `200`, `422` |
@@ -304,6 +306,32 @@ Schema-declared responses: `200` (Successful Response: `application/json` (objec
 Schema-declared responses: `200` (Successful Response: `application/json` (object)).
 
 #### Ingress (PCAPs, Jobs & Cases) (OpenAPI)
+
+**`POST /api/v1/analyses/{analysis_id}/lineage-filters`** — Lineage Filters
+
+Build a tshark display filter and Zeek one-liners from validated fields.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `LineageQuery`.
+
+Schema-declared responses: `200` (Successful Response: `application/json` (`LineageFilterResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/analyses/{analysis_id}/supporting.zip`** — Supporting Capture
+
+Download the packets named by a validated filter, plus a manifest.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `LineageQuery`.
+
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/cases/{case_id}`** — Get Case
 
@@ -793,6 +821,30 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 | `started_at` | string (nullable) | yes | — | — |
 | `status` | string | yes | — | — |
 | `submitted_at` | string (nullable) | yes | — | — |
+
+**`LineageFilterResponse`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `filter` | string (nullable) | no | — | — |
+| `jq` | string (nullable) | no | — | — |
+| `tshark` | string (nullable) | no | — | — |
+| `zeek_cut` | string (nullable) | no | — | — |
+
+**`LineageQuery`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `dport` | integer (nullable) | no | — | — |
+| `dst` | string (nullable) | no | — | — |
+| `frames` | array[integer] (nullable) | no | — | — |
+| `log` | string (nullable) | no | — | enum: `conn.log`, `dns.log`, `http.log`, `ssl.log`, `files.log`, `notice.log` |
+| `proto` | string (nullable) | no | — | enum: `tcp`, `udp` |
+| `sport` | integer (nullable) | no | — | — |
+| `src` | string (nullable) | no | — | — |
+| `t0` | number (nullable) | no | — | — |
+| `t1` | number (nullable) | no | — | — |
+| `uid` | string (nullable) | no | — | — |
 
 **`PcapSubmissionResponse`**
 

@@ -332,6 +332,8 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path) -> pd.DataFrame:
     if not ssl_log_path.exists():
         return pd.DataFrame()
 
+    from app.services.lineage import clean_uid
+
     rows = []
 
     # Try JSON format first
@@ -357,6 +359,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path) -> pd.DataFrame:
                             "ja3s": ja3s or "",
                             "version": record.get("version", ""),
                             "cipher": record.get("cipher", ""),
+                            "uid": clean_uid(record.get("uid")) or "",
                         }
 
                         # Lookup JA3
@@ -407,6 +410,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path) -> pd.DataFrame:
                                     "ja3s": ja3s if ja3s != "-" else "",
                                     "version": record.get("version", ""),
                                     "cipher": record.get("cipher", ""),
+                                    "uid": clean_uid(record.get("uid")) or "",
                                 }
 
                                 if ja3 and ja3 != "-":

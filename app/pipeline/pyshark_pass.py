@@ -45,6 +45,17 @@ def _first(value: str) -> str:
     return value.split(",", 1)[0] if "," in value else value
 
 
+def _frame_number(parts: list[str]) -> int | None:
+    """Positive ``frame.number`` from the field appended after ``frame.len``."""
+    if len(parts) <= 13 or not parts[13]:
+        return None
+    try:
+        number = int(_first(parts[13]))
+    except ValueError:
+        return None
+    return number if number > 0 else None
+
+
 def parse_pcap_pyshark(
     pcap_path: str,
     limit_packets: int | None,
@@ -98,8 +109,9 @@ def parse_pcap_pyshark(
     ]
     for field in C.TSHARK_FIELDS:
         cmd.extend(["-e", field])
-    # Add packet length field
-    cmd.extend(["-e", "frame.len"])
+    # Length, then frame number. Appended after TSHARK_FIELDS so older 13-field
+    # lines still parse; a bad frame number must not drop the packet.
+    cmd.extend(["-e", "frame.len", "-e", "frame.number"])
 
     # Tell tshark to stop after N packets (avoids reading entire PCAP when limited)
     if limit_packets:
@@ -206,6 +218,7 @@ def parse_pcap_pyshark(
             except ValueError:
                 skipped += 1
                 continue
+            frame_number = _frame_number(parts)
 
             # Determine src/dst/proto
             src = ip_src or ipv6_src
@@ -260,6 +273,13 @@ def parse_pcap_pyshark(
             if len(flow["pkt_times"]) < C.MAX_FLOW_SAMPLES:
                 flow["pkt_times"].append(ts)
                 flow["pkt_lens"].append(pkt_len)
+            if frame_number is not None:
+                # Extents cover every packet. ``frames`` keeps the same cap as pkt_times.
+                flow["frame_min"] = frame_number if "frame_min" not in flow else min(flow["frame_min"], frame_number)
+                flow["frame_max"] = frame_number if "frame_max" not in flow else max(flow["frame_max"], frame_number)
+                frames = flow.setdefault("frames", [])
+                if len(frames) < C.MAX_FLOW_SAMPLES:
+                    frames.append(frame_number)
 
             artifacts["ips"].add(src)
             artifacts["ips"].add(dst)

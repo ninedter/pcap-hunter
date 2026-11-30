@@ -14,6 +14,7 @@ from app.agents.routes import actor, idempotency_key, receipt, router
 from app.api.deps import get_queue, get_repo, get_settings
 from app.api.routers.pcaps import _uploads_dir
 from app.api.validation import is_valid_pcap_magic
+from app.database.models import JobKind
 
 _upload_slot = asyncio.Semaphore(1)
 
@@ -48,6 +49,7 @@ async def submit(request: Request, pcap: UploadFile = File(...), principal=Depen
         fingerprint = digest([hasher.hexdigest(), size])
         now = utcnow().isoformat()
         options = {
+            "schema_version": 1,
             "osint_enabled": False,
             "llm_enabled": False,
             "do_yara": True,
@@ -77,9 +79,9 @@ async def submit(request: Request, pcap: UploadFile = File(...), principal=Depen
                     (case_id, "Agent capture " + case_id),
                 )
                 conn.execute(
-                    "INSERT INTO jobs(id,case_id,pcap_path,options_json,status,submitted_at) "
-                    "VALUES (?,?,?,?,'queued',?)",
-                    (job_id, case_id, str(filename), canonical(options), now),
+                    "INSERT INTO jobs(id,case_id,pcap_path,options_json,kind,status,submitted_at) "
+                    "VALUES (?,?,?,?,?,'queued',?)",
+                    (job_id, case_id, str(filename), canonical(options), JobKind.AGENT_ANALYSIS.value, now),
                 )
                 current = conn.execute(
                     "SELECT cases,revoked,expires_at FROM agent_keys WHERE id=?", (principal["id"],)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import time
 from datetime import datetime, timedelta
 
@@ -22,7 +23,7 @@ from app.api.queue import (
     cancel_queued_job,
     recover_stale_running_jobs,
 )
-from app.database.models import Analysis, Case, CaseStatus, Job, JobStatus, Severity
+from app.database.models import Analysis, Case, CaseStatus, Job, JobKind, JobStatus, Severity
 from app.database.repository import CaseRepository
 
 
@@ -39,6 +40,64 @@ def test_job_submission_has_required_fields():
     )
     assert sub.case_id == "abc12345"
     assert sub.options["osint_enabled"] is True
+    assert sub.kind == JobKind.ANALYSIS
+
+
+def test_dispatch_rejects_job_kind_mismatch_without_submitting_to_pool(tmp_path, monkeypatch):
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            self.submitted = []
+
+        def submit(self, *args):
+            self.submitted.append(args)
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
+    repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
+    case_id = repo.create_case(Case(title="kind"))
+    queue = InProcessJobQueue(repo, max_workers=1)
+    try:
+        job_id = repo.create_job(
+            Job(
+                case_id=case_id,
+                pcap_path="capture.pcap",
+                kind=JobKind.ANALYSIS,
+                options_json=json.dumps({"_job_type": "llm_report", "_analysis_id": "other"}),
+            )
+        )
+        queue.dispatch(job_id)
+        assert repo.get_job(job_id).error_code == "job_kind_mismatch"
+        assert queue._executor.submitted == []
+
+        unknown_id = repo.create_job(Job(case_id=case_id, pcap_path="capture.pcap", kind=JobKind.UNKNOWN))
+        queue.dispatch(unknown_id)
+        assert repo.get_job(unknown_id).error_code == "unknown_job_kind"
+        assert queue._executor.submitted == []
+    finally:
+        queue.shutdown(wait=False)
+
+
+def test_worker_rejects_unknown_kind_with_explicit_error(tmp_path, monkeypatch):
+    from app.api.queue import _worker_run
+    from app.database.models import Case, Job, JobKind, JobStatus
+    from app.database.repository import CaseRepository
+
+    repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
+    case_id = repo.create_case(Case(title="unknown kind"))
+    capture = tmp_path / "capture.pcap"
+    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(capture), kind=JobKind.UNKNOWN))
+    monkeypatch.setattr(
+        "app.pipeline.runner.run_pipeline", lambda **_kwargs: pytest.fail("unknown job reached pipeline")
+    )
+
+    _worker_run(job_id, str(repo._db_path), str(capture), {})
+
+    failed = repo.get_job(job_id)
+    assert failed.status == JobStatus.FAILED
+    assert failed.error_code == "unknown_job_kind"
 
 
 FIXTURE_PCAP = pathlib.Path(__file__).parent.parent / "fixtures" / "tiny.pcap"
@@ -437,7 +496,9 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
         "_analysis_id": analysis_id,
         "llm_enabled": True,
     }
-    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(fake_pcap), options_json=json.dumps(options)))
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(fake_pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    )
 
     _worker_run(job_id, db, str(fake_pcap), options)
 
@@ -447,6 +508,74 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     assert persisted.report == "# Updated report"
     assert persisted.features == {"flows": [], "artifacts": {"ips": []}}
     assert repo.get_case(case_id).analysis_count == 1
+
+
+def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeypatch):
+    import app.llm.providers as provider_mod
+    from app.pipeline.runner import PipelineResult
+
+    db = str(tmp_path / "cases.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="pruned zeek"))
+    pcap = tmp_path / "capture.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    run_dir = tmp_path / "zeek_run"
+    run_dir.mkdir()
+    ssl_log = run_dir / "ssl.log"
+    ssl_log.write_text(
+        json.dumps(
+            {
+                "id.orig_h": "10.0.0.1",
+                "id.resp_h": "8.8.8.8",
+                "id.orig_p": 54321,
+                "id.resp_p": 443,
+                "ja3": "51c64c77e60f3980eea90869b68c58a8",
+                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "server_name": "example.com",
+            }
+        )
+        + "\n"
+    )
+    result = PipelineResult(
+        case_id=case_id,
+        packet_count=1,
+        features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": []}},
+        zeek_log_paths={"ssl.log": str(ssl_log)},
+        stages_run=["zeek"],
+    )
+    job = Job(case_id=case_id, pcap_path=str(pcap), options_json="{}", kind=JobKind.ANALYSIS)
+    repo.create_job(job)
+    monkeypatch.setattr("app.agents.provenance.capture_provenance", lambda *args: {"schema_version": "1"})
+    queue_mod._persist_analysis(result, job, str(pcap), {}, None, repo)
+    original = repo.get_analysis(result.analysis_id)
+    assert original.session_artifacts["ja3_coverage"] == "complete"
+    assert original.session_artifacts["ja3_records"][0]["server_name"] == "example.com"
+    summary = original.session_artifacts["ja3_analysis"]
+
+    shutil.rmtree(run_dir)
+    context = {}
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "model", "en", 32000, False, "api_key"),
+    )
+
+    def synthesize(_provider, **kwargs):
+        context.update(kwargs["context"])
+        return "# Refreshed"
+
+    monkeypatch.setattr(provider_mod, "synthesize_report", synthesize)
+    options = {"_job_type": "llm_report", "_analysis_id": original.id, "llm_enabled": True}
+    report_job = Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    repo.create_job(report_job)
+    queue_mod._worker_run(report_job.id, db, str(pcap), options)
+
+    refreshed = repo.get_analysis(original.id)
+    assert repo.get_job(report_job.id).status == JobStatus.DONE
+    assert context["ja3_analysis"] == summary
+    assert context["ja3_coverage"] == "complete"
+    assert refreshed.session_artifacts["ja3_records"] == original.session_artifacts["ja3_records"]
+    assert refreshed.report == "# Refreshed"
 
 
 # ---------------------------------------------------------------------------

@@ -52,6 +52,29 @@ def _make_analysis(**overrides) -> Analysis:
     return Analysis(**base)
 
 
+def test_background_recovery_uses_persisted_job_kind(tmp_path, monkeypatch):
+    import json
+
+    from app.database.models import Job, JobKind
+    from app.ui import background_analysis as background
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="report"))
+    repo.create_job(
+        Job(
+            case_id=case_id,
+            pcap_path="capture.pcap",
+            kind=JobKind.LLM_REPORT,
+            options_json=json.dumps({"_origin": "streamlit", "_analysis_id": "saved"}),
+        )
+    )
+    monkeypatch.setattr(background, "get_background_repo", lambda: repo)
+
+    recovered = background.find_recoverable_background_run()
+
+    assert recovered["report_only"] is True
+
+
 class TestRestoreAnalysisToSession:
     def setup_method(self):
         st.session_state.clear()
@@ -142,7 +165,7 @@ class TestRestoreAnalysisToSession:
         _restore_analysis_to_session(
             _make_analysis(
                 features={"flows": [flow], "artifacts": {"ips": ["8.8.8.8"]}},
-                correlations=[],
+                correlations=None,
                 session_artifacts={"pipeline_stages": ["pyshark_pass"]},
                 osint={},
                 dns_analysis={},
@@ -152,6 +175,22 @@ class TestRestoreAnalysisToSession:
         )
 
         assert any(signal.name == "flow_asymmetry" for signal in st.session_state["correlations"][0].signals)
+
+    def test_saved_empty_correlations_are_not_recomputed(self):
+        analysis = _make_analysis(
+            features={
+                "flows": [
+                    {"src": "10.0.0.1", "dst": "8.8.8.8", "sport": "55000", "dport": "443", "proto": "tcp", "count": 10}
+                ],
+                "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"]},
+            },
+            correlations=[],
+        )
+        with patch("app.analysis.correlation.correlate_indicators") as correlate_mock:
+            _restore_analysis_to_session(analysis)
+
+        correlate_mock.assert_not_called()
+        assert st.session_state["correlations"] == []
 
     def test_empty_report_normalized_to_none(self):
         """Model default is "" but the app's no-report sentinel is None."""
@@ -176,12 +215,12 @@ class TestRestoreAnalysisToSession:
         st.session_state["flow_asymmetry"] = [{"src": "9.9.9.9"}]
         st.session_state["port_anomalies"] = [{"port": 31337}]
         st.session_state["rdns_map"] = {"9.9.9.9": "old.host"}
-        _restore_analysis_to_session(_make_analysis())
+        _restore_analysis_to_session(_make_analysis(correlations=None))
         assert st.session_state["ja3_df"].empty
         assert st.session_state["ja3_analysis"] == {}
         assert st.session_state["zeek_tables"] == {}
         assert st.session_state["carved"] == []
-        # Empty saved correlations keep the existing "not available" UI state.
+        # Unknown historical coverage keeps the "not available" UI state.
         assert st.session_state["correlations"] is None
         assert st.session_state["flow_asymmetry"] is None
         assert st.session_state["port_anomalies"] is None

@@ -18,8 +18,8 @@ from pathlib import Path
 
 from app.agents.provenance import selected_options
 from app.agents.registry import canonical, ensure_once
-from app.analysis.narrator import build_saved_findings
-from app.database.models import Analysis, JobStatus
+from app.database.models import JobKind, JobStatus
+from app.security.egress import EgressPolicy, new_egress_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +44,9 @@ CANCELLED_ABORT = "agent_job_cancelled"
 # After a host suspend every timestamp looks stale for an instant; a live launcher
 # refreshes its heartbeat within a second and clears the observation.
 DEADLINE_CONFIRM_SECONDS = 10
-# Selects jobs the agent broker owns. ``options_json LIKE '%_agent_id%'`` also matched any
-# workbench job whose options merely contained that text (an upload named
-# ``useragent_ids.pcap``), so the key itself is tested, and a row whose options are not
-# valid JSON is treated as a non-agent job. Callers re-check the parsed option as well.
-AGENT_JOB_SQL = "CASE WHEN json_valid(options_json) THEN json_extract(options_json, '$._agent_id') END IS NOT NULL"
+# The migrated kind column owns dispatch. The principal in options is still
+# validated against the authenticated agent job before any result is accepted.
+AGENT_JOB_SQL = "kind='agent_analysis'"
 _overdue: dict[tuple[str, str], float] = {}  # (database, job id) -> first pass that saw it overdue
 MAX_PARSER_ASSERTED_BYTES = 16 * 1024
 _PARSER_ASSERTED_KEYS = (
@@ -300,7 +298,7 @@ def reap_inputs(repo, now):
         if job is None or job.status in ACTIVE:
             continue
         options = job_options(job)
-        if not options.get("_agent_id"):
+        if job.kind != JobKind.AGENT_ANALYSIS:
             continue
         if not os.path.lexists(results / (name + ".json")):
             heartbeat = _mtime(results / (name + ".heartbeat"))
@@ -369,8 +367,35 @@ def broker_provenance(job, options, isolation, reported, completed_at):
         "options": selected_options(options),
         "completed_at": completed_at.isoformat(),
         "isolation": isolation,
+        "egress": new_egress_receipt(EgressPolicy.OFFLINE),
         "parser_asserted": parser_asserted(reported),
     }
+
+
+def _worker_ja3_evidence(data):
+    """Validate the isolated worker's full JA3 result before finalization."""
+    from app.contracts.analysis import Ja3Evidence
+
+    raw = data.get("ja3")
+    if raw is None:  # pre-upgrade worker output cannot assert a clean JA3 result
+        return Ja3Evidence(records=[], summary={}, coverage="unavailable")
+    if not isinstance(raw, dict):
+        raise ValueError("invalid JA3 evidence")
+    records, summary, coverage = raw.get("records"), raw.get("summary"), raw.get("coverage")
+    if (
+        not isinstance(records, list)
+        or any(not isinstance(record, dict) for record in records)
+        or not isinstance(summary, dict)
+        or coverage not in {"complete", "not_run", "unavailable"}
+    ):
+        raise ValueError("invalid JA3 evidence")
+    if coverage != "complete" and (records or summary):
+        raise ValueError("incomplete JA3 evidence cannot carry clean rows or summary")
+    if coverage == "complete" and not {"total_tls_sessions", "unique_ja3", "malware_detected"} <= summary.keys():
+        raise ValueError("incomplete JA3 summary")
+    if coverage == "complete" and summary["total_tls_sessions"] != len(records):
+        raise ValueError("JA3 summary does not cover every record")
+    return Ja3Evidence(records=records, summary=summary, coverage=coverage)
 
 
 def collect(repo, now=None):
@@ -381,6 +406,8 @@ def collect(repo, now=None):
         now: Current time in epoch seconds; injectable for tests.
     """
     from app.api.queue import _sha256_file
+    from app.contracts.analysis import FinalizationInput
+    from app.services.analysis import finalize_analysis
 
     now = time.time() if now is None else now
     results = output_root()
@@ -401,7 +428,8 @@ def collect(repo, now=None):
             continue
         options = job_options(job)
         if not options.get("_agent_id"):
-            continue  # Not an agent job: the workbench queue owns it.
+            fail_active(repo, job.id, "job_kind_mismatch")
+            continue
         # A published output is the launcher's answer; never time out a job that has one.
         observed = (database, job.id)
         if not os.path.lexists(results / (job.id + ".json")) and deadline_passed(job, options, launcher_seen, now):
@@ -436,7 +464,10 @@ def collect(repo, now=None):
         if not job or job.status not in ACTIVE:
             continue  # reap_inputs() removes the input of a closed, acknowledged job.
         opts = job_options(job)
+        if job.kind != JobKind.AGENT_ANALYSIS:
+            continue
         if not opts.get("_agent_id"):
+            fail_active(repo, job_id, "job_kind_mismatch")
             continue
         if output.is_symlink() or output.stat().st_size > 32 * 1024 * 1024:
             fail_active(repo, job_id, "worker_result_invalid")
@@ -452,7 +483,7 @@ def collect(repo, now=None):
                 # failure without one was written by the launcher itself.
                 from_launcher = not os.path.lexists(results / (job_id + ".isolation"))
                 if not (
-                    reason in {"agent_time_budget_exceeded", "cancelled"}
+                    reason in {"agent_time_budget_exceeded", "cancelled", "agent_result_too_large"}
                     or (reason == LAUNCHER_FAILED and from_launcher)
                 ):
                     reason = "offline_worker_failed"
@@ -480,17 +511,17 @@ def collect(repo, now=None):
             analysis_id = job.id + "_analysis"
             completed_at = completion_time(repo, analysis_id, job.case_id)
             beacon_records = data.get("beacon_df_records") or []
-            if beacon_records:
-                data["features"]["beacon_records"] = beacon_records
-            correlations, attack_timeline = build_saved_findings(
-                features=data["features"],
-                beacon_records=beacon_records,
-                dns_analysis=data.get("dns_analysis"),
-                tls_analysis=data.get("tls_analysis"),
-                yara_results=data.get("yara_results"),
-            )
-            analysis = Analysis(
-                id=analysis_id,
+            if not isinstance(beacon_records, list) or any(not isinstance(row, dict) for row in beacon_records):
+                raise ValueError("invalid beacon rows")
+            zeek_tables = data.get("zeek_tables") or {}
+            carved_items = data.get("carved_items") or []
+            if not isinstance(zeek_tables, dict) or not isinstance(carved_items, list):
+                raise ValueError("invalid worker artifacts")
+            if any(not isinstance(rows, list) for rows in zeek_tables.values()):
+                raise ValueError("invalid Zeek table rows")
+            provenance = broker_provenance(job, opts, isolation, reported, completed_at)
+            source = FinalizationInput(
+                analysis_id=analysis_id,
                 case_id=job.case_id,
                 analyzed_at=completed_at,
                 pcap_path=job.pcap_path,
@@ -502,20 +533,20 @@ def collect(repo, now=None):
                 dns_analysis=data.get("dns_analysis"),
                 tls_analysis=data.get("tls_analysis"),
                 yara_results=data.get("yara_results"),
-                attack_mapping=data.get("attack_mapping"),
-                capture_metrics=data.get("capture_metrics"),
-                correlations=correlations,
-                attack_timeline=attack_timeline,
-                session_artifacts={
-                    "pipeline_stages": data.get("stages_run", []),
-                    "pipeline_warnings": data.get("warnings", []),
-                    "beacon_records": beacon_records,
-                    "evidence_provenance": broker_provenance(job, opts, isolation, reported, completed_at),
-                },
+                beacon_records=beacon_records,
+                zeek_tables=zeek_tables,
+                zeek_log_paths={},
+                ja3=_worker_ja3_evidence(data),
+                carved_items=carved_items,
+                stages_run=list(data.get("stages_run") or []),
+                warnings=list(data.get("warnings") or []),
+                duration_seconds=data.get("duration_seconds"),
+                provenance=provenance,
+                rdns_map={},
             )
-            analysis.iocs = repo.extract_iocs(analysis)
             try:
-                data["analysis_id"] = repo.save_analysis(analysis)
+                analysis = finalize_analysis(source, repo=repo)
+                data["analysis_id"] = analysis.id
             except sqlite3.IntegrityError as error:
                 if CANCELLED_ABORT not in str(error):
                     raise
@@ -525,7 +556,14 @@ def collect(repo, now=None):
             repo.complete_job(
                 job_id,
                 canonical(
-                    {"analysis_id": analysis.id, "case_id": job.case_id, "offline": True, "evidence_saved": True}
+                    {
+                        "schema_version": 1,
+                        "kind": "agent_analysis",
+                        "analysis_id": analysis.id,
+                        "case_id": job.case_id,
+                        "offline": True,
+                        "evidence_saved": True,
+                    }
                 ).encode(),
                 only_active=True,
             )

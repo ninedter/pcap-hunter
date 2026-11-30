@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 import pandas as pd
 
 from app import config as C
-from app.database.models import Job, JobStatus
+from app.database.models import Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
 from app.security.egress import (
@@ -41,6 +41,7 @@ from app.utils.config_manager import usable_stored_provider_key
 from app.utils.network_utils import is_public_ip, pick_top_public_ips
 
 if TYPE_CHECKING:
+    from app.contracts.analysis import Ja3Evidence
     from app.pipeline.runner import PipelineResult
 
 logger = logging.getLogger(__name__)
@@ -205,6 +206,7 @@ class JobSubmission:
     case_id: str
     pcap_path: str
     options: dict[str, Any] = field(default_factory=dict)
+    kind: JobKind = JobKind.ANALYSIS
 
 
 class JobQueue(ABC):
@@ -221,6 +223,14 @@ class JobQueue(ABC):
 
 class EvidencePersistenceError(RuntimeError):
     """The job produced data but its evidence receipt was not safely stored."""
+
+
+class JobKindError(ValueError):
+    """Persisted job kind is unknown or conflicts with its trusted options."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
 
 
 class QueueFullError(Exception):
@@ -635,6 +645,7 @@ def _run_llm_stage(
     repo: CaseRepository,
     osint_data: dict,
     yara_results: dict | None,
+    ja3: Ja3Evidence | None = None,
 ) -> None:
     """Stage 10: generate the narrative in the worker so browser stops cannot discard it."""
     # API submissions historically did not run an LLM stage; keep that contract
@@ -743,13 +754,10 @@ def _run_llm_stage(
     except Exception:
         logger.exception("Job %s: capture metrics for LLM context failed", job_id)
 
-    ja3_analysis: dict = {}
-    try:
-        from app.pipeline.zeek import extract_ja3_from_zeek_tables
+    if ja3 is None:
+        from app.pipeline.ja3 import derive_ja3_evidence
 
-        _, ja3_analysis = extract_ja3_from_zeek_tables(result.zeek_log_paths)
-    except Exception:
-        logger.exception("Job %s: JA3 extraction for LLM context failed", job_id)
+        ja3 = derive_ja3_evidence(result.zeek_log_paths)
 
     context = {
         "features": result.features,
@@ -764,7 +772,8 @@ def _run_llm_stage(
         "yara_results": yara_results,
         "flow_asymmetry": flow_asymmetry,
         "port_anomalies": port_anomalies,
-        "ja3_analysis": ja3_analysis,
+        "ja3_analysis": ja3.summary,
+        "ja3_coverage": ja3.coverage,
         "attack_mapping": result.attack_mapping,
         "capture_metrics": result.capture_metrics,
         "pipeline_stages": result.stages_run,
@@ -817,58 +826,29 @@ def _persist_analysis(
     osint_data: dict,
     yara_results: dict | None,
     repo: CaseRepository,
+    ja3: Ja3Evidence | None = None,
 ) -> None:
     """Persist the pipeline result as an Analysis so the case completes and IOCs reach the feed.
 
     On success sets result.analysis_id; on failure appends WARNING_PERSISTENCE_FAILED.
     """
-    # Mirrors app/ui/cases_tab.py:_quick_save_analysis. Persistence failures
-    # must not lose the pipeline result -> warn, keep analysis_id None.
-    from app.analysis.narrator import build_saved_findings
-    from app.analysis.visibility import build_capture_metrics
-    from app.database.models import Analysis
-    from app.threat_intel.attack_mapping import ATTACKMapper
+    # Compatibility wrapper for callers and test patch targets. Persistence
+    # failures keep the pipeline result and surface a warning to the job.
+    from app.contracts.analysis import FinalizationInput
+    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.services.analysis import finalize_analysis
 
     try:
-        mapping = ATTACKMapper().map_analysis(
-            features=result.features,
-            dns_analysis=result.dns_analysis or {},
-            tls_analysis=result.tls_analysis or {},
-            yara_results=yara_results or {},
-            beacon_results=result.beacon_df_records,
-            osint=osint_data or {},
-        )
-        result.attack_mapping = mapping.to_dict()
-        result.mitre_techniques = [technique.technique_id for technique in mapping.techniques]
-        existing_egress = (result.capture_metrics or {}).get("egress")
-        result.capture_metrics = build_capture_metrics(
-            {
-                "features": result.features,
-                "__total_pkts": result.packet_count,
-                "dns_analysis": result.dns_analysis,
-                "tls_analysis": result.tls_analysis,
-                "zeek_tables": result.zeek_tables,
-                "yara_results": yara_results,
-                "osint": osint_data,
-                "pipeline_warnings": result.warnings,
-            }
-        )
-        if existing_egress is not None:
-            result.capture_metrics["egress"] = existing_egress
         from app.agents.provenance import capture_provenance
 
         provenance = capture_provenance(job, json.loads(job.options_json or "{}"))
-        provenance["egress"] = result.capture_metrics.get("egress", {})
-
-        correlations, attack_timeline = build_saved_findings(
-            features=result.features,
-            osint=osint_data,
-            beacon_records=result.beacon_df_records,
-            dns_analysis=result.dns_analysis,
-            tls_analysis=result.tls_analysis,
-            yara_results=yara_results,
-        )
-        analysis = Analysis(
+        provenance["egress"] = (result.capture_metrics or {}).get("egress", {})
+        rdns_map = {
+            ip: data["ptr"]
+            for ip, data in (osint_data or {}).get("ips", {}).items()
+            if isinstance(data, dict) and data.get("ptr")
+        }
+        source = FinalizationInput(
             case_id=job.case_id,
             pcap_path=pcap_path,
             pcap_hash=_sha256_file(pcap_path),
@@ -879,30 +859,26 @@ def _persist_analysis(
             yara_results=yara_results,
             dns_analysis=result.dns_analysis or None,
             tls_analysis=result.tls_analysis or None,
-            attack_mapping=result.attack_mapping,
-            capture_metrics=result.capture_metrics,
-            correlations=correlations,
-            attack_timeline=attack_timeline,
-            session_artifacts={
-                "evidence_provenance": provenance,
-                "zeek_tables": {name: _json_safe_records(table) for name, table in (result.zeek_tables or {}).items()},
-                "zeek_log_paths": dict(result.zeek_log_paths or {}),
-                "carved": list(result.carved_items or []),
-                "beacon_records": list(result.beacon_df_records or []),
-                "pipeline_warnings": list(result.warnings),
-                "pipeline_stages": list(result.stages_run),
-                "duration_seconds": result.duration_seconds,
-                "rdns_map": {
-                    ip: data["ptr"]
-                    for ip, data in (osint_data or {}).get("ips", {}).items()
-                    if isinstance(data, dict) and data.get("ptr")
-                },
-            },
+            beacon_records=list(result.beacon_df_records or []),
+            zeek_tables={name: _json_safe_records(table) for name, table in (result.zeek_tables or {}).items()},
+            zeek_log_paths=dict(result.zeek_log_paths or {}),
+            ja3=ja3 if ja3 is not None else derive_ja3_evidence(result.zeek_log_paths),
+            carved_items=list(result.carved_items or []),
+            stages_run=list(result.stages_run),
+            warnings=list(result.warnings),
+            duration_seconds=result.duration_seconds,
+            provenance=provenance,
+            rdns_map=rdns_map,
         )
-        if result.beacon_df_records:
-            analysis.features["beacon_records"] = result.beacon_df_records
-        analysis.iocs = repo.extract_iocs(analysis)
-        result.analysis_id = repo.save_analysis(analysis)
+        analysis = finalize_analysis(source, repo=repo)
+        result.analysis_id = analysis.id
+        result.attack_mapping = analysis.attack_mapping
+        result.capture_metrics = analysis.capture_metrics
+        result.mitre_techniques = [
+            item["technique_id"]
+            for item in (analysis.attack_mapping or {}).get("techniques", [])
+            if isinstance(item, dict) and item.get("technique_id")
+        ]
     except Exception:
         logger.exception("Job %s: analysis persistence failed", job.id)
         result.warnings.append(WARNING_PERSISTENCE_FAILED)
@@ -910,7 +886,9 @@ def _persist_analysis(
 
 def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> None:
     """Regenerate only a persisted analysis report without rerunning packet stages."""
+    from app.contracts.analysis import Ja3Evidence
     from app.pipeline.runner import PipelineResult
+    from app.services.analysis import update_analysis_report
 
     analysis_id = options_dict.get("_analysis_id")
     analysis = repo.get_analysis(analysis_id) if analysis_id else None
@@ -938,11 +916,12 @@ def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> N
         attack_mapping=analysis.attack_mapping,
         capture_metrics={key: value for key, value in (analysis.capture_metrics or {}).items() if key != "egress"},
     )
-    _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results)
-    if result.summary_narrative:
-        analysis.report = result.summary_narrative
-    artifacts["pipeline_stages"] = list(result.stages_run)
-    artifacts["pipeline_warnings"] = list(result.warnings)
+    saved_ja3 = Ja3Evidence(
+        records=list(artifacts.get("ja3_records") or []),
+        summary=dict(artifacts.get("ja3_analysis") or {}),
+        coverage=artifacts.get("ja3_coverage", "unavailable"),
+    )
+    _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results, saved_ja3)
     report_egress = (result.capture_metrics or {}).get("egress")
     if report_egress:
         metrics = dict(analysis.capture_metrics or {})
@@ -950,8 +929,15 @@ def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> N
         analysis.capture_metrics = metrics
         artifacts["report_egress"] = report_egress
     analysis.session_artifacts = artifacts
-    repo.save_analysis(analysis)
-    if not repo.complete_job(job.id, json.dumps(result.to_dict()).encode("utf-8")):
+    update_analysis_report(
+        analysis,
+        narrative=result.summary_narrative or "",
+        stages=result.stages_run,
+        warnings=result.warnings,
+        repo=repo,
+    )
+    report_result = {"schema_version": 1, "kind": JobKind.LLM_REPORT.value, **result.to_dict()}
+    if not repo.complete_job(job.id, json.dumps(report_result).encode("utf-8")):
         logger.warning("Report job %s finished after it was already closed; keeping the earlier outcome", job.id)
 
 
@@ -1048,9 +1034,18 @@ def _worker_run(
     # overwriting it.
     with _JobHeartbeat(repo, job_id):
         try:
-            if options_dict.get("_job_type") == "llm_report":
+            if job.kind == JobKind.UNKNOWN:
+                raise JobKindError("unknown_job_kind", "Job kind is unknown; resubmit this job.")
+            if job.kind == JobKind.LLM_REPORT:
+                if options_dict.get("_agent_id") or options_dict.get("_job_type") not in (
+                    None,
+                    JobKind.LLM_REPORT.value,
+                ):
+                    raise JobKindError("job_kind_mismatch", "Job kind conflicts with report options.")
                 _run_llm_report_job(job, options_dict, repo)
                 return
+            if job.kind != JobKind.ANALYSIS or options_dict.get("_agent_id") or options_dict.get("_job_type"):
+                raise JobKindError("job_kind_mismatch", f"Job kind conflicts with analysis options: {job.kind}")
 
             result = run_pipeline(
                 pcap_path=pcap_path,
@@ -1063,18 +1058,29 @@ def _worker_run(
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
             yara_results = _run_yara_stage(result, opts, job_id, repo)
             osint_data = _run_osint_stage(result, opts, job_id, repo)
-            _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results)
+            from app.pipeline.ja3 import derive_ja3_evidence
 
-            _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo)
+            ja3 = derive_ja3_evidence(result.zeek_log_paths)
+            _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results, ja3)
+
+            _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo, ja3)
             if result.analysis_id is None:
                 raise EvidencePersistenceError("Evidence persistence did not complete; the job cannot be marked done.")
 
-            result_blob = json.dumps(result.to_dict()).encode("utf-8")
+            result_blob = json.dumps({"schema_version": 1, "kind": JobKind.ANALYSIS.value, **result.to_dict()}).encode(
+                "utf-8"
+            )
             if not repo.complete_job(job_id, result_blob):
                 logger.warning("Job %s finished after it was already closed; keeping the earlier outcome", job_id)
         except Exception as exc:
             logger.exception("Job %s failed: %s", job_id, exc)
-            code = "evidence_persistence_failed" if isinstance(exc, EvidencePersistenceError) else "pipeline_error"
+            code = (
+                exc.code
+                if isinstance(exc, JobKindError)
+                else "evidence_persistence_failed"
+                if isinstance(exc, EvidencePersistenceError)
+                else "pipeline_error"
+            )
             if not repo.fail_job_if_active(job_id, code, str(exc)[:500]):
                 logger.warning("Job %s failed after it was already closed; keeping the earlier outcome", job_id)
 
@@ -1112,8 +1118,9 @@ class InProcessJobQueue(JobQueue):
         job = Job(
             case_id=submission.case_id,
             pcap_path=submission.pcap_path,
-            options_json=json.dumps(submission.options),
+            options_json=json.dumps({**submission.options, "schema_version": 1}),
             owner_token=process_owner_token(),
+            kind=submission.kind,
         )
         job_id = self._repo.create_job(job)
 
@@ -1125,10 +1132,19 @@ class InProcessJobQueue(JobQueue):
         job = self._repo.get_job(job_id)
         if job is not None and job.status.value == "queued":
             options = _job_options(job)
-            if options.get("_agent_id"):
+            if job.kind == JobKind.UNKNOWN:
+                self._repo.fail_job_if_active(job.id, "unknown_job_kind", "Job kind is unknown; resubmit this job.")
+                return
+            if job.kind == JobKind.AGENT_ANALYSIS:
+                if not options.get("_agent_id"):
+                    self._repo.fail_job_if_active(job.id, "job_kind_mismatch", "Agent job has no agent principal.")
+                    return
                 from app.agents.spool import dispatch
 
                 dispatch(job)
+                return
+            if options.get("_agent_id") or (options.get("_job_type") and options.get("_job_type") != job.kind.value):
+                self._repo.fail_job_if_active(job.id, "job_kind_mismatch", "Job kind conflicts with its options.")
                 return
             args = (_worker_run, job_id, str(self._repo._db_path), job.pcap_path, options, process_owner_token())
             if self._submit(args, job_id):
@@ -1233,7 +1249,7 @@ def recover_stale_running_jobs(
             _stale_observed.pop(key, None)
     recovered = 0
     for job in repo.list_jobs(statuses=[JobStatus.RUNNING], limit=1000):
-        if _job_options(job).get("_agent_id"):
+        if job.kind == JobKind.AGENT_ANALYSIS:
             continue  # Its offline worker and persisted spool survive API restarts.
         owner = parse_owner_token(job.owner_token)
         detail = "The service restarted with this job in flight; resubmit the PCAP to retry."
@@ -1265,7 +1281,7 @@ def recover_stale_running_jobs(
 
 def _job_input_available(repo: CaseRepository, job: Job, options: dict[str, Any]) -> bool:
     """Whether a queued job still has what it needs to run."""
-    if options.get("_job_type") == "llm_report":
+    if job.kind == JobKind.LLM_REPORT:
         analysis_id = options.get("_analysis_id")
         return bool(analysis_id) and repo.analysis_exists(str(analysis_id))
     try:
@@ -1313,7 +1329,7 @@ def redispatch_orphaned_queued_jobs(
     # Oldest first so recovered work keeps its submission order.
     for job in reversed(repo.list_jobs(statuses=[JobStatus.QUEUED], limit=1000)):
         options = _job_options(job)
-        if options.get("_agent_id") or job.id in skip_job_ids:
+        if job.kind == JobKind.AGENT_ANALYSIS or job.id in skip_job_ids:
             continue
         owner = parse_owner_token(job.owner_token)
         if current_owner_only:

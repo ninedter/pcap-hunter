@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.database.models import Analysis, Case
+from app.database.models import Analysis, Case, JobKind
 from app.database.repository import CaseRepository
 
 
@@ -119,7 +119,9 @@ def test_report_only_llm_job_invalidates_the_cached_pdf(client, tmp_path, monkey
     )
     monkeypatch.setattr(llm_providers, "synthesize_report", lambda *a, **kw: "new narrative")
     options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True}
-    job_id = repo.create_job(Job(case_id="pdfllm", pcap_path="x.pcap", options_json=json.dumps(options)))
+    job_id = repo.create_job(
+        Job(case_id="pdfllm", pcap_path="x.pcap", options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+    )
     queue_mod._worker_run(job_id, str(repo._db_path), "x.pcap", options)
     assert repo.get_job(job_id).status == JobStatus.DONE
     assert repo.get_analysis(analysis_id).analyzed_at == analysis.analyzed_at

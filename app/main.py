@@ -361,6 +361,8 @@ for k, v in [
     ("pipeline_stages", []),
     ("yara_results", None),
     ("correlations", None),
+    ("attack_timeline", []),
+    ("ja3_coverage", "not_run"),
     ("flow_asymmetry", None),
     ("port_anomalies", None),
     ("__pcap_paths", []),
@@ -734,16 +736,31 @@ with tab_progress:
             _pub = [ip for ip in merged_feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
             st.session_state["rdns_map"] = bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
 
-            # Extract JA3 from every successful run's own zeek logs (each run
-            # writes into its own ZEEK_DIR/<run_id> subdir) and combine them,
-            # so batch JA3 reflects all files instead of only the last ssl.log.
-            from app.pipeline.ja3 import extract_ja3_from_multiple_runs
+            # Materialize every run's complete JA3 rows before retention can
+            # remove its Zeek directory; the batch summary uses deduplicated rows.
+            from app.pipeline.ja3 import analyze_ja3_results, derive_ja3_evidence
 
-            ja3_df, ja3_analysis = extract_ja3_from_multiple_runs(
-                [r.zeek_log_paths for r in batch_result.pcap_results if not r.error]
+            ja3_sources = [derive_ja3_evidence(r.zeek_log_paths) for r in batch_result.pcap_results if not r.error]
+            ja3_frames = [pd.DataFrame.from_records(source.records) for source in ja3_sources if source.records]
+            ja3_df = (
+                pd.concat(ja3_frames, ignore_index=True).drop_duplicates().reset_index(drop=True)
+                if ja3_frames
+                else pd.DataFrame()
+            )
+            ja3_analysis = (
+                analyze_ja3_results(ja3_df)
+                if all(source.coverage == "complete" for source in ja3_sources) and ja3_sources
+                else {}
             )
             st.session_state["ja3_df"] = ja3_df
             st.session_state["ja3_analysis"] = ja3_analysis
+            st.session_state["ja3_coverage"] = (
+                "complete"
+                if ja3_sources and all(source.coverage == "complete" for source in ja3_sources)
+                else "not_run"
+                if not ja3_sources or all(source.coverage == "not_run" for source in ja3_sources)
+                else "unavailable"
+            )
 
             # Post-analysis on merged data
             features = st.session_state.get("features") or {}
@@ -818,12 +835,13 @@ with tab_progress:
             # inside the pipeline; reuse it instead of re-resolving.
             st.session_state["rdns_map"] = result.rdns_map
 
-            # Extract JA3 from this run's actual log paths (per-run ZEEK_DIR subdir)
-            from app.pipeline.zeek import extract_ja3_from_zeek_tables
+            # Save complete derived rows while this run's Zeek log still exists.
+            from app.pipeline.ja3 import derive_ja3_evidence
 
-            ja3_df, ja3_analysis = extract_ja3_from_zeek_tables(result.zeek_log_paths)
-            st.session_state["ja3_df"] = ja3_df
-            st.session_state["ja3_analysis"] = ja3_analysis
+            ja3_evidence = derive_ja3_evidence(result.zeek_log_paths)
+            st.session_state["ja3_df"] = pd.DataFrame.from_records(ja3_evidence.records)
+            st.session_state["ja3_analysis"] = ja3_evidence.summary
+            st.session_state["ja3_coverage"] = ja3_evidence.coverage
 
             # Post-analysis
             try:
@@ -845,6 +863,23 @@ with tab_progress:
                     st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
+
+        from app.analysis.narrator import AttackNarrator
+
+        try:
+            st.session_state["attack_timeline"] = [
+                event.to_dict()
+                for event in AttackNarrator().create_timeline(
+                    features=st.session_state.get("features") or {},
+                    dns_analysis=st.session_state.get("dns_analysis"),
+                    tls_analysis=st.session_state.get("tls_analysis"),
+                    yara_results=st.session_state.get("yara_results"),
+                    beacon_results=get_df_state("beacon_df").to_dict(orient="records"),
+                )
+            ]
+        except Exception:
+            logger.exception("Could not build the live attack timeline")
+            st.session_state["attack_timeline"] = None
 
         # Build the ATT&CK view only after all available UI stages have joined.
         # Keeping this here prevents the dedicated MITRE page from showing a
@@ -1631,6 +1666,8 @@ with tab_results:
         render_flows(results_panel, feats.get("flows"))
         render_dns_analysis(results_panel, st.session_state.get("dns_analysis"))
         render_tls_certificates(results_panel, st.session_state.get("tls_analysis"))
+        if st.session_state.get("ja3_coverage") == "unavailable":
+            st.warning("JA3 evidence is unavailable for this analysis; no clean JA3 verdict can be inferred.")
         render_ja3(
             results_panel,
             st.session_state.get("ja3_df"),

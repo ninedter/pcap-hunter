@@ -92,3 +92,128 @@ class TestFigureToImgTag:
         with patch.object(chart_images, "figure_to_data_uri", return_value="data:image/png;base64,AAA="):
             tag = chart_images.figure_to_img_tag(MagicMock(), css_class="my-chart")
         assert 'class="my-chart"' in tag
+
+
+class TestChartRenderSession:
+    """Single kaleido sync-server lifecycle across multiple chart renders (B15)."""
+
+    def test_one_server_start_and_stop_for_many_charts(self):
+        import kaleido
+
+        figs = [MagicMock(spec=go.Figure) for _ in range(5)]
+        for idx, fig in enumerate(figs):
+            fig.to_image.return_value = f"\x89PNGchart{idx}".encode()
+
+        with (
+            patch.object(chart_images, "_kaleido_available", return_value=True),
+            patch.object(kaleido, "start_sync_server") as start_mock,
+            patch.object(kaleido, "stop_sync_server") as stop_mock,
+        ):
+            with chart_images.chart_render_session():
+                uris = [chart_images.figure_to_data_uri(fig, width=400, height=200) for fig in figs]
+
+        assert all(uri and uri.startswith("data:image/png;base64,") for uri in uris)
+        start_mock.assert_called_once()
+        stop_mock.assert_called_once()
+
+    def test_server_stopped_even_on_exception(self):
+        import kaleido
+        import pytest
+
+        with (
+            patch.object(chart_images, "_kaleido_available", return_value=True),
+            patch.object(kaleido, "start_sync_server") as start_mock,
+            patch.object(kaleido, "stop_sync_server") as stop_mock,
+        ):
+            with pytest.raises(RuntimeError, match="render exploded"):
+                with chart_images.chart_render_session():
+                    raise RuntimeError("render exploded")
+
+        start_mock.assert_called_once()
+        stop_mock.assert_called_once()
+
+    def test_falls_back_to_per_figure_when_server_start_fails(self):
+        import kaleido
+
+        fig = MagicMock(spec=go.Figure)
+        fig.to_image.return_value = b"\x89PNGfallback"
+
+        with (
+            patch.object(chart_images, "_kaleido_available", return_value=True),
+            patch.object(
+                kaleido, "start_sync_server", side_effect=RuntimeError("chrome failed to start")
+            ) as start_mock,
+            patch.object(kaleido, "stop_sync_server") as stop_mock,
+        ):
+            with chart_images.chart_render_session():
+                uri = chart_images.figure_to_data_uri(fig)
+
+        assert uri is not None and uri.startswith("data:image/png;base64,")
+        fig.to_image.assert_called_once()
+        start_mock.assert_called_once()
+        stop_mock.assert_not_called()
+
+    def test_nested_sessions_start_and_stop_once(self):
+        import kaleido
+
+        with (
+            patch.object(chart_images, "_kaleido_available", return_value=True),
+            patch.object(kaleido, "start_sync_server") as start_mock,
+            patch.object(kaleido, "stop_sync_server") as stop_mock,
+        ):
+            with chart_images.chart_render_session():
+                with chart_images.chart_render_session():
+                    assert start_mock.call_count == 1
+                assert stop_mock.call_count == 0
+            assert stop_mock.call_count == 1
+
+    def test_skips_server_when_kaleido_unavailable(self):
+        import kaleido
+
+        with (
+            patch.object(chart_images, "_kaleido_available", return_value=False),
+            patch.object(kaleido, "start_sync_server") as start_mock,
+            patch.object(kaleido, "stop_sync_server") as stop_mock,
+        ):
+            with chart_images.chart_render_session():
+                pass
+
+        start_mock.assert_not_called()
+        stop_mock.assert_not_called()
+
+    def test_pdf_generator_renders_all_charts_in_one_session(self):
+        import kaleido
+
+        from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
+
+        features = {
+            "flows": [
+                {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "proto": "TCP", "count": 10, "ts": 1_700_000_000},
+                {"src": "10.0.0.2", "dst": "1.1.1.1", "dport": 53, "proto": "UDP", "count": 5, "ts": 1_700_000_060},
+            ],
+            "artifacts": {"ips": ["8.8.8.8", "1.1.1.1"], "domains": [], "urls": [], "hashes": [], "ja3": []},
+        }
+
+        with (
+            patch.object(chart_images, "_kaleido_available", return_value=True),
+            patch.object(kaleido, "start_sync_server") as start_mock,
+            patch.object(kaleido, "stop_sync_server") as stop_mock,
+            patch.object(go.Figure, "to_image", return_value=b"\x89PNGfakechart") as to_image_mock,
+        ):
+            gen = PDFReportGenerator(ReportConfig(include_charts=True))
+            html = gen._build_html(
+                report_md="# Test",
+                features=features,
+                osint=None,
+                yara_results=None,
+                dns_analysis=None,
+                tls_analysis=None,
+                case_info=None,
+                beacon_df=None,
+                correlations=None,
+            )
+
+        assert html.count("data:image/png;base64,") >= 5
+        assert to_image_mock.call_count >= 5
+        start_mock.assert_called_once()
+        stop_mock.assert_called_once()

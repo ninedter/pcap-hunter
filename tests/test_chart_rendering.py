@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.reports.chart_images import charts_available, figure_to_data_uri
+from app.reports.chart_images import chart_render_session, charts_available, figure_to_data_uri
 from app.ui.charts import (
     plot_attack_timeline,
     plot_flow_timeline,
@@ -118,3 +118,27 @@ class TestChartRendering:
         ]
         fig = plot_attack_timeline(events)
         _assert_renders(fig, "attack timeline")
+
+    def test_chart_render_session_renders_multiple_charts(self):
+        """Real kaleido sync server renders multiple charts in one browser session."""
+        figs = [
+            ("protocol", plot_protocol_distribution({"TCP": 100, "UDP": 50})),
+            ("top_n", plot_top_n_charts({"8.8.8.8": 120, "1.1.1.1": 30}, "Top IPs")),
+            (
+                "world_map",
+                plot_world_map(
+                    [
+                        {
+                            "ip": "8.8.8.8",
+                            "country": "United States",
+                            "city": "Mountain View",
+                            "lat": 37.386,
+                            "lon": -122.083,
+                        }
+                    ]
+                ),
+            ),
+        ]
+        with chart_render_session():
+            for label, fig in figs:
+                _assert_renders(fig, f"session:{label}")

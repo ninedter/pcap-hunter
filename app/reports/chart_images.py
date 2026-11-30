@@ -12,6 +12,10 @@ render the PDF without charts rather than crashing.
 from __future__ import annotations
 
 import base64
+import threading
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,6 +26,10 @@ if TYPE_CHECKING:
     import plotly.graph_objects as go
 
 logger = get_logger(__name__)
+
+_session_lock = threading.RLock()
+_session_depth = 0
+_server_started = False
 
 
 def _configure_offline_rendering():
@@ -67,6 +75,84 @@ def charts_available() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Shared browser session for multi-chart rendering (kaleido 1.x sync server)
+# ---------------------------------------------------------------------------
+
+
+def _start_kaleido_server() -> bool:
+    """Start kaleido's shared sync server so N charts reuse one Chrome process."""
+    try:
+        import kaleido
+    except ImportError:
+        return False
+
+    start_fn = getattr(kaleido, "start_sync_server", None)
+    stop_fn = getattr(kaleido, "stop_sync_server", None)
+    if start_fn is None or stop_fn is None:
+        return False
+
+    try:
+        import plotly.io as pio
+
+        server_kwargs: dict[str, object] = {
+            "n": 1,
+            "silence_warnings": True,
+            "mathjax": pio.defaults.mathjax if pio.defaults.mathjax else False,
+        }
+        if pio.defaults.plotlyjs:
+            server_kwargs["plotlyjs"] = pio.defaults.plotlyjs
+        if pio.defaults.headers:
+            server_kwargs["headers"] = pio.defaults.headers
+        start_fn(**server_kwargs)
+        return True
+    except Exception as e:
+        logger.warning("Could not start kaleido sync server; falling back to per-figure rendering: %s", e)
+        return False
+
+
+def _stop_kaleido_server() -> None:
+    """Stop kaleido's shared sync server, logging and swallowing teardown errors."""
+    try:
+        import kaleido
+
+        stop_fn = getattr(kaleido, "stop_sync_server", None)
+        if stop_fn is not None:
+            stop_fn(silence_warnings=True)
+    except Exception as e:
+        logger.warning("Failed to stop kaleido sync server cleanly: %s", e)
+
+
+@contextmanager
+def chart_render_session() -> Iterator[None]:
+    """Render multiple Plotly figures through a single kaleido browser session.
+
+    Starts kaleido's sync server on entry (when kaleido is available) and stops
+    it on exit — even if rendering raises. Nested or concurrent callers share
+    the active session via a reference count. If the sync server cannot be
+    started, callers transparently fall back to per-figure rendering.
+    """
+    global _session_depth, _server_started
+
+    if not _kaleido_available():
+        yield
+        return
+
+    with _session_lock:
+        if _session_depth == 0:
+            _server_started = _start_kaleido_server()
+        _session_depth += 1
+
+    try:
+        yield
+    finally:
+        with _session_lock:
+            _session_depth = max(0, _session_depth - 1)
+            if _session_depth == 0 and _server_started:
+                _server_started = False
+                _stop_kaleido_server()
+
+
+# ---------------------------------------------------------------------------
 # Figure → base64 PNG
 # ---------------------------------------------------------------------------
 
@@ -94,7 +180,16 @@ def figure_to_data_uri(
     if fig is None or not _kaleido_available():
         return None
     try:
-        png_bytes = fig.to_image(format="png", width=width, height=height, scale=scale)
+        if _server_started:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"The kopts argument is ignored if using a server\.",
+                    category=UserWarning,
+                )
+                png_bytes = fig.to_image(format="png", width=width, height=height, scale=scale)
+        else:
+            png_bytes = fig.to_image(format="png", width=width, height=height, scale=scale)
         b64 = base64.b64encode(png_bytes).decode("ascii")
         return f"data:image/png;base64,{b64}"
     except Exception as e:

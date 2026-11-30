@@ -296,11 +296,14 @@ class PDFReportGenerator:
 
         # Visual dashboard (charts embedded as PNG)
         if self.config.include_charts:
-            charts_html = self._render_charts_section(
-                features=features,
-                geoip_data=geoip_data,
-                attack_timeline=attack_timeline,
-            )
+            from app.reports.chart_images import chart_render_session
+
+            with chart_render_session():
+                charts_html = self._render_charts_section(
+                    features=features,
+                    geoip_data=geoip_data,
+                    attack_timeline=attack_timeline,
+                )
             candidates.append(("charts", charts_html))
 
         # Threat Correlation Summary

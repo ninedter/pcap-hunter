@@ -555,12 +555,17 @@ def test_legacy_foreground_network_calls_use_current_egress_policy():
             guarded[node.func.id] += 1
             if kind == "OSINT":
                 assert ast.literal_eval(next(kw.value for kw in node.keywords if kw.arg == "resolve_ptr")) is False
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "synthesize_report":
+        else:
+            # The legacy UI's synthesis entry point has changed name over time (plain, cited and
+            # dispatching variants); guard whichever one it calls rather than a single spelling.
+            called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+            if called not in {"synthesize_report", "synthesize_cited_report", "synthesize_session_report"}:
+                continue
             assert ast.unparse(next(kw.value for kw in node.keywords if kw.arg == "egress_policy")) == (
                 "_legacy_egress_policy()"
             )
-            guarded["synthesize_report"] += 1
-    assert guarded == {"osint_enrich": 1, "bulk_resolve_ips": 2, "synthesize_report": 1}
+            guarded["synthesis"] += 1
+    assert guarded == {"osint_enrich": 1, "bulk_resolve_ips": 2, "synthesis": 1}
 
 
 @pytest.mark.parametrize(

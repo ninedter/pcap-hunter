@@ -267,13 +267,21 @@ def _update_manual_stage(
 
 
 def _json_safe_records(value: Any) -> list[dict]:
-    """Convert a bounded table-like value to JSON-safe records."""
+    """Convert a bounded table-like value to JSON-safe records.
+
+    Basic password cells are dropped here so LLM context and saved Zeek
+    tables cannot retain a secret that an alternate Zeek wrapper supplied.
+    """
+    from app.pipeline.zeek import redact_zeek_record
+
     if isinstance(value, pd.DataFrame):
         # ``to_json`` normalizes pandas/numpy scalars, timestamps, and NaN.
-        return json.loads(value.to_json(orient="records", date_format="iso"))
-    if isinstance(value, list):
-        return json.loads(json.dumps(value, default=str))
-    return []
+        records = json.loads(value.to_json(orient="records", date_format="iso"))
+    elif isinstance(value, list):
+        records = json.loads(json.dumps(value, default=str))
+    else:
+        return []
+    return [redact_zeek_record(row) if isinstance(row, dict) else row for row in records]
 
 
 def _deadline_reached(result: PipelineResult) -> bool:
@@ -799,7 +807,7 @@ def _run_llm_stage(
     # Streamlit path. Without these rows, background reports received no
     # correlations, flow anomalies, or final OSINT/YARA-aware ATT&CK mapping.
     from app.analysis.correlation import correlate_indicators
-    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
     from app.analysis.visibility import build_capture_metrics
     from app.threat_intel.attack_mapping import ATTACKMapper
 
@@ -808,7 +816,9 @@ def _run_llm_stage(
     port_anomalies = []
     try:
         if flows:
-            flow_asymmetry = detect_flow_asymmetry(flows)
+            flow_asymmetry = detect_flow_asymmetry(
+                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables)
+            )
             port_anomalies = detect_port_anomalies(flows)
     except Exception:
         logger.exception("Job %s: flow post-analysis for LLM context failed", job_id)

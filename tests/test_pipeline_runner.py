@@ -347,6 +347,109 @@ def test_stage_order_deterministic_and_carve_hashes_backfilled(monkeypatch, tmp_
     assert carved_sha in result.features["artifacts"]["hashes"], "carve sha256 backfill missing post-join"
 
 
+def test_zeek_http_notice_and_file_logs_reach_the_runner(monkeypatch, tmp_path):
+    """http.log, notice.log and files.log are analyzed and their hashes join carved ones.
+
+    The three detectors run from the analysis join, after the full tables are
+    still alive and before they are released. A missing log stays out of
+    stages_run; this fixture has all three.
+    """
+    import json
+    import pathlib
+
+    import pandas as pd
+
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import PipelineOptions, run_pipeline
+
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"")
+    features = {
+        "flows": [],
+        "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []},
+    }
+    file_sha = "ab" * 32
+    frames = {
+        "http.log": pd.DataFrame(
+            [
+                {
+                    "ts": 1.0,
+                    "uid": "Chttp",
+                    "id.orig_h": "10.17.0.5",
+                    "id.resp_h": "93.184.216.34",
+                    "method": "GET",
+                    "host": "93.184.216.34",
+                    "uri": "/",
+                    "user_agent": "curl/8.5.0",
+                }
+            ]
+        ),
+        "notice.log": pd.DataFrame(
+            [
+                {
+                    "ts": 2.0,
+                    "uid": "Cnote",
+                    "note": "Scan::Port_Scan",
+                    "src": "10.17.0.5",
+                    "dst": "93.184.216.34",
+                    "msg": "scan",
+                }
+            ]
+        ),
+        "files.log": pd.DataFrame(
+            [
+                {
+                    "fuid": "F1",
+                    "sha256": file_sha,
+                    "conn_uids": ["Cfile"],
+                    "tx_hosts": ["10.17.0.5"],
+                    "rx_hosts": ["93.184.216.34"],
+                    "source": "HTTP",
+                }
+            ]
+        ),
+    }
+
+    def _load(path, max_rows=None):
+        return frames.get(pathlib.Path(path).name, pd.DataFrame({"query": ["a.com"]}))
+
+    monkeypatch.setattr(R, "count_packets_fast", lambda p: 4)
+    monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
+    monkeypatch.setattr(
+        R,
+        "run_zeek",
+        lambda p, d, phase=None: {name: str(tmp_path / name) for name in ("dns.log", *frames)},
+    )
+    monkeypatch.setattr(R, "load_zeek_any", _load)
+    monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
+    monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
+    monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
+    monkeypatch.setattr(R, "carve_http_payloads", lambda *a, **kw: [{"sha256": "cd" * 32, "path": "x"}])
+
+    result = run_pipeline(
+        pcap_path=str(pcap),
+        case_id="zeek_detectors",
+        options=PipelineOptions(osint_enabled=False, llm_enabled=False, do_carve=True),
+        progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
+    )
+
+    assert "http_analysis" in result.stages_run
+    assert "zeek_notice" in result.stages_run
+    assert "zeek_files" in result.stages_run
+    assert "http_analysis_failed" not in result.warnings
+    assert "zeek_notice_failed" not in result.warnings
+    assert "zeek_files_failed" not in result.warnings
+    assert result.http_analysis["ip_literal_hosts"][0]["host"] == "93.184.216.34"
+    assert result.notice_analysis["findings"][0]["note"] == "Scan::Port_Scan"
+    assert result.zeek_file_hashes[0]["conn_uids"] == ["Cfile"]
+    assert file_sha in result.features["artifacts"]["hashes"]
+    assert "cd" * 32 in result.features["artifacts"]["hashes"]
+    assert result.features["http_analysis"] is result.http_analysis
+    restored = json.loads(json.dumps(result.to_dict()))
+    assert restored["zeek_file_hashes"][0]["sha256"] == file_sha
+
+
 def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     """Redirect config dirs to tmp_path and stub zeek/carve to capture their out-dir args.
 

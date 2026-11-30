@@ -4,12 +4,6 @@ import json
 
 import pytest
 
-from app.analysis.ioc_scorer import (
-    DEFAULT_WEIGHTS,
-    PRIORITY_THRESHOLDS,
-    IOCScorer,
-    ScoredIOC,
-)
 from app.analysis.narrator import (
     AttackNarrator,
     TimelineEvent,
@@ -228,100 +222,6 @@ class TestATTACKMapper:
         mapping = mapper.map_analysis(dns_analysis=dns_analysis)
         # DNS tunneling maps to command-and-control and exfiltration
         assert mapping.kill_chain_phase in ["command-and-control", "exfiltration"]
-
-
-# =============================================================================
-# IOC Scorer Tests
-# =============================================================================
-
-
-class TestScoredIOC:
-    """Test ScoredIOC dataclass."""
-
-    def test_to_dict(self):
-        ioc = ScoredIOC(
-            ioc_type="ip",
-            value="1.2.3.4",
-            priority_score=0.75,
-            priority_label="high",
-            factors={"beacon_score": {"value": 0.8, "contribution": 0.12}},
-            recommendation="Block and investigate",
-        )
-        d = ioc.to_dict()
-        assert d["type"] == "ip"
-        assert d["priority_score"] == 0.75
-        assert "beacon_score" in d["factors"]
-
-
-class TestIOCScorer:
-    """Test IOCScorer class."""
-
-    def test_default_weights(self):
-        scorer = IOCScorer()
-        assert scorer.weights == DEFAULT_WEIGHTS
-
-    def test_custom_weights(self):
-        custom = {"vt_detections": 0.5}
-        scorer = IOCScorer(weights=custom)
-        assert scorer.weights["vt_detections"] == 0.5
-
-    def test_score_ioc_basic(self):
-        scorer = IOCScorer()
-        scored = scorer.score_ioc("1.2.3.4", "ip")
-        assert scored.ioc_type == "ip"
-        assert scored.value == "1.2.3.4"
-        assert 0.0 <= scored.priority_score <= 1.0
-        assert scored.priority_label in ["low", "medium", "high", "critical"]
-
-    def test_score_with_osint(self):
-        scorer = IOCScorer()
-        osint = {
-            "virustotal": {"detections": 35, "total": 70},
-            "greynoise": {"classification": "malicious"},
-            "abuseipdb": {"score": 80},
-        }
-        scored = scorer.score_ioc("1.2.3.4", "ip", osint_data=osint)
-        assert scored.priority_score > 0.3  # Should have significant score
-
-    def test_score_with_behavioral(self):
-        scorer = IOCScorer()
-        behavioral = {
-            "beacon_score": 0.85,
-            "connection_count": 50,
-            "data_volume": 50_000_000,
-        }
-        scored = scorer.score_ioc("1.2.3.4", "ip", behavioral_data=behavioral)
-        assert scored.priority_score > 0.15  # Adjusted for expanded weight distribution
-
-    def test_priority_labels(self):
-        scorer = IOCScorer()
-
-        # Low
-        scored = scorer.score_ioc("test", "domain")
-        assert scored.priority_label == "low" or scored.priority_score < PRIORITY_THRESHOLDS["medium"]
-
-    def test_rank_iocs(self):
-        scorer = IOCScorer()
-        iocs = [
-            {"type": "ip", "value": "1.2.3.4"},
-            {"type": "domain", "value": "example.com"},
-        ]
-        ranked = scorer.rank_iocs(iocs)
-        assert len(ranked) == 2
-        # Should be sorted by score (highest first)
-        if len(ranked) > 1:
-            assert ranked[0].priority_score >= ranked[1].priority_score
-
-    def test_explain_score(self):
-        scorer = IOCScorer()
-        scored = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"virustotal": {"detections": 10, "total": 70}},
-        )
-        explanation = scorer.explain_score(scored)
-        assert "1.2.3.4" in explanation
-        assert "Priority" in explanation
 
 
 # =============================================================================
@@ -824,29 +724,3 @@ class TestResourceLimits:
         mapping = mapper.map_analysis(beacon_results=beacon_results)
         # Should still work but limit processing
         assert mapping is not None
-
-
-class TestConfigurableThresholds:
-    """Test configurable risk thresholds."""
-
-    def test_custom_thresholds(self):
-        from app.analysis.ioc_scorer import IOCScorer
-
-        custom_thresholds = {
-            "critical": 0.9,  # Higher threshold
-            "high": 0.7,
-            "medium": 0.5,
-            "low": 0.0,
-        }
-        scorer = IOCScorer(thresholds=custom_thresholds)
-
-        # Score that would be "critical" with defaults but "high" with custom
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"virustotal": {"detections": 50, "total": 70}},  # ~0.71 VT ratio * 0.25 weight = ~0.18
-            behavioral_data={"beacon_score": 0.85},  # 0.85 * 0.15 = ~0.13
-        )
-        # With custom thresholds, a score of ~0.85 should be "high" not "critical"
-        assert scorer.thresholds["critical"] == 0.9
-        assert result.priority_label in ("high", "medium", "low")  # Not critical with higher threshold

@@ -912,7 +912,9 @@ def _run_llm_stage(
             analysis = repo.get_analysis(result.analysis_id)
             if analysis is None:
                 raise RuntimeError("Saved analysis disappeared before LLM synthesis")
-            page = EvidenceService(repo).query(analysis, "llm-report", kind="evidence", limit=200)
+            page = EvidenceService(repo).query(
+                analysis, "llm-report", kind="evidence", limit=llm_providers.CITED_MAX_RECORDS, order_by_severity=True
+            )
             cited_report = llm_providers.synthesize_cited_report(
                 provider,
                 base_url=base_url,

@@ -399,6 +399,44 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Citation */
+        Citation: {
+            /** Id */
+            id: string;
+            /** Investigate Url */
+            investigate_url: string;
+            /** Type */
+            type: string;
+            /** Value */
+            value: string;
+        };
+        /** CitedReport */
+        CitedReport: {
+            /** Claims */
+            claims: components["schemas"]["ResolvedClaim"][];
+            /**
+             * Dropped Claims
+             * @default 0
+             */
+            dropped_claims: number;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "resolved" | "insufficient_evidence" | "fallback";
+            /** Prompted Evidence Count */
+            prompted_evidence_count: number;
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Summary */
+            summary: string;
+        };
         /** CreateAgent */
         CreateAgent: {
             /** Case Ids */
@@ -529,6 +567,27 @@ export interface components {
             detail?: components["schemas"]["ValidationError"][];
         };
         JsonValue: unknown;
+        /** ResolvedClaim */
+        ResolvedClaim: {
+            /**
+             * Confidence
+             * @enum {string}
+             */
+            confidence: "low" | "medium" | "high";
+            /** Evidence */
+            evidence: components["schemas"]["Citation"][];
+            /** Evidence Ids */
+            evidence_ids: string[];
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "low" | "medium" | "high" | "critical";
+            /** Statement */
+            statement: string;
+            /** Techniques */
+            techniques: string[];
+        };
         /** UiAgentCreated */
         UiAgentCreated: {
             /** Case Ids */
@@ -780,6 +839,7 @@ export interface components {
             home: components["schemas"]["UiHome"];
             /** Inter Arrivals */
             inter_arrivals: components["schemas"]["UiHistogramRow"][];
+            llm_report: components["schemas"]["CitedReport"] | null;
             /** Map Flows */
             map_flows: components["schemas"]["UiMapFlowRow"][];
             /** Network */

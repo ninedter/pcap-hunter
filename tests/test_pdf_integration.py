@@ -349,7 +349,12 @@ class TestFullPDFGeneration:
                         "evidence_ids": ["evidence-001"],
                         "techniques": [],
                         "evidence": [
-                            {"id": "evidence-001", "type": "ip", "value": "198.51.100.7", "investigate_url": "/investigate"}
+                            {
+                                "id": "evidence-001",
+                                "type": "ip",
+                                "value": "198.51.100.7",
+                                "investigate_url": "/investigate",
+                            }
                         ],
                     }
                 ],

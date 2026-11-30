@@ -71,7 +71,11 @@ def resolve_claims(
             )
             for record_id in ids
         ]
-        claims.append(ResolvedClaim(**(claim.model_dump() | {"evidence_ids": ids, "techniques": techniques, "evidence": citations})))
+        claims.append(
+            ResolvedClaim(
+                **(claim.model_dump() | {"evidence_ids": ids, "techniques": techniques, "evidence": citations})
+            )
+        )
     if not claims:
         return CitedReport(
             outcome="insufficient_evidence",

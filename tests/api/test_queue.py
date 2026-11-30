@@ -23,8 +23,19 @@ from app.api.queue import (
     cancel_queued_job,
     recover_stale_running_jobs,
 )
+from app.contracts.llm import CitedReport
 from app.database.models import Analysis, Case, CaseStatus, Job, JobKind, JobStatus, Severity
 from app.database.repository import CaseRepository
+
+
+def _fake_cited_report(summary, kwargs):
+    return CitedReport(
+        outcome="fallback",
+        summary=summary,
+        claims=[],
+        snapshot_id=kwargs["snapshot_id"],
+        prompted_evidence_count=len(kwargs["evidence_records"]),
+    )
 
 
 def test_jobqueue_is_abstract():
@@ -627,12 +638,12 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     )
     captured_llm_context = {}
 
-    def fake_synthesize_report(*args, **kwargs):
+    def fake_synthesize_cited_report(*args, **kwargs):
         assert kwargs["deadline_monotonic"] > time.monotonic()
         captured_llm_context.update(kwargs["context"])
-        return "# Durable report"
+        return _fake_cited_report("# Durable report", kwargs)
 
-    monkeypatch.setattr(provider_mod, "synthesize_report", fake_synthesize_report)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", fake_synthesize_cited_report)
 
     fake_pcap = tmp_path / "fake.pcap"
     fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
@@ -658,7 +669,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
         "attempted": True,
         "blocked": False,
     }
-    assert "llm" in persisted.session_artifacts["pipeline_stages"]
+    assert "llm" in persisted.session_artifacts["report_stages"]
     assert "correlations" in captured_llm_context
     assert "flow_asymmetry" in captured_llm_context
     assert "port_anomalies" in captured_llm_context
@@ -671,7 +682,7 @@ def test_worker_cites_saved_snapshot_before_model_call(tmp_path, monkeypatch):
     """The model sees record IDs from the immutable snapshot it will cite."""
     import app.llm.providers as provider_mod
     import app.pipeline.runner as runner_mod
-    from app.contracts.llm import CitedReport, Citation, ResolvedClaim
+    from app.contracts.llm import Citation, CitedReport, ResolvedClaim
     from app.pipeline.runner import PipelineResult
 
     def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
@@ -702,7 +713,11 @@ def test_worker_cites_saved_snapshot_before_model_call(tmp_path, monkeypatch):
                     confidence="high",
                     evidence_ids=[record["id"]],
                     techniques=[],
-                    evidence=[Citation(id=record["id"], type="ip", value=record["value"], investigate_url=record["investigate_url"])],
+                    evidence=[
+                        Citation(
+                            id=record["id"], type="ip", value=record["value"], investigate_url=record["investigate_url"]
+                        )
+                    ],
                 )
             ],
             snapshot_id=kwargs["snapshot_id"],
@@ -734,7 +749,9 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
         "_load_llm_settings",
         lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False, "api_key"),
     )
-    monkeypatch.setattr(provider_mod, "synthesize_report", lambda *args, **kwargs: "# Updated report")
+    monkeypatch.setattr(
+        provider_mod, "synthesize_cited_report", lambda *args, **kwargs: _fake_cited_report("# Updated report", kwargs)
+    )
 
     fake_pcap = tmp_path / "fake.pcap"
     fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
@@ -820,9 +837,9 @@ def test_report_regeneration_uses_saved_ja3_after_zeek_pruning(tmp_path, monkeyp
 
     def synthesize(_provider, **kwargs):
         context.update(kwargs["context"])
-        return "# Refreshed"
+        return _fake_cited_report("# Refreshed", kwargs)
 
-    monkeypatch.setattr(provider_mod, "synthesize_report", synthesize)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", synthesize)
     options = {"_job_type": "llm_report", "_analysis_id": original.id, "llm_enabled": True}
     report_job = Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
     repo.create_job(report_job)
@@ -881,9 +898,9 @@ def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_
         remaining = kwargs["deadline_monotonic"] - time.monotonic()
         assert remaining > 0
         time.sleep(remaining + 0.01)
-        return "_Anthropic report generation failed: Job deadline reached_"
+        return _fake_cited_report("_Anthropic report generation failed: Job deadline reached_", kwargs)
 
-    monkeypatch.setattr(provider_mod, "synthesize_report", expires_during_call)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", expires_during_call)
     pcap = tmp_path / "fake.pcap"
     pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
     db = str(tmp_path / "t.db")
@@ -1221,9 +1238,9 @@ def _run_llm_worker(tmp_path, monkeypatch, settings, *, options=None, saved_conf
 
     calls: list[dict] = []
 
-    def fake_synthesize_report(*args, **kwargs):
+    def fake_synthesize_cited_report(*args, **kwargs):
         calls.append({"args": args, **kwargs})
-        return "# Subscription report"
+        return _fake_cited_report("# Subscription report", kwargs)
 
     monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
     if settings is None:
@@ -1237,7 +1254,7 @@ def _run_llm_worker(tmp_path, monkeypatch, settings, *, options=None, saved_conf
         monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: Config())
     else:
         monkeypatch.setattr(queue_mod, "_load_llm_settings", lambda: settings)
-    monkeypatch.setattr(provider_mod, "synthesize_report", fake_synthesize_report)
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", fake_synthesize_cited_report)
 
     fake_pcap = tmp_path / "fake.pcap"
     fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)

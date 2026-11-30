@@ -515,8 +515,9 @@ class PDFReportGenerator:
     <p>Outcome: {self._escape(report.outcome)}. Snapshot: {self._escape(report.snapshot_id)}.
     Rejected claims: {report.dropped_claims}.</p>
     <table class="ioc-table">
-        <thead><tr><th>Claim</th><th>Severity</th><th>Confidence</th><th>Evidence IDs</th><th>Techniques</th></tr></thead>
-        <tbody>{''.join(rows)}</tbody>
+        <thead><tr><th>Claim</th><th>Severity</th><th>Confidence</th>
+        <th>Evidence IDs</th><th>Techniques</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
     </table>
 </section>
 """

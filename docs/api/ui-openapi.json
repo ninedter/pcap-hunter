@@ -1,6 +1,88 @@
 {
   "components": {
     "schemas": {
+      "Citation": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "investigate_url": {
+            "title": "Investigate Url",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "value",
+          "investigate_url"
+        ],
+        "title": "Citation",
+        "type": "object"
+      },
+      "CitedReport": {
+        "additionalProperties": false,
+        "properties": {
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedClaim"
+            },
+            "title": "Claims",
+            "type": "array"
+          },
+          "dropped_claims": {
+            "default": 0,
+            "title": "Dropped Claims",
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "resolved",
+              "insufficient_evidence",
+              "fallback"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "prompted_evidence_count": {
+            "title": "Prompted Evidence Count",
+            "type": "integer"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "snapshot_id": {
+            "title": "Snapshot Id",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "summary",
+          "claims",
+          "snapshot_id",
+          "prompted_evidence_count"
+        ],
+        "title": "CitedReport",
+        "type": "object"
+      },
       "CreateAgent": {
         "additionalProperties": false,
         "properties": {
@@ -385,6 +467,70 @@
         "type": "object"
       },
       "JsonValue": {},
+      "ResolvedClaim": {
+        "additionalProperties": false,
+        "properties": {
+          "confidence": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Confidence",
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "evidence_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "Evidence Ids",
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "statement": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Statement",
+            "type": "string"
+          },
+          "techniques": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Techniques",
+            "type": "array"
+          }
+        },
+        "required": [
+          "statement",
+          "severity",
+          "confidence",
+          "evidence_ids",
+          "techniques",
+          "evidence"
+        ],
+        "title": "ResolvedClaim",
+        "type": "object"
+      },
       "UiAgentCreated": {
         "additionalProperties": false,
         "properties": {
@@ -1205,6 +1351,16 @@
             "title": "Inter Arrivals",
             "type": "array"
           },
+          "llm_report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CitedReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "map_flows": {
             "items": {
               "$ref": "#/components/schemas/UiMapFlowRow"
@@ -1366,6 +1522,7 @@
           "network",
           "attack_timeline",
           "report",
+          "llm_report",
           "egress",
           "report_egress",
           "stages",

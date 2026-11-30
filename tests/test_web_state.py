@@ -105,7 +105,7 @@ def test_analysis_view_exposes_effective_egress_receipt(tmp_path):
 
 
 def test_saved_cited_claims_reach_typed_workbench_dashboard(tmp_path):
-    from app.contracts.llm import CitedReport, Citation, ResolvedClaim
+    from app.contracts.llm import Citation, CitedReport, ResolvedClaim
     from app.contracts.ui import UiDashboard
 
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))

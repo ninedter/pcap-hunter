@@ -645,20 +645,22 @@ without switching to host parsing.
 
 For host development, `make run-web`, `make run-jobs`, `make run-api` and
 `make run-api-dev` set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`. For direct
-launches, set it on the jobs process or the server that embeds it. This explicit
-opt-in works on hosts with Docker installed and logs a warning at startup and for
-each capture job. Inside a container, a configured or mounted Docker socket
-blocks in-process parsing at startup and before each parser command. The legacy
-Streamlit analysis path and the offline `pcap-hunter analyze <capture.pcap>` command require a
-socket-free environment. The command writes JSON to stdout and does not save
-a case. Install the CLI with `pip install -e .`.
+launches, set it on the jobs process or the server that embeds it. This opt-in
+allows a Docker socket only when Python runs natively on macOS or Windows. On
+Linux, including in Docker and Podman containers, the worker rejects in-process
+parsing when a Docker socket is configured or visible and rechecks before every
+parser command. Linux developers can use the default container mode or run
+in-process without Docker socket access. In-process mode logs a warning at
+startup and for each capture job. The legacy Streamlit analysis path and the
+offline `pcap-hunter analyze <capture.pcap>` command require a socket-free
+environment. The command writes JSON to stdout and does not save a case.
+Install the CLI with `pip install -e .`.
 
 The saved `capture_metrics.egress.capture_execution` receipt identifies
 `container` or `in-process` for workbench and API analyses. In-process jobs also
 record `capture_metrics.egress.isolation` as `none`, shown in Reports under
 **Network egress**. Isolated jobs record the capture snapshot's SHA-256 and byte
-count. At the job deadline, the
-worker stops the parser and can recover valid partial evidence from completed
+count. At the job deadline, the worker stops the parser and can recover valid partial evidence from completed
 checkpoints. Abandoned containers and staging directories are reconciled by
 deployment and attempt.
 

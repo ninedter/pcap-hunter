@@ -74,7 +74,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析子程序的環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。代理程式擷取分析使用獨立的離線啟動器。
 
-在主機上開發時，可明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`，啟用無容器隔離的行程內解析。主機裝有 Docker 時也可使用。工作服務會在啟動時及執行每筆擷取分析時記錄警告。已設定或掛載 Docker socket 的容器會拒絕此模式。分析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → Network egress**。
+在主機上開發時，可明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`，啟用無容器隔離的行程內解析。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。分析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → Network egress**。
 
 ### 封包深度設定、工作期限與涵蓋範圍
 

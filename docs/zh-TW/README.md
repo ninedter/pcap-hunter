@@ -467,7 +467,7 @@ Compose 的工作台與整合 API 都以 `PCAP_HUNTER_JOBS_MODE=external` 將工
 
 預設 `PCAP_HUNTER_CAPTURE_EXECUTION=container`，每個工作台或整合 API 擷取分析（含工作台的路徑提交）各自使用一個停用網路的暫用 Docker 容器。Compose 的 `pcap-hunter-jobs` 與獨立的代理程式啟動器掛載 Docker socket；UI、API 和解析容器無法存取 socket。工作服務以磁碟型 `pcap-hunter-job-input-staging` volume 暫存每個擷取檔的一份快照，並以有容量上限的 `pcap-hunter-job-staging` tmpfs volume 暫存解析結果。Linux 主機請將 `DOCKER_GID` 設為 Docker socket 的群組 ID。Docker Engine 須支援 API 1.47 以上及預設 seccomp 設定。
 
-在主機上開發時，`make run-web`、`make run-jobs`、`make run-api` 與 `make run-api-dev` 會明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`。直接啟動時，請在工作服務或內嵌工作服務的伺服器設定此變數。即使主機有 Docker socket，也可使用行程內解析。工作服務會在啟動時及執行每筆擷取分析時記錄警告。容器若已設定或掛載 Docker socket，會在啟動時及每次執行解析指令前封鎖行程內解析。隔離解析啟動失敗時，工作會失敗並保留錯誤狀態。
+在主機上開發時，`make run-web`、`make run-jobs`、`make run-api` 與 `make run-api-dev` 會明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`。直接啟動時，請在工作服務或內嵌工作服務的伺服器設定此變數。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括 Docker 和 Podman 容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。隔離解析啟動失敗時，工作會失敗並保留錯誤狀態。
 
 分析的 `capture_metrics.egress.capture_execution` 會記錄執行模式。行程內解析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → Network egress**。隔離工作也會記錄擷取快照的 SHA-256 與位元組數。達到時間上限時，系統會停止解析容器，可從通過驗證的檢查點復原部分證據。
 

@@ -61,6 +61,7 @@ make run-api-dev   # --reload + debug logging
 ```
 
 These host development examples explicitly enable parsing in the worker process without container isolation.
+On Linux, run them without Docker socket access, or use the default container mode.
 The default uses a network-disabled Docker parser per capture. See the jobs configuration for
 standalone Docker workers. [Running the Jobs Service](../README.md#running-the-jobs-service)
 
@@ -2242,7 +2243,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
-| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Set `in-process` explicitly for host development without container isolation, including on hosts with a Docker socket. Containers with a configured or mounted Docker socket reject in-process parsing and recheck before each parser command. See `capture_metrics.egress` in the result. |
+| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Set `in-process` explicitly for host development without container isolation. Only native macOS and Windows Python processes may use this mode with a Docker socket. On Linux, including in containers, a configured or visible Docker socket blocks in-process parsing at startup and before each parser command. See `capture_metrics.egress` in the result. |
 | `PCAP_HUNTER_JOB_IMAGE` | Set by Compose | Trusted local runtime image used for parser containers. A standalone Docker worker must set it. |
 | `PCAP_HUNTER_JOB_STAGING` | Set by Compose | Private parser-result staging directory accessible to the local Docker daemon. A standalone Docker worker must set it. |
 | `PCAP_HUNTER_JOB_INPUT_STAGING` | Same as result staging for a standalone worker | Alternate directory for the per-capture snapshot. Compose uses a separate disk-backed input volume. |
@@ -2406,7 +2407,7 @@ Compose runs one `pcap-hunter-jobs` service for workbench and Integrations API a
 4. Validates bounded outputs and saves the evidence. Isolated jobs discard the full raw Zeek logs and persist bounded samples and derived evidence. Workbench jobs can generate an optional report. Integrations API jobs can perform policy-permitted PTR and OSINT after parsing.
 5. Stores the result JSON and marks the job complete. A parser startup failure never falls back to in-process execution.
 
-For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation. The jobs service logs a warning at startup and for each capture job in this mode.
+For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation. Linux developers can use the default container mode or opt in to in-process parsing in an environment without Docker socket access. The jobs service logs a warning at startup and for each capture job in this mode.
 
 SQLite retains queued jobs across restarts. The jobs service claims available work in submission order, including eligible legacy workbench and API rows. Each claim gets a new internal lease token. If a capture or analysis input is missing when a job is claimed, the job fails with `input_missing_after_restart`.
 

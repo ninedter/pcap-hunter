@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,106 +13,59 @@ IMAGE = "sha256:" + "a" * 64
 CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
 
 
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
 @pytest.mark.parametrize("jobs_mode", [None, "external", "in-process"])
-def test_capture_execution_requires_explicit_opt_in_for_host_parsing(monkeypatch, jobs_mode):
+def test_capture_execution_requires_explicit_opt_in_for_host_parsing(monkeypatch, platform, jobs_mode):
+    from app.security import capture_guard
     from app.services.capture_job import capture_execution
 
-    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: True)
-    monkeypatch.setattr("app.security.capture_guard._running_in_container", lambda: False, raising=False)
+    monkeypatch.setattr(capture_guard, "docker_socket_present", lambda: True)
+    monkeypatch.setattr(capture_guard, "sys", SimpleNamespace(platform=platform))
     if jobs_mode is None:
         monkeypatch.delenv("PCAP_HUNTER_JOBS_MODE", raising=False)
     else:
         monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", jobs_mode)
     monkeypatch.delenv("PCAP_HUNTER_CAPTURE_EXECUTION", raising=False)
     assert capture_execution() == "container"
-    with pytest.raises(ValueError, match="PCAP_HUNTER_CAPTURE_EXECUTION=in-process"):
-        capture_execution("in-process")
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     assert capture_execution() == "in-process"
 
 
-@pytest.mark.parametrize(
-    ("markers", "cgroup", "compose_marker"),
-    [
-        ((".dockerenv",), "", False),
-        ((".containerenv",), "", False),
-        ((), "0::/system.slice/docker-aa11.scope\n", False),
-        ((), "11:memory:/docker/aa11\n", False),
-        ((), "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-aa11.scope\n", False),
-        ((), "0::/user.slice/libpod-aa11.scope\n", False),
-        ((), "", True),
-        ((".dockerenv", ".containerenv"), "0::/system.slice/docker-aa11.scope\n", True),
-    ],
-)
-def test_container_signals_refuse_socket_even_with_explicit_opt_in(
-    monkeypatch, tmp_path, markers, cgroup, compose_marker
-):
+def test_linux_remembers_socket_declaration_after_environment_changes(monkeypatch):
     from app.security import capture_guard
     from app.services.capture_job import capture_execution
 
-    socket = tmp_path / "docker.sock"
-    socket.touch()
-    cgroup_file = tmp_path / "cgroup"
-    cgroup_file.write_text(cgroup)
-    for marker in markers:
-        (tmp_path / marker).touch()
-    monkeypatch.setattr(
-        capture_guard, "_CONTAINER_MARKER_PATHS", (tmp_path / ".dockerenv", tmp_path / ".containerenv"), raising=False
-    )
-    monkeypatch.setattr(capture_guard, "_PROC_CGROUP_PATH", cgroup_file, raising=False)
-    monkeypatch.setattr(capture_guard, "_job_socket_marker_seen", False, raising=False)
     monkeypatch.setattr(capture_guard, "_configured_sockets", set())
-    monkeypatch.setenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED", str(int(compose_marker)))
-    monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
+    monkeypatch.setattr(capture_guard, "_socket_marker_seen", False)
+    monkeypatch.setattr(capture_guard, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(capture_guard.os.path, "lexists", lambda path: False)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_CAPTURE_EXECUTION", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED", "1")
+    assert capture_execution() == "container"
+
+    monkeypatch.delenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED")
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
-
-    assert capture_guard._running_in_container()
-    with pytest.raises(ValueError, match="Docker socket"):
-        capture_execution()
-    if compose_marker:
-        monkeypatch.delenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED")
-        assert capture_guard._running_in_container()
-
-
-@pytest.mark.parametrize(
-    "cgroup", [None, "0::/user.slice/user-1000.slice/session-2.scope\n", "0::/system.slice/docker.service\n"]
-)
-def test_host_cgroups_do_not_signal_a_container(monkeypatch, tmp_path, cgroup):
-    from app.security import capture_guard
-
-    cgroup_file = tmp_path / "cgroup"
-    if cgroup is not None:
-        cgroup_file.write_text(cgroup)
-    monkeypatch.setattr(capture_guard, "_CONTAINER_MARKER_PATHS", (tmp_path / ".dockerenv",), raising=False)
-    monkeypatch.setattr(capture_guard, "_PROC_CGROUP_PATH", cgroup_file, raising=False)
-    monkeypatch.setattr(capture_guard, "_job_socket_marker_seen", False, raising=False)
-    monkeypatch.delenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED", raising=False)
-    assert not capture_guard._running_in_container()
-
-
-def test_unreadable_cgroup_keeps_socket_guard_closed(monkeypatch, tmp_path):
-    from app.security import capture_guard
-    from app.services.capture_job import capture_execution
-
-    monkeypatch.setattr(capture_guard, "_CONTAINER_MARKER_PATHS", ())
-    monkeypatch.setattr(capture_guard, "_PROC_CGROUP_PATH", tmp_path)
-    monkeypatch.setattr(capture_guard, "_job_socket_marker_seen", False)
-    monkeypatch.setattr(capture_guard, "docker_socket_present", lambda: True)
-    monkeypatch.delenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED", raising=False)
-    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
-
     with pytest.raises(ValueError, match="Docker socket"):
         capture_execution()
 
 
-def test_container_checks_for_socket_added_after_startup(monkeypatch, tmp_path):
+def test_linux_without_container_markers_rejects_a_late_socket(monkeypatch, tmp_path):
     from app.security import capture_guard
     from app.security.parser_exec import parser_command
     from app.services.capture_job import capture_execution
 
     lexists = capture_guard.os.path.lexists
-    monkeypatch.setattr(capture_guard, "_running_in_container", lambda: True, raising=False)
+    # A private cgroup namespace can report only its root, with no marker files.
+    cgroup = tmp_path / "self-cgroup"
+    cgroup.write_text("0::/\n")
+    monkeypatch.setattr(capture_guard, "_CONTAINER_MARKER_PATHS", (tmp_path / ".containerenv",), raising=False)
+    monkeypatch.setattr(capture_guard, "_PROC_CGROUP_PATH", cgroup, raising=False)
+    monkeypatch.setattr(capture_guard, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(capture_guard, "_configured_sockets", set())
+    monkeypatch.setattr(capture_guard, "_socket_marker_seen", False)
+    monkeypatch.delenv("PCAP_HUNTER_JOB_SOCKET_MOUNTED", raising=False)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.setattr(capture_guard.os.path, "lexists", lambda path: Path(path) == socket and lexists(path))
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     socket = tmp_path / "later.sock"
@@ -132,7 +86,7 @@ def test_host_opt_in_is_limited_to_the_active_parse(monkeypatch):
     from app.security.parser_exec import parser_command
 
     monkeypatch.setattr(capture_guard, "docker_socket_present", lambda: True)
-    monkeypatch.setattr(capture_guard, "_running_in_container", lambda: False, raising=False)
+    monkeypatch.setattr(capture_guard, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(capture_guard, "_guard_parser_commands", True)
     command = ["tshark", "-r", str(CAPTURE)]
     with capture_guard.guarded_parser_commands(allow_host_socket=True):

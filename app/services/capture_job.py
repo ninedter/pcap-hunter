@@ -78,19 +78,22 @@ class CaptureConfigurationError(ValueError):
     """An operator-facing configuration error safe to store in the job."""
 
     def __init__(self, detail: str) -> None:
-        super().__init__(f"{detail} For host development, set PCAP_HUNTER_CAPTURE_EXECUTION=in-process.")
+        super().__init__(
+            f"{detail} For host development, set PCAP_HUNTER_CAPTURE_EXECUTION=in-process. "
+            "On Linux, in-process parsing requires a socket-free environment."
+        )
 
 
-def capture_execution(mode: str | None = None) -> str:
-    """Select a parser once per job from operator settings."""
-    configured = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
-    if mode is None:
-        mode = configured
+def capture_execution() -> str:
+    """Select and validate a parser mode from the current operator settings."""
+    return validate_capture_execution(os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container"))
+
+
+def validate_capture_execution(mode: str) -> str:
+    """Recheck a trusted parser mode against this process's socket access."""
     if mode not in {"container", "in-process"}:
         raise ValueError("PCAP_HUNTER_CAPTURE_EXECUTION must be container or in-process")
     if mode == "in-process":
-        if configured != "in-process":
-            raise ValueError("In-process capture parsing requires PCAP_HUNTER_CAPTURE_EXECUTION=in-process.")
         validate_socket_free_host(allow_host_socket=True)
     else:
         # Retain configured socket paths and the service marker even if a

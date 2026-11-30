@@ -73,7 +73,7 @@ On-demand WHOIS/RDAP lookups, model loading and subscription checks use the save
 
 By default, each workbench or API capture analysis uses its own disposable Docker container with networking disabled, a read-only root and a read-only snapshot of the capture. TShark runs with `-n`. Zeek receives `ZEEK_DNS_FAKE=1` and parser children run with restricted environments and resource limits. The jobs service performs any policy-permitted enrichment and synthesis after parsing. An unavailable parser container fails the job. Agent captures use their separate offline launcher.
 
-For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation, including on hosts with Docker installed. The jobs service logs a warning at startup and for each capture job. Containers with a configured or mounted Docker socket refuse this mode. The saved receipt records `capture_metrics.egress.isolation` as `none`. Reports shows it under **Network egress**.
+For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation. Only native macOS and Windows Python processes may use this mode with a Docker socket. On Linux, including in containers, a configured or visible Docker socket blocks in-process parsing at startup and before each parser command. Use the default container mode or run without Docker socket access on Linux. The jobs service logs a warning at startup and for each capture job. The saved receipt records `capture_metrics.egress.isolation` as `none`. The Reports screen shows it under **Network egress**.
 
 ### Packet-depth profiles, job deadlines, and coverage
 

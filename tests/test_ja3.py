@@ -87,11 +87,11 @@ class TestCalculateJA3:
 class TestLookupJA3:
     def test_lookup_known_malware(self):
         """Lookup known malware JA3."""
-        # Cobalt Strike JA3
-        result = lookup_ja3("72a589da586844d7f0818ce684948eea")
+        # Trickbot client hash from Salesforce JA3/JA3S.
+        result = lookup_ja3("6734f37431670b3ab4292b8f60f29984")
         assert result is not None
         assert result["malware"] is True
-        assert "Cobalt Strike" in result["client"]
+        assert result["client"] == "Trickbot"
 
     def test_lookup_unknown_hash(self):
         """Unknown hash returns None."""
@@ -107,7 +107,7 @@ class TestLookupJA3:
     def test_lookup_case_insensitive(self):
         """Lookup is case-insensitive."""
         # Use a known hash
-        known_hash = "72a589da586844d7f0818ce684948eea"
+        known_hash = "6734f37431670b3ab4292b8f60f29984"
         upper = lookup_ja3(known_hash.upper())
         lower = lookup_ja3(known_hash.lower())
         assert upper == lower
@@ -220,9 +220,9 @@ class TestExtractJA3FromMultipleRuns:
 
     def test_combines_ja3_across_runs(self, tmp_path):
         """Two runs with distinct ssl.logs: combined frame covers both files."""
-        # Malware JA3 (Cobalt Strike) in the FIRST run — under the old
+        # Malware JA3 (Trickbot) in the FIRST run — under the old
         # last-ssl.log-wins merge this row would be dropped entirely.
-        log1 = self._write_ssl_log(tmp_path / "run1", "192.168.1.1", "72a589da586844d7f0818ce684948eea")
+        log1 = self._write_ssl_log(tmp_path / "run1", "192.168.1.1", "6734f37431670b3ab4292b8f60f29984")
         log2 = self._write_ssl_log(tmp_path / "run2", "192.168.1.2", "abcd1234abcd1234abcd1234abcd1234")
 
         df, analysis = extract_ja3_from_multiple_runs(
@@ -272,9 +272,14 @@ class TestKnownFingerprints:
     def test_malware_fingerprints_present(self):
         """Known malware fingerprints are in database."""
         malware_hashes = [
-            "72a589da586844d7f0818ce684948eea",  # Cobalt Strike
-            "a0e9f5d64349fb13191bc781f81f42e1",  # Cobalt Strike variant
+            "6734f37431670b3ab4292b8f60f29984",  # Trickbot
         ]
         for h in malware_hashes:
             assert h in KNOWN_JA3_FINGERPRINTS
             assert KNOWN_JA3_FINGERPRINTS[h]["malware"] is True
+        for h in (
+            "72a589da586844d7f0818ce684948eea",  # Windows socket, not malware alone
+            "a0e9f5d64349fb13191bc781f81f42e1",
+            "e7d705a3286e19ea42f587b344ee6865",  # Tor
+        ):
+            assert KNOWN_JA3_FINGERPRINTS[h]["malware"] is False

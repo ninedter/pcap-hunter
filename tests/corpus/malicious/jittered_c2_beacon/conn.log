@@ -1,0 +1,1 @@
+{"conn_state": "SF", "duration": 1745.1637599468231, "id.orig_h": "10.17.0.5", "id.orig_p": 41000, "id.resp_h": "93.184.216.34", "id.resp_p": 443, "orig_bytes": 3600, "proto": "tcp", "resp_bytes": 0, "ts": 1700000000.0, "uid": "C0000000"}

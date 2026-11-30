@@ -511,8 +511,10 @@ with tab_upload:
         # Persist encrypted provider settings before the worker process loads
         # them. Job rows contain only non-sensitive execution options.
         if not save_config():
+            detail = st.session_state.pop("_save_config_error", None)
             st.warning(
-                "Settings could not be saved; the background job will use environment/default provider settings."
+                detail
+                or "Settings could not be saved; the background job will use environment/default provider settings."
             )
         try:
             background_run = submit_background_analysis(

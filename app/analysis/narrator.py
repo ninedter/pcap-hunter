@@ -141,6 +141,56 @@ class TimelineEvent:
         return f"[{self.severity.upper()}] {self.event_type}: {self.description}"
 
 
+def build_saved_findings(
+    *,
+    features: dict,
+    osint: dict | None = None,
+    beacon_records: list[dict] | None = None,
+    dns_analysis: dict | None = None,
+    tls_analysis: dict | None = None,
+    yara_results: dict | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Build JSON-safe correlation and timeline records for every analysis writer."""
+    correlations: list[dict] = []
+    timeline: list[dict] = []
+    try:
+        import pandas as pd
+
+        from app.analysis.correlation import correlate_indicators
+        from app.analysis.flow_analysis import detect_flow_asymmetry
+
+        flows = features.get("flows") or []
+        asymmetry = detect_flow_asymmetry(flows) if flows else []
+        correlations = [
+            result.to_dict()
+            for result in correlate_indicators(
+                features=features,
+                osint=osint or {},
+                beacon_df=pd.DataFrame.from_records(beacon_records or []),
+                dns_analysis=dns_analysis,
+                tls_analysis=tls_analysis,
+                yara_results=yara_results,
+                asymmetry_results=asymmetry,
+            )
+        ]
+    except Exception:
+        logger.exception("Could not build saved correlations")
+    try:
+        timeline = [
+            event.to_dict()
+            for event in AttackNarrator().create_timeline(
+                features=features,
+                dns_analysis=dns_analysis,
+                yara_results=yara_results,
+                beacon_results=beacon_records or [],
+                tls_analysis=tls_analysis,
+            )
+        ]
+    except Exception:
+        logger.exception("Could not build saved attack timeline")
+    return correlations, timeline
+
+
 def _count_dns_alerts(dns_analysis: dict | None) -> int:
     """Number of confirmed DNS detections (DGA + tunneling + fast flux).
 

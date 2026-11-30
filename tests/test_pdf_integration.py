@@ -20,6 +20,7 @@ import pandas as pd
 import pytest
 
 from app.analysis.correlation import CorrelationResult, CorrelationSignal
+from app.analysis.narrator import TimelineEvent
 from app.reports.pdf_generator import WEASYPRINT_AVAILABLE, PDFReportGenerator, ReportConfig
 
 # ---------------------------------------------------------------------------
@@ -316,9 +317,24 @@ class TestFullPDFGeneration:
         realistic_tls_analysis,
         realistic_yara_results,
         realistic_geoip_data,
+        monkeypatch,
     ):
         """Verify section IDs and key tokens appear in the generated HTML."""
         gen = PDFReportGenerator(ReportConfig(title="Section Coverage Test"))
+        monkeypatch.setattr("app.reports.chart_images.charts_available", lambda: True)
+        monkeypatch.setattr(
+            "app.reports.chart_images.figure_to_img_tag",
+            lambda fig, **kwargs: f'<img alt="{kwargs["alt"]}">',
+        )
+        timeline = [
+            TimelineEvent(
+                timestamp=datetime(2026, 1, 1),
+                event_type="c2_beacon",
+                description="Observed beacon",
+                severity="high",
+                dest_ip="34.12.37.224",
+            ).to_dict()
+        ]
         html = gen._build_html(
             report_md="# Test\n\nBody.",
             features=realistic_features,
@@ -330,6 +346,7 @@ class TestFullPDFGeneration:
             beacon_df=realistic_beacon_df,
             correlations=realistic_correlations,
             geoip_data=realistic_geoip_data,
+            attack_timeline=timeline,
         )
 
         # Section anchors
@@ -350,6 +367,8 @@ class TestFullPDFGeneration:
         assert "vt_detections" in html
         assert "beacon_score" in html
         assert "critical" in html.lower()
+        assert "Geographic Distribution" in html
+        assert "Attack Timeline" in html
 
         # Beacon DataFrame rendering
         assert "0.964" in html or "0.96" in html  # beacon score

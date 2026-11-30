@@ -6,6 +6,16 @@ export const MAX_CAPTURE_FILES = 50;
 export const MAX_CAPTURE_FILE_BYTES = 1024 ** 3;
 export const MAX_CAPTURE_TOTAL_BYTES = 5 * 1024 ** 3;
 
+/** Use the live backend contract, with defaults for older servers and previews. */
+export function resolveCaptureLimits(advertised) {
+  const positiveInteger = (value, fallback) => Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  return {
+    maxFiles: positiveInteger(advertised?.maxFiles, MAX_CAPTURE_FILES),
+    maxFileBytes: positiveInteger(advertised?.maxFileBytes, MAX_CAPTURE_FILE_BYTES),
+    maxTotalBytes: positiveInteger(advertised?.maxTotalBytes, MAX_CAPTURE_TOTAL_BYTES),
+  };
+}
+
 export function formatFileSize(value) {
   const bytes = Math.max(0, Number(value) || 0);
   if (bytes < 1024) return `${Math.floor(bytes)} B`;

@@ -487,15 +487,15 @@ class PDFReportGenerator:
         no browser). If kaleido isn't installed or rendering fails, the whole
         section is omitted — the rest of the PDF still generates normally.
         """
-        from app.reports.chart_images import charts_available, figure_to_img_tag
+        from app.reports.chart_images import ChartSpec, kaleido_installed, render_charts_batch
 
-        if not charts_available():
+        if not kaleido_installed():
             logger.info("kaleido not available — skipping charts section in PDF")
             return ""
 
         flows = features.get("flows") or []
 
-        chart_blocks: list[str] = []
+        specs: list[ChartSpec] = []
 
         # 1) Protocol distribution — pie chart of packets per protocol
         try:
@@ -507,9 +507,11 @@ class PDFReportGenerator:
                 proto_counts[proto] = proto_counts.get(proto, 0) + int(f.get("count") or 0)
             if proto_counts:
                 fig = plot_protocol_distribution(proto_counts)
-                tag = figure_to_img_tag(fig, alt="Protocol distribution", width=720, height=420)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Protocol Distribution</h3>{tag}</div>')
+                specs.append(
+                    ChartSpec(
+                        title="Protocol Distribution", fig=fig, alt="Protocol distribution", width=720, height=420
+                    )
+                )
         except Exception as e:
             logger.warning("Protocol chart failed: %s", e)
 
@@ -545,9 +547,7 @@ class PDFReportGenerator:
                     continue
                 # These dicts sum f["count"] per flow — packet totals, not flow counts.
                 fig = plot_top_n_charts(counts, subtitle, count_label="Packets")
-                tag = figure_to_img_tag(fig, alt=subtitle, width=900, height=360)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>{subtitle}</h3>{tag}</div>')
+                specs.append(ChartSpec(title=subtitle, fig=fig, alt=subtitle, width=900, height=360))
         except Exception as e:
             logger.warning("Top talkers chart failed: %s", e)
 
@@ -557,9 +557,7 @@ class PDFReportGenerator:
 
             if flows:
                 fig = plot_flow_timeline(flows)
-                tag = figure_to_img_tag(fig, alt="Flow timeline", width=900, height=360)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Flow Timeline</h3>{tag}</div>')
+                specs.append(ChartSpec(title="Flow Timeline", fig=fig, alt="Flow timeline", width=900, height=360))
         except Exception as e:
             logger.warning("Flow timeline chart failed: %s", e)
 
@@ -569,9 +567,7 @@ class PDFReportGenerator:
 
             if flows:
                 fig = plot_network_graph(flows)
-                tag = figure_to_img_tag(fig, alt="Network graph", width=900, height=520)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Network Graph</h3>{tag}</div>')
+                specs.append(ChartSpec(title="Network Graph", fig=fig, alt="Network graph", width=900, height=520))
         except Exception as e:
             logger.warning("Network graph chart failed: %s", e)
 
@@ -581,9 +577,15 @@ class PDFReportGenerator:
 
             if geoip_data:
                 fig = plot_world_map(geoip_data)
-                tag = figure_to_img_tag(fig, alt="Geographic distribution", width=900, height=460)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Geographic Distribution</h3>{tag}</div>')
+                specs.append(
+                    ChartSpec(
+                        title="Geographic Distribution",
+                        fig=fig,
+                        alt="Geographic distribution",
+                        width=900,
+                        height=460,
+                    )
+                )
         except Exception as e:
             logger.warning("World map chart failed: %s", e)
 
@@ -593,11 +595,25 @@ class PDFReportGenerator:
                 from app.ui.charts import plot_attack_timeline
 
                 fig = plot_attack_timeline(attack_timeline)
-                tag = figure_to_img_tag(fig, alt="Attack timeline", width=900, height=420)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Attack Timeline</h3>{tag}</div>')
+                specs.append(ChartSpec(title="Attack Timeline", fig=fig, alt="Attack timeline", width=900, height=420))
         except Exception as e:
             logger.warning("Attack timeline chart failed: %s", e)
+
+        if not specs:
+            return ""
+
+        batch = render_charts_batch(specs)
+        chart_blocks = [
+            f'<div class="chart-block"><h3>{html.escape(spec.title)}</h3>{tag}</div>'
+            for spec, tag in zip(specs, batch.img_tags)
+            if tag
+        ]
+        if batch.omitted_count:
+            reason = f" ({html.escape(batch.error)})" if batch.error else ""
+            chart_blocks.append(
+                f'<p class="chart-omitted-note">{batch.omitted_count} chart(s) could not be rendered '
+                f"and were omitted{reason}.</p>"
+            )
 
         if not chart_blocks:
             return ""

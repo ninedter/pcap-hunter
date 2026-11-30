@@ -1,0 +1,12 @@
+schema: 1
+description: Ordinary IPv6 client traffic and AAAA lookup
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+limitations:
+- IPv6 correlation coverage is outside these detector-level gates.

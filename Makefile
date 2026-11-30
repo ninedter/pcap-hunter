@@ -1,9 +1,12 @@
+.DEFAULT_GOAL := help
+
 .PHONY: install install-system install-python check-deps doctor test test-pdf verify lint format run clean fix-permissions help run-api run-api-dev smoke-api docker-build docker-up docker-down docker-verify web-build run-web lock lock-check subscription-bridge
 
 # Prefer the Python interpreter that streamlit is installed under. Falls back
 # to whatever python3 is on $PATH. This matters on macOS where framework
 # Python and Homebrew Python often coexist.
 PYTHON := $(shell command -v streamlit >/dev/null 2>&1 && head -n1 "$$(command -v streamlit)" | sed 's/^\#!//' || echo python3)
+COVERAGE_FLOOR := 66
 
 # -------------------------------------------------------------------------
 # Install
@@ -29,7 +32,7 @@ check-deps doctor:
 # -------------------------------------------------------------------------
 
 test:
-	PYTHONPATH=. pytest tests/ -v --cov=app
+	PYTHONPATH=. pytest tests/ -v --cov=app --cov-fail-under=$(COVERAGE_FLOOR)
 
 # Focused smoke test: PDF generation with charts + correlations + beacon DF.
 # Run this after any change to pdf_generator.py, chart_images.py, main.py
@@ -56,7 +59,7 @@ verify:
 	@ruff check .
 	@echo ""
 	@echo "=== 3/3: full test suite ==="
-	@PYTHONPATH=. pytest tests/ -q
+	@PYTHONPATH=. pytest tests/ -q --cov=app --cov-fail-under=$(COVERAGE_FLOOR)
 	@echo ""
 	@echo "✓ verify passed — safe to commit & push"
 
@@ -111,7 +114,7 @@ LOCK_FILES := requirements-build.lock requirements.lock requirements-test.lock
 # Scratch copy for lock-check; tmp/ is gitignored and the copy is overwritten on every run.
 LOCK_CHECK_DIR := tmp/lock-check
 
-UV_COMPILE := $(UV) pip compile --universal --python-version 3.13 --generate-hashes
+UV_COMPILE := "$(UV)" pip compile --universal --python-version 3.13 --generate-hashes
 LOCK_BUILD := $(UV_COMPILE) requirements-build.txt -o requirements-build.lock
 LOCK_RUNTIME := $(UV_COMPILE) requirements-runtime.txt -o requirements.lock
 LOCK_TEST := $(UV_COMPILE) requirements-runtime.txt requirements-dev.txt -o requirements-test.lock
@@ -128,7 +131,7 @@ lock-check:
 	@mkdir -p $(LOCK_CHECK_DIR)
 	@cp $(LOCK_INPUTS) $(LOCK_FILES) $(LOCK_CHECK_DIR)/
 	@cd $(LOCK_CHECK_DIR) && { $(LOCK_BUILD) && $(LOCK_RUNTIME) && $(LOCK_TEST); } >/dev/null 2>compile.err \
-		|| { cat $(LOCK_CHECK_DIR)/compile.err >&2; exit 2; }
+		|| { cat compile.err >&2; exit 2; }
 	@status=0; \
 	for f in $(LOCK_FILES); do diff -u "$$f" "$(LOCK_CHECK_DIR)/$$f" || status=1; done; \
 	if [ $$status -eq 0 ]; then echo "✓ locks match their inputs"; \

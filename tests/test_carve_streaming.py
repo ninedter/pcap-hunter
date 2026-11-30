@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from app.pipeline import tls_certs as tls_mod
-from app.pipeline.carve import CarveError, carve_http_payloads
+from app.pipeline.carve import CarveError, _decode_tshark_file_data, carve_http_payloads
 
 # One valid tab-separated carve line: time, tcp.stream, content_type, content_length, body
 CARVE_LINE = "1700000000.0\t3\ttext/html\t5\thello\n"
@@ -109,6 +109,61 @@ def _make_der_cert(common_name="evil.example"):
 
 
 # ---------------------------------------------------------------------------
+# _decode_tshark_file_data (characterisation + verbatim tshark hex shapes)
+# ---------------------------------------------------------------------------
+
+
+class TestDecodeTsharkFileData:
+    """Characterisation tests for tshark http.file_data decoding semantics."""
+
+    def test_bytes_passthrough(self):
+        raw = b"\x00\x01\xfe\xff"
+        assert _decode_tshark_file_data(raw) is raw
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            # Verbatim tshark 4.x compact hex (ELF magic + ASCII)
+            ("7f454c4602010100", b"\x7fELF\x02\x01\x01\x00"),
+            # Verbatim tshark colon-separated hex (older tshark / -T fields byte arrays)
+            ("4d:5a:90:00:03:00:00:00", b"MZ\x90\x00\x03\x00\x00\x00"),
+            # Mixed-case hex
+            ("DeAdBeEf", b"\xde\xad\xbe\xef"),
+            # Space-separated hex and leading/trailing whitespace
+            ("  68 65 6c 6c 6f  ", b"hello"),
+            ("\t68:65:6c:6c:6f\r\n", b"hello"),
+            # Repeated / trailing colons and spaces
+            ("68::65:6c:", b"hel"),
+            # Plain text (non-hex) falls back to UTF-8 verbatim
+            ("hello world", b"hello world"),
+            ("<html><body>hi</body></html>", b"<html><body>hi</body></html>"),
+            # Odd-length hex falls back to UTF-8 verbatim
+            ("abc", b"abc"),
+            ("68:65:6", b"68:65:6"),
+            # Empty and separator-only strings fall back to UTF-8 verbatim (NOT empty bytes for ":::")
+            ("", b""),
+            ("   ", b"   "),
+            (":::", b":::"),
+            (": : :", b": : :"),
+            # Internal non-space ASCII whitespace is NOT valid hex — falls back to UTF-8
+            ("68\t65", b"68\t65"),
+            ("68\n65", b"68\n65"),
+            ("68\r65", b"68\r65"),
+            ("68\x0b65", b"68\x0b65"),
+            ("68\x0c65", b"68\x0c65"),
+            # Non-ASCII characters fall back to UTF-8
+            ("café", "café".encode("utf-8")),
+        ],
+    )
+    def test_decode_semantics(self, raw, expected):
+        assert _decode_tshark_file_data(raw) == expected
+
+    def test_surrogateescape_preserved_on_fallback(self):
+        s = "bad\udcffdata"
+        assert _decode_tshark_file_data(s) == b"bad\xffdata"
+
+
+# ---------------------------------------------------------------------------
 # carve_http_payloads
 # ---------------------------------------------------------------------------
 
@@ -189,16 +244,148 @@ class TestCarveStreaming:
         assert results[0]["sha256"] == expected_sha
         assert carved.read_bytes() == payload
 
-    def test_carve_timeout_raises_carve_error(self, tmp_path, monkeypatch):
+    def test_carve_timeout_keeps_partial_results_and_flags_timeout(self, tmp_path, monkeypatch):
+        """Watchdog timeout kills tshark, retains already-carved files, and marks timed_out."""
         monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.05)
-        fake = FakePopen([CARVE_LINE, CARVE_LINE], line_delay=0.2)
+        line_with_ips = "1700000000.0\t3\ttext/html\t5\t68656c6c6f\t10.0.0.5\t203.0.113.9\t\t\n"
+        # First line yields immediately, second blocks long enough for watchdog to fire.
+        import threading
+
+        gate = threading.Event()
+
+        class _SlowSecondPopen(FakePopen):
+            def __init__(self):
+                super().__init__([])
+                self.stdout = self._gen()
+
+            def _gen(self):
+                yield line_with_ips
+                gate.wait(5)
+
+            def kill(self):
+                super().kill()
+                gate.set()
+
+        fake = _SlowSecondPopen()
+        phase = FakePhase()
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
             patch("subprocess.Popen", return_value=fake),
         ):
-            with pytest.raises(CarveError, match="timed out"):
-                carve_http_payloads("dummy.pcap", str(tmp_path))
+            results = carve_http_payloads("dummy.pcap", str(tmp_path), phase=phase)
+
         assert fake.killed
+        assert getattr(results, "timed_out", False) is True
+        assert len(results) == 1
+        r = results[0]
+        expected_sha = hashlib.sha256(b"hello").hexdigest()
+        assert r["sha256"] == expected_sha
+        assert r["src_ip"] == "10.0.0.5"
+        assert r["dst_ip"] == "203.0.113.9"
+        assert (tmp_path / f"stream3_{expected_sha[:10]}.bin").read_bytes() == b"hello"
+
+    def test_carve_timeout_expired_retains_output_and_flags_timeout(self, tmp_path):
+        """Simulated subprocess.TimeoutExpired with stdout preserves carved records."""
+        line_with_ips = "1700000000.0\t7\tapplication/octet-stream\t4\tdeadbeef\t10.0.0.9\t198.51.100.4\t\t\n"
+
+        class _TimeoutWaitPopen(FakePopen):
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(
+                    cmd=["tshark"],
+                    timeout=300,
+                    output=line_with_ips.encode("utf-8"),
+                )
+
+        fake = _TimeoutWaitPopen([])
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=fake),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert getattr(results, "timed_out", False) is True
+        assert len(results) == 1
+        r = results[0]
+        expected = bytes.fromhex("deadbeef")
+        expected_sha = hashlib.sha256(expected).hexdigest()
+        assert r["tcp_stream"] == "7"
+        assert r["sha256"] == expected_sha
+        assert r["src_ip"] == "10.0.0.9"
+        assert r["dst_ip"] == "198.51.100.4"
+        assert (tmp_path / f"stream7_{expected_sha[:10]}.bin").read_bytes() == expected
+
+    def test_carve_timeout_discards_unterminated_final_fragment_real_child(self, tmp_path, monkeypatch):
+        """Real child killed mid-line: keep newline-terminated records, discard unterminated fragment."""
+        import sys
+
+        monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.2)
+        script = (
+            "import sys, time\n"
+            # Complete newline-terminated record (5-byte 'hello' payload)
+            "sys.stdout.write('1700000000.0\\t1\\ttext/plain\\t5\\t68656c6c6f\\t10.0.0.5\\t203.0.113.9\\t\\t\\n')\n"
+            # Incomplete trailing fragment: claims 100 bytes, only wrote 2 bytes ('AB'), NO newline
+            "sys.stdout.write('1700000001.0\\t2\\tapplication/octet-stream\\t100\\t4142')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+        )
+        real_popen = subprocess.Popen
+
+        def spawn_child(cmd, **kwargs):
+            return real_popen([sys.executable, "-c", script], **kwargs)
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", side_effect=spawn_child),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert getattr(results, "timed_out", False) is True
+        assert len(results) == 1, f"expected only the complete line, got {results}"
+        expected_sha = hashlib.sha256(b"hello").hexdigest()
+        assert results[0]["tcp_stream"] == "1"
+        assert results[0]["sha256"] == expected_sha
+        assert results[0]["src_ip"] == "10.0.0.5"
+        assert results[0]["dst_ip"] == "203.0.113.9"
+        # No truncated 2-byte artifact may be written to disk.
+        written_files = list(tmp_path.glob("*.bin"))
+        assert len(written_files) == 1
+        assert written_files[0].read_bytes() == b"hello"
+
+    def test_carve_timeout_expired_output_discards_unterminated_fragment(self, tmp_path):
+        """TimeoutExpired.output ending mid-line keeps complete lines and drops the final fragment."""
+        complete = "1700000000.0\t1\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t198.51.100.7\t\t\n"
+        truncated = "1700000001.0\t2\tapplication/octet-stream\t100\t4142"
+
+        class _TimeoutWithPartial(FakePopen):
+            def __init__(self, output):
+                super().__init__([])
+                self._output = output
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd=["tshark"], timeout=300, output=self._output)
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=_TimeoutWithPartial(complete + truncated)),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert getattr(results, "timed_out", False) is True
+        assert len(results) == 1
+        assert results[0]["tcp_stream"] == "1"
+        assert len(list(tmp_path.glob("*.bin"))) == 1
+
+        # Output containing ONLY an unterminated fragment must produce zero carved files.
+        only_partial_dir = tmp_path / "only_partial"
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=_TimeoutWithPartial(truncated)),
+        ):
+            results2 = carve_http_payloads("dummy.pcap", str(only_partial_dir))
+
+        assert getattr(results2, "timed_out", False) is True
+        assert results2 == []
+        assert list(only_partial_dir.glob("*.bin")) == []
 
     def test_carve_exec_failure_raises_carve_error(self, tmp_path):
         with (
@@ -260,16 +447,62 @@ class TestTlsExtractStreaming:
         assert popen_mock.call_args.kwargs.get("stdout") == subprocess.PIPE
         assert popen_mock.call_args.kwargs.get("text") is True
 
-    def test_tls_timeout_returns_empty(self, tmp_path, monkeypatch):
+    def test_tls_timeout_keeps_partial_certs_and_flags_timeout(self, tmp_path, monkeypatch):
         monkeypatch.setattr("app.config.TLS_EXTRACT_TIMEOUT_SECONDS", 0.05)
-        fake = FakePopen(["not|enough\n", "fields|here\n"], line_delay=0.2)
+        import threading
+
+        gate = threading.Event()
+        der = _make_der_cert("partial.example")
+        valid_line = f"1|10.0.0.1|93.184.216.34|443|{der.hex()}|partial.example\n"
+
+        class _SlowSecondPopen(FakePopen):
+            def __init__(self):
+                super().__init__([])
+                self.stdout = self._gen()
+
+            def _gen(self):
+                yield valid_line
+                gate.wait(5)
+
+            def kill(self):
+                super().kill()
+                gate.set()
+
+        fake = _SlowSecondPopen()
         with (
             patch.object(tls_mod, "find_bin", return_value="/usr/bin/tshark"),
             patch.object(tls_mod.subprocess, "Popen", return_value=fake),
         ):
             certs = tls_mod.extract_certificates_tshark(self._pcap(tmp_path))
-        assert certs == []
         assert fake.killed
+        assert getattr(certs, "timed_out", False) is True
+        if tls_mod.HAS_CRYPTOGRAPHY:
+            assert len(certs) == 1
+            assert certs[0].subject_cn == "partial.example"
+
+    @pytest.mark.skipif(not tls_mod.HAS_CRYPTOGRAPHY, reason="cryptography not installed")
+    def test_tls_timeout_expired_retains_partial_certs_in_analysis(self, tmp_path):
+        der = _make_der_cert("timeout-cert.example")
+        cert_line = f"1|10.0.0.1|93.184.216.34|443|{der.hex()}|timeout-cert.example\n"
+
+        class _TimeoutWaitPopen(FakePopen):
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(
+                    cmd=["tshark"],
+                    timeout=300,
+                    output=cert_line,
+                )
+
+        fake = _TimeoutWaitPopen([])
+        with (
+            patch.object(tls_mod, "find_bin", return_value="/usr/bin/tshark"),
+            patch.object(tls_mod.subprocess, "Popen", return_value=fake),
+        ):
+            analysis = tls_mod.analyze_certificates(pcap_path=self._pcap(tmp_path))
+
+        assert analysis["timed_out"] is True
+        assert analysis["total_certificates"] == 1
+        assert analysis["certificates"][0]["subject_cn"] == "timeout-cert.example"
 
     def test_tls_exec_failure_returns_empty(self, tmp_path):
         with (
@@ -335,3 +568,87 @@ class TestTlsExtractStreaming:
         pcts = [p for p, _ in phase.sets]
         assert pcts == sorted(pcts), "progress must be monotone"
         assert max(pcts) <= 80
+
+
+# ---------------------------------------------------------------------------
+# Runner warning propagation on TLS / carve timeout (B7)
+# ---------------------------------------------------------------------------
+
+
+class TestRunnerTimeoutWarnings:
+    """Runner must emit explicit warning codes and retain partial TLS/carve outputs."""
+
+    @pytest.mark.skipif(not tls_mod.HAS_CRYPTOGRAPHY, reason="cryptography not installed")
+    def test_runner_surfaces_tls_and_carve_timeout_warnings_and_keeps_results(self, tmp_path, monkeypatch):
+        import pandas as pd
+
+        from app import config as C
+        from app.pipeline import runner as R
+        from app.pipeline.progress import CallbackProgress
+        from app.pipeline.runner import (
+            WARNING_CARVE_TIMEOUT,
+            WARNING_TLS_CERTS_TIMEOUT,
+            PipelineOptions,
+            run_pipeline,
+        )
+
+        monkeypatch.setattr(C, "ZEEK_DIR", tmp_path / "zeek")
+        monkeypatch.setattr(C, "CARVE_DIR", tmp_path / "carved")
+        pcap = tmp_path / "capture.pcap"
+        pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+        der = _make_der_cert("runner-timeout.example")
+        cert_line = f"1|10.0.0.1|93.184.216.34|443|{der.hex()}|runner-timeout.example\n"
+        carve_line = "1700000000.0\t4\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t198.51.100.7\t\t\n"
+
+        class _TimeoutPopen(FakePopen):
+            def __init__(self, output):
+                super().__init__([])
+                self._output = output
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd=["tshark"], timeout=300, output=self._output)
+
+        def fake_popen(cmd, **kwargs):
+            if "tls.handshake.certificate" in cmd:
+                return _TimeoutPopen(cert_line)
+            return _TimeoutPopen(carve_line)
+
+        monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(tmp_path / "dns.log")})
+        monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.example"]}))
+        monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch.object(tls_mod, "find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", side_effect=fake_popen),
+        ):
+            result = run_pipeline(
+                pcap_path=str(pcap),
+                case_id="timeout_case",
+                options=PipelineOptions(
+                    osint_enabled=False,
+                    llm_enabled=False,
+                    do_pyshark=False,
+                    do_zeek=True,
+                    do_carve=True,
+                    do_yara=False,
+                    pre_count=False,
+                ),
+                progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
+            )
+
+        assert WARNING_TLS_CERTS_TIMEOUT in result.warnings
+        assert WARNING_CARVE_TIMEOUT in result.warnings
+        assert "tls_certs" in result.stages_run
+        assert "carve" in result.stages_run
+        assert result.tls_analysis["timed_out"] is True
+        assert result.tls_analysis["total_certificates"] == 1
+        assert result.tls_analysis["certificates"][0]["subject_cn"] == "runner-timeout.example"
+
+        expected_sha = hashlib.sha256(b"hello").hexdigest()
+        assert len(result.carved_items) == 1
+        assert result.carved_items[0]["sha256"] == expected_sha
+        assert result.carved_items[0]["src_ip"] == "10.0.0.5"
+        assert result.carved_items[0]["dst_ip"] == "198.51.100.7"
+        assert expected_sha in result.features["artifacts"]["hashes"]

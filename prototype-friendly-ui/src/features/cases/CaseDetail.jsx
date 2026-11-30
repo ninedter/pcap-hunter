@@ -1,12 +1,13 @@
 // @ts-check
-import { useState } from "react";
+import { useId, useState } from "react";
 import { ArrowLeft, File, WarningCircle } from "@phosphor-icons/react";
 import { isPrivacyMode } from "../../privacy.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { SegmentedTabs } from "../../components/SegmentedTabs.jsx";
+import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Notice } from "../../components/Notice.jsx";
 
 export function CaseDetail({ item, workbench, onBack }) {
+  const tabsId = useId();
   const [tab, setTab] = useState("analyses");
   const [note, setNote] = useState("");
   const [noteError, setNoteError] = useState("");
@@ -59,7 +60,9 @@ export function CaseDetail({ item, workbench, onBack }) {
         active={tab}
         onChange={setTab}
         label="Case detail"
+        idPrefix={tabsId}
       />
+      <TabPanel idPrefix={tabsId} id={tab}>
       {tab === "analyses" && (
         <section className="panel">
           <div className="panel-title">
@@ -146,6 +149,7 @@ export function CaseDetail({ item, workbench, onBack }) {
           </div>
         </section>
       )}
+      </TabPanel>
     </div>
   );
 }

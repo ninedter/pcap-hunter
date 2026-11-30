@@ -7,15 +7,29 @@ import { getTrafficViewTool } from "./trafficViews.js";
 import { useWorkbench } from "./workbench.js";
 import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
+import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary.jsx";
 import { Notice } from "./components/Notice.jsx";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 
-const FindingsScreen = lazy(() => import("./features/findings/FindingsScreen.jsx"));
-const DashboardScreen = lazy(() => import("./features/dashboard/DashboardScreen.jsx"));
-const InvestigateScreen = lazy(() => import("./features/investigate/InvestigateScreen.jsx"));
-const ReportsScreen = lazy(() => import("./features/reports/ReportsScreen.jsx"));
-const CasesScreen = lazy(() => import("./features/cases/CasesScreen.jsx"));
-const SettingsScreen = lazy(() => import("./features/settings/SettingsScreen.jsx"));
+const SCREEN_LOADERS = {
+  findings: () => import("./features/findings/FindingsScreen.jsx"),
+  dashboard: () => import("./features/dashboard/DashboardScreen.jsx"),
+  investigate: () => import("./features/investigate/InvestigateScreen.jsx"),
+  reports: () => import("./features/reports/ReportsScreen.jsx"),
+  cases: () => import("./features/cases/CasesScreen.jsx"),
+  settings: () => import("./features/settings/SettingsScreen.jsx"),
+};
+
+function createLazyScreens() {
+  return {
+    findings: lazy(SCREEN_LOADERS.findings),
+    dashboard: lazy(SCREEN_LOADERS.dashboard),
+    investigate: lazy(SCREEN_LOADERS.investigate),
+    reports: lazy(SCREEN_LOADERS.reports),
+    cases: lazy(SCREEN_LOADERS.cases),
+    settings: lazy(SCREEN_LOADERS.settings),
+  };
+}
 
 const VALID_SCREENS = ["analyze", "dashboard", "findings", "investigate", "reports", "cases", "settings"];
 
@@ -35,11 +49,18 @@ export function App() {
   };
 
   const [screen, setScreen] = useState(pathScreen);
+  const [lazyScreens, setLazyScreens] = useState(createLazyScreens);
   useEffect(() => {
     const onPopState = () => setScreen(pathScreen());
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
+  const retryCurrentScreen = () => {
+    const loader = SCREEN_LOADERS[screen];
+    if (!loader) return;
+    setLazyScreens((current) => ({ ...current, [screen]: lazy(loader) }));
+  };
 
   const navigate = (next, state = {}) => {
     if (!VALID_SCREENS.includes(next)) return;
@@ -59,11 +80,27 @@ export function App() {
 
   const renderScreen = () => {
     if (screen === "analyze") return <AnalyzeScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "dashboard") return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "investigate") return <InvestigateScreen workbench={workbench} onOpenTrafficView={openTrafficView} />;
-    if (screen === "reports") return <ReportsScreen workbench={workbench} />;
-    if (screen === "cases") return <CasesScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "settings") return <SettingsScreen workbench={workbench} />;
+    if (screen === "dashboard") {
+      const DashboardScreen = lazyScreens.dashboard;
+      return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
+    }
+    if (screen === "investigate") {
+      const InvestigateScreen = lazyScreens.investigate;
+      return <InvestigateScreen workbench={workbench} onOpenTrafficView={openTrafficView} />;
+    }
+    if (screen === "reports") {
+      const ReportsScreen = lazyScreens.reports;
+      return <ReportsScreen workbench={workbench} />;
+    }
+    if (screen === "cases") {
+      const CasesScreen = lazyScreens.cases;
+      return <CasesScreen onNavigate={navigate} workbench={workbench} />;
+    }
+    if (screen === "settings") {
+      const SettingsScreen = lazyScreens.settings;
+      return <SettingsScreen workbench={workbench} />;
+    }
+    const FindingsScreen = lazyScreens.findings;
     return <FindingsScreen onNavigate={navigate} workbench={workbench} />;
   };
 
@@ -88,9 +125,16 @@ export function App() {
             </button>
           </Notice>
         )}
-        <Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>
-          {renderScreen()}
-        </Suspense>
+        <ChunkErrorBoundary
+          resetKey={screen}
+          title="This workspace could not be loaded"
+          description="A lazy-loaded screen failed to load, which can happen if a tab stayed open across a deployment. Navigation and other screens remain usable."
+          onRetry={retryCurrentScreen}
+        >
+          <Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>
+            {renderScreen()}
+          </Suspense>
+        </ChunkErrorBoundary>
       </main>
     </div>
   );

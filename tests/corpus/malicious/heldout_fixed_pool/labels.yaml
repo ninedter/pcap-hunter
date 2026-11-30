@@ -1,0 +1,21 @@
+schema: 1
+description: Sixteen addresses introduced in the first half and then repeated, at
+  TTL 30
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux:
+  - pool.fixed.test
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- Late novelty is zero and the TTL is inside the fast-flux band. The series stays
+  positive because each address is seen about once, not reused across the responses.

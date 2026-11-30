@@ -1,0 +1,19 @@
+schema: 1
+description: Fourteen answers, each a new address, at TTL 90
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux:
+  - node.flux.test
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- TTL is 90, so this case stays positive without requiring TTL under 60.

@@ -9,12 +9,221 @@ CANDIDATE_IMAGE="${CANDIDATE_IMAGE:-pcap-hunter:candidate}"
 TEST_IMAGE="${TEST_IMAGE:-pcap-hunter:test}"
 GITHUB_WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
 
-hash_stdin_16() {
+# Hash one complete file as its own command. POSIX `set -e` does not see a
+# failing hash utility when it is the first command of a pipeline, which used
+# to publish empty cache keys and collapse the scope to architecture only.
+digest_file() {
+    file=$1
+    hash_out=$(mktemp) || exit 1
+    # `set -e` would exit before the status is recorded, hiding which utility failed.
+    set +e
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum | awk '{print substr($1, 1, 16)}'
+        sha256sum "$file" > "$hash_out"
+        status=$?
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" > "$hash_out"
+        status=$?
     else
-        shasum -a 256 | awk '{print substr($1, 1, 16)}'
+        set -e
+        printf 'ci_native_acceptance.sh: sha256sum or shasum is required\n' >&2
+        exit 1
     fi
+    set -e
+    if [ "$status" -ne 0 ]; then
+        rm -f "$hash_out"
+        exit "$status"
+    fi
+    DIGEST_HEX=$(awk 'NR == 1 { print $1; exit }' "$hash_out")
+    status=$?
+    rm -f "$hash_out"
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+    printf '%s' "$DIGEST_HEX" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        printf 'ci_native_acceptance.sh: hash utility returned an invalid digest\n' >&2
+        exit 1
+    fi
+}
+
+apk_arch_for() {
+    case $1 in
+        amd64) printf '%s' x86_64 ;;
+        arm64) printf '%s' aarch64 ;;
+        *)
+            printf 'ci_native_acceptance.sh: unsupported ARCH %s\n' "$1" >&2
+            return 2
+            ;;
+    esac
+}
+
+# Print context paths copied or bind-mounted by Dockerfile lines in [start, end).
+list_native_sources() {
+    dockerfile=$1
+    start=$2
+    end=$3
+    out=$4
+    awk -v start="$start" -v end="$end" '
+        function flush() {
+            if (buf == "") return
+            if (toupper(buf) ~ /^(COPY|ADD)[[:space:]]/) {
+                args = buf
+                sub(/^[^[:space:]]+[[:space:]]+/, "", args)
+                from_stage = 0
+                while (args ~ /^--[^[:space:]]+[[:space:]]+/) {
+                    if (args ~ /^--from=/) from_stage = 1
+                    sub(/^--[^[:space:]]+[[:space:]]+/, "", args)
+                }
+                if (args ~ /^\[/) {
+                    buf = ""
+                    exit 64
+                }
+                if (!from_stage) {
+                    n = split(args, tokens, /[[:space:]]+/)
+                    for (i = 1; i < n; i++) print tokens[i]
+                }
+            }
+            rest = buf
+            while (match(rest, /type=bind,[^[:space:]]*/)) {
+                mount = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                if (match(mount, /source=[^,]+/)) {
+                    print substr(mount, RSTART + 7, RLENGTH - 7)
+                }
+            }
+            buf = ""
+        }
+        {
+            if (NR < start) next
+            if (end > 0 && NR >= end) next
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (buf != "") {
+                buf = buf " " line
+            } else {
+                buf = line
+            }
+            if (buf ~ /\\$/) {
+                sub(/\\$/, "", buf)
+                next
+            }
+            flush()
+        }
+        END { flush() }
+    ' "$dockerfile" > "$out" || {
+        status=$?
+        if [ "$status" -eq 64 ]; then
+            printf 'ci_native_acceptance.sh: JSON-form COPY/ADD is unsupported in native cache inputs: %s\n' \
+                "$dockerfile" >&2
+        fi
+        exit "$status"
+    }
+}
+
+append_hashed_file() {
+    manifest=$1
+    context=$2
+    rel=$3
+    target="$context/$rel"
+    if [ ! -f "$target" ]; then
+        printf 'ci_native_acceptance.sh: native context file is missing: %s\n' "$rel" >&2
+        exit 2
+    fi
+    printf 'FILE %s\n' "$rel" >> "$manifest" || exit 1
+    cat "$target" >> "$manifest" || exit 1
+    printf '\n' >> "$manifest" || exit 1
+}
+
+append_source_manifest() {
+    sources=$1
+    context=$2
+    manifest=$3
+    sorted=$(mktemp) || exit 1
+    sort -u "$sources" > "$sorted"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        [ -n "$raw" ] || continue
+        path=$raw
+        case $path in
+            \"*\") path=${path#\"}; path=${path%\"} ;;
+            \'*\') path=${path#\'}; path=${path%\'} ;;
+        esac
+        path=$(printf '%s' "$path" | sed \
+            -e "s|\${WOLFI_APK_ARCH}|${WOLFI_APK_ARCH}|g" \
+            -e "s|\\\$WOLFI_APK_ARCH|${WOLFI_APK_ARCH}|g" \
+            -e "s|\${TARGETARCH}|${ARCH}|g" \
+            -e "s|\\\$TARGETARCH|${ARCH}|g" \
+            -e "s|\${WOLFI_TOOLCHAIN_ID}|${WOLFI_TOOLCHAIN_ID}|g" \
+            -e "s|\\\$WOLFI_TOOLCHAIN_ID|${WOLFI_TOOLCHAIN_ID}|g")
+        status=$?
+        if [ "$status" -ne 0 ]; then
+            exit "$status"
+        fi
+        case $path in
+            *\$*)
+                printf 'ci_native_acceptance.sh: unresolved native context path %s\n' "$path" >&2
+                exit 2
+                ;;
+        esac
+        target="$context/$path"
+        if [ ! -e "$target" ]; then
+            printf 'ci_native_acceptance.sh: native context file is missing: %s\n' "$path" >&2
+            exit 2
+        fi
+        if [ -d "$target" ]; then
+            listing=$(mktemp) || exit 1
+            find "$target" -type f > "$listing"
+            status=$?
+            if [ "$status" -ne 0 ]; then
+                exit "$status"
+            fi
+            sort "$listing" -o "$listing"
+            while IFS= read -r file || [ -n "$file" ]; do
+                [ -n "$file" ] || continue
+                rel=${file#"$context"/}
+                append_hashed_file "$manifest" "$context" "$rel"
+            done < "$listing"
+            rm -f "$listing"
+        else
+            append_hashed_file "$manifest" "$context" "$path"
+        fi
+    done < "$sorted"
+    rm -f "$sorted"
+}
+
+append_tree_manifest() {
+    dir=$1
+    context=$2
+    manifest=$3
+    if [ ! -d "$dir" ]; then
+        printf 'ci_native_acceptance.sh: native context directory is missing: %s\n' "$dir" >&2
+        exit 2
+    fi
+    listing=$(mktemp) || exit 1
+    find "$dir" -type f > "$listing"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+    sort "$listing" -o "$listing"
+    while IFS= read -r file || [ -n "$file" ]; do
+        [ -n "$file" ] || continue
+        rel=${file#"$context"/}
+        append_hashed_file "$manifest" "$context" "$rel"
+    done < "$listing"
+    rm -f "$listing"
+}
+
+stage_digest_16() {
+    stage=$1
+    digest_file "$stage"
+    rm -f "$stage"
+    HASH16=$(printf '%.16s' "$DIGEST_HEX")
 }
 
 require_env() {
@@ -26,11 +235,76 @@ require_env() {
     fi
 }
 
+cmd_resolve_wolfi_toolchain() {
+    # This digest invalidates the native cache when the index changes. The
+    # Dockerfile checks it before installing packages, but apk fetches the live
+    # index again. A rotation between those requests can still mix snapshots.
+    # Pin apk itself to the verified index when revisiting the native stages.
+    require_env ARCH
+    apk_arch=$(apk_arch_for "$ARCH")
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+
+    snapshot=$(mktemp) || exit 1
+    if [ -n "${WOLFI_APKINDEX_FILE:-}" ]; then
+        if [ ! -s "$WOLFI_APKINDEX_FILE" ]; then
+            printf 'ci_native_acceptance.sh: Wolfi APKINDEX snapshot is missing or empty\n' >&2
+            exit 2
+        fi
+        cat "$WOLFI_APKINDEX_FILE" > "$snapshot" || exit 1
+    else
+        url="https://packages.wolfi.dev/os/${apk_arch}/APKINDEX.tar.gz"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL "$url" -o "$snapshot"
+            status=$?
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -O "$snapshot" "$url"
+            status=$?
+        else
+            printf 'ci_native_acceptance.sh: curl or wget is required to resolve the Wolfi index\n' >&2
+            exit 1
+        fi
+        if [ "$status" -ne 0 ]; then
+            exit "$status"
+        fi
+        if [ ! -s "$snapshot" ]; then
+            printf 'ci_native_acceptance.sh: Wolfi APKINDEX download was empty\n' >&2
+            exit 1
+        fi
+    fi
+    digest_file "$snapshot"
+    rm -f "$snapshot"
+
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        {
+            printf 'toolchain=%s\n' "$DIGEST_HEX"
+            printf 'apk_arch=%s\n' "$apk_arch"
+        } >> "$GITHUB_OUTPUT"
+    else
+        printf 'toolchain=%s\napk_arch=%s\n' "$DIGEST_HEX" "$apk_arch"
+    fi
+}
+
 cmd_native_cache_keys() {
     require_env ARCH
     require_env ZEEK_BUILD_JOBS
+    require_env WOLFI_TOOLCHAIN_ID
+    printf '%s' "$WOLFI_TOOLCHAIN_ID" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        printf 'ci_native_acceptance.sh: WOLFI_TOOLCHAIN_ID must be a 64-character sha256\n' >&2
+        exit 2
+    fi
+    WOLFI_APK_ARCH=$(apk_arch_for "$ARCH")
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
     dockerfile="${DOCKERFILE_PATH:-Dockerfile}"
     components="${NATIVE_COMPONENTS_PATH:-docker/native-components.json}"
+    context="${NATIVE_CONTEXT:-$(dirname "$dockerfile")}"
 
     if [ ! -f "$dockerfile" ] || [ ! -f "$components" ]; then
         printf 'ci_native_acceptance.sh: missing %s or %s\n' "$dockerfile" "$components" >&2
@@ -41,38 +315,73 @@ cmd_native_cache_keys() {
     wireshark_line=$(awk '/^FROM[[:space:]].*[[:space:]]AS[[:space:]]+wireshark-builder([[:space:]]|$)/ {print NR; exit}' "$dockerfile")
     python_line=$(awk '/^FROM[[:space:]].*[[:space:]]AS[[:space:]]+python-builder([[:space:]]|$)/ {print NR; exit}' "$dockerfile")
 
+    # Keys are computed fully, then published. A hash failure must not emit zeek=
+    # or tshark=, or cache imports collapse to an architecture-only scope.
     if [ -n "$zeek_line" ] && [ -n "$wireshark_line" ] && [ -n "$python_line" ] \
         && [ "$zeek_line" -lt "$wireshark_line" ] && [ "$wireshark_line" -lt "$python_line" ]; then
-        zeek_key=$(
-            {
-                printf 'zeek-stage-v1\narch=%s\nzeek_build_jobs=%s\n' "$ARCH" "$ZEEK_BUILD_JOBS"
-                awk -v end="$wireshark_line" 'NR < end {print}' "$dockerfile"
-                cat "$components"
-            } | hash_stdin_16
-        )
-        tshark_key=$(
-            {
-                printf 'tshark-stage-v1\narch=%s\n' "$ARCH"
-                awk -v zstart="$zeek_line" -v wstart="$wireshark_line" -v pend="$python_line" \
-                    'NR < zstart || (NR >= wstart && NR < pend) {print}' "$dockerfile"
-                cat "$components"
-            } | hash_stdin_16
-        )
+        zeek_sources=$(mktemp) || exit 1
+        tshark_sources=$(mktemp) || exit 1
+        list_native_sources "$dockerfile" 1 "$wireshark_line" "$zeek_sources"
+        list_native_sources "$dockerfile" 1 "$zeek_line" "$tshark_sources"
+        list_native_sources "$dockerfile" "$wireshark_line" "$python_line" "$tshark_sources.append"
+        cat "$tshark_sources.append" >> "$tshark_sources" || exit 1
+        rm -f "$tshark_sources.append"
+
+        zeek_manifest=$(mktemp) || exit 1
+        tshark_manifest=$(mktemp) || exit 1
+        append_source_manifest "$zeek_sources" "$context" "$zeek_manifest"
+        append_source_manifest "$tshark_sources" "$context" "$tshark_manifest"
+        rm -f "$zeek_sources" "$tshark_sources"
+
+        zeek_stage=$(mktemp) || exit 1
+        printf 'zeek-stage-v2\narch=%s\nzeek_build_jobs=%s\ntoolchain=%s\napk_arch=%s\n' \
+            "$ARCH" "$ZEEK_BUILD_JOBS" "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" > "$zeek_stage" || exit 1
+        awk -v end="$wireshark_line" 'NR < end {print}' "$dockerfile" >> "$zeek_stage" || exit 1
+        cat "$components" >> "$zeek_stage" || exit 1
+        cat "$zeek_manifest" >> "$zeek_stage" || exit 1
+        stage_digest_16 "$zeek_stage"
+        zeek_key=$HASH16
+
+        tshark_stage=$(mktemp) || exit 1
+        printf 'tshark-stage-v2\narch=%s\ntoolchain=%s\napk_arch=%s\n' \
+            "$ARCH" "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" > "$tshark_stage" || exit 1
+        awk -v zstart="$zeek_line" -v wstart="$wireshark_line" -v pend="$python_line" \
+            'NR < zstart || (NR >= wstart && NR < pend) {print}' "$dockerfile" >> "$tshark_stage" || exit 1
+        cat "$components" >> "$tshark_stage" || exit 1
+        cat "$tshark_manifest" >> "$tshark_stage" || exit 1
+        stage_digest_16 "$tshark_stage"
+        tshark_key=$HASH16
+        rm -f "$zeek_manifest" "$tshark_manifest"
     else
-        # Fail closed if Dockerfile stage markers changed: hash the entire Dockerfile so
-        # a stale cache can never silently serve a wrong native binary.
-        zeek_key=$(
-            {
-                printf 'zeek-fallback-v1\narch=%s\nzeek_build_jobs=%s\n' "$ARCH" "$ZEEK_BUILD_JOBS"
-                cat "$dockerfile" "$components"
-            } | hash_stdin_16
-        )
-        tshark_key=$(
-            {
-                printf 'tshark-fallback-v1\narch=%s\nzeek_build_jobs=%s\n' "$ARCH" "$ZEEK_BUILD_JOBS"
-                cat "$dockerfile" "$components"
-            } | hash_stdin_16
-        )
+        # Fail closed if Dockerfile stage markers changed: hash the Dockerfile,
+        # the toolchain snapshot, and every file under docker/ so a patch or
+        # build script cannot keep serving a stale native binary.
+        list_native_sources "$dockerfile" 1 0 /dev/null
+        zeek_manifest=$(mktemp) || exit 1
+        append_tree_manifest "$context/docker" "$context" "$zeek_manifest"
+        zeek_stage=$(mktemp) || exit 1
+        printf 'zeek-fallback-v2\narch=%s\nzeek_build_jobs=%s\ntoolchain=%s\napk_arch=%s\n' \
+            "$ARCH" "$ZEEK_BUILD_JOBS" "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" > "$zeek_stage" || exit 1
+        cat "$dockerfile" >> "$zeek_stage" || exit 1
+        cat "$components" >> "$zeek_stage" || exit 1
+        cat "$zeek_manifest" >> "$zeek_stage" || exit 1
+        stage_digest_16 "$zeek_stage"
+        zeek_key=$HASH16
+
+        tshark_stage=$(mktemp) || exit 1
+        printf 'tshark-fallback-v2\narch=%s\nzeek_build_jobs=%s\ntoolchain=%s\napk_arch=%s\n' \
+            "$ARCH" "$ZEEK_BUILD_JOBS" "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" > "$tshark_stage" || exit 1
+        cat "$dockerfile" >> "$tshark_stage" || exit 1
+        cat "$components" >> "$tshark_stage" || exit 1
+        cat "$zeek_manifest" >> "$tshark_stage" || exit 1
+        stage_digest_16 "$tshark_stage"
+        tshark_key=$HASH16
+        rm -f "$zeek_manifest"
+    fi
+
+    if [ -z "$zeek_key" ] || [ -z "$tshark_key" ]; then
+        printf 'ci_native_acceptance.sh: refused to publish empty native cache keys\n' >&2
+        exit 1
     fi
 
     if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -113,21 +422,31 @@ cmd_run_test_image() {
 cmd_test_web_builder() {
     require_env PLATFORM
     docker buildx build --load --platform "$PLATFORM" --target web-builder -t pcap-hunter:web-test .
+    # The Node runner tests load the Playwright config and use a writable e2e
+    # tree for generated results. Copy it into the disposable container.
     docker run --rm \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/tests:/web/tests:ro" \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/scripts:/web/scripts:ro" \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/worker:/web/worker:ro" \
         -v "$GITHUB_WORKSPACE/prototype-friendly-ui/.openai:/web/.openai:ro" \
-        --entrypoint sh pcap-hunter:web-test -c 'npm run build && npm run test:ui && npm audit --omit=dev'
+        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/e2e:/tmp/workbench-e2e:ro" \
+        -v "$GITHUB_WORKSPACE/prototype-friendly-ui/playwright.config.mjs:/web/playwright.config.mjs:ro" \
+        --entrypoint sh pcap-hunter:web-test -c \
+        'mkdir -p e2e && cp -R /tmp/workbench-e2e/. e2e/ && npm run build && npm run test:ui && npm audit --omit=dev'
 }
 
 cmd_build_runtime_candidate() {
     require_env PLATFORM
     require_env ZEEK_BUILD_JOBS
-    # The build arg is part of the Zeek layer's cache key: it must match the
-    # test-image build above or this step recompiles Zeek from source.
+    require_env WOLFI_TOOLCHAIN_ID
+    require_env WOLFI_APK_ARCH
+    # These build args are part of the native layer cache key. They must match
+    # the test-image build above or this step recompiles Zeek from source.
     docker buildx build --load --platform "$PLATFORM" --target runtime \
-        --build-arg "ZEEK_BUILD_JOBS=$ZEEK_BUILD_JOBS" -t "$CANDIDATE_IMAGE" .
+        --build-arg "ZEEK_BUILD_JOBS=$ZEEK_BUILD_JOBS" \
+        --build-arg "WOLFI_TOOLCHAIN_ID=$WOLFI_TOOLCHAIN_ID" \
+        --build-arg "WOLFI_APK_ARCH=$WOLFI_APK_ARCH" \
+        -t "$CANDIDATE_IMAGE" .
 }
 
 cmd_worker_isolation() {
@@ -194,9 +513,34 @@ cmd_require_evidence() {
     done
     python3 -c 'import json, sys; assert json.load(open(sys.argv[1], encoding="utf-8"))["bomFormat"] == "CycloneDX"' \
         "$EVIDENCE_DIR/sbom.json"
-    # actions/attest accepts a JSON SBOM up to 16 MiB; enforce before publishing and in CI.
-    sbom_bytes=$(wc -c < "$EVIDENCE_DIR/sbom.json" | tr -d '[:space:]')
-    test "$sbom_bytes" -le 16777216
+    # actions/attest accepts a JSON SBOM up to 16 MiB. Measure with a checked
+    # command: a pipeline's last stage would hide a failing `wc`.
+    sbom_bytes_file=$(mktemp) || exit 1
+    set +e
+    wc -c < "$EVIDENCE_DIR/sbom.json" > "$sbom_bytes_file"
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        printf 'ci_native_acceptance.sh: failed to measure SBOM size\n' >&2
+        rm -f "$sbom_bytes_file"
+        exit "$status"
+    fi
+    sbom_bytes=$(awk 'NR == 1 { print $1; exit }' "$sbom_bytes_file")
+    status=$?
+    rm -f "$sbom_bytes_file"
+    if [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+    case $sbom_bytes in
+        ''|*[!0-9]*)
+            printf 'ci_native_acceptance.sh: invalid SBOM size\n' >&2
+            exit 1
+            ;;
+    esac
+    if [ "$sbom_bytes" -gt 16777216 ]; then
+        printf 'ci_native_acceptance.sh: SBOM is %s bytes, over the 16 MiB attestation cap\n' "$sbom_bytes" >&2
+        exit 1
+    fi
 }
 
 if [ "$#" -ne 1 ]; then
@@ -205,6 +549,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 case "$1" in
+    resolve-wolfi-toolchain) cmd_resolve_wolfi_toolchain ;;
     native-cache-keys) cmd_native_cache_keys ;;
     record-runner-identity) cmd_record_runner_identity ;;
     run-test-image) cmd_run_test_image ;;

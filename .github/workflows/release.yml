@@ -108,6 +108,18 @@ jobs:
       - name: Size the Zeek source build to the runner
         id: build-jobs
         run: echo "zeek=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Resolve Wolfi package index snapshot
+        id: wolfi
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: sh scripts/ci_native_acceptance.sh resolve-wolfi-toolchain
+      - name: Compute content-addressed native build cache keys
+        id: cache-keys
+        env:
+          ARCH: ${{ matrix.arch }}
+          ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
+        run: sh scripts/ci_native_acceptance.sh native-cache-keys
       - name: Build canonical test image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -118,8 +130,13 @@ jobs:
           load: true
           build-args: |
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
-          cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
-          cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
+            WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
+            WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
+          cache-from: |
+            type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
+            type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
+            type=gha,scope=pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}
+          cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }},mode=max
       - name: Python checks and offline PDF/security tests
         run: sh scripts/ci_native_acceptance.sh run-test-image
       - name: Build frontend and test browser logic
@@ -130,6 +147,8 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
+          WOLFI_APK_ARCH: ${{ steps.wolfi.outputs.apk_arch }}
         run: sh scripts/ci_native_acceptance.sh build-runtime-candidate
       - name: Real per-job filesystem, process and network isolation controls
         run: sh scripts/ci_native_acceptance.sh worker-isolation
@@ -158,7 +177,12 @@ jobs:
           target: runtime
           build-args: |
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
-          cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
+            WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
+            WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
+          cache-from: |
+            type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
+            type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
+            type=gha,scope=pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
       - name: Confirm published bytes match tested candidate

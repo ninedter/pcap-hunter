@@ -62,7 +62,9 @@ def test_release_workflow_triggers_and_gates_publication() -> None:
     assert "--scanners secret --exit-code 1" in acceptance
     assert "--scanners misconfig" in acceptance
     assert any(
-        step.get("with", {}).get("cache-from") == "type=gha,scope=pcap-hunter-${{ matrix.arch }}" for step in steps
+        "pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}"
+        in step.get("with", {}).get("cache-from", "")
+        for step in steps
     )
 
 

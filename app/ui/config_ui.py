@@ -17,6 +17,7 @@ from app.pipeline.osint import (
     probe_providers,
 )
 from app.pipeline.osint_cache import get_osint_cache
+from app.services.paths import DataPaths
 from app.utils import geo_data
 from app.utils.config_manager import (
     MIN_PROVIDER_KEY_LENGTH,
@@ -159,13 +160,13 @@ def init_config_defaults():
     seed("cfg_shodan", "cfg_shodan_key", "SHODAN_KEY", C.SHODAN_KEY, secret=True)
 
     # Analysis settings
-    _ss_default("cfg_limit_packets", saved_config.get("cfg_pyshark_limit") or C.DEFAULT_PYSHARK_LIMIT)
+    _ss_default("cfg_limit_packets", saved_config.get("cfg_pyshark_limit", C.DEFAULT_PYSHARK_LIMIT))
     _ss_default("cfg_do_pyshark", True)
     _ss_default("cfg_do_zeek", True)
     _ss_default("cfg_do_carve", True)
     _ss_default("cfg_do_yara", True)
     _ss_default("cfg_pre_count", C.PRECNT_DEFAULT)
-    _ss_default("cfg_osint_top_ips", saved_config.get("cfg_osint_top_ips") or C.OSINT_TOP_IPS_DEFAULT)
+    _ss_default("cfg_osint_top_ips", saved_config.get("cfg_osint_top_ips", C.OSINT_TOP_IPS_DEFAULT))
     _ss_default("cfg_osint_cache_enabled", saved_config.get("cfg_osint_cache_enabled", False))
 
     # Binary paths
@@ -726,13 +727,14 @@ def render_config_tab():
         with col2:
             if st.button("Confirm Delete", type="primary", width="stretch", key="confirm_clear_pcap"):
                 try:
-                    for item in C.DATA_DIR.iterdir():
+                    paths = DataPaths.resolve()
+                    for item in paths.root.iterdir():
                         if item.is_dir() and not item.is_symlink():
                             shutil.rmtree(item)
                         elif item.is_file() and not item.is_symlink() and item.suffix != ".db":
                             item.unlink()
-                    C.CARVE_DIR.mkdir(parents=True, exist_ok=True)
-                    C.ZEEK_DIR.mkdir(parents=True, exist_ok=True)
+                    paths.carved.mkdir(parents=True, exist_ok=True)
+                    paths.zeek.mkdir(parents=True, exist_ok=True)
                     st.toast("PCAP data cleared")
                     st.rerun()
                 except Exception as e:

@@ -55,6 +55,7 @@ from app.pipeline.zeek import (
     run_zeek,
 )
 from app.security.egress import EgressPolicy
+from app.services.paths import DataPaths
 from app.threat_intel.attack_mapping import ATTACKMapper
 from app.utils.retention import carved_ttl_days
 from app.utils.string_utils import uniq_sorted
@@ -266,15 +267,20 @@ def run_pipeline(
     # Per-run output dirs: concurrent jobs (API queue, max_workers=2) must never
     # share Zeek/carve output or they clobber each other's fixed-name artifacts.
     run_id = _derive_run_id(case_id)
-    zeek_run_dir = C.ZEEK_DIR / run_id
-    carve_run_dir = C.CARVE_DIR / run_id
-    # Saved analyses still re-read ssl.log for JA3 on reopen/report refresh.
+    paths = DataPaths.resolve()
+    # Preserve the C.*_DIR patch points while the older stage tests and
+    # callers transition. Unpatched aliases leave the dynamic data root in use.
+    zeek_base = pathlib.Path(C.ZEEK_DIR).resolve() if C.ZEEK_DIR != C._DATA_PATHS.zeek else paths.zeek
+    carve_base = pathlib.Path(C.CARVE_DIR).resolve() if C.CARVE_DIR != C._DATA_PATHS.carved else paths.carved
+    zeek_run_dir = DataPaths._run_child(zeek_base, run_id)
+    carve_run_dir = DataPaths._run_child(carve_base, run_id)
+    # JA3 rows are persisted before cleanup, so saved cases can outlive raw logs.
     if options.do_zeek:
-        _prune_stale_run_dirs(C.ZEEK_DIR, C.RUN_DIR_RETENTION_SECONDS)
+        _prune_stale_run_dirs(zeek_base, C.RUN_DIR_RETENTION_SECONDS)
     if options.do_carve:
         carved_retention_seconds = _carved_run_retention_seconds()
         if carved_retention_seconds:
-            _prune_stale_run_dirs(C.CARVE_DIR, carved_retention_seconds)
+            _prune_stale_run_dirs(carve_base, carved_retention_seconds)
 
     # Working state accumulated across stages — declared up front so analyzer
     # returns always have safe defaults even when their stage is skipped or fails.

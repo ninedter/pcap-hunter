@@ -222,6 +222,10 @@ require_env() {
 }
 
 cmd_resolve_wolfi_toolchain() {
+    # This digest invalidates the native cache when the index changes. The
+    # Dockerfile checks it before installing packages, but apk fetches the live
+    # index again. A rotation between those requests can still mix snapshots.
+    # Pin apk itself to the verified index when revisiting the native stages.
     require_env ARCH
     apk_arch=$(apk_arch_for "$ARCH")
     status=$?

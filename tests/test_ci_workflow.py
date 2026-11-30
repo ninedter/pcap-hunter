@@ -27,7 +27,7 @@ UNTRUSTED_EXPRESSION = re.compile(r"\$\{\{\s*(?:inputs\.|github\.event\.|github\
 HEX_16 = re.compile(r"^[0-9a-f]{16}$")
 
 FAST_REQUIRED_JOBS = {"quick", "python-fast"}
-SLOW_NON_REQUIRED_JOBS = {"platform-test", "corpus-ratchet", "benchmark"}
+SLOW_NON_REQUIRED_JOBS = {"platform-test", "corpus-ratchet", "benchmark", "web-e2e"}
 SHARED_ACCEPTANCE_SUBCOMMANDS = (
     "record-runner-identity",
     "run-test-image",
@@ -102,44 +102,16 @@ def test_ci_workflow_triggers_concurrency_and_hardening() -> None:
 
 def test_required_test_gate_depends_only_on_fast_jobs() -> None:
     workflow = _load_yaml(CI_WORKFLOW)
-    jobs = workflow["jobs"]
+    _assert_required_gate(workflow)
 
-    # Preserve the required status check job name referenced by branch protection.
-    assert "test" in jobs
-    expected_jobs = FAST_REQUIRED_JOBS | SLOW_NON_REQUIRED_JOBS | {"test"}
-    assert set(jobs.keys()) == expected_jobs, f"unexpected or missing CI jobs: {set(jobs.keys()) ^ expected_jobs}"
-
-    test_job = jobs["test"]
-    test_needs = set(_needs_list(test_job))
-    assert test_needs == FAST_REQUIRED_JOBS, f"test.needs drifted: {test_needs}"
-    assert test_needs.isdisjoint(SLOW_NON_REQUIRED_JOBS), "slow jobs must never block required check 'test'"
-    assert test_job.get("if") == "always()"
-
-    gate_step = test_job["steps"][0]
-    gate_env = gate_step.get("env", {})
-    gate_run = gate_step.get("run", "")
-    for fast_job in FAST_REQUIRED_JOBS:
-        expected_expr = f"${{{{ needs.{fast_job}.result }}}}"
-        assert expected_expr in gate_env.values(), f"test gate does not check {fast_job}.result"
-    assert "= success" in gate_run
-
-    # Fast jobs must never build or run Docker images, and no job may be silently disabled.
     for job_name in FAST_REQUIRED_JOBS:
-        job = jobs[job_name]
-        assert job.get("if") != "false"
+        job = workflow["jobs"][job_name]
         run_text = _job_run_text(job)
         assert "docker build" not in run_text, f"fast job {job_name} must not build Docker images"
         assert "docker run" not in run_text, f"fast job {job_name} must not run Docker containers"
         assert not any(step.get("uses", "").startswith("docker/") for step in job["steps"]), (
             f"fast job {job_name} must not use docker/* actions"
         )
-
-    # Slow jobs must remain enabled and report honest pass/fail status
-    # (non-blocking via test.needs, never masked by continue-on-error).
-    for job_name in SLOW_NON_REQUIRED_JOBS:
-        job = jobs[job_name]
-        assert job.get("if") != "false", f"slow job {job_name} was disabled"
-        assert job.get("continue-on-error") != "true", f"slow job {job_name} must not mask failures"
 
 
 def test_quick_job_covers_lint_locks_workflows_docs_and_frontend() -> None:
@@ -151,15 +123,20 @@ def test_quick_job_covers_lint_locks_workflows_docs_and_frontend() -> None:
     assert re.search(r'ruff"?\s+format\s+--check\s+\.', run_text)
     assert re.search(r'ruff"?\s+check\s+\.', run_text)
     assert "make lock-check" in run_text
-    assert "tests/test_release_workflow.py" in run_text
+    release_check = next(step for step in quick["steps"] if "tests/test_release_workflow.py" in step.get("run", ""))
+    assert '"$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_workflow.py' in _executable_lines(
+        release_check["run"]
+    )
+    _assert_normal_step(release_check)
     assert "tests/test_release_tagging.py" in run_text
     assert "tests/test_ci_workflow.py" in run_text
     assert "scripts/check_doc_links.py" in run_text
     assert "scripts/export_api_openapi.py --check-rendered" in run_text
-    assert "npm ci" in run_text
-    assert "npm run build" in run_text
-    assert "npm run test:ui" in run_text
-    assert "npm run typecheck:ui" in run_text
+    frontend = next(step for step in quick["steps"] if step.get("working-directory") == "prototype-friendly-ui")
+    _assert_normal_step(frontend)
+    assert {"npm ci", "npm run build", "npm run test:ui", "npm run test:unit", "npm run typecheck:ui"} <= set(
+        _executable_lines(frontend["run"])
+    )
     assert "--require-hashes" in run_text
 
     # Node setup caches npm packages keyed to prototype-friendly-ui/package-lock.json.
@@ -179,6 +156,22 @@ def test_quick_job_covers_lint_locks_workflows_docs_and_frontend() -> None:
         assert referenced, "expected ci.yml to invoke npm scripts"
         missing = referenced - package_scripts
         assert not missing, f"ci.yml references npm scripts not in package.json: {sorted(missing)}"
+
+
+def test_web_e2e_uses_the_ci_python_environment_and_runs_playwright() -> None:
+    steps = _load_yaml(CI_WORKFLOW)["jobs"]["web-e2e"]["steps"]
+    build = next(step for step in steps if "npm run build:web" in _executable_lines(step.get("run", "")))
+    python = next(step for step in steps if '"$RUNNER_TEMP/e2e-venv/bin/python"' in step.get("run", ""))
+    chromium = next(step for step in steps if step.get("run") == "npx playwright install --with-deps chromium")
+    smoke = next(step for step in steps if step.get("run") == "npm run test:e2e")
+    for step in (build, python, chromium, smoke):
+        _assert_normal_step(step)
+    assert all(step.get("working-directory") == "prototype-friendly-ui" for step in (build, chromium, smoke))
+    assert {"npm ci", "npm run build:web"} <= set(_executable_lines(build["run"]))
+    assert '"$uv" venv --python 3.13 "$RUNNER_TEMP/e2e-venv"' in _executable_lines(python["run"])
+    assert "--require-hashes -r requirements-test.lock" in python["run"]
+    assert smoke["env"]["PCAP_HUNTER_PYTHON"] == "${{ runner.temp }}/e2e-venv/bin/python"
+    assert all(steps.index(step) < steps.index(smoke) for step in (build, python, chromium))
 
 
 def test_python_fast_job_covers_contracts_and_fast_python_subset() -> None:
@@ -514,8 +507,6 @@ def test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle()
 
 _TOOLCHAIN_A = "a" * 64
 _TOOLCHAIN_B = "b" * 64
-_ACCEPTANCE_LINE = re.compile(r"^sh scripts/ci_native_acceptance\.sh ([a-z0-9-]+)$")
-_SUCCESS_LINE = re.compile(r'^test "\$([A-Za-z0-9_]+)" = "?success"?$')
 
 
 def _executable_lines(text: str) -> list[str]:
@@ -529,19 +520,22 @@ def _executable_lines(text: str) -> list[str]:
     return lines
 
 
-def _acceptance_subcommands(job: dict) -> list[str]:
-    found = []
-    for step in job.get("steps", []):
-        for line in _executable_lines(step.get("run", "")):
-            match = _ACCEPTANCE_LINE.fullmatch(line)
-            if match:
-                found.append(match.group(1))
-    return found
+def _assert_normal_step(step: dict) -> None:
+    label = step.get("name", step.get("run"))
+    assert "if" not in step, f"{label} must run on success"
+    assert step.get("continue-on-error", "false") == "false", f"{label} must propagate failure"
 
 
 def _assert_acceptance_steps(job: dict, label: str) -> None:
-    found = [cmd for cmd in _acceptance_subcommands(job) if cmd in SHARED_ACCEPTANCE_SUBCOMMANDS]
-    assert found == list(SHARED_ACCEPTANCE_SUBCOMMANDS), (
+    expected = [f"sh scripts/ci_native_acceptance.sh {cmd}" for cmd in SHARED_ACCEPTANCE_SUBCOMMANDS]
+    found = []
+    for step in job["steps"]:
+        lines = _executable_lines(step.get("run", ""))
+        if any(line in expected for line in lines):
+            _assert_normal_step(step)
+            assert len(lines) == 1, f"{label} acceptance command must be the only command in its step"
+            found.extend(lines)
+    assert found == expected, (
         f"{label} acceptance steps must be executable commands in order, not comments or surrounding text"
     )
 
@@ -596,26 +590,20 @@ def _assert_required_gate(workflow: dict) -> None:
     assert test_job.get("if") == "always()"
 
     for job_name, job in jobs.items():
-        if job_name == "test":
-            continue
-        assert "if" not in job, f"{job_name} condition would skip the job: {job.get('if')}"
-        assert str(job.get("continue-on-error", "false")) != "true"
+        if job_name != "test":
+            assert "if" not in job, f"{job_name} condition would skip the job: {job.get('if')}"
+        assert job.get("continue-on-error", "false") == "false", f"{job_name} must propagate failure"
 
     for job_name in FAST_REQUIRED_JOBS:
         assert _transitive_needs(jobs, job_name).isdisjoint(SLOW_NON_REQUIRED_JOBS | {"test"})
 
-    gate = test_job["steps"][0]
+    (gate,) = test_job["steps"]
+    _assert_normal_step(gate)
     env = gate.get("env", {})
-    checked = set()
-    for line in _executable_lines(gate.get("run", "")):
-        match = _SUCCESS_LINE.fullmatch(line)
-        if match:
-            checked.add(match.group(1))
-    for fast_job in FAST_REQUIRED_JOBS:
-        expected_expr = "${{ needs." + fast_job + ".result }}"
-        variables = [name for name, value in env.items() if value == expected_expr]
-        assert variables, f"test gate does not read {fast_job}.result"
-        assert any(name in checked for name in variables), f"test gate does not require {fast_job} success"
+    assert len(env) == len(FAST_REQUIRED_JOBS)
+    assert set(env.values()) == {f"${{{{ needs.{job}.result }}}}" for job in FAST_REQUIRED_JOBS}
+    checks = {f'test "${name}" = success' for name in env}
+    assert set(_executable_lines(gate.get("run", ""))) == checks, "gate must require success from each fast job"
 
 
 def _logical_dockerfile_lines(text: str) -> list[str]:
@@ -810,7 +798,15 @@ def test_native_cache_keys_fail_when_the_hash_utility_fails() -> None:
         bin_dir = root / "bin"
         bin_dir.mkdir()
         stub = bin_dir / "sha256sum"
-        stub.write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
+        # Let the first digest succeed and the second fail after writing output.
+        # Neither key may be published unless the complete pair is valid.
+        stub.write_text(
+            "#!/bin/sh\n"
+            f'printf "{_TOOLCHAIN_A}  %s\\n" "$1"\n'
+            'if [ -f "$HASH_ATTEMPT" ]; then exit 42; fi\n'
+            'touch "$HASH_ATTEMPT"\n',
+            encoding="utf-8",
+        )
         stub.chmod(0o755)
         dockerfile = root / "Dockerfile"
         dockerfile.write_text((REPO_ROOT / "Dockerfile").read_text(encoding="utf-8"), encoding="utf-8")
@@ -832,6 +828,7 @@ def test_native_cache_keys_fail_when_the_hash_utility_fails() -> None:
             env={
                 **os.environ,
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "HASH_ATTEMPT": str(root / "first-digest"),
                 "ARCH": "amd64",
                 "ZEEK_BUILD_JOBS": "4",
                 "WOLFI_TOOLCHAIN_ID": _TOOLCHAIN_A,
@@ -841,10 +838,10 @@ def test_native_cache_keys_fail_when_the_hash_utility_fails() -> None:
                 "GITHUB_OUTPUT": str(out_file),
             },
         )
+        assert (root / "first-digest").is_file()
         assert completed.returncode == 42, completed.stderr
-        assert "zeek=" not in completed.stdout
-        assert "tshark=" not in completed.stdout
-        assert "zeek=" not in out_file.read_text(encoding="utf-8")
+        assert completed.stdout == ""
+        assert out_file.read_text(encoding="utf-8") == ""
 
 
 def test_require_evidence_fails_explicitly_when_the_size_utility_fails() -> None:
@@ -914,11 +911,19 @@ def test_gate_checker_rejects_cycles_masked_jobs_and_partial_success_checks() ->
         step = mutated["jobs"]["test"]["steps"][0]
         step["run"] = "\n".join(line for line in step["run"].splitlines() if "PYTHON_FAST_RESULT" not in line)
 
+    def skip_gate_step(mutated: dict) -> None:
+        mutated["jobs"]["test"]["steps"][0]["if"] = "${{ false }}"
+
+    def mask_fast_failure(mutated: dict) -> None:
+        mutated["jobs"]["python-fast"]["continue-on-error"] = "${{ true }}"
+
     rejected(depend_on_platform)
     rejected(cycle_through_test)
     rejected(disable_corpus)
     rejected(rename_check)
     rejected(drop_python_comparison)
+    rejected(skip_gate_step)
+    rejected(mask_fast_failure)
 
 
 def test_acceptance_steps_are_executable_commands_in_order() -> None:
@@ -927,20 +932,19 @@ def test_acceptance_steps_are_executable_commands_in_order() -> None:
     _assert_acceptance_steps(ci_platform, "ci.yml:platform-test")
     _assert_acceptance_steps(release_publish, "release.yml:publish")
 
-    commented = json.loads(json.dumps(ci_platform))
-    for step in commented["steps"]:
-        lines = []
-        for line in step.get("run", "").splitlines():
-            if "native-controls" in line:
-                lines.append("# " + line)
-            else:
-                lines.append(line)
-        step["run"] = "\n".join(lines)
-    try:
-        _assert_acceptance_steps(commented, "commented native-controls")
-    except AssertionError:
-        return
-    raise AssertionError("a comment containing the acceptance command was treated as an invocation")
+    for update in (
+        {"run": "# sh scripts/ci_native_acceptance.sh native-controls"},
+        {"if": "${{ false }}"},
+        {"continue-on-error": "${{ true }}"},
+    ):
+        mutated = json.loads(json.dumps(ci_platform))
+        step = next(step for step in mutated["steps"] if step.get("run", "").endswith(" native-controls"))
+        step.update(update)
+        try:
+            _assert_acceptance_steps(mutated, "disabled native-controls")
+        except AssertionError:
+            continue
+        raise AssertionError(f"acceptance checker allowed native-controls mutation: {update}")
 
 
 def test_reporting_steps_cannot_mask_a_failed_producer() -> None:
@@ -948,6 +952,7 @@ def test_reporting_steps_cannot_mask_a_failed_producer() -> None:
     corpus = next(step for step in jobs["corpus-ratchet"]["steps"] if "corpus_report.py" in step.get("run", ""))
     benchmark = next(step for step in jobs["benchmark"]["steps"] if "bench_pipeline.py" in step.get("run", ""))
     for step in (corpus, benchmark):
+        _assert_normal_step(step)
         assert step.get("shell") == "bash"
         for line in _executable_lines(step.get("run", "")):
             assert " | tee " not in f" {line} ", line
@@ -1005,6 +1010,7 @@ if __name__ == "__main__":
         test_ci_workflow_triggers_concurrency_and_hardening,
         test_required_test_gate_depends_only_on_fast_jobs,
         test_quick_job_covers_lint_locks_workflows_docs_and_frontend,
+        test_web_e2e_uses_the_ci_python_environment_and_runs_playwright,
         test_python_fast_job_covers_contracts_and_fast_python_subset,
         test_slow_path_preserves_native_matrix_corpus_and_benchmark,
         test_ci_and_release_share_native_acceptance_script_without_inline_duplication,

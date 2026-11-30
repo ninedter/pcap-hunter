@@ -12,10 +12,12 @@ import subprocess
 import threading
 import time
 import tracemalloc
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.pipeline import progress
 from app.pipeline import tls_certs as tls_mod
 from app.pipeline.carve import (
     WRAPPED_CARVE_HEADER,
@@ -487,19 +489,21 @@ class TestCarveStreaming:
         import sys
 
         monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.2)
-        script = (
-            "import sys, time\n"
+        output = (
             # Complete newline-terminated record (5-byte 'hello' payload)
-            "sys.stdout.write('1700000000.0\\t1\\ttext/plain\\t5\\t68656c6c6f\\t10.0.0.5\\t203.0.113.9\\t\\t\\n')\n"
+            b"1700000000.0\t1\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t203.0.113.9\t\t\n"
             # Incomplete trailing fragment: claims 100 bytes, only wrote 2 bytes ('AB'), NO newline
-            "sys.stdout.write('1700000001.0\\t2\\tapplication/octet-stream\\t100\\t4142')\n"
-            "sys.stdout.flush()\n"
-            "time.sleep(10)\n"
+            b"1700000001.0\t2\tapplication/octet-stream\t100\t4142"
         )
+        script = f"import os, time; os.write(1, {output!r}); time.sleep(30)"
         real_popen = subprocess.Popen
 
-        def spawn_child(cmd, **kwargs):
-            return real_popen([sys.executable, "-c", script], **kwargs)
+        def spawn_child(_cmd, **kwargs):
+            child = real_popen([sys.executable, "-I", "-c", script], **kwargs)
+            # Both records arrive in one pipe write. Wait for the fixture's output
+            # without consuming it before handing the child to the real watchdog.
+            assert child.stdout.buffer.peek(1), "fixture child exited without writing the records"
+            return child
 
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
@@ -558,34 +562,33 @@ class TestCarveStreaming:
     def test_job_deadline_kills_silent_child_and_keeps_carved_evidence(self, tmp_path, monkeypatch):
         from app import config as C
 
-        class SilentPopen(FakePopen):
-            def __init__(self):
-                super().__init__([])
-                self._stopped = threading.Event()
+        clock = SimpleNamespace(now=100.0)
+        monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 30)
+        deadline = JobDeadline.after(10)
+        watchdog = MagicMock()
 
-                def lines():
-                    yield CARVE_LINE
-                    self._stopped.wait(1)
+        def timer(interval, expire):
+            assert interval == 10
+            watchdog.expire = expire
+            return watchdog
 
-                self.stdout = FakePipe(lines())
+        def lines():
+            yield CARVE_LINE
+            clock.now = deadline.expires_at
+            watchdog.expire()
 
-            def kill(self):
-                super().kill()
-                self._stopped.set()
-
-        monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.5)
-        fake = SilentPopen()
+        fake = FakePopen(lines())
         warnings = []
-        started = time.monotonic()
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
             patch("subprocess.Popen", return_value=fake),
+            patch.object(threading, "Timer", side_effect=timer),
         ):
-            results = carve_http_payloads(
-                "dummy.pcap", str(tmp_path), deadline=JobDeadline.after(0.04), warnings=warnings
-            )
+            results = carve_http_payloads("dummy.pcap", str(tmp_path), deadline=deadline, warnings=warnings)
 
-        assert time.monotonic() - started < 0.3
+        watchdog.start.assert_called_once()
+        watchdog.cancel.assert_called_once()
         assert fake.killed
         assert len(results) == 1
         assert read_carved(results[0]["path"]) == b"hello"

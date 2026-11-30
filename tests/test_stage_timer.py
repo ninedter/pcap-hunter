@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import subprocess
 
 import pytest
 
 from app.analysis.correlation import CorrelationResult, CorrelationSignal
-from app.contracts.blobs import UnsupportedBlobVersion, decode_blob, encode_blob
+from app.contracts.blobs import decode_blob, encode_blob
 from app.contracts.perf import PERF_SCHEMA_VERSION, attach_perf, copy_perf, upgrade_perf
-from app.database.models import Case
+from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
 from app.pipeline.perf import PerfCollector, normalize_peak_rss, rss_to_bytes
 from app.pipeline.runner import PipelineResult
-from scripts.bench_pipeline import detection_digest, perf_table
+from scripts.bench_pipeline import compare_reports, detection_digest, perf_table
 
 
 def test_rss_high_water_is_bytes_on_macos_and_kib_on_linux() -> None:
@@ -36,7 +37,7 @@ def test_stage_timer_records_wall_when_platform_has_no_resource_module(monkeypat
 
     stage = collector.to_block()["stages"]["beacon"]
     assert stage["wall_seconds"] == 0.5
-    assert stage["child_cpu_seconds"] == 0.0
+    assert stage["child_cpu_seconds"] is None
     assert stage["peak_rss_bytes"] is None
 
 
@@ -99,7 +100,7 @@ def test_timer_error_is_logged_and_dropped(monkeypatch: pytest.MonkeyPatch, capl
         with collector.stage("zeek"):
             ran = True
     assert ran is True
-    assert collector.to_block() == {"schema_version": PERF_SCHEMA_VERSION, "stages": {}}
+    assert collector.to_block()["stages"] == {}
     assert "zeek" in caplog.text
 
     with pytest.raises(RuntimeError, match="detector failed"):
@@ -118,8 +119,8 @@ def peak_rss_bytes_nonnegative() -> int:
     return peak_rss_bytes()
 
 
-def test_upgrade_on_read_fills_version_zero_and_rejects_a_future_block() -> None:
-    """An unversioned stage map becomes the current block. A newer version does not load."""
+def test_upgrade_on_read_fills_version_zero_and_drops_a_future_block() -> None:
+    """An unversioned stage map becomes the current block. A newer version leaves the other metrics readable."""
     legacy = {
         "schema_version": 1,
         "kind": "capture_metrics",
@@ -132,18 +133,16 @@ def test_upgrade_on_read_fills_version_zero_and_rejects_a_future_block() -> None
     decoded = decode_blob("capture_metrics", json.dumps(legacy))
     assert decoded["packet_count"] == 4
     assert decoded["flow_count"] == 1
-    assert decoded["perf"] == {
-        "schema_version": 1,
-        "stages": {
-            "pcap_count": {
-                "wall_seconds": 0.5,
-                "child_cpu_seconds": 0.25,
-                "peak_rss_bytes": 100,
-                "bytes_read": None,
-                "bytes_written": None,
-                "partial": False,
-            }
-        },
+    assert decoded["perf"]["schema_version"] == 1
+    assert decoded["perf"]["stages"] == {
+        "pcap_count": {
+            "wall_seconds": 0.5,
+            "child_cpu_seconds": 0.25,
+            "peak_rss_bytes": 100,
+            "bytes_read": None,
+            "bytes_written": None,
+            "partial": False,
+        }
     }
 
     current = {"packet_count": 4, "perf": decoded["perf"]}
@@ -160,8 +159,47 @@ def test_upgrade_on_read_fills_version_zero_and_rejects_a_future_block() -> None
         "kind": "capture_metrics",
         "data": {"packet_count": 1, "perf": {"schema_version": 99, "stages": {}}},
     }
-    with pytest.raises(UnsupportedBlobVersion):
-        decode_blob("capture_metrics", json.dumps(future))
+    assert decode_blob("capture_metrics", json.dumps(future)) == {"packet_count": 1}
+
+
+@pytest.mark.parametrize(
+    "perf",
+    [
+        {"schema_version": 2, "stages": {}},
+        {"pcap_count": {"wall_seconds": 10**400}},
+        {"pcap_count": {"wall_seconds": 0.1, "bytes_written": 2**63}},
+        {"pcap_count": {"wall_seconds": 0.1, "partial": "yes"}},
+        {"unrecognized": {"wall_seconds": 0.1}},
+    ],
+)
+def test_bad_optional_perf_cannot_break_analysis_or_case_reads(tmp_path, caplog, perf):
+    path = tmp_path / "cases.db"
+    repo = CaseRepository(db_path=str(path))
+    case_id = repo.create_case(Case(title="perf"))
+    metrics = {"packet_count": 4}
+    attach_perf(metrics, perf)
+    assert metrics == {"packet_count": 4}
+
+    analysis_id = repo.save_analysis(
+        Analysis(case_id=case_id, pcap_path="capture.pcap", capture_metrics=metrics | {"perf": perf})
+    )
+    assert repo.get_analysis(analysis_id).capture_metrics == metrics
+    # Reproduce a historical writer which stored the invalid nested block.
+    old = json.dumps({"schema_version": 1, "kind": "capture_metrics", "data": metrics | {"perf": perf}})
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE analyses SET capture_metrics_json = ? WHERE id = ?", (old, analysis_id))
+    assert repo.get_analysis(analysis_id).capture_metrics == metrics
+    assert repo.get_case(case_id).analysis_count == 1
+    assert "dropping invalid perf block" in caplog.text
+
+
+def test_perf_normalizes_only_recognized_fields():
+    metrics = {"packet_count": 4}
+    attach_perf(metrics, {"pcap_count": {"wall_seconds": 0.5, "extra": {"note": object()}}})
+    assert "extra" not in metrics["perf"]["stages"]["pcap_count"]
+    raw = {"pcap_count": {"wall_seconds": 0.5, "extra": {"note": object()}}}
+    saved = encode_blob("capture_metrics", {"packet_count": 4, "perf": raw})
+    assert decode_blob("capture_metrics", saved) == metrics
 
 
 def test_upgrade_perf_is_idempotent_for_the_current_block() -> None:
@@ -338,7 +376,7 @@ def test_run_pipeline_persists_partial_stage_samples(monkeypatch: pytest.MonkeyP
         frame.attrs[runner.ATTR_BAD_LINES] = 0
         return frame
 
-    monkeypatch.setattr(runner, "count_packets_fast", lambda _path: 10)
+    monkeypatch.setattr(runner, "count_packets_fast", lambda _path, **_kwargs: 10)
     monkeypatch.setattr(runner, "parse_pcap_pyshark", lambda _path, **_kwargs: features)
     monkeypatch.setattr(
         runner, "run_zeek", lambda _path, _out, phase=None: {"dns.log": str(dns_log), "http.log": str(http_log)}
@@ -377,7 +415,7 @@ def test_run_pipeline_persists_partial_stage_samples(monkeypatch: pytest.MonkeyP
     assert stages["tls_certs"]["bytes_read"] is None
     assert stages["carve"]["partial"] is True
     assert stages["carve"]["bytes_read"] is None
-    assert stages["carve"]["bytes_written"] == 12
+    assert stages["carve"]["bytes_written"] is None
     assert stages["http_analysis"]["partial"] is True
     assert stages["pcap_count"]["partial"] is False
     assert "attack_mapping" in stages
@@ -408,29 +446,101 @@ def test_zeek_timeout_marks_stage_partial(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert stage["bytes_read"] is None
 
 
-def test_carve_cap_marks_the_stage_partial(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """A carve that stops at its file cap is partial even when tshark itself finished."""
-    import app.pipeline.runner as runner
+@pytest.mark.parametrize("file_cap,scan_complete", [(2, False), (3, True)])
+def test_carve_counts_only_retained_wrapped_bytes(monkeypatch, tmp_path, file_cap, scan_complete):
+    """Drive the carve loop with verbatim tshark fields and a duplicate payload."""
+    from pathlib import Path
+
+    from app.pipeline import runner
     from app.pipeline.progress import CallbackProgress
-    from app.pipeline.runner import PipelineOptions, run_pipeline
+    from tests.test_carve_streaming import FakePopen
 
     pcap = tmp_path / "input.pcap"
     pcap.write_bytes(b"pcap-bytes")
-
-    def capped(*_args, **kwargs):
-        kwargs["warnings"].append("carve_truncated")
-        return [{"sha256": "cd" * 32, "content_length": 4}]
-
-    monkeypatch.setattr(runner, "carve_http_payloads", capped)
-    result = run_pipeline(
+    line = "1700000000.0\t3\ttext/html\t999\t68656c6c6f\t192.0.2.1\t192.0.2.2\t\n"
+    proc = FakePopen([line, line, line])
+    monkeypatch.setattr(runner.C, "CARVE_MAX_FILES", file_cap)
+    monkeypatch.setattr("app.utils.common.find_bin", lambda *_a, **_kw: "tshark")
+    monkeypatch.setattr("app.security.parser_exec.parser_command", lambda argv: (argv, {}))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: proc)
+    result = runner.run_pipeline(
         str(pcap),
         "carve-cap",
-        PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, do_carve=True, do_yara=False),
+        runner.PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, do_carve=True, do_yara=False),
         CallbackProgress(lambda _event: None),
     )
-    assert result.capture_metrics["perf"]["stages"]["carve"]["partial"] is True
-    assert result.capture_metrics["perf"]["stages"]["carve"]["bytes_written"] == 4
-    assert "carve_truncated" in result.warnings
+    stage = result.capture_metrics["perf"]["stages"]["carve"]
+    retained = {Path(item["path"]) for item in result.carved_items}
+    assert len(retained) == 1
+    assert stage["bytes_written"] == next(iter(retained)).stat().st_size
+    assert stage["bytes_read"] == (pcap.stat().st_size if scan_complete else None)
+    assert stage["partial"] is not scan_complete
+    assert ("carve_truncated" in result.warnings) is not scan_complete
+    assert proc.killed is not scan_complete
+
+
+def test_carve_deadline_between_runner_check_and_parser_start(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from app.pipeline import progress, runner
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    deadline = progress.JobDeadline.after(1.0)
+
+    def find_parser(*_args, **_kwargs):
+        clock.now = deadline.expires_at
+        return "tshark"
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("expired carve must skip the parser")
+
+    monkeypatch.setattr("app.utils.common.find_bin", find_parser)
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"pcap")
+    result = runner.run_pipeline(
+        str(pcap),
+        "carve-deadline",
+        runner.PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, deadline=deadline),
+        progress.CallbackProgress(lambda _event: None),
+    )
+    stage = result.capture_metrics["perf"]["stages"]["carve"]
+    assert stage["partial"] is True
+    assert "job_deadline" in result.warnings
+
+
+@pytest.mark.parametrize("fallback", ["success", "timeout", "error", "both_errors"])
+def test_packet_count_timing_reflects_only_incomplete_timeouts(monkeypatch, tmp_path, fallback):
+    from app.pipeline import pcap_count, runner
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"pcap")
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv[0])
+        if fallback == "both_errors" or (argv[0] == "tshark" and fallback == "error"):
+            raise subprocess.CalledProcessError(1, argv, stderr="bad capture")
+        if argv[0] == "capinfos" or fallback == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        return subprocess.CompletedProcess(argv, 0, stdout="1\n2\n")
+
+    monkeypatch.setattr(pcap_count, "find_bin", lambda name, **_kwargs: name)
+    monkeypatch.setattr(pcap_count, "parser_command", lambda argv: (argv, {}))
+    monkeypatch.setattr(subprocess, "run", run)
+    result = runner.run_pipeline(
+        str(pcap),
+        "count-timeout",
+        runner.PipelineOptions(do_pyshark=False, do_zeek=False, do_carve=False),
+        CallbackProgress(lambda _event: None),
+    )
+    assert calls == ["capinfos", "tshark"]
+    assert result.packet_count == (2 if fallback == "success" else 0)
+    stage = result.capture_metrics["perf"]["stages"]["pcap_count"]
+    assert stage["partial"] is (fallback in {"timeout", "error"})
+    assert stage["bytes_read"] == (4 if fallback == "success" else None)
 
 
 def test_timer_failure_does_not_fail_the_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -450,7 +560,7 @@ def test_timer_failure_does_not_fail_the_pipeline(monkeypatch: pytest.MonkeyPatc
         PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, do_carve=False, do_yara=False),
         CallbackProgress(lambda _event: None),
     )
-    assert result.capture_metrics["perf"] == {"schema_version": 1, "stages": {}}
+    assert result.capture_metrics["perf"]["stages"] == {}
     assert result.warnings == []
 
 
@@ -500,7 +610,7 @@ def test_benchmark_row_includes_persisted_perf(monkeypatch: pytest.MonkeyPatch, 
 
     monkeypatch.setattr(CaseRepository, "get_analysis", read_analysis)
     row, _result = _one_run(capture, None)
-    assert row["perf"] == reloaded_metrics[0]["perf"] == perf
+    assert row["perf"] == reloaded_metrics[0]["perf"] == upgrade_perf(perf)
     assert row["perf"]["stages"]["zeek"]["partial"] is True
 
     entry = benchmark_capture(capture, runs=1, packet_limit=10)
@@ -538,3 +648,65 @@ def test_perf_table_reports_persisted_stage_numbers() -> None:
     assert "0.200s" in text
     assert "Partial" in text
     assert "yes" in text
+
+
+def test_parallel_cpu_is_measured_once_and_labelled_shared(monkeypatch):
+    from scripts.bench_pipeline import _perf_summary
+
+    cpu = 0.1
+    monkeypatch.setattr("app.pipeline.perf.child_cpu_seconds", lambda: cpu)
+    monkeypatch.setattr("app.pipeline.perf.peak_rss_bytes", lambda: None)
+    collector = PerfCollector()
+    with collector.parallel("post_parse"):
+        with collector.stage("dns_analysis"), collector.stage("tls_certs"):
+            cpu += 0.125
+    block = upgrade_perf(collector.to_block())
+    assert block["child_cpu_scope"] == "process_wide_interval"
+    assert block["rss_scope"] == "process_and_children_high_water"
+    assert block["stages"]["dns_analysis"]["child_cpu_seconds"] == 0.125
+    assert block["stages"]["tls_certs"]["child_cpu_seconds"] == 0.125
+    assert block["parallel_groups"]["post_parse"]["child_cpu_seconds"] == 0.125
+    summary = _perf_summary([{"perf": block}])
+    assert summary["perf_stage_child_cpu_median_seconds"]["dns_analysis"] is None
+    assert summary["perf_stage_child_cpu_median_seconds"]["tls_certs"] is None
+    assert summary["perf_parallel_child_cpu_median_seconds"] == {"post_parse": 0.125}
+    assert summary["perf_stage_peak_rss_max_bytes"]["tls_certs"] is None
+    table = perf_table({"benchmarks": {"10MB": {"summary": summary}}})
+    assert "high-water" in table
+    assert "shared" in table
+    assert "unavailable" in table
+    assert table.count("0.125s") == 1
+
+
+def test_legacy_parallel_cpu_without_a_group_sample_is_unavailable():
+    stages = {
+        "pyshark_pass": {"wall_seconds": 0.1, "child_cpu_seconds": 0.03},
+        "zeek": {"wall_seconds": 0.4, "child_cpu_seconds": 0.02},
+    }
+    from scripts.bench_pipeline import _perf_summary
+
+    summary = _perf_summary([{"perf": upgrade_perf(stages)}])
+    assert summary["perf_stage_child_cpu_median_seconds"] == {"pyshark_pass": None, "zeek": None}
+    assert summary["perf_parallel_child_cpu_median_seconds"] == {"parse": None}
+
+
+def test_perf_comparison_distinguishes_missing_and_rounded_zero_samples():
+    def report(wall):
+        return {
+            "benchmarks": {
+                "10MB": {
+                    "detection_digest": "same",
+                    "summary": {"wall_median_seconds": 1.0, "perf_stage_wall_median_seconds": wall},
+                }
+            }
+        }
+
+    lines = compare_reports(
+        report({"new": 0.2, "same": 0.06, "zero": 0.000001}),
+        report({"dropped": 0.4, "same": 0.03, "zero": 0.0}),
+    )
+    assert "10MB / perf dropped: 0.400s -> missing" in lines
+    assert "10MB / perf new: missing -> 0.200s" in lines
+    assert "10MB / perf same: 0.030s -> 0.060s (+100.0%)" in lines
+    assert "10MB / perf zero: 0.000s -> 0.000s" in lines
+    assert all("nan" not in line for line in lines)

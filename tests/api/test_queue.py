@@ -331,13 +331,16 @@ def test_persist_analysis_saves_correlation_signals_and_timeline(tmp_path, monke
 
 
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")
-def test_worker_runs_osint_when_enabled(tmp_path, monkeypatch):
-    """osint_enabled=True with keys configured must enrich and persist osint."""
+@pytest.mark.parametrize("expires_during_osint", [False, True])
+def test_worker_runs_osint_when_enabled(tmp_path, monkeypatch, deadline_clock, expires_during_osint):
+    """Worker saves OSINT even if the deadline interrupts provider enrichment."""
     captured = {}
 
     def fake_enrich(arts, keys, phase=None, **kwargs):
         captured["arts"] = arts
         captured["keys"] = keys
+        if expires_during_osint:
+            deadline_clock.now = kwargs["deadline"].expires_at
         return {"ips": {"8.8.8.8": {"vt": {}}}, "domains": {}, "ja3": {}}
 
     monkeypatch.setattr(queue_mod, "osint_enrich", fake_enrich)
@@ -359,6 +362,10 @@ def test_worker_runs_osint_when_enabled(tmp_path, monkeypatch):
     assert captured["keys"] == {"VT_KEY": "x"}, "worker must pass the loaded provider keys to enrich"
     analysis = repo.get_analysis(result["analysis_id"])
     assert analysis.osint.get("ips") == {"8.8.8.8": {"vt": {}}}
+    stage = analysis.capture_metrics["perf"]["stages"]["osint"]
+    assert stage["partial"] is expires_during_osint
+    assert ("job_deadline" in result["warnings"]) is expires_during_osint
+    assert result["capture_metrics"]["perf"]["stages"]["osint"] == stage
     assert analysis.session_artifacts["evidence_provenance"]["egress"]["policy"] == "intel-only"
 
 
@@ -635,6 +642,10 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     assert egress["llm"]["attempted"] is False
     persisted = repo.get_analysis(result["analysis_id"])
     assert persisted.session_artifacts["evidence_provenance"]["egress"] == egress
+    stages = result["capture_metrics"]["perf"]["stages"]
+    assert persisted.capture_metrics["perf"]["stages"] == stages
+    for stage in ("yara_scan", "osint", "llm"):
+        assert stages[stage]["partial"] is True
     assert persisted.session_artifacts["ja3_coverage"] == "unavailable"
     assert len(persisted.session_artifacts["ja3_records"]) == int(partial_log)
     assert "ja3_unavailable" in persisted.session_artifacts["pipeline_warnings"]
@@ -745,7 +756,10 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     persisted = repo.get_analysis(result["analysis_id"])
     assert result["summary_narrative"] == "# Durable report"
     assert persisted.report == "# Durable report"
-    assert result["capture_metrics"]["perf"] == persisted.capture_metrics["perf"] == perf
+    stages = persisted.capture_metrics["perf"]["stages"]
+    assert result["capture_metrics"]["perf"]["stages"] == stages
+    assert stages["pyshark_pass"] == perf["stages"]["pyshark_pass"]
+    assert stages["llm"]["partial"] is False
     assert persisted.capture_metrics["egress"]["llm"] == {
         "provider": "lmstudio",
         "endpoint_class": "local",
@@ -847,6 +861,7 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
         features={"flows": [], "artifacts": {"ips": []}},
         report="# Old report",
         session_artifacts={"pipeline_stages": ["pyshark_pass"]},
+        capture_metrics={"perf": {"pyshark_pass": {"wall_seconds": 0.25}}},
     )
     analysis_id = repo.save_analysis(analysis)
     options = {
@@ -864,6 +879,10 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     persisted = repo.get_analysis(analysis_id)
     assert result["analysis_id"] == analysis_id
     assert persisted.report == "# Updated report"
+    stages = persisted.capture_metrics["perf"]["stages"]
+    assert result["capture_metrics"]["perf"]["stages"] == stages
+    assert stages["pyshark_pass"]["wall_seconds"] == 0.25
+    assert stages["llm"]["partial"] is False
     assert persisted.features == {"flows": [], "artifacts": {"ips": []}}
     assert repo.get_case(case_id).analysis_count == 1
 
@@ -1017,6 +1036,9 @@ def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_
     assert "llm" not in result["stages_run"]
     assert persisted.report == "# Good old report"
     assert "llm" not in persisted.session_artifacts["pipeline_stages"]
+    stage = result["capture_metrics"]["perf"]["stages"]["llm"]
+    assert stage["partial"] is True
+    assert persisted.capture_metrics["perf"]["stages"]["llm"] == stage
 
 
 # ---------------------------------------------------------------------------
@@ -1085,6 +1107,9 @@ def test_worker_runs_yara_when_carved_items_exist(tmp_path, monkeypatch):
     assert yara_call_args.get("items") == carved, "scan_carved_files must receive the carved_items list"
     analysis = repo.get_analysis(result["analysis_id"])
     assert analysis.yara_results == {"matches": [], "scanned": 1}
+    stage = analysis.capture_metrics["perf"]["stages"]["yara_scan"]
+    assert stage["partial"] is False
+    assert result["capture_metrics"]["perf"]["stages"]["yara_scan"] == stage
 
 
 def test_worker_records_yara_stage_when_no_carved_items(tmp_path, monkeypatch):

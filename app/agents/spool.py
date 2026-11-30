@@ -575,7 +575,7 @@ def collect(repo, now=None):
                 provenance=provenance,
                 rdns_map={},
                 detection_profile=str(opts.get("detection_profile") or "default"),
-                perf=reported_metrics.get("perf") if isinstance(reported_metrics.get("perf"), dict) else None,
+                perf=reported_metrics.get("perf"),
             )
             try:
                 analysis = finalize_analysis(source, repo=repo)

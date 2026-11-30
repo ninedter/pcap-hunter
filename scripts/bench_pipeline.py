@@ -37,7 +37,7 @@ import pandas as pd
 
 from app import config as C
 from app.analysis.narrator import build_saved_findings
-from app.contracts.perf import STAGE_ORDER
+from app.contracts.perf import PARALLEL_GROUPS, STAGE_ORDER
 from app.database.models import Analysis, Case
 from app.database.repository import JSON_COMPRESSION_LEVEL, CaseRepository
 from app.pipeline.progress import CallbackProgress, ProgressEvent
@@ -379,23 +379,16 @@ def compare_reports(current: dict, baseline: dict) -> list[str]:
         new = entry["summary"]["wall_median_seconds"]
         delta = (new / old - 1) * 100 if old else math.nan
         lines.append(f"{label}: wall median {old:.3f}s -> {new:.3f}s ({delta:+.1f}%)")
-        old_stages = prior["summary"].get("stage_wall_median_seconds", {})
-        new_stages = entry["summary"].get("stage_wall_median_seconds", {})
-        for stage in sorted(old_stages.keys() | new_stages.keys()):
-            previous = old_stages.get(stage, 0)
-            updated = new_stages.get(stage, 0)
-            stage_delta = (updated / previous - 1) * 100 if previous else math.nan
-            lines.append(f"{label} / {stage}: {previous:.3f}s -> {updated:.3f}s ({stage_delta:+.1f}%)")
-        old_perf = prior["summary"].get("perf_stage_wall_median_seconds") or {}
-        new_perf = entry["summary"].get("perf_stage_wall_median_seconds") or {}
-        # A baseline from before instrumentation has no persisted stages. Skip
-        # those zeros so the first perf-aware run is not reported as a regression.
-        if old_perf:
-            for stage in sorted(old_perf.keys() | new_perf.keys()):
-                previous = old_perf.get(stage, 0)
-                updated = new_perf.get(stage, 0)
-                stage_delta = (updated / previous - 1) * 100 if previous else math.nan
-                lines.append(f"{label} / perf {stage}: {previous:.3f}s -> {updated:.3f}s ({stage_delta:+.1f}%)")
+        for key, prefix in (("stage_wall_median_seconds", ""), ("perf_stage_wall_median_seconds", "perf ")):
+            old_stages = prior["summary"].get(key) or {}
+            new_stages = entry["summary"].get(key) or {}
+            for stage in sorted(old_stages.keys() | new_stages.keys()):
+                previous = old_stages.get(stage)
+                updated = new_stages.get(stage)
+                before = f"{previous:.3f}s" if previous is not None else "missing"
+                after = f"{updated:.3f}s" if updated is not None else "missing"
+                delta_text = f" ({(updated / previous - 1) * 100:+.1f}%)" if previous and updated is not None else ""
+                lines.append(f"{label} / {prefix}{stage}: {before} -> {after}{delta_text}")
     return lines
 
 
@@ -441,58 +434,49 @@ def _persisted_perf(result: PipelineResult, *, db_path: Path, capture: Path) -> 
     return perf if isinstance(perf, dict) else {}
 
 
-def _stage_map(row: dict) -> dict:
-    perf = row.get("perf")
-    if not isinstance(perf, dict):
-        return {}
-    stages = perf.get("stages")
-    return stages if isinstance(stages, dict) else {}
-
-
 def _perf_summary(records: list[dict]) -> dict:
-    """Median persisted stage timings across the runs of one capture."""
-    stages_per_row = [_stage_map(row) for row in records]
-    names: set[str] = set()
-    for stages in stages_per_row:
-        names.update(name for name, stage in stages.items() if isinstance(stage, dict))
-    ordered = [name for name in STAGE_ORDER if name in names]
-    ordered.extend(sorted(name for name in names if name not in ordered))
+    """Summarize persisted stage samples and parallel CPU intervals."""
+    blocks = [row.get("perf") or {} for row in records]
+    stages_per_row = [block.get("stages", {}) for block in blocks]
+    groups_per_row = [block.get("parallel_groups", {}) for block in blocks]
+    shared = {
+        stage: name
+        for stages, groups in zip(stages_per_row, groups_per_row, strict=True)
+        for name in groups
+        for stage in PARALLEL_GROUPS[name]
+        if stage in stages
+    }
 
-    def numbers(name: str, key: str) -> list[int | float]:
-        found: list[int | float] = []
-        for stages in stages_per_row:
-            stage = stages.get(name)
-            if not isinstance(stage, dict):
-                continue
-            value = stage.get(key)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                continue
-            found.append(value)
-        return found
+    def numbers(rows: list[dict], name: str, key: str) -> list[int | float]:
+        return [value for row in rows if (value := row.get(name, {}).get(key)) is not None]
 
-    wall: dict[str, float] = {}
-    cpu: dict[str, float] = {}
-    rss: dict[str, int] = {}
-    read: dict[str, int | None] = {}
-    written: dict[str, int | None] = {}
-    partial: dict[str, bool] = {}
-    for name in ordered:
-        wall_values = numbers(name, "wall_seconds")
-        cpu_values = numbers(name, "child_cpu_seconds")
-        rss_values = numbers(name, "peak_rss_bytes")
-        read_values = numbers(name, "bytes_read")
-        written_values = numbers(name, "bytes_written")
-        wall[name] = round(statistics.median(wall_values), 6) if wall_values else 0.0
-        cpu[name] = round(statistics.median(cpu_values), 6) if cpu_values else 0.0
-        rss[name] = int(max(rss_values)) if rss_values else 0
-        read[name] = int(statistics.median(read_values)) if read_values else None
-        written[name] = int(statistics.median(written_values)) if written_values else None
-        partial[name] = any(
-            isinstance(stages.get(name), dict) and stages[name].get("partial") is True for stages in stages_per_row
-        )
+    def median(values: list[int | float]) -> float | None:
+        return round(statistics.median(values), 6) if values else None
+
+    wall = {}
+    cpu = {}
+    rss = {}
+    read = {}
+    written = {}
+    partial = {}
+    for name in STAGE_ORDER:
+        if not any(name in stages for stages in stages_per_row):
+            continue
+        wall[name] = median(numbers(stages_per_row, name, "wall_seconds"))
+        cpu[name] = None if name in shared else median(numbers(stages_per_row, name, "child_cpu_seconds"))
+        rss[name] = max(numbers(stages_per_row, name, "peak_rss_bytes"), default=None)
+        read[name] = median(numbers(stages_per_row, name, "bytes_read"))
+        written[name] = median(numbers(stages_per_row, name, "bytes_written"))
+        partial[name] = any(stages.get(name, {}).get("partial") is True for stages in stages_per_row)
     return {
         "perf_stage_wall_median_seconds": wall,
         "perf_stage_child_cpu_median_seconds": cpu,
+        "perf_stage_child_cpu_groups": shared,
+        "perf_parallel_child_cpu_median_seconds": {
+            name: median(numbers(groups_per_row, name, "child_cpu_seconds"))
+            for name in PARALLEL_GROUPS
+            if any(name in groups for groups in groups_per_row)
+        },
         "perf_stage_peak_rss_max_bytes": rss,
         "perf_stage_bytes_read_median": read,
         "perf_stage_bytes_written_median": written,
@@ -501,15 +485,16 @@ def _perf_summary(records: list[dict]) -> dict:
 
 
 def _byte_cell(value: object) -> str:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return "—"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "unavailable"
     return f"{value}"
 
 
 def perf_table(report: dict) -> str:
     """Render persisted per-stage timings. Empty when a report has none."""
     lines = [
-        "| Capture | Stage | Wall median | Child CPU median | Peak RSS max | Bytes read | Bytes written | Partial |",
+        "| Capture | Stage | Wall median | Child CPU interval median | RSS high-water max (bytes) |"
+        " Bytes read | Bytes written | Partial |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     found = False
@@ -520,18 +505,34 @@ def perf_table(report: dict) -> str:
             continue
         found = True
         cpus = summary.get("perf_stage_child_cpu_median_seconds") or {}
+        groups = summary.get("perf_parallel_child_cpu_median_seconds") or {}
+        shared = summary.get("perf_stage_child_cpu_groups") or {}
         rss = summary.get("perf_stage_peak_rss_max_bytes") or {}
         reads = summary.get("perf_stage_bytes_read_median") or {}
         writes = summary.get("perf_stage_bytes_written_median") or {}
         partials = summary.get("perf_stage_partial") or {}
         for stage, wall in walls.items():
+            cpu = cpus.get(stage)
+            cpu_cell = f"{cpu:.3f}s" if cpu is not None else "unavailable"
+            if stage in shared:
+                cpu_cell = f"shared ({shared[stage]})"
             lines.append(
-                f"| {label} | {stage} | {float(wall):.3f}s | {float(cpus.get(stage, 0)):.3f}s | "
-                f"{int(rss.get(stage, 0))} | {_byte_cell(reads.get(stage))} | {_byte_cell(writes.get(stage))} | "
+                f"| {label} | {stage} | {wall:.3f}s | {cpu_cell} | "
+                f"{_byte_cell(rss.get(stage))} | {_byte_cell(reads.get(stage))} | {_byte_cell(writes.get(stage))} | "
                 f"{'yes' if partials.get(stage) else 'no'} |"
             )
+        for group, cpu in groups.items():
+            cpu_cell = f"{cpu:.3f}s" if cpu is not None else "unavailable"
+            lines.append(f"| {label} | {group} group | — | {cpu_cell} | — | — | — | — |")
     if not found:
         return ""
+    lines.extend(
+        [
+            "",
+            "Child CPU measures each process-wide interval. RSS is the highest observed mark for the worker or "
+            "its waited-for children and can include earlier stages.",
+        ]
+    )
     return "\n".join(lines)
 
 

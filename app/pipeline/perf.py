@@ -16,10 +16,12 @@ import logging
 import sys
 import threading
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
 
-from app.contracts.perf import PERF_SCHEMA_VERSION, STAGE_ORDER
+from app.contracts.perf import JsonValue, perf_block
 
 try:
     import resource
@@ -68,10 +70,10 @@ def normalize_peak_rss(self_maxrss: int, child_maxrss: int, platform_name: str) 
     )
 
 
-def child_cpu_seconds() -> float:
-    """Return accumulated child CPU, or zero without OS resource counters."""
+def child_cpu_seconds() -> float | None:
+    """Return accumulated child CPU when OS resource counters are available."""
     if resource is None:
-        return 0.0
+        return None
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return float(usage.ru_utime) + float(usage.ru_stime)
 
@@ -95,27 +97,19 @@ def file_size(path: str | Path | None) -> int | None:
         return None
     try:
         return Path(path).stat().st_size
-    except OSError:
+    except (OSError, TypeError, ValueError):
         return None
 
 
-def sum_file_sizes(paths: object) -> int | None:
-    """Sum sizes that can be stated. None when no path could be stated.
-
-    Args:
-        paths: Iterable of path strings. A string, non-iterable, or missing file is skipped.
-    """
-    if isinstance(paths, (str, bytes)) or not hasattr(paths, "__iter__"):
-        return None
+def sum_file_sizes(paths: Iterable[str | Path | None]) -> int | None:
+    """Measure the total file size when each file can be accounted for."""
     total = 0
-    seen = False
-    for path in paths:  # type: ignore[union-attr]
+    for path in paths:
         size = file_size(path)
         if size is None:
-            continue
+            return None
         total += size
-        seen = True
-    return total if seen else None
+    return total
 
 
 class _Sample:
@@ -169,7 +163,7 @@ class _StageTimer:
         self._name = name
         self._sample = _Sample(bytes_read=bytes_read, bytes_written=bytes_written)
         self._wall0 = 0.0
-        self._cpu0 = 0.0
+        self._cpu0: float | None = None
         self._broken = False
 
     def __enter__(self) -> _Sample:
@@ -189,14 +183,13 @@ class _StageTimer:
     ) -> bool:
         if not self._broken:
             try:
-                cpu = child_cpu_seconds() - self._cpu0
-                if cpu < 0:
-                    cpu = 0.0
+                end_cpu = child_cpu_seconds()
+                cpu = None if end_cpu is None or self._cpu0 is None else round(max(0.0, end_cpu - self._cpu0), 6)
                 self._collector._record(
                     self._name,
                     {
                         "wall_seconds": round(time.perf_counter() - self._wall0, 6),
-                        "child_cpu_seconds": round(cpu, 6),
+                        "child_cpu_seconds": cpu,
                         "peak_rss_bytes": peak_rss_bytes(),
                         "bytes_read": self._sample.bytes_read,
                         "bytes_written": self._sample.bytes_written,
@@ -213,7 +206,8 @@ class PerfCollector:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._stages: dict[str, dict[str, object]] = {}
+        self._stages: dict[str, dict[str, JsonValue]] = {}
+        self._groups: dict[str, dict[str, JsonValue]] = {}
 
     def stage(
         self,
@@ -234,24 +228,30 @@ class PerfCollector:
         """
         return _StageTimer(self, name, bytes_read=bytes_read, bytes_written=bytes_written)
 
-    def _record(self, name: str, record: dict[str, object]) -> None:
+    @contextmanager
+    def parallel(self, name: str) -> Iterator[None]:
+        """Measure one process-wide interval across a complete parallel group."""
+        # Register membership even if the aggregate sample fails.
         with self._lock:
-            self._stages[name] = record
+            self._groups[name] = {"child_cpu_seconds": None}
+        with self.stage(name):
+            yield
 
-    def to_block(self) -> dict[str, object]:
-        """Return the versioned perf block. This does not raise.
+    def _record(self, name: str, record: dict[str, JsonValue]) -> None:
+        with self._lock:
+            if name in self._groups:
+                self._groups[name] = {"child_cpu_seconds": record["child_cpu_seconds"]}
+            else:
+                self._stages[name] = record
 
-        Returns:
-            ``{"schema_version", "stages"}``. Stage order is canonical.
-        """
+    def to_block(self) -> dict[str, JsonValue]:
+        """Snapshot the versioned stage samples and parallel-group CPU deltas."""
         try:
             with self._lock:
-                stages = {name: dict(record) for name, record in self._stages.items()}
+                return perf_block(
+                    {name: dict(record) for name, record in self._stages.items()},
+                    {name: dict(record) for name, record in self._groups.items()},
+                )
         except Exception:
             logger.warning("stage timer could not snapshot samples", exc_info=True)
-            stages = {}
-        ordered = {name: stages[name] for name in STAGE_ORDER if name in stages}
-        for name in sorted(stages):
-            if name not in ordered:
-                ordered[name] = stages[name]
-        return {"schema_version": PERF_SCHEMA_VERSION, "stages": ordered}
+            return perf_block({}, {})

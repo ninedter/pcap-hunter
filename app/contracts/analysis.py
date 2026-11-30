@@ -41,4 +41,4 @@ class FinalizationInput:
     analysis_id: str | None = None
     analyzed_at: datetime | None = None
     detection_profile: str = "default"
-    perf: dict[str, JsonValue] | None = None
+    perf: JsonValue = None

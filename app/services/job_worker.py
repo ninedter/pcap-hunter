@@ -459,7 +459,14 @@ def _bounded_rdns(ips: list[str]) -> tuple[dict[str, str], dict[str, int]]:
     return answers, coverage
 
 
-def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseRepository) -> dict:
+def _run_osint_stage(
+    result: PipelineResult,
+    opts: dict,
+    job_id: str,
+    repo: CaseRepository,
+    *,
+    on_truncated: Callable[[], None] | None = None,
+) -> dict:
     """Stage 9: OSINT enrichment + rDNS (mirrors app/main.py); returns osint data, empty when skipped or failed.
 
     Appends to result.stages_run/warnings and touches the job heartbeat.
@@ -491,6 +498,8 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
                 if top_n > 0
                 else [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
             )
+            if on_truncated is not None and top_n > 0 and len(arts["ips"]) < len(public_ips):
+                on_truncated()
             enrich_options = {"deadline": result.deadline} if result.deadline is not None else {}
             osint_data = osint_enrich(
                 arts,
@@ -501,6 +510,9 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
                 **enrich_options,
             )
             osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
+            limits = osint_data.get("limits")
+            if on_truncated is not None and isinstance(limits, dict) and limits.get("domains_skipped"):
+                on_truncated()
             metrics["osint_requests"] = osint_data.get("request_counts") or request_counts
             result.stages_run.append("osint")
         except Exception:
@@ -525,6 +537,8 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
         ptrs, coverage = _bounded_rdns(selected)
         metrics["rdns"] = coverage
         if coverage["skipped"] or coverage["timeouts"]:
+            if on_truncated is not None:
+                on_truncated()
             result.warnings.append(WARNING_RDNS_COVERAGE_LIMITED)
         for ip, hostname in ptrs.items():
             details = ip_records.get(ip)
@@ -1114,7 +1128,7 @@ def _persist_analysis(
             provenance=provenance,
             rdns_map=rdns_map,
             detection_profile=str(provenance_options.get("detection_profile") or "default"),
-            perf=perf if isinstance(perf, dict) else None,
+            perf=perf,
         )
         analysis = finalize_analysis(source, repo=repo)
         result.analysis_id = analysis.id
@@ -1172,24 +1186,27 @@ def _run_llm_report_job(
     )
     _egress_metrics(result, _effective_egress_policy(options_dict))
     cited_report = None
-    if _deadline_reached(result):
-        _skip_expired_stage(repo, job.id, "LLM report")
-    else:
-        cited_report = _run_llm_stage(
-            result,
-            {**options_dict, "detection_profile": artifacts.get("detection_profile") or "default"},
-            job.id,
-            repo,
-            analysis.osint or {},
-            analysis.yara_results,
-            saved_ja3,
-        )
+    with result.time_optional_stage("llm", enabled=bool(options_dict.get("llm_enabled"))):
+        if _deadline_reached(result):
+            _skip_expired_stage(repo, job.id, "LLM report")
+        else:
+            cited_report = _run_llm_stage(
+                result,
+                {**options_dict, "detection_profile": artifacts.get("detection_profile") or "default"},
+                job.id,
+                repo,
+                analysis.osint or {},
+                analysis.yara_results,
+                saved_ja3,
+            )
+    result.refresh_perf()
+    metrics = dict(analysis.capture_metrics or {})
+    copy_perf(result.capture_metrics, metrics)
     report_egress = (result.capture_metrics or {}).get("egress")
     if report_egress:
-        metrics = dict(analysis.capture_metrics or {})
         metrics["report_egress"] = report_egress
-        analysis.capture_metrics = metrics
         artifacts["report_egress"] = report_egress
+    analysis.capture_metrics = metrics
     analysis.session_artifacts = artifacts
     update_analysis_report(
         analysis,
@@ -1331,17 +1348,28 @@ def _worker_run(
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
             _egress_metrics(result, options.egress_policy)
-            if _deadline_reached(result):
-                yara_results = None
-                result.stages_run.append("yara_scan_skipped")
-                _skip_expired_stage(repo, job_id, "YARA Scanning")
-            else:
-                yara_results = _run_yara_stage(result, opts, job_id, repo)
-            if _deadline_reached(result):
-                osint_data = {"ips": {}, "domains": {}, "ja3": {}}
-                _skip_expired_stage(repo, job_id, "OSINT enrichment")
-            else:
-                osint_data = _run_osint_stage(result, opts, job_id, repo)
+            yara_enabled = bool(opts.get("do_yara", True) and result.carved_items)
+            with result.time_optional_stage("yara_scan", enabled=yara_enabled) as sample:
+                if _deadline_reached(result):
+                    yara_results = None
+                    result.stages_run.append("yara_scan_skipped")
+                    _skip_expired_stage(repo, job_id, "YARA Scanning")
+                else:
+                    yara_results = _run_yara_stage(result, opts, job_id, repo)
+                    if sample is not None and yara_results is not None:
+                        from app.pipeline.yara_scan import scan_was_truncated
+
+                        if scan_was_truncated(yara_results):
+                            sample.mark_partial()
+            with result.time_optional_stage("osint", enabled=options.osint_enabled) as sample:
+                if _deadline_reached(result):
+                    osint_data = {"ips": {}, "domains": {}, "ja3": {}}
+                    _skip_expired_stage(repo, job_id, "OSINT enrichment")
+                else:
+                    osint_data = _run_osint_stage(
+                        result, opts, job_id, repo, on_truncated=sample.mark_partial if sample is not None else None
+                    )
+            result.refresh_perf()
             from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
 
             ja3 = derive_ja3_evidence(result.zeek_log_paths)
@@ -1352,10 +1380,12 @@ def _worker_run(
                 raise EvidencePersistenceError("Evidence persistence did not complete; the job cannot be marked done.")
 
             cited_report = None
-            if _deadline_reached(result):
-                _skip_expired_stage(repo, job_id, "LLM report")
-            else:
-                cited_report = _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results, ja3)
+            with result.time_optional_stage("llm", enabled=bool(opts.get("llm_enabled"))):
+                if _deadline_reached(result):
+                    _skip_expired_stage(repo, job_id, "LLM report")
+                else:
+                    cited_report = _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results, ja3)
+            result.refresh_perf()
             if opts.get("llm_enabled", False):
                 from app.services.analysis import update_analysis_report
 

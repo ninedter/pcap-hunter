@@ -20,7 +20,7 @@ from app.database.analysis_store import (
 from app.database.case_store import CaseStore
 from app.database.connection import connect_sqlite
 from app.database.finding_store import FindingStore
-from app.database.job_store import JobStore
+from app.database.job_store import JobLease, JobStore
 from app.database.migrations import migrate_cases_db, migrate_combined_db
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ _OSINT_REDACTION_BATCH_SIZE = 200
 class CaseRepository(CaseStore, AnalysisStore, JobStore, FindingStore):
     """Repository for case management CRUD operations."""
 
-    def __init__(self, db_path: str | None = None):
+    def __init__(self, db_path: str | None = None, *, job_lease: JobLease | None = None):
         """
         Initialize repository with database path.
 
@@ -46,6 +46,7 @@ class CaseRepository(CaseStore, AnalysisStore, JobStore, FindingStore):
 
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
+        self._job_lease = job_lease
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get database connection."""

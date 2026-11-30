@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -15,6 +17,37 @@ from app.database.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+JOB_LEASE_SECONDS = 120
+LEASE_PREFIX = "lease:"
+# Durable rows have no owner until claimed. Adopt pre-service web/API rows,
+# leaving the legacy Streamlit pool and offline agent launcher alone.
+_DISPATCHABLE = (
+    "kind!='agent_analysis' AND ("
+    "(status='queued' AND (owner_token IS NULL OR owner_token LIKE 'web@%' OR owner_token LIKE 'api@%')) "
+    "OR (status='running' AND owner_token LIKE 'lease:%' AND heartbeat_at<=?))"
+)
+
+
+@dataclass(frozen=True)
+class JobLease:
+    """Identity of one execution attempt, valid while its heartbeat is fresh."""
+
+    job_id: str
+    token: str
+
+
+class JobCapacityError(Exception):
+    """The durable queue is at its configured capacity."""
+
+
+class JobLeaseLostError(Exception):
+    """A worker attempted to persist evidence after losing its lease."""
+
+
+def _lease_cutoff() -> str:
+    return (datetime.now() - timedelta(seconds=JOB_LEASE_SECONDS)).isoformat()
 
 
 class JobStore:
@@ -31,7 +64,29 @@ class JobStore:
         payload = decode_blob("job_result", result_json)
         return encode_blob("job_result", payload | {"kind": row["kind"]})
 
-    def create_job(self, job: Job) -> str:
+    _job_lease: JobLease | None = None
+
+    def _job_write_guard(self, job_id: str) -> tuple[str, tuple]:
+        lease = self._job_lease
+        if lease is None:
+            return "", ()
+        return (
+            " AND id=? AND status='running' AND owner_token=? "
+            "AND julianday(heartbeat_at)>julianday('now','localtime')-?",
+            (lease.job_id if job_id == lease.job_id else None, lease.token, JOB_LEASE_SECONDS / 86400),
+        )
+
+    def assert_job_lease_for_analysis(self, conn) -> None:
+        """Fence analysis writes in the same transaction that saves their evidence."""
+        lease = self._job_lease
+        if lease is None:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        guard, params = self._job_write_guard(lease.job_id)
+        if conn.execute(f"SELECT 1 FROM jobs WHERE id=?{guard}", (lease.job_id, *params)).fetchone() is None:
+            raise JobLeaseLostError(lease.job_id)
+
+    def create_job(self, job: Job, *, queue_depth: int | None = None) -> str:
         if not job.id:
             job.id = f"j_{uuid.uuid4().hex[:8]}"
         options_json = job.options_json
@@ -46,6 +101,11 @@ class JobStore:
                 job.kind = JobKind.UNKNOWN
         conn = self._get_conn()
         try:
+            if queue_depth is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                active = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+                if active >= queue_depth:
+                    raise JobCapacityError(f"queue full ({active}/{queue_depth})")
             conn.execute(
                 """
                 INSERT INTO jobs (id, case_id, pcap_path, options_json, status,
@@ -216,6 +276,33 @@ class JobStore:
         finally:
             conn.close()
 
+    def list_dispatchable_jobs(self, limit: int) -> list[Job]:
+        """Read oldest queued or expired jobs without acquiring a write lock."""
+        with closing(self._get_conn()) as conn:
+            rows = conn.execute(
+                "SELECT id,case_id,pcap_path,options_json,kind,status,submitted_at,heartbeat_at,owner_token "
+                f"FROM jobs WHERE {_DISPATCHABLE} ORDER BY submitted_at,id LIMIT ?",
+                (_lease_cutoff(), limit),
+            ).fetchall()
+            return [Job.from_dict(dict(row)) for row in rows]
+
+    def claim_job_lease(self, lease: JobLease, *, expected_owner: str | None) -> bool:
+        """Start or reclaim a job only if its observed owner and state still allow it."""
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = datetime.now().isoformat()
+            cur = conn.execute(
+                "UPDATE jobs SET status='running', owner_token=?, started_at=?, heartbeat_at=?, "
+                "progress_stage=NULL, progress_done=0, progress_percent=0, progress_message='Starting analysis' "
+                f"WHERE id=? AND owner_token IS ? AND {_DISPATCHABLE}",
+                (lease.token, now, now, lease.job_id, expected_owner, _lease_cutoff()),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
     def cancel_job_if_queued(self, job_id: str) -> bool:
         """Atomically cancel a job only while it is still QUEUED; False if missing or already started."""
         conn = self._get_conn()
@@ -251,6 +338,7 @@ class JobStore:
         """
         del only_active  # always enforced
         now = datetime.now().isoformat()
+        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
             result_json = self._version_result(conn, job_id, result_json)
@@ -258,8 +346,8 @@ class JobStore:
                 "UPDATE jobs SET status='done', finished_at=?, heartbeat_at=?, error_code=NULL, "
                 "error_detail=NULL, result_json=?, progress_stage='Complete', progress_done=progress_total, "
                 "progress_percent=100, progress_message='All stages completed' "
-                "WHERE id=? AND status IN ('queued','running')",
-                (now, now, result_json, job_id),
+                f"WHERE id=? AND status IN ('queued','running'){guard}",
+                (now, now, result_json, job_id, *lease_params),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -306,12 +394,13 @@ class JobStore:
         if owner_token is not None:
             clauses.append("owner_token=?")
             params.append(owner_token)
+        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
             cur = conn.execute(
                 "UPDATE jobs SET status='failed', finished_at=?, error_code=?, error_detail=? "  # noqa: S608 - fixed clauses
-                f"WHERE {' AND '.join(clauses)}",
-                params,
+                f"WHERE {' AND '.join(clauses)}{guard}",
+                (*params, *lease_params),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -327,11 +416,12 @@ class JobStore:
         progress_percent: int = 0,
         progress_message: str | None = None,
     ) -> None:
+        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
             conn.execute(
                 "UPDATE jobs SET progress_stage=?, progress_done=?, progress_total=?, "
-                "progress_percent=?, progress_message=?, heartbeat_at=? WHERE id=?",
+                "progress_percent=?, progress_message=?, heartbeat_at=? WHERE id=?" + guard,
                 (
                     stage,
                     done,
@@ -340,6 +430,7 @@ class JobStore:
                     progress_message,
                     datetime.now().isoformat(),
                     job_id,
+                    *lease_params,
                 ),
             )
             conn.commit()
@@ -354,16 +445,19 @@ class JobStore:
         progress_message: str | None = None,
     ) -> None:
         """Update active-stage detail without rewriting the completed-stage counter."""
+        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
             conn.execute(
-                "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, heartbeat_at=? WHERE id=?",
+                "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, "
+                "heartbeat_at=? WHERE id=?" + guard,
                 (
                     stage,
                     max(0, min(int(progress_percent), 100)),
                     progress_message,
                     datetime.now().isoformat(),
                     job_id,
+                    *lease_params,
                 ),
             )
             conn.commit()
@@ -372,13 +466,14 @@ class JobStore:
 
     def complete_job_stage(self, job_id: str, stage: str, progress_message: str | None = None) -> None:
         """Atomically finish one stage so parallel workers cannot lose increments."""
+        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
             conn.execute(
                 "UPDATE jobs SET progress_stage=?, "
                 "progress_done=MIN(progress_done + 1, progress_total), progress_percent=100, "
-                "progress_message=?, heartbeat_at=? WHERE id=?",
-                (stage, progress_message, datetime.now().isoformat(), job_id),
+                "progress_message=?, heartbeat_at=? WHERE id=?" + guard,
+                (stage, progress_message, datetime.now().isoformat(), job_id, *lease_params),
             )
             conn.commit()
         finally:
@@ -391,11 +486,12 @@ class JobStore:
             True while the job is still active; False once it is missing or
             terminal, which tells a heartbeat loop it can stop.
         """
+        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
             cur = conn.execute(
-                "UPDATE jobs SET heartbeat_at=? WHERE id=? AND status IN ('queued','running')",
-                (datetime.now().isoformat(), job_id),
+                "UPDATE jobs SET heartbeat_at=? WHERE id=? AND status IN ('queued','running')" + guard,
+                (datetime.now().isoformat(), job_id, *lease_params),
             )
             conn.commit()
             return cur.rowcount > 0

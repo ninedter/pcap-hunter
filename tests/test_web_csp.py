@@ -137,7 +137,7 @@ _BUILT_SHELLS = [
     path
     for path in (
         _REPO_ROOT / "app" / "web" / "static" / "index.html",
-        _REPO_ROOT / "prototype-friendly-ui" / "dist" / "client" / "index.html",
+        _REPO_ROOT / "web" / "dist" / "client" / "index.html",
     )
     if path.is_file()
 ]

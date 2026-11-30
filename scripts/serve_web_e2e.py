@@ -31,7 +31,7 @@ _CONFIG_KEY_OVERRIDES = ("PCAP_HUNTER_CONFIG_KEY", "PCAP_HUNTER_CONFIG_KEY_FILE"
 logger = logging.getLogger("pcap_hunter.serve_web_e2e")
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_DIST_INDEX = _REPO_ROOT / "prototype-friendly-ui" / "dist" / "client" / "index.html"
+_DIST_INDEX = _REPO_ROOT / "web" / "dist" / "client" / "index.html"
 _PATHS_SOURCE = _REPO_ROOT / "app" / "services" / "paths.py"
 
 
@@ -126,12 +126,10 @@ def install_isolated_app(repo_root: Path, runtime_root: Path, dist_index: Path |
         FileExistsError: The runtime is already populated.
         SystemExit: The production bundle has not been built.
     """
-    index = (
-        dist_index if dist_index is not None else repo_root / "prototype-friendly-ui" / "dist" / "client" / "index.html"
-    )
+    index = dist_index if dist_index is not None else repo_root / "web" / "dist" / "client" / "index.html"
     if not index.is_file():
         logger.error(
-            "Frontend bundle is missing at %s. Run `npm run build:web` from prototype-friendly-ui/ first.",
+            "Frontend bundle is missing at %s. Run `npm run build:web` from web/ first.",
             index,
         )
         raise SystemExit(1)

@@ -333,7 +333,7 @@ app/
 ├── config.py        # Application defaults
 └── main.py          # Optional legacy Streamlit entry point (`make run`)
 
-prototype-friendly-ui/
+web/
 ├── src/             # React 19 workbench, linked filters, maps, privacy mode, generated .d.ts
 ├── worker/          # Frontend worker entry point
 └── vite.config.mjs  # Production frontend build
@@ -805,7 +805,7 @@ boundary are in [the agent guide](docs/AGENT_USAGE.md). Agent submissions use a 
 | `make install-system` / `make install-python` | System binaries only / Python packages only |
 | `make check-deps` / `make doctor` | Verify all dependencies are present |
 | `make run` | Start the **legacy Streamlit** interface (checks deps first) |
-| `make web-build` | `npm ci` + `npm run build:web`, then copy `prototype-friendly-ui/dist/client/` into `app/web/static/` (what the Dockerfile does) |
+| `make web-build` | `npm ci` + `npm run build:web`, then copy `web/dist/client/` into `app/web/static/` (what the Dockerfile does) |
 | `make run-web` | `web-build`, then serve the v3 workbench with `uvicorn app.web.app:create_app --factory` on `127.0.0.1:8501` (development) |
 | `make test` | Run the test suite with coverage |
 | `make test-pdf` | Focused PDF + charts test suite |

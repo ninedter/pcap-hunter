@@ -1,4 +1,4 @@
-"""Tests for the LLM Integration section of the Config tab (app/ui/config_ui.py).
+"""Tests for the legacy Config tab (app/ui/config_ui.py).
 
 Regression coverage for provider-scoped model pickers:
 - "Fetch Models" under the OpenAI provider must populate a picker in the
@@ -11,6 +11,7 @@ Uses Streamlit's AppTest harness; ``fetch_models`` is patched so no network
 calls are made.
 """
 
+import json
 import sys
 from unittest.mock import patch
 
@@ -35,6 +36,12 @@ def _llm_integration_app():
     _render_llm_integration()
 
 
+def _config_tab_app():
+    from app.ui.config_ui import render_config_tab
+
+    render_config_tab()
+
+
 def _make_app() -> AppTest:
     return AppTest.from_function(_llm_integration_app, default_timeout=30)
 
@@ -51,6 +58,52 @@ def _fetch_button(at: AppTest):
 
 def _pickers_with_options(at: AppTest, options: list[str]) -> list:
     return [sb for sb in at.selectbox if list(sb.options) == options]
+
+
+@pytest.mark.parametrize(
+    ("saved_profile", "warns"),
+    [
+        ({}, True),
+        ({"cfg_detection_profile": None}, True),
+        ({"cfg_detection_profile": 42}, True),
+        ({"cfg_detection_profile": "profile-missing-for-reload-test"}, True),
+        ({"cfg_detection_profile": "default", "_explicit_keys": ["cfg_detection_profile", 42]}, False),
+    ],
+    ids=["missing", "null", "wrong-type", "unavailable", "other-explicit-metadata"],
+)
+def test_load_config_applies_other_settings_when_profile_is_invalid(tmp_path, monkeypatch, saved_profile, warns):
+    from app.utils.config_manager import ConfigManager
+
+    monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY_FILE", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_DETECTION_PROFILE", "environment-profile")
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.config_path.write_text(
+        json.dumps(
+            {
+                "_explicit_keys": ["cfg_detection_profile"],
+                "cfg_osint_top_ips": 19,
+                "cfg_llm_context_window": 16_000,
+                **saved_profile,
+            }
+        )
+    )
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.utils.common.find_bin", lambda *args, **kwargs: "/usr/bin/true")
+
+    at = AppTest.from_function(_config_tab_app, default_timeout=30)
+    at.session_state["cfg_detection_profile"] = "triage"
+    at.session_state["cfg_osint_top_ips"] = 8
+    at.session_state["cfg_llm_context_window"] = 32_000
+    at.run()
+    next(button for button in at.button if button.label == "Load Config").click().run()
+
+    assert not at.exception
+    assert at.session_state["cfg_osint_top_ips"] == 19
+    assert at.slider(key="cfg_llm_context_window").value == 16_000
+    assert at.session_state["cfg_detection_profile"] == "default"
+    assert any("Config loaded!" == message.value for message in at.success)
+    assert any("Using the default detection profile." in warning.value for warning in at.warning) is warns
 
 
 class TestOpenAIModelPicker:

@@ -15,7 +15,7 @@ from app.database.repository import CaseRepository
 from app.ui.cases_tab import restore_analyses_to_session
 
 
-def _ssl_log(path, src: str, ja3: str) -> str:
+def _ssl_log(path, src: str, ja3: str, ja3s: str = "efgh5678efgh5678efgh5678efgh5678") -> str:
     path.mkdir(parents=True)
     log = path / "ssl.log"
     log.write_text(
@@ -27,7 +27,7 @@ def _ssl_log(path, src: str, ja3: str) -> str:
                 "id.orig_p": 54321,
                 "id.resp_p": 443,
                 "ja3": ja3,
-                "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                "ja3s": ja3s,
                 "server_name": "example.com",
                 "version": "TLSv12",
                 "cipher": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
@@ -159,20 +159,25 @@ def test_derive_ja3_marks_log_removed_after_stat_unavailable(tmp_path, monkeypat
 
 
 def test_single_and_batch_restore_read_saved_ja3_after_pruning(tmp_path):
-    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.pipeline.ja3 import derive_ja3_evidence, populate_ja3_artifacts
+    from app.utils.ioc_export import IOCExporter
 
     st.session_state.clear()
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case_id = repo.create_case(Case(title="JA3 restore"))
     saved = []
-    for index, ja3 in enumerate(("72a589da586844d7f0818ce684948eea", "51c64c77e60f3980eea90869b68c58a8")):
+    client = "72a589da586844d7f0818ce684948eea"
+    servers = ["174e58427c7d70d27d6e79c66fc48a94", "b742b407517bac9536a77a7b0fee28e9"]
+    for index, server in enumerate(servers):
         run_dir = tmp_path / f"zeek_{index}"
-        log_path = _ssl_log(run_dir, f"10.0.0.{index + 1}", ja3)
+        log_path = _ssl_log(run_dir, f"10.0.0.{index + 1}", client, server)
         evidence = derive_ja3_evidence({"ssl.log": log_path})
+        features = {"flows": [], "artifacts": {"ips": [], "domains": [], "ja3": []}}
+        populate_ja3_artifacts(features, evidence.records)
         analysis = Analysis(
             case_id=case_id,
             pcap_path=f"sample_{index}.pcap",
-            features={"flows": [], "artifacts": {"ips": [], "domains": [], "ja3": [ja3]}},
+            features=features,
             session_artifacts={
                 "zeek_log_paths": {"ssl.log": log_path},
                 "ja3_records": evidence.records,
@@ -193,6 +198,13 @@ def test_single_and_batch_restore_read_saved_ja3_after_pruning(tmp_path):
     assert st.session_state["ja3_analysis"]["total_tls_sessions"] == 2
     assert set(st.session_state["ja3_df"]["src"]) == {"10.0.0.1", "10.0.0.2"}
     assert st.session_state["ja3_coverage"] == "complete"
+    assert st.session_state["__batch_result"].correlation.shared_ja3 == {client: ["sample_0.pcap", "sample_1.pcap"]}
+    restored_features = st.session_state["features"]
+    assert restored_features["artifacts"]["ja3"] == [client]
+    assert restored_features["artifacts"]["ja3s_by_client"] == {client: servers}
+    (item,) = [ioc for ioc in IOCExporter(restored_features).extract_iocs() if ioc.ioc_type == "ja3"]
+    assert item.value == client
+    assert all(server in item.context for server in servers)
 
 
 def test_historical_analysis_without_saved_ja3_is_unavailable(tmp_path):

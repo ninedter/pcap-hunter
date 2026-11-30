@@ -7,6 +7,7 @@ import streamlit as st
 
 from app import config as C
 from app.database.repository import CaseRepository
+from app.detectors.profiles import load_detection_profile
 from app.llm import providers as llm_providers
 from app.llm.client import fetch_models
 from app.pipeline.osint import (
@@ -30,7 +31,9 @@ from app.utils.config_manager import (
 logger = logging.getLogger(__name__)
 
 _CONFIG_INITIALIZED_KEY = "_config_defaults_initialized"
+_CONFIG_LOAD_RESULT_KEY = "_config_load_result"
 _DETECTION_PROFILE_KEY = "cfg_detection_profile"
+_PROFILE_FALLBACK_KEY = "_detection_profile_fallback"
 # Session key -> value copied from the environment because nothing was saved.
 _ENV_SEEDED_KEYS = "_env_seeded_keys"
 
@@ -268,7 +271,15 @@ def load_config() -> bool:
     cm = get_config_manager()
     try:
         saved_config = cm.load()
-        detection_profile = cm.load_saved_value(_DETECTION_PROFILE_KEY)
+        detection_profile = None
+        profile_fallback = False
+        if _DETECTION_PROFILE_KEY in cm.explicit_keys():
+            try:
+                profile_name = cm.load_saved().get(_DETECTION_PROFILE_KEY)
+                detection_profile = load_detection_profile(profile_name).name
+            except (TypeError, ValueError):
+                detection_profile = "default"
+                profile_fallback = True
 
         for ss_key, cfg_key in PERSIST_KEYS.items():
             if cfg_key in saved_config and saved_config[cfg_key] is not None:
@@ -277,11 +288,16 @@ def load_config() -> bool:
                     value = usable_stored_provider_key(cfg_key, value)
                 st.session_state[ss_key] = value
         st.session_state[_DETECTION_PROFILE_KEY] = detection_profile
+        st.session_state[_PROFILE_FALLBACK_KEY] = profile_fallback
         st.session_state[_ENV_SEEDED_KEYS] = {}
         st.session_state[_CONFIG_INITIALIZED_KEY] = True
         return True
     except Exception:
         return False
+
+
+def _load_config_from_button() -> None:
+    st.session_state[_CONFIG_LOAD_RESULT_KEY] = load_config()
 
 
 def _active_provider() -> str:
@@ -701,12 +717,14 @@ def render_config_tab():
             else:
                 st.error(st.session_state.pop("_save_config_error", None) or "Failed to save config.")
     with col_buttons[1]:
-        if st.button("Load Config"):
-            if load_config():
-                st.success("Config loaded!")
-                st.rerun()
-            else:
-                st.error("Failed to load config.")
+        st.button("Load Config", on_click=_load_config_from_button)
+        load_result = st.session_state.pop(_CONFIG_LOAD_RESULT_KEY, None)
+        if load_result is True:
+            st.success("Config loaded!")
+            if st.session_state.pop(_PROFILE_FALLBACK_KEY, False):
+                st.warning("The saved detection profile is missing or invalid. Using the default detection profile.")
+        elif load_result is False:
+            st.error("Failed to load config.")
     with col_buttons[2]:
         if st.button("Apply & Rerun"):
             st.rerun()

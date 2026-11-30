@@ -9,7 +9,7 @@ from pathlib import PurePath
 
 from app import config as C
 from app.analysis.flow_analysis import DIRECTION_OUTBOUND, classify_direction
-from app.pipeline.ja3 import lookup_ja3
+from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
 
 logger = logging.getLogger(__name__)
@@ -668,11 +668,21 @@ class ATTACKMapper:
         if not ja3_list:
             return techniques
 
-        # Family labels come only from app.pipeline.ja3.KNOWN_JA3_FINGERPRINTS.
+        # Family labels come only from app.pipeline.ja3. Ambiguous Windows-socket
+        # hashes are not malware on their own; they need the matching JA3S.
         for ja3 in ja3_list:
-            ja3_hash = ja3 if isinstance(ja3, str) else ja3.get("hash", "")
-            info = lookup_ja3(ja3_hash) if isinstance(ja3_hash, str) else None
-            if info and info.get("malware"):
+            ja3s = ""
+            if isinstance(ja3, str):
+                ja3_hash = ja3
+            elif isinstance(ja3, dict):
+                ja3_hash = str(ja3.get("hash") or ja3.get("ja3") or "")
+                ja3s = str(ja3.get("ja3s") or "")
+            else:
+                continue
+            info = lookup_ja3(ja3_hash) if ja3_hash else None
+            if not info:
+                continue
+            if info.get("malware"):
                 malware_name = str(info.get("client") or "unknown malware")
                 techniques.append(
                     TechniqueMatch(
@@ -683,6 +693,22 @@ class ATTACKMapper:
                         evidence=[f"Known malware JA3 fingerprint detected: {malware_name}"],
                     )
                 )
+                continue
+            if not info.get("ambiguous"):
+                continue
+            family = corroborated_ja3_family(ja3_hash, ja3s)
+            if not family:
+                # Low-confidence overlap with legitimate Windows clients. No technique.
+                continue
+            techniques.append(
+                TechniqueMatch(
+                    technique_id="T1071.001",
+                    technique_name="Web Protocols",
+                    tactic="command-and-control",
+                    confidence=0.7,
+                    evidence=[f"Ambiguous Windows socket JA3 corroborated by JA3S as {family}"],
+                )
+            )
 
         return techniques
 

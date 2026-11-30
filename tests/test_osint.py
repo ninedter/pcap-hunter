@@ -142,6 +142,20 @@ class TestJResponseClassification:
         assert secret not in result["_error"]
         assert "***" in result["_error"]
 
+    def test_three_character_header_key_is_redacted_in_the_stored_result(self):
+        """Settings accept any nonempty key. A 3-character header secret must not be stored."""
+        secret = "ABC"
+        exc = requests.exceptions.ConnectionError(f"upstream rejected x-apikey {secret}")
+        get = MagicMock(side_effect=exc)
+        with _patched_session(get):
+            result = _j(
+                "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8",
+                headers={"x-apikey": secret},
+            )
+        stored = json.dumps(result)
+        assert secret not in stored
+        assert "***" in result["_error"]
+
 
 class TestCachedQueryNegativeCaching:
     """_cached_query must cache clean negatives (_nodata) but never _error results."""
@@ -362,6 +376,16 @@ class TestProbeProviders:
         assert secret not in shodan["detail"]
         assert "?key=***" in shodan["detail"]
 
+    def test_rate_limited_detail_redacts_a_key_echoed_in_the_body(self):
+        secret = "shodan-secret-value"
+        get = MagicMock(return_value=_mock_response(429, {"message": f"key {secret} quota exceeded"}))
+        with _patched_session(get):
+            results = probe_providers({"SHODAN_KEY": secret})
+        shodan = next(r for r in results if r["provider"] == "Shodan")
+        assert shodan["status"] == PROBE_RESULT_RATE_LIMITED
+        assert secret not in shodan["detail"]
+        assert "quota exceeded" in shodan["detail"]
+
 
 class TestRedactSecrets:
     def test_credential_query_parameters_are_masked(self):
@@ -379,6 +403,13 @@ class TestRedactSecrets:
         redacted = redact_secrets("header x-apikey vt-secret-value rejected", ["vt-secret-value"])
         assert "vt-secret-value" not in redacted
         assert "***" in redacted
+
+    def test_one_and_two_character_keys_mask_only_whole_tokens(self):
+        redacted = redact_secrets("A category uses AB inside ABC and token AB.", ["A", "AB", "A.B"])
+        assert "category" in redacted
+        assert "ABC" in redacted
+        assert "token ***." in redacted
+        assert redacted.startswith("*** ")
 
     def test_provider_worker_log_does_not_contain_configured_keys(self, caplog):
         secret = "shodan-secret-value"

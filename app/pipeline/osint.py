@@ -36,17 +36,32 @@ _CREDENTIAL_QUERY_RE = re.compile(
 _CREDENTIAL_NAME_RE = re.compile(
     r"(?i)(?:^|[-_])(?:access[-_]?token|client[-_]?secret|api[-_]?key|apikey|authorization|password|secret|token|auth|key)$"
 )
-_MIN_LITERAL_SECRET = 6
 _REDACT_FIELDS = ("_error", "_url", "_detail", "_raw")
+# A 1- or 2-character secret must not swallow unrelated letters ("A" inside "category").
+_SHORT_SECRET = 2
+
+
+def _mask_configured_secret(text: str, secret: str) -> str:
+    """Replace one configured secret.
+
+    Values of one or two characters match only as a whole token so ``A`` does not
+    redact ``category``. Longer values are replaced wherever they occur. The
+    secret is escaped when it is used as a regular expression.
+    """
+    if len(secret) <= _SHORT_SECRET:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(secret)}(?![A-Za-z0-9])")
+        return pattern.sub("***", text)
+    return text.replace(secret, "***")
 
 
 def redact_secrets(text: str | None, secrets: Iterable[str] | None = None) -> str:
-    """Mask credential query parameters and any configured secret literals.
+    """Mask credential query parameters and any nonempty configured secret.
 
     Query names such as ``key``, ``apikey``, ``api_key``, ``token`` and
     ``access_token`` are matched case-insensitively. ``secrets`` are removed
     wherever they appear, including percent-encoded forms, so a provider that
-    puts the key in a header cannot leak it through ``str(exc)`` either.
+    puts the key in a header cannot leak it through ``str(exc)`` either. There
+    is no minimum length: settings accept any nonempty key.
 
     Args:
         text: Error, URL or log text. None is treated as empty.
@@ -63,29 +78,29 @@ def redact_secrets(text: str | None, secrets: Iterable[str] | None = None) -> st
         if not isinstance(secret, str):
             continue
         cleaned = secret.strip()
-        if len(cleaned) < _MIN_LITERAL_SECRET:
+        if not cleaned:
             continue
         literals.append(cleaned)
         encoded = quote(cleaned, safe="")
         if encoded != cleaned:
             literals.append(encoded)
     for literal in sorted(set(literals), key=len, reverse=True):
-        redacted = redacted.replace(literal, "***")
+        redacted = _mask_configured_secret(redacted, literal)
     return redacted
 
 
 def _credential_values(*sources: Mapping | None, extra: Iterable[str] | None = None) -> list[str]:
-    """Collect API-key values from request headers, query params and extras."""
+    """Collect nonempty API-key values from request headers, query params and extras."""
     found: list[str] = []
     for source in sources:
         if not isinstance(source, Mapping):
             continue
         for name, value in source.items():
-            if isinstance(value, str) and len(value) >= _MIN_LITERAL_SECRET and _CREDENTIAL_NAME_RE.search(str(name)):
-                found.append(value)
+            if isinstance(value, str) and value.strip() and _CREDENTIAL_NAME_RE.search(str(name)):
+                found.append(value.strip())
     for value in extra or ():
-        if isinstance(value, str) and len(value) >= _MIN_LITERAL_SECRET:
-            found.append(value)
+        if isinstance(value, str) and value.strip():
+            found.append(value.strip())
     return found
 
 
@@ -733,9 +748,11 @@ def probe_providers(keys: dict[str, str], timeout: float = 12.0) -> list[dict]:
         elif code in (401, 403):
             results.append({"provider": provider, "status": PROBE_RESULT_INVALID_KEY, "detail": f"HTTP {code}"})
         elif code == 429:
-            results.append(
-                {"provider": provider, "status": PROBE_RESULT_RATE_LIMITED, "detail": _rate_limit_detail(resp)}
+            detail = redact_secrets(
+                _rate_limit_detail(resp),
+                _credential_values(headers, params, extra=[api_key]),
             )
+            results.append({"provider": provider, "status": PROBE_RESULT_RATE_LIMITED, "detail": detail})
         else:
             results.append({"provider": provider, "status": PROBE_RESULT_UNREACHABLE, "detail": f"HTTP {code}"})
 

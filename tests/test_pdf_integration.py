@@ -337,6 +337,31 @@ class TestFullPDFGeneration:
         ]
         html = gen._build_html(
             report_md="# Test\n\nBody.",
+            cited_report={
+                "schema_version": 1,
+                "outcome": "resolved",
+                "summary": "Observed indicator.",
+                "claims": [
+                    {
+                        "statement": "Observed <script>alert(1)</script> indicator",
+                        "severity": "high",
+                        "confidence": "medium",
+                        "evidence_ids": ["evidence-001"],
+                        "techniques": [],
+                        "evidence": [
+                            {
+                                "id": "evidence-001",
+                                "type": "ip",
+                                "value": "198.51.100.7",
+                                "investigate_url": "/investigate",
+                            }
+                        ],
+                    }
+                ],
+                "snapshot_id": "snapshot-001",
+                "prompted_evidence_count": 1,
+                "dropped_claims": 0,
+            },
             features=realistic_features,
             osint=realistic_osint,
             yara_results=realistic_yara_results,
@@ -351,6 +376,10 @@ class TestFullPDFGeneration:
 
         # Section anchors
         assert 'id="summary"' in html
+        assert 'id="llm-claims"' in html
+        assert "evidence-001" in html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+        assert "<script>alert(1)</script>" not in html
         assert 'id="charts"' in html
         assert 'id="correlations"' in html
         assert 'id="iocs"' in html

@@ -1,3 +1,4 @@
 # Editable input constraints for local development. Container builds use locks.
 -r requirements-runtime.txt
 -r requirements-dev.txt
+-r requirements-legacy.txt

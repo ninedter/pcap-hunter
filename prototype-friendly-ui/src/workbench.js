@@ -87,6 +87,7 @@ const emptyDashboard = {
 };
 
 const emptyState = {
+  version: "",
   capture_count: 0,
   analysis_complete: false,
   active_case_id: null,

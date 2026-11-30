@@ -19,9 +19,9 @@ docker compose up -d --no-build
 curl -fsS http://127.0.0.1:8501/healthz
 ```
 
-Open <http://127.0.0.1:8501>. Compose uses `PCAP_HUNTER_IMAGE` for the UI, API, and agent worker. Keep that variable set for subsequent `docker compose` commands; `--no-build` ensures Compose does not compile Zeek or TShark locally. Case data lives in `./data`; saved settings live in `pcap-hunter-home`, with their encryption key in the separate `pcap-hunter-config-keys` volume. Stop the UI and API before backing up or restoring, and preserve both volumes together.
+Open <http://127.0.0.1:8501>. Compose uses `PCAP_HUNTER_IMAGE` for the UI, API, and agent worker. Keep that variable set for subsequent `docker compose` commands; `--no-build` ensures Compose does not compile Zeek or TShark locally. Case data lives in `./data`; saved settings live in `pcap-hunter-home`, with their encryption key in the separate `pcap-hunter-config-keys` volume. Stop the UI and API before backing up or restoring, and preserve both volumes together. Compose enables `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`, which guards only saved-case expiry in API hourly GC (persisted case evidence stays in SQLite, while raw per-run Zeek log directories still prune after 7 days on every Zeek-enabled run and raw captures/carved directories follow their own TTLs). The hourly GC sweep for old uploads, cached PDFs, and finished jobs runs only inside `pcap-hunter-api`, not in a UI-only deployment.
 
-On Linux, the agent worker needs the Docker socket's group ID. Before `docker compose up`, set `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` if the socket does not belong to group `0`. The UI can run without using the agent worker.
+On Linux, the container runs as unprivileged `uid 1000` (`gid 1000`), so make sure `./data` (or `PCAP_HUNTER_DATA_BIND`) exists and is writable by `uid 1000` before starting Compose — if your host UID is not `1000`, run a privileged ownership change such as `mkdir -p ./data && sudo chown -R 1000:1000 ./data` (or grant equivalent write access for `uid 1000` on that bind path). The agent worker also needs the Docker socket's group ID: before `docker compose up`, set `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` if the socket does not belong to group `0`. The UI can run without using the agent worker.
 
 ## Verify the published image
 

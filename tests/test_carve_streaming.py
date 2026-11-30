@@ -508,26 +508,21 @@ class TestCarveStreaming:
         import sys
 
         monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.2)
-        script = (
-            "import sys, time\n"
+        output = (
             # Complete newline-terminated record (5-byte 'hello' payload)
-            "sys.stdout.write('1700000000.0\\t1\\ttext/plain\\t5\\t68656c6c6f\\t10.0.0.5\\t203.0.113.9\\t\\t\\n')\n"
+            b"1700000000.0\t1\ttext/plain\t5\t68656c6c6f\t10.0.0.5\t203.0.113.9\t\t\n"
             # Incomplete trailing fragment: claims 100 bytes, only wrote 2 bytes ('AB'), NO newline
-            "sys.stdout.write('1700000001.0\\t2\\tapplication/octet-stream\\t100\\t4142')\n"
-            "sys.stdout.flush()\n"
-            "print('ready', file=sys.stderr, flush=True)\n"
-            "time.sleep(10)\n"
+            b"1700000001.0\t2\tapplication/octet-stream\t100\t4142"
         )
+        script = f"import os, time; os.write(1, {output!r}); time.sleep(30)"
         real_popen = subprocess.Popen
 
-        def spawn_child(cmd, **kwargs):
-            kwargs["stderr"] = subprocess.PIPE
-            proc = real_popen([sys.executable, "-c", script], **kwargs)
-            # Keep the short watchdog focused on killing a partial write, even
-            # when a busy host delays the Python child's startup.
-            with proc.stderr:
-                assert proc.stderr.readline() == "ready\n"
-            return proc
+        def spawn_child(_cmd, **kwargs):
+            child = real_popen([sys.executable, "-I", "-c", script], **kwargs)
+            # Both records arrive in one pipe write. Wait for the fixture's output
+            # without consuming it before handing the child to the real watchdog.
+            assert child.stdout.buffer.peek(1), "fixture child exited without writing the records"
+            return child
 
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),

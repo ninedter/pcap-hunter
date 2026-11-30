@@ -88,6 +88,7 @@ def parse_pcap_pyshark(
     # Fields to extract (from config)
     cmd = [
         tshark_path,
+        "-n",
         "-r",
         pcap_path,
         "-T",

@@ -42,6 +42,16 @@ def _seed(manager, **values):
     manager.save({key: value for key, value in config.items() if key in web_app.CONFIG_KEYS})
 
 
+def test_existing_saved_provider_keys_trigger_one_time_egress_policy_notice(client, manager):
+    manager.set("cfg_vt_key", "saved-provider-key")
+    config = client.get("/api/ui/bootstrap").json()["config"]
+    assert config["cfg_egress_policy"] == "offline"
+    assert config["egress_policy_upgrade_notice"] is True
+    assert "cfg_vt_key" not in config
+    manager.set("cfg_egress_policy", "offline")
+    assert client.get("/api/ui/bootstrap").json()["config"]["egress_policy_upgrade_notice"] is False
+
+
 # ── types and ranges ─────────────────────────────────────────────────────────
 
 

@@ -164,7 +164,7 @@ export function buildEvidenceCoverage(dashboard = {}) {
     { label: "DNS & TLS", status: dns && tls ? "included" : dns || tls ? "partial" : "missing", note: dns && !tls ? "DNS only" : tls && !dns ? "TLS only" : "" },
     { label: "Beaconing", status: status(hasStage(stages, /^beacon/)) },
     { label: "YARA", status: yaraRan ? "included" : yaraSkipped ? "skipped" : "missing" },
-    { label: "OSINT", status: status(hasStage(stages, /^osint/) || (Array.isArray(dashboard.osint_rows) && dashboard.osint_rows.length > 0)) },
+    { label: "OSINT", status: dashboard.egress?.policy === "offline" ? "skipped" : status(hasStage(stages, /^osint/) || (Array.isArray(dashboard.osint_rows) && dashboard.osint_rows.length > 0)), note: dashboard.egress?.policy === "offline" ? "Offline policy" : "" },
     { label: "MITRE mapping", status: status(Array.isArray(mapping.techniques)) },
   ];
 }
@@ -177,33 +177,91 @@ export const COVERAGE_STATUS_LABELS = {
 };
 
 const LLM_PROVIDER_LABELS = { lmstudio: "LM Studio", openai: "OpenAI", anthropic: "Anthropic" };
+const EGRESS_LABELS = { offline: "Offline", "intel-only": "Intel only", full: "Full" };
+
+function policyValue(value) {
+  return value === "intel-only" || value === "full" ? value : "offline";
+}
+
+function isLocalLlmEndpoint(value) {
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (["localhost", "host.docker.internal", "::1"].includes(host)) return true;
+    const ipv4 = host.split(".").map(Number);
+    if (ipv4.length === 4 && ipv4.every((part) => Number.isInteger(part) && part >= 0 && part <= 255)) {
+      return ipv4[0] === 127 || ipv4[0] === 10 || (ipv4[0] === 172 && ipv4[1] >= 16 && ipv4[1] <= 31) || (ipv4[0] === 192 && ipv4[1] === 168);
+    }
+    return /^f[cd][0-9a-f]{0,2}:/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
+export function describeEgressSkippedStages(dashboard = {}) {
+  const policy = policyValue(dashboard.egress?.policy);
+  if (!dashboard.egress?.policy) return [];
+  const skipped = [];
+  if (policy === "offline") {
+    skipped.push("OSINT skipped by Offline policy.");
+    skipped.push("rDNS skipped by Offline policy.");
+  }
+  if (dashboard.egress?.llm?.blocked || dashboard.warnings?.includes("cloud_llm_blocked_by_egress_policy")) {
+    skipped.push(`Cloud AI report skipped by ${EGRESS_LABELS[policy]} policy.`);
+  }
+  return skipped;
+}
+
+export function shouldShowEgressPolicyNotice(config = {}, dismissed = false) {
+  return Boolean(config.egress_policy_upgrade_notice && !dismissed);
+}
 
 /**
  * Run-setup summary rows bound to the saved configuration. Rows whose value
  * cannot be derived from the config are omitted rather than guessed.
  */
-export function describeRunSetup(config = {}, { includeLlm = true, totalStages = 10 } = {}) {
+export function describeRunSetup(config = {}, { includeLlm = true, totalStages = 10, egressPolicy } = {}) {
   const rows = [];
+  const policy = policyValue(egressPolicy ?? config.cfg_egress_policy);
+  const policyLabel = EGRESS_LABELS[policy];
+  const provider = String(config.cfg_llm_provider || "");
+  const { modelKey, usesSubscription } = getLlmFieldKeys(config);
+  const model = config[modelKey];
+  const providerLabel = LLM_PROVIDER_LABELS[provider] || provider;
+  const localLlm = provider === "lmstudio"
+    ? isLocalLlmEndpoint(config.cfg_llm_endpoint || "http://localhost:1234/v1")
+    : provider === "openai" && !usesSubscription && isLocalLlmEndpoint(config.cfg_openai_base_url);
+  const cloudLlmBlocked = includeLlm && Boolean(provider) && !localLlm && policy !== "full";
+  const osintAllowed = policy !== "offline";
+  const llmAllowed = includeLlm && !cloudLlmBlocked;
+  const skippedStages = [!osintAllowed && "OSINT", (includeLlm && cloudLlmBlocked) && "cloud AI report"].filter(Boolean);
   if (config.cfg_pyshark_limit !== undefined && config.cfg_pyshark_limit !== null && config.cfg_pyshark_limit !== "") {
     const limit = count(config.cfg_pyshark_limit);
     const profile = limit === 0 ? "Deep inspection" : limit <= 50000 ? "Fast triage" : "Balanced";
     rows.push({ label: "Profile", value: `${profile} · ${limit === 0 ? "no packet limit" : `first ${limit.toLocaleString()} packets`}` });
   }
-  rows.push({ label: "Pipeline", value: includeLlm ? `${totalStages} stages` : `${totalStages - 1} stages · AI report off` });
-  if (config.cfg_osint_top_ips !== undefined && config.cfg_osint_top_ips !== null && config.cfg_osint_top_ips !== "") {
+  rows.push({ label: "Network policy", value: policyLabel });
+  const activeStages = totalStages - (osintAllowed ? 0 : 1) - (llmAllowed ? 0 : 1);
+  rows.push({ label: "Pipeline", value: `${activeStages} stages${skippedStages.length ? ` · ${skippedStages.join(" and ")} skipped` : includeLlm ? "" : " · AI report off"}` });
+  if (!osintAllowed) {
+    rows.push({ label: "OSINT", value: `Skipped by ${policyLabel} policy` });
+  } else if (config.cfg_osint_top_ips !== undefined && config.cfg_osint_top_ips !== null && config.cfg_osint_top_ips !== "") {
     const top = count(config.cfg_osint_top_ips);
     rows.push({ label: "OSINT", value: top === 0 ? "All public IPs" : `Top ${top.toLocaleString()} public IPs` });
+  } else {
+    rows.push({ label: "OSINT", value: "Enabled" });
   }
+  rows.push({ label: "rDNS", value: osintAllowed ? "Enabled · top 50 public IPs" : `Skipped by ${policyLabel} policy` });
+  rows.push({ label: "AI report", value: !includeLlm ? "Off for this run" : cloudLlmBlocked ? `Cloud AI report skipped by ${policyLabel} policy` : provider ? "Enabled" : "Requested · provider set in Settings" });
   rows.push({ label: "Output", value: "Autosave to case" });
 
-  const provider = String(config.cfg_llm_provider || "");
-  const { modelKey, usesSubscription } = getLlmFieldKeys(config);
-  const model = config[modelKey];
-  const providerLabel = LLM_PROVIDER_LABELS[provider] || provider;
-  const llmHint = !provider
+  const llmHint = cloudLlmBlocked
+    ? `Cloud AI report skipped by ${policyLabel} policy. Select Full or a local endpoint in Settings.`
+    : !provider
     ? "Uses the provider saved in Settings"
     : usesSubscription
       ? [providerLabel, "subscription", model || "CLI default", config.cfg_llm_language].filter(Boolean).join(" · ")
       : [providerLabel, model, config.cfg_llm_language].filter(Boolean).join(" · ");
-  return { rows, llmHint };
+  return { rows, llmHint, llmAllowed, osintAllowed };
 }

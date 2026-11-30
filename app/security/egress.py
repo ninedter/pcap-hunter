@@ -107,6 +107,48 @@ def require_llm_egress(policy: EgressPolicy | str, provider: str, base_url: str,
     return endpoint_class
 
 
+def policy_http_client(policy: EgressPolicy | str):
+    """Build a report HTTP client that cannot redirect or proxy capture evidence.
+
+    Request and response hooks also check the concrete URL rather than trusting
+    only the configured base URL. A cloud redirect is rejected before any
+    follow-up request can be sent.
+    """
+    import httpx
+
+    selected = EgressPolicy(policy)
+
+    def check_destination(url: str) -> None:
+        if not allows(selected, EgressKind.CLOUD_LLM) and not is_local_llm_endpoint(url):
+            raise EgressDenied(f"LLM destination is blocked by the {selected.value} egress policy")
+
+    def check_request(request: httpx.Request) -> None:
+        check_destination(str(request.url))
+
+    def check_response(response: httpx.Response) -> None:
+        location = response.headers.get("location")
+        if 300 <= response.status_code < 400 and location:
+            check_destination(str(response.request.url.join(location)))
+
+    return httpx.Client(
+        follow_redirects=False,
+        trust_env=False,
+        event_hooks={"request": [check_request], "response": [check_response]},
+    )
+
+
+def egress_denial(error: BaseException) -> EgressDenied | None:
+    """Recover a policy denial wrapped by an LLM SDK connection exception."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, EgressDenied):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def defang_report_text(text: str) -> str:
     """Render capture-derived report indicators as inert, readable text.
 

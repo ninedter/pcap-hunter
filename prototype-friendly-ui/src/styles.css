@@ -1294,6 +1294,9 @@ select:focus-visible {
 .egress-choice span { display: grid; gap: 3px; }
 .egress-choice strong { color: #263b5e; font-size: 12px; }
 .egress-choice small { color: var(--muted); font-size: 11px; line-height: 1.35; }
+.egress-skip-note { margin: 12px 0; padding: 12px 15px; border: 1px solid #e8c682; border-radius: 8px; background: #fff9e9; color: #654607; }
+.egress-skip-note h2, .egress-skip-note strong { font-size: 13px; }
+.egress-skip-note ul { margin: 7px 0 0 18px; padding: 0; font-size: 12px; line-height: 1.5; }
 .setup-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 0; margin: 4px 0 14px; border: 1px solid var(--soft-line); border-radius: 9px; overflow: hidden; }
 .setup-summary > div { display: flex; flex-direction: column; gap: 5px; padding: 12px; }
 .setup-summary > div:nth-child(odd) { border-right: 1px solid var(--soft-line); }

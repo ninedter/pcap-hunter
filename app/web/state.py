@@ -953,13 +953,18 @@ def public_config() -> dict[str, Any]:
     The secret set is :data:`app.utils.config_manager.SENSITIVE_KEYS`. A second
     copy here would ship any newly added credential to the browser in clear text.
     """
-    config = get_config_manager().load()
+    manager = get_config_manager()
+    config = manager.load()
     result = {
         key: value
         for key, value in config.items()
         if key not in SENSITIVE_KEYS and key not in {"cfg_zeek_bin", "cfg_tshark_bin"}
     }
     result["configured_providers"] = {key: bool(config.get(key)) for key in SENSITIVE_KEYS}
+    prior_egress_keys = SENSITIVE_KEYS - {"cfg_openai_key"}  # the legacy key may serve local LM Studio
+    result["egress_policy_upgrade_notice"] = "cfg_egress_policy" not in getattr(
+        manager, "explicit_keys", lambda: set()
+    )() and any(config.get(key) for key in prior_egress_keys)
     return result
 
 

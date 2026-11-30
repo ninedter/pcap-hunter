@@ -799,6 +799,11 @@ def _run_llm_stage(
         )
         if result.summary_narrative:
             result.stages_run.append("llm")
+    except EgressDenied:
+        metrics["llm"]["blocked"] = True
+        result.warnings.append(WARNING_CLOUD_LLM_BLOCKED)
+        _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Blocked by egress policy")
+        return
     except Exception:
         logger.exception("Job %s: LLM stage failed", job_id)
         result.warnings.append(WARNING_LLM_FAILED)

@@ -10,6 +10,7 @@ from openai import OpenAI
 
 from app import config as C
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
+from app.security.egress import EgressPolicy, egress_denial, policy_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -1186,6 +1187,7 @@ def generate_report(
     context: dict[str, Any],
     language: str = "US English",
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """
     Generate a multi-section LLM threat report from PCAP analysis results.
@@ -1407,7 +1409,18 @@ def generate_report(
     if lang_instruction:
         msg_system += f"\n\n{lang_instruction}"
 
-    client = OpenAI(base_url=_normalize_base_url(base_url, local_compatible=True), api_key=api_key, timeout=120.0)
+    http_client = policy_http_client(egress_policy)
+    try:
+        client = OpenAI(
+            base_url=_normalize_base_url(base_url, local_compatible=True),
+            api_key=api_key,
+            timeout=120.0,
+            http_client=http_client,
+            **({"max_retries": 0} if EgressPolicy(egress_policy) is not EgressPolicy.FULL else {}),
+        )
+    except Exception:
+        http_client.close()
+        raise
 
     # --- Generate each section ---
     full_report_parts = []
@@ -1484,9 +1497,14 @@ def generate_report(
                 content = _strip_duplicate_heading(content, title_aliases)
                 full_report_parts.append(f"## {display_title}\n\n{content}")
         except Exception as e:
+            denied = egress_denial(e)
+            if denied is not None:
+                http_client.close()
+                raise denied from e
             logger.error("LLM section '%s' failed: %s", display_title, e)
             full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
 
+    http_client.close()
     if not full_report_parts:
         return "_No content returned from the model._"
 

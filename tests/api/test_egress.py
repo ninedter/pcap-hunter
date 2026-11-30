@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import socket
 import threading
@@ -15,7 +16,7 @@ import requests
 import app.api.queue as queue_mod
 from app.pipeline.progress import CallbackProgress
 from app.pipeline.runner import PipelineOptions, PipelineResult, run_pipeline
-from app.security.egress import EgressPolicy
+from app.security.egress import EgressDenied, EgressPolicy
 
 
 class _StageRepo:
@@ -80,6 +81,32 @@ def test_cloud_llm_is_rejected_before_synthesis(monkeypatch):
         "attempted": False,
         "blocked": True,
     }
+
+
+def test_redirect_block_keeps_llm_receipt_truthful(monkeypatch):
+    from app.llm import providers
+
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("lmstudio", "http://127.0.0.1:1234/v1", "local", "model", "en", 32000, False, "api_key"),
+    )
+
+    def blocked_redirect(*args, **kwargs):
+        raise EgressDenied("Cloud redirect blocked")
+
+    monkeypatch.setattr(providers, "synthesize_report", blocked_redirect)
+    result = _result()
+    queue_mod._run_llm_stage(result, {"egress_policy": "offline", "llm_enabled": True}, "j1", _StageRepo(), {}, None)
+    assert result.capture_metrics["egress"]["llm"] == {
+        "provider": "lmstudio",
+        "endpoint_class": "local",
+        "attempted": True,
+        "blocked": True,
+    }
+    assert queue_mod.WARNING_CLOUD_LLM_BLOCKED in result.warnings
+    assert queue_mod.WARNING_LLM_FAILED not in result.warnings
+    assert "llm" not in result.stages_run
 
 
 def test_osint_request_receipt_survives_provider_stage_failure(monkeypatch):
@@ -239,7 +266,34 @@ def test_offline_headless_pipeline_and_worker_stages_make_no_dns_or_http(monkeyp
 
 @pytest.mark.skipif(not shutil.which("tshark") or not shutil.which("zeek"), reason="tshark and zeek required")
 def test_offline_real_parser_pipeline_and_worker_stages_make_no_python_network_calls(monkeypatch, tmp_path):
-    """Exercise the real capture parser path with outbound Python APIs trapped."""
+    """Exercise parser children and assert every TShark call disables DNS."""
+
+    from app.pipeline import pcap_count, pyshark_pass, tls_certs
+    from app.utils import common
+
+    real_tshark = shutil.which("tshark")
+    argv_log = tmp_path / "tshark-argv.jsonl"
+    wrapper = tmp_path / "tshark-record"
+    wrapper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as output:\n"
+        "    output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"os.execv({real_tshark!r}, [{real_tshark!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    for module in (common, pcap_count, pyshark_pass, tls_certs):
+        original = module.find_bin
+
+        def recording_find_bin(name, env_key="", cfg_key="", *, original=original):
+            if name == "tshark":
+                return str(wrapper)
+            if name == "capinfos":
+                return None  # exercise the TShark packet-count fallback too
+            return original(name, env_key=env_key, cfg_key=cfg_key)
+
+        monkeypatch.setattr(module, "find_bin", recording_find_bin)
 
     def forbidden(*args, **kwargs):
         pytest.fail("offline parser or worker attempted Python DNS or HTTP")
@@ -263,6 +317,9 @@ def test_offline_real_parser_pipeline_and_worker_stages_make_no_python_network_c
     assert "pyshark_pass" in result.stages_run
     assert "zeek" in result.stages_run
     assert "carve" in result.stages_run
+    argv_rows = [json.loads(row) for row in argv_log.read_text(encoding="utf-8").splitlines()]
+    assert len(argv_rows) >= 4  # count fallback, flow pass, TLS certificates, carve
+    assert all("-n" in argv for argv in argv_rows), argv_rows
     queue_mod._run_osint_stage(result, vars(opts), "j1", _StageRepo())
     queue_mod._run_llm_stage(result, vars(opts), "j1", _StageRepo(), {}, None)
     assert result.capture_metrics["egress"]["rdns"]["lookups"] == 0

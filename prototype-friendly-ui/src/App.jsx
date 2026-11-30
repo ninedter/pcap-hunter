@@ -79,7 +79,7 @@ const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
 import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, jobOutcomeMessage, normalizeJobProgress, summarizeRunQueue, summarizeStageCoverage } from "./progress.js";
 import { formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "./uploads.js";
-import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeMappedDestinations, describeRunSetup, summarizeIndicatorCount } from "./verdict.js";
+import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
 import { aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLabel, getMapAggregationLevel, getNextMapZoom } from "./mapAggregation.js";
 import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, formatTimelineTick, formatTrafficBytes, isCurrentRoute, isMultiDayTimeline } from "./dashboardFilters.js";
 import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
@@ -202,6 +202,7 @@ const EGRESS_CHOICES = [
   { value: "intel-only", label: "Intel only", hint: "PTR and threat intel requests; cloud AI stays blocked." },
   { value: "full", label: "Full", hint: "PTR, threat intel, and cloud AI requests are allowed." },
 ];
+const EGRESS_POLICY_NOTICE_KEY = "pcap-hunter-egress-policy-upgrade-v1";
 
 function EgressReceipt({ egress }) {
   if (!egress?.policy) return <p>Network egress was not recorded for this analysis.</p>;
@@ -229,7 +230,7 @@ function Analyze({ onNavigate, workbench }) {
   const [dragActive, setDragActive] = useState(false);
   const uploadLimits = resolveCaptureLimits(workbench.upload_limits);
   const queueCount = files.length + paths.length;
-  const runSetup = describeRunSetup(workbench.config, { includeLlm, totalStages: pipelineStages.length });
+  const runSetup = describeRunSetup(workbench.config, { includeLlm, totalStages: pipelineStages.length, egressPolicy });
 
   const changeView = (nextView) => {
     setView(nextView);
@@ -308,8 +309,8 @@ function Analyze({ onNavigate, workbench }) {
               <div className="panel-title compact"><div><span className="eyebrow">Step 2</span><h2>Run setup</h2></div><button className="text-button" onClick={() => onNavigate("settings")}>Edit settings</button></div>
               <div className="setup-summary">{runSetup.rows.map(({ label, value }) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
               <EgressPolicyControl value={egressPolicy} onChange={setSelectedEgressPolicy} name="run-egress-policy" legend="Network egress for this run" />
-              <div className="stage-chips">{pipelineStages.filter((stage) => includeLlm || stage !== "LLM report").map((stage) => <span key={stage}><Check size={12} weight="bold" /> {stage}</span>)}</div>
-              <Toggle checked={includeLlm} onChange={setIncludeLlm} label="Generate AI threat report" hint={runSetup.llmHint} />
+              <div className="stage-chips">{pipelineStages.filter((stage) => (runSetup.osintAllowed || stage !== "OSINT enrichment") && (runSetup.llmAllowed || stage !== "LLM report")).map((stage) => <span key={stage}><Check size={12} weight="bold" /> {stage}</span>)}</div>
+              <Toggle checked={includeLlm} onChange={setIncludeLlm} label={includeLlm && !runSetup.llmAllowed ? "Request AI report (will be skipped)" : "Generate AI threat report"} hint={runSetup.llmHint} />
               <div className="privacy-note"><ShieldCheck size={21} weight="duotone" /><span><strong>Durable background run</strong><small>Analysis survives a page reload and completed evidence is autosaved.</small></span></div>
               <button className="button primary full" disabled={submitting || !queueCount} onClick={startRun}><Play size={18} weight="fill" /> {submitting ? "Submitting…" : `Analyze ${queueCount > 1 ? `${queueCount} captures` : "capture"}`}</button>
             </section>
@@ -369,6 +370,7 @@ function Findings({ onNavigate, workbench }) {
   const evidenceRows = dashboard.evidence || [];
   const indicators = summarizeIndicatorCount(evidenceRows, dashboard.evidence_total);
   const verdict = deriveFindingsVerdict({ loading: workbench.loading, loaded: workbench.loaded, error: workbench.error, hasAnalysis: Boolean(workbench.analysis_complete || workbench.active_analysis_id), dashboard });
+  const skippedByPolicy = describeEgressSkippedStages(dashboard);
   const VerdictIcon = verdictIcons[verdict.tone] || Pulse;
   const summaryMetrics = [
     { label: "Packets", value: dashboard.packets, icon: Copy }, { label: "Flows", value: dashboard.flows, icon: ArrowsLeftRight },
@@ -380,6 +382,7 @@ function Findings({ onNavigate, workbench }) {
       <PageHeading title="Findings" description={`${workbench.capture_count} ${workbench.capture_count === 1 ? "capture" : "captures"} · ${workbench.analysis_complete ? "Analysis complete" : "Waiting for analysis"} · ${summarizeStageCoverage(dashboard.stages).available} stages recorded`} actions={<button className="button secondary" onClick={() => onNavigate("reports")}><FileText size={17} /> Open report</button>} />
       <SearchPanel query={query} setQuery={setQuery} evidenceType={evidenceType} setEvidenceType={setEvidenceType} items={evidenceRows} totalCount={dashboard.evidence_total} onResult={(item) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: item.value })} />
       <section className={`risk-summary tone-${verdict.tone}`} aria-live="polite" aria-busy={verdict.state === "loading"}><VerdictIcon size={51} aria-hidden="true" /><div><h2>{verdict.title}</h2><p>{verdict.detail}</p>{verdict.state === "verdict" && <button className="text-button" onClick={() => onNavigate("investigate")}>Why this verdict?</button>}{verdict.state === "empty" && <button className="text-button" onClick={() => onNavigate("analyze")}>Analyze a capture</button>}{verdict.state === "error" && <button className="text-button" onClick={workbench.refresh}>Retry loading</button>}</div>{verdict.state === "verdict" && <span className="coverage-badge">{summarizeStageCoverage(dashboard.stages).available}/{pipelineStages.length} stages recorded</span>}</section>
+      {skippedByPolicy.length > 0 && <section className="panel egress-skip-note" role="status"><h2>Stages skipped by network policy</h2><ul>{skippedByPolicy.map((item) => <li key={item}>{item}</li>)}</ul></section>}
       <section className="metric-grid">{summaryMetrics.map(({ label, value, icon: Icon }) => <article className="metric" key={label}><span className="metric-icon"><Icon size={29} weight="duotone" /></span><span className="metric-value">{value}</span><span className="metric-label">{label}</span></article>)}</section>
       <section className="recommended-section"><h2>Recommended next steps</h2><div className="recommended-list">
         <article className="recommended-row"><span className="step-icon"><ChartPieSlice size={23} /></span><div className="step-copy"><h3>Review capture coverage</h3><p>Confirm the batch covers the expected time range and endpoints.</p></div><button className="button primary" onClick={() => onNavigate("investigate", { investigateTab: "mitre", mitreView: "coverage" })}>Review coverage</button></article>
@@ -909,7 +912,8 @@ function Reports({ workbench }) {
   const providerText = llmKeys.usesSubscription ? `${provider} · subscription` : provider;
   const indicators = summarizeIndicatorCount(dashboard.evidence, dashboard.evidence_total);
   const coverage = buildEvidenceCoverage(dashboard);
-  const report = dashboard.report || "No AI narrative has been generated for the active analysis. Deterministic findings and exports remain available.";
+  const skippedByPolicy = describeEgressSkippedStages(dashboard);
+  const report = dashboard.report || skippedByPolicy.find((item) => item.startsWith("Cloud AI report")) || "No AI narrative has been generated for the active analysis. Deterministic findings and exports remain available.";
   const downloadPdf = () => {
     if (!workbench.active_case_id) return;
     const link = document.createElement("a");
@@ -925,7 +929,7 @@ function Reports({ workbench }) {
     ["Analysis evidence · JSON", "Export dashboard metrics, evidence, flows, and detector summaries.", () => exportSaved("json")],
     ["IOC inventory · CSV", "Export the active evidence inventory for triage and handoff.", () => exportSaved("csv")],
   ];
-  return <div className="screen">{exportError && <div className="error-notice" role="alert">{exportError}</div>}{exportBusy && <div role="status">Preparing the complete saved evidence export…</div>}<PageHeading title="Reports" description="Turn deterministic evidence into a narrative or machine-readable handoff." actions={<span className="provider-summary"><Sparkle size={17} /> {providerText} · {model || "default model"} · {config.cfg_llm_language || "US English"}</span>} /><SegmentedTabs items={[{ id: "report", label: "AI threat report", icon: Brain }, { id: "exports", label: "Exports", icon: DownloadSimple }]} active={tab} onChange={setTab} label="Report workspace" />{tab === "report" ? <div className="report-layout"><article className="panel report-document"><div className="report-head"><div><span className="eyebrow">Saved with the active analysis</span><h2>PCAP analysis report</h2><p>{workbench.capture_count} captures · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators{indicators.capped ? ` (${indicators.loaded.toLocaleString()} loaded in the workbench)` : ""}</p></div><div className="report-actions"><button className="button secondary" onClick={workbench.refresh}><ClockCounterClockwise size={17} /> Refresh</button><button className="button primary" disabled={!workbench.active_case_id} onClick={downloadPdf}><FileArrowDown size={17} /> Download PDF</button></div></div><div className="report-body actual-report"><ReportMarkdown>{report}</ReportMarkdown></div></article><aside className="report-sidebar"><section className="panel"><h2>Evidence coverage</h2><div className="coverage-list">{coverage.map(({ label, status, note }) => <div key={label}><span>{status === "included" ? <CheckCircle size={16} weight="fill" /> : <WarningCircle size={16} />}{label}</span><strong>{COVERAGE_STATUS_LABELS[status]}{note ? ` · ${note}` : ""}</strong></div>)}</div></section><section className="panel"><h2>Network egress</h2><EgressReceipt egress={dashboard.egress} /></section>{dashboard.report_egress && <section className="panel"><h2>Report regeneration egress</h2><EgressReceipt egress={dashboard.report_egress} /></section>}<section className="panel"><h2>Report configuration</h2><div className="setup-summary"><div><span>Provider</span><strong>{providerText}</strong></div><div><span>Model</span><strong>{model || "Default"}</strong></div><div><span>Language</span><strong>{config.cfg_llm_language || "US English"}</strong></div><div><span>Context</span><strong>{config.cfg_llm_unlimited_context ? "Unlimited" : `${config.cfg_llm_context_window || 32000} tokens`}</strong></div></div></section></aside></div> : <div className="export-grid">{exportItems.map(([title, copy, action]) => <article className="panel export-card" key={title}><span><FileArrowDown size={25} weight="duotone" /></span><div><h2>{title}</h2><p>{copy}</p></div><button className="button secondary" onClick={action}>Download<DownloadSimple size={16} /></button></article>)}</div>}</div>;
+  return <div className="screen">{exportError && <div className="error-notice" role="alert">{exportError}</div>}{exportBusy && <div role="status">Preparing the complete saved evidence export…</div>}<PageHeading title="Reports" description="Turn deterministic evidence into a narrative or machine-readable handoff." actions={<span className="provider-summary"><Sparkle size={17} /> {providerText} · {model || "default model"} · {config.cfg_llm_language || "US English"}</span>} /><SegmentedTabs items={[{ id: "report", label: "AI threat report", icon: Brain }, { id: "exports", label: "Exports", icon: DownloadSimple }]} active={tab} onChange={setTab} label="Report workspace" />{tab === "report" ? <div className="report-layout"><article className="panel report-document"><div className="report-head"><div><span className="eyebrow">Saved with the active analysis</span><h2>PCAP analysis report</h2><p>{workbench.capture_count} captures · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators{indicators.capped ? ` (${indicators.loaded.toLocaleString()} loaded in the workbench)` : ""}</p></div><div className="report-actions"><button className="button secondary" onClick={workbench.refresh}><ClockCounterClockwise size={17} /> Refresh</button><button className="button primary" disabled={!workbench.active_case_id} onClick={downloadPdf}><FileArrowDown size={17} /> Download PDF</button></div></div><div className="report-body actual-report">{skippedByPolicy.length > 0 && <div className="egress-skip-note" role="status"><strong>Stages skipped by network policy</strong><ul>{skippedByPolicy.map((item) => <li key={item}>{item}</li>)}</ul></div>}<ReportMarkdown>{report}</ReportMarkdown></div></article><aside className="report-sidebar"><section className="panel"><h2>Evidence coverage</h2><div className="coverage-list">{coverage.map(({ label, status, note }) => <div key={label}><span>{status === "included" ? <CheckCircle size={16} weight="fill" /> : <WarningCircle size={16} />}{label}</span><strong>{COVERAGE_STATUS_LABELS[status]}{note ? ` · ${note}` : ""}</strong></div>)}</div></section><section className="panel"><h2>Network egress</h2><EgressReceipt egress={dashboard.egress} /></section>{dashboard.report_egress && <section className="panel"><h2>Report regeneration egress</h2><EgressReceipt egress={dashboard.report_egress} /></section>}<section className="panel"><h2>Report configuration</h2><div className="setup-summary"><div><span>Provider</span><strong>{providerText}</strong></div><div><span>Model</span><strong>{model || "Default"}</strong></div><div><span>Language</span><strong>{config.cfg_llm_language || "US English"}</strong></div><div><span>Context</span><strong>{config.cfg_llm_unlimited_context ? "Unlimited" : `${config.cfg_llm_context_window || 32000} tokens`}</strong></div></div></section></aside></div> : <div className="export-grid">{exportItems.map(([title, copy, action]) => <article className="panel export-card" key={title}><span><FileArrowDown size={25} weight="duotone" /></span><div><h2>{title}</h2><p>{copy}</p></div><button className="button secondary" onClick={action}>Download<DownloadSimple size={16} /></button></article>)}</div>}</div>;
 }
 
 function ExportCards({ items }) {
@@ -1195,6 +1199,13 @@ function LogsSettings({ jobs = [] }) {
 
 export function App() {
   const workbench = useWorkbench();
+  const [egressNoticeDismissed, setEgressNoticeDismissed] = useState(() => {
+    try { return window.localStorage.getItem(EGRESS_POLICY_NOTICE_KEY) === "dismissed"; } catch { return false; }
+  });
+  const dismissEgressNotice = () => {
+    try { window.localStorage.setItem(EGRESS_POLICY_NOTICE_KEY, "dismissed"); } catch { /* storage may be unavailable */ }
+    setEgressNoticeDismissed(true);
+  };
   const validScreens = ["analyze", "dashboard", "findings", "investigate", "reports", "cases", "settings"];
   const pathScreen = () => { const candidate = window.location.pathname.split("/").filter(Boolean)[0] || "analyze"; return validScreens.includes(candidate) ? candidate : "analyze"; };
   const [screen, setScreen] = useState(pathScreen);
@@ -1224,5 +1235,5 @@ export function App() {
     if (screen === "settings") return <Settings workbench={workbench} />;
     return <Findings onNavigate={navigate} workbench={workbench} />;
   };
-  return <div className="app-shell"><Header onNavigate={navigate} workbench={workbench} /><Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} /><main className="main-content">{workbench.error && <div className="global-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><span>{workbench.error}</span><button onClick={workbench.refresh}>Retry</button></div>}<Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>{renderScreen()}</Suspense></main></div>;
+  return <div className="app-shell"><Header onNavigate={navigate} workbench={workbench} /><Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} /><main className="main-content">{workbench.error && <div className="global-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><span>{workbench.error}</span><button onClick={workbench.refresh}>Retry</button></div>}{shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && <Notice tone="warning" onClose={dismissEgressNotice}>Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS, and cloud AI reports will be skipped. <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>Choose a policy in Settings</button></Notice>}<Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>{renderScreen()}</Suspense></main></div>;
 }

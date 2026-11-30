@@ -195,8 +195,9 @@ class IOCExporter:
         if not record:
             return "Carved file"
         parts = ["Zeek files.log"]
-        if record.get("fuid"):
-            parts.append(f"fuid={record['fuid']}")
+        fuids = record.get("fuids") or ([record["fuid"]] if record.get("fuid") else [])
+        if fuids:
+            parts.append("fuid=" + ",".join(str(fuid) for fuid in fuids))
         if record.get("conn_uids"):
             parts.append("conn_uids=" + ",".join(str(uid) for uid in record["conn_uids"]))
         if record.get("tx_hosts"):

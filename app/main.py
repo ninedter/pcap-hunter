@@ -768,7 +768,7 @@ with tab_progress:
             beacon_df = get_df_state("beacon_df")
             try:
                 from app.analysis.correlation import correlate_indicators
-                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
 
                 correlations = correlate_indicators(
                     features=features,
@@ -781,7 +781,10 @@ with tab_progress:
                 st.session_state["correlations"] = correlations
 
                 if features.get("flows"):
-                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(features["flows"])
+                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
+                        features["flows"],
+                        http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables")),
+                    )
                     st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
@@ -846,7 +849,7 @@ with tab_progress:
             # Post-analysis
             try:
                 from app.analysis.correlation import correlate_indicators
-                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
 
                 correlations = correlate_indicators(
                     features=features,
@@ -859,7 +862,10 @@ with tab_progress:
                 st.session_state["correlations"] = correlations
 
                 if features.get("flows"):
-                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(features["flows"])
+                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
+                        features["flows"],
+                        http_rows=http_rows_for_asymmetry(features, zeek_tables),
+                    )
                     st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
@@ -911,10 +917,14 @@ with tab_progress:
         if not llm_done:
             if not llm_skip:
                 with st.spinner(f"Generating LLM report via {provider_label}\u2026"):
-                    zeek_json = {
-                        name: (df.to_dict(orient="records") if isinstance(df, pd.DataFrame) else [])
-                        for name, df in zeek_tables.items()
-                    }
+                    from app.pipeline.zeek import redact_zeek_tables
+
+                    zeek_json = redact_zeek_tables(
+                        {
+                            name: (df.to_dict(orient="records") if isinstance(df, pd.DataFrame) else [])
+                            for name, df in zeek_tables.items()
+                        }
+                    )
                     beacon_rows = []
                     try:
                         if isinstance(beacon_df, pd.DataFrame):

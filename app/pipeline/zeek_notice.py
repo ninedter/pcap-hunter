@@ -12,6 +12,8 @@ from typing import Any
 
 import pandas as pd
 
+from app.pipeline.zeek import parse_zeek_timestamp
+
 # Substrings that mark a notice as an exploit, malware hit, or injection.
 # Matched on the lower-cased note name.
 _CRITICAL_TOKENS = (
@@ -39,6 +41,15 @@ _LOW_PREFIXES = ("CaptureLoss::", "PacketFilter::", "Weird::")
 
 ACTIONABLE_SEVERITIES = frozenset({"critical", "high", "medium"})
 
+# Zeek's notice model does not say which endpoint is at fault. These families
+# do: scanners and "*Attacker" notices are the originator; certificate and
+# "*Victim" notices describe the responder. Everything else is context and
+# must not add a threat score to both addresses.
+_ACTOR_PREFIXES = ("Scan::",)
+_ACTOR_TOKENS = ("attacker", "bruteforc", "password_guess", "heartbleed")
+_VICTIM_PREFIXES = ("SSL::", "TLS::")
+_VICTIM_TOKENS = ("victim", "certificate")
+
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
@@ -64,6 +75,27 @@ def notice_severity(note: str) -> str:
     if text.startswith(_LOW_PREFIXES):
         return "low"
     return "info"
+
+
+def notice_role(note: str) -> str:
+    """Attribute a notice to the actor, the affected endpoint, or neither.
+
+    Args:
+        note: ``note`` field from notice.log.
+
+    Returns:
+        ``actor`` (score the originator), ``victim`` (score the responder),
+        or ``contextual`` (keep the finding, do not score either address).
+    """
+    text = str(note or "").strip()
+    lowered = text.lower()
+    if not text:
+        return "contextual"
+    if text.startswith(_ACTOR_PREFIXES) or any(token in lowered for token in _ACTOR_TOKENS):
+        return "actor"
+    if text.startswith(_VICTIM_PREFIXES) or any(token in lowered for token in _VICTIM_TOKENS):
+        return "victim"
+    return "contextual"
 
 
 def _blank(value: Any) -> bool:
@@ -114,13 +146,13 @@ def analyze_notices(notice_log: pd.DataFrame | None) -> dict[str, Any]:
         src = _endpoint(row, "src", "id.orig_h")
         dst = _endpoint(row, "dst", "id.resp_h")
         key = (note, src, dst)
-        ts = row.get("ts")
-        ts_value = float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+        ts_value = parse_zeek_timestamp(row.get("ts"))
         current = grouped.get(key)
         if current is None:
             grouped[key] = {
                 "note": note,
                 "severity": notice_severity(note),
+                "role": notice_role(note),
                 "src": src,
                 "dst": dst,
                 "uid": _text(row.get("uid")),

@@ -56,10 +56,18 @@ def test_extracts_present_hashes_and_endpoints_and_skips_unset():
     assert sha1_only["conn_uids"] == ["C3", "C4"]
 
 
-def test_duplicate_hash_triple_is_kept_once():
+def test_repeated_transfer_merges_provenance_for_the_same_digest():
     row = {"fuid": "F1", "sha256": "ab" * 32, "conn_uids": ["C1"], "tx_hosts": ["10.0.0.1"], "rx_hosts": ["10.0.0.2"]}
-    files = extract_file_hashes(pd.DataFrame([row, dict(row, fuid="F2")]))["files"]
+    again = dict(row, fuid="F2", conn_uids=["C9"], tx_hosts=["10.9.9.9"], rx_hosts=["10.8.8.8"], md5="cd" * 16)
+    files = extract_file_hashes(pd.DataFrame([row, again]))["files"]
     assert len(files) == 1
+    assert files[0]["fuids"] == ["F1", "F2"]
+    assert files[0]["fuid"] == "F1"
+    assert files[0]["conn_uids"] == ["C1", "C9"]
+    assert files[0]["tx_hosts"] == ["10.0.0.1", "10.9.9.9"]
+    assert files[0]["rx_hosts"] == ["10.0.0.2", "10.8.8.8"]
+    assert files[0]["md5"] == "cd" * 16
+    assert files[0]["hash"] == "ab" * 32
 
 
 def test_missing_log_is_empty():

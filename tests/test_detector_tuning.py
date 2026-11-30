@@ -61,32 +61,34 @@ def test_perfect_web_timer_stays_above_the_attack_gate():
     assert _score([flow]) >= 0.7
 
 
-def test_recycled_pool_is_not_fast_flux_and_a_growing_set_still_is():
-    def answers(domain: str, count: int, addresses) -> list[DNSRecord]:
+def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
+    """A bounded pool is context. It suppresses flux only with a non-flux TTL.
+
+    The malicious shape was fixed before the penalty change: 16 addresses
+    introduced in the first half, TTL 30, about 28 address changes per minute.
+    The benign shape is the six-address TTL 120 rotation, not that series.
+    """
+
+    def records(domain: str, rows: list[tuple[float, list[str], int]]) -> list[DNSRecord]:
         return [
-            DNSRecord(
-                ts=float(i),
-                src=CLIENT,
-                dst="10.17.0.1",
-                query=domain,
-                qtype="A",
-                answers=[addresses(i)],
-                ttls=[30],
-            )
-            for i in range(count)
+            DNSRecord(ts=ts, src=CLIENT, dst="10.17.0.1", query=domain, qtype="A", answers=answers, ttls=[ttl])
+            for ts, answers, ttl in rows
         ]
 
-    recycled = detect_fast_flux(
-        answers("assets.cdn.test", 40, lambda i: f"198.51.100.{(i % 16) + 1}"),
-        "assets.cdn.test",
-    )
-    growing = detect_fast_flux(
-        answers("relay.flux.test", 16, lambda i: f"198.51.100.{i + 1}"),
-        "relay.flux.test",
-    )
-    assert recycled.is_fast_flux is False
-    assert "stable address pool" in recycled.reason
-    assert growing.is_fast_flux is True
+    fixed_rows = []
+    pool = [f"203.0.113.{i + 1}" for i in range(16)]
+    for i in range(8):
+        fixed_rows.append((float(i), pool[i * 2 : i * 2 + 2], 30))
+    for i in range(8):
+        fixed_rows.append((float(8 + i), pool[i * 2 : i * 2 + 2], 30))
+    fixed = detect_fast_flux(records("pool.flux.test", fixed_rows), "pool.flux.test")
+    assert fixed.is_fast_flux is True
+    assert "stable address pool" in fixed.reason
+
+    stable_rows = [(float(i * 2), [f"198.51.100.{(i % 6) + 1}"], 120) for i in range(24)]
+    stable = detect_fast_flux(records("edge.cdn.test", stable_rows), "edge.cdn.test")
+    assert stable.is_fast_flux is False
+    assert "ttl outside the fast-flux band" in stable.reason
 
 
 def _pair(dst: str, outbound: int) -> list[dict]:
@@ -120,3 +122,17 @@ def test_one_named_host_upload_is_not_suspicious_and_a_raw_upload_is():
 
     literal = [dict(http[0], host=EXAMPLE_IP)]
     assert detect_flow_asymmetry(_pair(EXAMPLE_IP, 48_000_000), http_rows=literal)[0].is_suspicious is True
+
+    huge = [
+        {
+            "id.orig_h": CLIENT,
+            "id.resp_h": "93.184.216.36",
+            "method": "POST",
+            "host": "drop.unknown.test",
+            "status_code": 200,
+            "uri": "/put",
+        }
+    ]
+    theft = detect_flow_asymmetry(_pair("93.184.216.36", 180_000_000), http_rows=huge)
+    assert theft[0].is_suspicious is True
+    assert "single named-host upload" not in theft[0].reason

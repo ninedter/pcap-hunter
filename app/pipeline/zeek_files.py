@@ -61,39 +61,95 @@ def preferred_hash(record: dict[str, Any]) -> str:
     return str(record.get("sha256") or record.get("sha1") or record.get("md5") or "")
 
 
+def _union(existing: list[str], extra: list[str]) -> None:
+    for item in extra:
+        if item not in existing:
+            existing.append(item)
+
+
+def _blank_record(row: dict[str, Any], hashes: dict[str, str]) -> dict[str, Any]:
+    fuid = _text(row.get("fuid"))
+    record = {
+        "fuid": fuid,
+        "fuids": [fuid] if fuid else [],
+        "md5": hashes["md5"],
+        "sha1": hashes["sha1"],
+        "sha256": hashes["sha256"],
+        "conn_uids": _as_list(row.get("conn_uids")),
+        "tx_hosts": _as_list(row.get("tx_hosts")),
+        "rx_hosts": _as_list(row.get("rx_hosts")),
+        "mime_type": _text(row.get("mime_type")),
+        "filename": _text(row.get("filename")),
+        "source": _text(row.get("source")),
+    }
+    record["hash"] = preferred_hash(record)
+    return record
+
+
+def _merge_file(record: dict[str, Any], extra: dict[str, Any]) -> None:
+    """Union provenance and fill hashes the first sighting did not have."""
+    _union(record["fuids"], extra.get("fuids") or [])
+    if not record.get("fuid") and record["fuids"]:
+        record["fuid"] = record["fuids"][0]
+    for name in _HASH_LENGTHS:
+        if not record.get(name) and extra.get(name):
+            record[name] = extra[name]
+    _union(record["conn_uids"], extra.get("conn_uids") or [])
+    _union(record["tx_hosts"], extra.get("tx_hosts") or [])
+    _union(record["rx_hosts"], extra.get("rx_hosts") or [])
+    record["hash"] = preferred_hash(record)
+
+
 def extract_file_hashes(files_log: pd.DataFrame | None) -> dict[str, Any]:
     """Collect files.log rows that carry at least one hash.
+
+    Repeated transfers of the same digest collapse to one record. Connection
+    ids, hosts, and file uids from later rows are unioned onto it so IOC
+    export keeps every observation.
 
     Args:
         files_log: Parsed files.log, or None when Zeek did not write one.
 
     Returns:
-        ``files``: one dict per file with md5/sha1/sha256 (empty string when
-        absent), ``conn_uids``, ``tx_hosts``, ``rx_hosts``, and ``hash`` set
-        to the preferred algorithm. Rows with no usable hash are dropped.
+        ``files``: one dict per distinct file. ``hash`` is the preferred
+        algorithm. ``fuids`` lists every file uid seen for that digest.
     """
-    files: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    records: list[dict[str, Any]] = []
+    parent: list[int] = []
+    hash_owner: dict[str, int] = {}
+
+    def _find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
     for row in _rows(files_log):
         hashes = {name: _hash_hex(row.get(name), length) for name, length in _HASH_LENGTHS.items()}
-        if not any(hashes.values()):
+        keys = [value for value in hashes.values() if value]
+        if not keys:
             continue
-        identity = (hashes["md5"], hashes["sha1"], hashes["sha256"])
-        if identity in seen:
+        record = _blank_record(row, hashes)
+        index = len(records)
+        records.append(record)
+        parent.append(index)
+        for key in keys:
+            owner = hash_owner.get(key)
+            if owner is None:
+                hash_owner[key] = index
+            else:
+                parent[_find(index)] = _find(owner)
+                hash_owner[key] = _find(owner)
+
+    grouped: dict[int, dict[str, Any]] = {}
+    order: list[int] = []
+    for index, record in enumerate(records):
+        root = _find(index)
+        current = grouped.get(root)
+        if current is None:
+            grouped[root] = record
+            order.append(root)
             continue
-        seen.add(identity)
-        record = {
-            "fuid": _text(row.get("fuid")),
-            "md5": hashes["md5"],
-            "sha1": hashes["sha1"],
-            "sha256": hashes["sha256"],
-            "conn_uids": _as_list(row.get("conn_uids")),
-            "tx_hosts": _as_list(row.get("tx_hosts")),
-            "rx_hosts": _as_list(row.get("rx_hosts")),
-            "mime_type": _text(row.get("mime_type")),
-            "filename": _text(row.get("filename")),
-            "source": _text(row.get("source")),
-        }
-        record["hash"] = preferred_hash(record)
-        files.append(record)
+        _merge_file(current, record)
+    files = [grouped[index] for index in order]
     return {"files": files, "alerts": {"file_count": len(files)}}

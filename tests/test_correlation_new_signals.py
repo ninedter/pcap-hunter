@@ -82,12 +82,13 @@ def test_http_and_notice_signals_attach_to_the_public_destination():
     found = _by_indicator(correlate_indicators(features=features))
     ip = found[EXAMPLE_IP]
     names = {signal.name for signal in ip.signals}
-    assert names == {"http_ip_host", "http_suspicious_ua", "http_periodic_post", "http_basic_auth", "zeek_notice"}
+    # The port scan's actor is the private source. The public destination is
+    # the victim and must not inherit the notice score. The HTTP observations
+    # are still attached, and on their own they stay below a high verdict.
+    assert names == {"http_ip_host", "http_suspicious_ua", "http_periodic_post", "http_basic_auth"}
     assert all(isinstance(signal, CorrelationSignal) for signal in ip.signals)
-    notice = next(signal for signal in ip.signals if signal.name == "zeek_notice")
-    assert notice.value == "Scan::Port_Scan"
-    assert notice.score == 0.75
-    assert notice.source == "zeek_notice"
+    assert ip.verdict not in {"high", "critical"}
+    assert ip.composite_score < 0.55
     domain = found["login.service.test"]
     assert domain.signals[0].name == "http_basic_auth"
     assert "10.17.0.5" not in found

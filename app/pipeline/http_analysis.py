@@ -23,12 +23,36 @@ from typing import Any
 import pandas as pd
 
 from app.pipeline.beacon import jitter_score, periodicity_score
+from app.pipeline.zeek import parse_zeek_timestamp
 
 # Same consumer gate as beacon correlation (score > 0.5). The web-port prior
 # is intentionally not applied: it would hide the periodic posts this detector
 # exists to report.
 POST_PERIOD_THRESHOLD = 0.5
 POST_MIN_SAMPLES = 4
+
+# Retained findings are what correlation and the saved analysis keep. Caps
+# stop a 200k-row log from storing one finding per destination or agent.
+MAX_HTTP_FINDINGS = 200
+MAX_POST_GROUPS = 4096
+MAX_POST_TIMESTAMPS = 256
+MAX_TRACKED_USER_AGENTS = 4096
+
+_HTTP_COLUMNS = (
+    "ts",
+    "uid",
+    "id.orig_h",
+    "id.resp_h",
+    "id_orig_h",
+    "id_resp_h",
+    "method",
+    "host",
+    "uri",
+    "user_agent",
+    "username",
+    "password",
+    "status_code",
+)
 
 # A capture this small has no population against which a UA can be "rare".
 RARE_UA_MIN_REQUESTS = 20
@@ -81,14 +105,35 @@ def _text(value: Any) -> str:
     return str(value).strip()
 
 
-def _rows(frame: pd.DataFrame | None) -> list[dict[str, Any]]:
+def _iter_rows(frame: pd.DataFrame | None):
+    """Yield the columns these detectors read, without copying the whole log."""
     if frame is None or not isinstance(frame, pd.DataFrame) or frame.empty:
-        return []
-    return frame.to_dict("records")
+        return
+    columns = [name for name in _HTTP_COLUMNS if name in frame.columns]
+    if not columns:
+        return
+    subset = frame.loc[:, columns]
+    for values in subset.itertuples(index=False, name=None):
+        yield dict(zip(columns, values))
 
 
 def _endpoint(row: dict[str, Any], key: str) -> str:
     return _text(row.get(key)) or _text(row.get(key.replace(".", "_")))
+
+
+def _username_present(value: Any) -> bool:
+    """True when Zeek parsed a Basic username, including an empty one.
+
+    A missing JSON key and a TSV unset ``-`` are not a credential. ``""`` is:
+    Zeek emits that for ``Authorization: Basic`` with an empty user.
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, float) and math.isnan(value):
+        return False
+    if isinstance(value, str) and value.strip() in {"-", "(empty)"}:
+        return False
+    return isinstance(value, str)
 
 
 def _ua_reason(user_agent: str, *, rare: bool) -> str:
@@ -110,21 +155,26 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
     Returns:
         Finding lists (``ip_literal_hosts``, ``suspicious_user_agents``,
         ``periodic_posts``, ``basic_auth``) and an ``alerts`` count dict.
-        Each list is de-duplicated on its corpus identity.
+        Each list is de-duplicated on its corpus identity and capped.
     """
-    rows = _rows(http_log)
     ip_hosts: list[dict[str, Any]] = []
     seen_ip: set[tuple[str, str, str]] = set()
     basic: list[dict[str, Any]] = []
     seen_basic: set[tuple[str, str, str]] = set()
-    ua_rows: list[tuple[str, str, str]] = []
-    posts: dict[tuple[str, str, str], list[float]] = {}
+    ua_counts: dict[str, int] = {}
+    ua_endpoints: dict[str, tuple[str, str]] = {}
+    tool_ids: list[tuple[str, str, str]] = []
+    seen_tool: set[tuple[str, str, str]] = set()
+    total_requests = 0
+    posts: dict[tuple[str, str, str, str], list[float]] = {}
+    post_hosts: dict[tuple[str, str, str, str], str] = {}
 
-    for row in rows:
+    for row in _iter_rows(http_log):
         src = _endpoint(row, "id.orig_h")
         dst = _endpoint(row, "id.resp_h")
         host = _text(row.get("host"))
-        if host_is_ip_literal(host):
+        total_requests += 1
+        if host_is_ip_literal(host) and len(ip_hosts) < MAX_HTTP_FINDINGS:
             identity = (src, dst, host.lower())
             if identity not in seen_ip:
                 seen_ip.add(identity)
@@ -139,8 +189,8 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                     }
                 )
 
-        username = _text(row.get("username"))
-        if username:
+        # Key presence, not truthiness: an empty parsed username is still Basic.
+        if "username" in row and _username_present(row.get("username")) and len(basic) < MAX_HTTP_FINDINGS:
             basic_key = (src, dst, host.lower())
             if basic_key not in seen_basic:
                 seen_basic.add(basic_key)
@@ -149,35 +199,46 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                         "src": src,
                         "dst": dst,
                         "host": host,
-                        "username": username,
+                        "username": "" if _blank(row.get("username")) else _text(row.get("username")),
                         "uid": _text(row.get("uid")),
                         # Presence only. The secret is not copied out of the log.
                         "password_present": not _blank(row.get("password")),
                     }
                 )
 
-        ua_rows.append((src, dst, _text(row.get("user_agent"))))
+        agent = _text(row.get("user_agent"))
+        if agent in ua_counts or len(ua_counts) < MAX_TRACKED_USER_AGENTS:
+            ua_counts[agent] = ua_counts.get(agent, 0) + 1
+            ua_endpoints.setdefault(agent, (src, dst))
+        if _ua_reason(agent, rare=False) and len(tool_ids) < MAX_HTTP_FINDINGS:
+            tool_identity = (src, dst, agent)
+            if tool_identity not in seen_tool:
+                seen_tool.add(tool_identity)
+                tool_ids.append(tool_identity)
 
         if _text(row.get("method")).upper() == "POST":
             uri = _text(row.get("uri")) or "/"
-            ts = row.get("ts")
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-                posts.setdefault((src, dst, uri), []).append(float(ts))
+            # Virtual hosts on one IP are different series. A missing Host stays
+            # an explicit empty key so it is not merged into a named host.
+            group = (src, dst, host.lower(), uri)
+            stamp = parse_zeek_timestamp(row.get("ts"))
+            if stamp is None:
+                continue
+            bucket = posts.get(group)
+            if bucket is None:
+                if len(posts) >= MAX_POST_GROUPS:
+                    continue
+                posts[group] = [stamp]
+                post_hosts[group] = host
+            elif len(bucket) < MAX_POST_TIMESTAMPS:
+                bucket.append(stamp)
 
-    ua_counts: dict[str, int] = {}
-    for _, _, agent in ua_rows:
-        ua_counts[agent] = ua_counts.get(agent, 0) + 1
-    total = len(ua_rows)
     dominant = max(ua_counts.values()) if ua_counts else 0
-    population = total >= RARE_UA_MIN_REQUESTS and dominant >= RARE_UA_DOMINANT_COUNT
+    population = total_requests >= RARE_UA_MIN_REQUESTS and dominant >= RARE_UA_DOMINANT_COUNT
 
     suspicious: list[dict[str, Any]] = []
     seen_ua: set[tuple[str, str, str]] = set()
-    for src, dst, agent in ua_rows:
-        rare = population and agent and ua_counts.get(agent, 0) == 1
-        reason = _ua_reason(agent, rare=rare)
-        if not reason:
-            continue
+    for src, dst, agent in tool_ids:
         identity = (src, dst, agent.lower())
         if identity in seen_ua:
             continue
@@ -187,13 +248,33 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                 "src": src,
                 "dst": dst,
                 "user_agent": agent,
-                "reason": reason,
+                "reason": _ua_reason(agent, rare=False),
                 "count": ua_counts.get(agent, 0),
             }
         )
+    if population and len(suspicious) < MAX_HTTP_FINDINGS:
+        for agent, count in ua_counts.items():
+            if len(suspicious) >= MAX_HTTP_FINDINGS:
+                break
+            if not agent or count != 1 or _ua_reason(agent, rare=False):
+                continue
+            src, dst = ua_endpoints.get(agent, ("", ""))
+            identity = (src, dst, agent.lower())
+            if identity in seen_ua:
+                continue
+            seen_ua.add(identity)
+            suspicious.append(
+                {
+                    "src": src,
+                    "dst": dst,
+                    "user_agent": agent,
+                    "reason": "rare",
+                    "count": count,
+                }
+            )
 
     periodic: list[dict[str, Any]] = []
-    for (src, dst, uri), stamps in posts.items():
+    for (src, dst, host_key, uri), stamps in posts.items():
         ordered = sorted(stamps)
         if len(ordered) < POST_MIN_SAMPLES:
             continue
@@ -202,10 +283,13 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
         score = max(float(stats["score"]), float(jitter["jitter_score"]))
         if score <= POST_PERIOD_THRESHOLD:
             continue
+        if len(periodic) >= MAX_HTTP_FINDINGS:
+            break
         periodic.append(
             {
                 "src": src,
                 "dst": dst,
+                "host": post_hosts.get((src, dst, host_key, uri), host_key),
                 "uri": uri,
                 "score": round(score, 4),
                 "count": len(ordered),

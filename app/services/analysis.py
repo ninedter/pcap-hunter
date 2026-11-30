@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from app.analysis.correlation import correlate_indicators
-from app.analysis.flow_analysis import detect_flow_asymmetry
+from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
+from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
 from app.database.models import Analysis
@@ -41,9 +42,15 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     osint = dict(source.osint or {})
     warnings = list(source.warnings or [])
     flows = features.get("flows") or []
+    zeek_tables = redact_zeek_tables(source.zeek_tables)
+    scrub_password_logs(source.zeek_log_paths)
+    if isinstance(features.get("http_exfil_rows"), list):
+        features["http_exfil_rows"] = redact_zeek_tables({"http.log": features["http_exfil_rows"]})["http.log"]
 
     try:
-        asymmetry = detect_flow_asymmetry(flows) if flows else []
+        asymmetry = (
+            detect_flow_asymmetry(flows, http_rows=http_rows_for_asymmetry(features, zeek_tables)) if flows else []
+        )
         correlations = [
             result.to_dict()
             for result in correlate_indicators(
@@ -101,7 +108,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
             "__total_pkts": source.packet_count,
             "dns_analysis": source.dns_analysis,
             "tls_analysis": source.tls_analysis,
-            "zeek_tables": source.zeek_tables,
+            "zeek_tables": zeek_tables,
             "yara_results": source.yara_results,
             "osint": osint,
             "correlations": correlations,
@@ -115,7 +122,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     if source.ja3.coverage not in {"complete", "not_run", "unavailable"}:
         raise ValueError("invalid JA3 coverage")
     artifacts = {
-        "zeek_tables": dict(source.zeek_tables or {}),
+        "zeek_tables": zeek_tables,
         "zeek_log_paths": dict(source.zeek_log_paths or {}),
         "carved": list(source.carved_items or []),
         "beacon_records": beacons,

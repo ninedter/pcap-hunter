@@ -160,6 +160,7 @@ def _run_single_pcap_pipeline(
     """
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from app.pipeline.state import StreamlitProgressAdapter
+    from app.security.capture_guard import guarded_parser_commands
 
     filename = pathlib.Path(pcap_path).name
 
@@ -179,12 +180,13 @@ def _run_single_pcap_pipeline(
     progress = StreamlitProgressAdapter(tracker)
 
     try:
-        result = run_pipeline(
-            pcap_path=pcap_path,
-            case_id=pathlib.Path(pcap_path).stem,
-            options=options,
-            progress=progress,
-        )
+        with guarded_parser_commands():
+            result = run_pipeline(
+                pcap_path=pcap_path,
+                case_id=pathlib.Path(pcap_path).stem,
+                options=options,
+                progress=progress,
+            )
 
         features = result.features
         zeek_tables = result.zeek_tables

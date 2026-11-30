@@ -3,7 +3,68 @@
 
 from __future__ import annotations
 
+from threading import Event
+
+import pytest
+
 from app.pipeline.runner import PipelineOptions, PipelineResult
+
+
+@pytest.mark.parametrize("completed", ["pyshark_pass", "zeek"])
+def test_parse_stage_publishes_before_its_peer_finishes(monkeypatch, tmp_path, completed):
+    import pandas as pd
+
+    from app.pipeline import runner
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.touch()
+    log = tmp_path / "conn.log"
+    log.touch()
+    release_peer = Event()
+    peer_entered = Event()
+    published = []
+
+    def hold_peer(stage):
+        if stage != completed:
+            peer_entered.set()
+            assert release_peer.wait(5), "peer was still waiting when the test timed out"
+        else:
+            assert peer_entered.wait(5)
+
+    def parse(*args, **kwargs):
+        hold_peer("pyshark_pass")
+        return {"flows": [], "artifacts": {"ips": ["192.0.2.1"]}, "parse_stats": {"lines_read": 1}}
+
+    def zeek(*args, **kwargs):
+        hold_peer("zeek")
+        return {"conn.log": str(log)}
+
+    def save(stage, partial):
+        published.append((stage, partial))
+        if stage == completed:
+            release_peer.set()
+
+    monkeypatch.setattr(runner, "parse_pcap_pyshark", parse)
+    monkeypatch.setattr(runner, "run_zeek", zeek)
+    monkeypatch.setattr(runner, "load_zeek_any", lambda *args, **kwargs: pd.DataFrame([{"uid": "Ccheckpoint"}]))
+    runner.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(pre_count=False, do_carve=False),
+        CallbackProgress(lambda _event: None),
+        parse_stage_checkpoint=save,
+    )
+    assert published[0][0] == completed
+    assert published[0][1].stages_run == [completed]
+    if completed == "pyshark_pass":
+        assert published[0][1].packet_count == 1
+        assert published[0][1].features["artifacts"]["ips"] == ["192.0.2.1"]
+        assert not published[0][1].zeek_tables
+    else:
+        assert published[0][1].zeek_tables["conn.log"].iloc[0]["uid"] == "Ccheckpoint"
+        assert set(published[0][1].features) == {"coverage"}
+    assert {stage for stage, _ in published} == {"pyshark_pass", "zeek"}
 
 
 def test_expired_job_deadline_skips_carve_and_returns_partial_result(monkeypatch, tmp_path):

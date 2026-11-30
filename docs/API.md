@@ -47,7 +47,7 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
 
 ```bash
 export PCAP_HUNTER_API_KEY="$(openssl rand -hex 32)"
-uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 > The module exposes only the `create_app()` factory — the `--factory` flag is required. `uvicorn app.api.app:app` will not start.
@@ -55,9 +55,13 @@ uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
 Or with the Makefile:
 
 ```bash
-PCAP_HUNTER_API_KEY=changeme make run-api       # production-ish: 127.0.0.1:8000
-PCAP_HUNTER_API_KEY=changeme make run-api-dev   # --reload + debug logging
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api       # 127.0.0.1:8000
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api-dev   # --reload + debug logging
 ```
+
+These host examples explicitly enable parsing in the worker process. The default
+uses a network-disabled Docker parser per capture. See the jobs configuration for
+standalone Docker workers. [Running the Jobs Service](../README.md#running-the-jobs-service)
 
 Or with Docker Compose (the `pcap-hunter-api` service binds `127.0.0.1:8000` on the host):
 
@@ -1064,7 +1068,7 @@ Submit a PCAP file for background analysis. The upload is streamed to disk in 1 
 | `severity_hint` | string | No | `medium` | `low`, `medium`, `high`, or `critical`; unrecognized values fall back to `medium` |
 | `egress_policy` | string | No | `offline` | `offline`, `intel-only`, or `full`. Controls PTR and OSINT within the worker's trusted egress policy |
 | `osint_enabled` | boolean | No | policy-derived | Legacy OSINT switch; `false` disables both PTR and OSINT even when policy permits them (see below) |
-| `pyshark_packet_limit` | integer | No | server default (200,000) | Cap on packets to deep-parse. Omit the field to use the default (`DEFAULT_PYSHARK_LIMIT`, 200,000); a positive value is a hard cap; `0` (or a negative value) means **unlimited** — every packet is parsed |
+| `pyshark_packet_limit` | integer | No | server default (200,000) | Cap on packets to deep-parse. Omit the field to use the default (`DEFAULT_PYSHARK_LIMIT`, 200,000). A positive value caps the packet scan. A zero or negative value scans without a packet-count limit. Deadline and worker memory limits still apply. |
 
 Under `offline`, the job skips PTR and OSINT. Both `intel-only` and `full` permit them. At execution, the worker applies the stricter of the submitted policy and the current saved `cfg_egress_policy` (falling back to `PCAP_HUNTER_EGRESS_POLICY` when no policy is saved). A saved `offline` policy therefore caps a `full` request. Submitting `osint_enabled=false` disables PTR and OSINT under any policy. For older callers, submitting `osint_enabled=true` without `egress_policy` selects `intel-only`. Omitting both fields selects `offline`.
 
@@ -2218,6 +2222,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
+| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. `in-process` is available for socket-free host development. The worker checks for Docker socket access at startup and before parsing each capture. The analysis egress receipt records the mode. |
 | `PCAP_HUNTER_JOBS_MODE` | `in-process` (`external` in Compose) | Runs the jobs service inside a standalone server or submits to an external jobs service |
 | `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | Sizes the jobs service's analysis process pool. In Compose, set it on `pcap-hunter-jobs` |
 | `PCAP_HUNTER_API_CORS_ORIGINS` | (none — CORS disabled) | Comma-separated allowed origins. When set, CORS allows methods `GET, POST, DELETE` and headers `Authorization, Content-Type, If-None-Match, X-Request-ID`, without credentials |

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from app import config as C
+from app.security.capture_guard import validate_parser_command
 
 _SCRATCH_HOME: tuple[int, str] = (-1, "")
 _ENV_KEYS = (
@@ -84,6 +85,8 @@ def parser_command(
     """
     if not command:
         raise ValueError("Parser command must not be empty")
+    parser_argv = [os.fspath(part) for part in command]
+    validate_parser_command(parser_argv)
     launcher = Path(__file__).with_name("rlimit_exec.py")
     argv = [
         sys.executable,
@@ -100,5 +103,5 @@ def parser_command(
     ]
     if exec_status_fd is not None:
         argv.extend(("--exec-status-fd", str(exec_status_fd)))
-    argv.extend(("--", *(os.fspath(part) for part in command)))
+    argv.extend(("--", *parser_argv))
     return argv, parser_environment()

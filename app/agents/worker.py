@@ -98,6 +98,8 @@ def process(job_id):
 
 
 def main():
+    from app.security.capture_guard import guard_worker_parser_commands, validate_socket_free_host
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True)
     args = parser.parse_args()
@@ -107,6 +109,8 @@ def main():
         raise ValueError("Worker requires a private job container; start the supervisor instead")
     if os.getenv("PCAP_HUNTER_DATA_DIR") != "/job/work":
         raise ValueError("Worker requires private scratch storage")
+    validate_socket_free_host()
+    guard_worker_parser_commands()
     for name in ("tmp", "home", "work", "results"):
         Path("/job", name).mkdir(exist_ok=True)
     try:

@@ -44,6 +44,7 @@ import pandas as pd
 
 from app import config as C
 from app.analysis.visibility import build_capture_metrics
+from app.contracts.analysis import CaptureInput
 from app.contracts.perf import attach_perf
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
@@ -193,6 +194,7 @@ class PipelineResult:
     zeek_log_paths: dict[str, str] = field(default_factory=dict)
     carved_items: list[dict] = field(default_factory=list)
     deadline: JobDeadline | None = None
+    capture_input: CaptureInput | None = None
     timing: PerfCollector = field(default_factory=PerfCollector, repr=False, compare=False)
 
     @contextmanager
@@ -323,6 +325,10 @@ def run_pipeline(
     options: PipelineOptions,
     progress: Progress,
     heartbeat: Callable[[], None] | None = None,
+    *,
+    packet_count_checkpoint: Callable[[int], None] | None = None,
+    parsing_checkpoint: Callable[[PipelineResult], None] | None = None,
+    parse_stage_checkpoint: Callable[[str, PipelineResult], None] | None = None,
 ) -> PipelineResult:
     """Run the 10-stage pipeline against ``pcap_path`` and return a structured result.
 
@@ -416,6 +422,8 @@ def run_pipeline(
             else:
                 sample.set_bytes(read=pcap_bytes)
                 stages_run.append("pcap_count")
+                if packet_count_checkpoint is not None:
+                    packet_count_checkpoint(total_pkts)
                 h.done(f"Found ~{total_pkts:,} packets.")
         _emit_heartbeat()
 
@@ -519,23 +527,47 @@ def run_pipeline(
                 warnings.append(WARNING_ZEEK_NO_LOGS)
             h.done("Zeek produced no logs.")
 
+    def checkpoint_stage(stage: str) -> None:
+        if parse_stage_checkpoint is None or stage not in stages_run:
+            return
+        packet_stage = stage == "pyshark_pass"
+        stage_features = features if packet_stage else {"coverage": {"zeek": zeek_coverage}}
+        parse_stats = stage_features.get("parse_stats", {})
+        parse_stage_checkpoint(
+            stage,
+            PipelineResult(
+                case_id=case_id,
+                packet_count=total_pkts if total_pkts is not None else parse_stats.get("lines_read", 0),
+                duration_seconds=time.time() - start,
+                stages_run=[name for name in stages_run if name in ("pcap_count", stage)],
+                warnings=list(warnings),
+                features=stage_features,
+                zeek_tables={} if packet_stage else zeek_tables,
+                zeek_log_paths={} if packet_stage else zeek_log_paths,
+                capture_metrics={"perf": perf.to_block()},
+            ),
+        )
+
     if options.do_pyshark and options.do_zeek:
         # Create phase handles on the main thread (widget creation needs ScriptRunContext),
         # then pass them to worker threads which only update existing widgets.
         h_pyshark = progress.start_phase("Parsing Packets")
         h_zeek = progress.start_phase("Zeek processing")
         with perf.parallel("parse"), ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline") as pool:
-            futures = [pool.submit(_run_pyshark, h_pyshark), pool.submit(_run_zeek, h_zeek)]
+            futures = {pool.submit(_run_pyshark, h_pyshark): "pyshark_pass", pool.submit(_run_zeek, h_zeek): "zeek"}
             for fut in as_completed(futures):
                 fut.result()  # re-raises if the callable raised past our try/except
+                checkpoint_stage(futures[fut])
         _emit_heartbeat()
     elif options.do_pyshark:
         h_pyshark = progress.start_phase("Parsing Packets")
         _run_pyshark(h_pyshark)
+        checkpoint_stage("pyshark_pass")
         _emit_heartbeat()
     elif options.do_zeek:
         h_zeek = progress.start_phase("Zeek processing")
         _run_zeek(h_zeek)
+        checkpoint_stage("zeek")
         _emit_heartbeat()
 
     # Merge Zeek DNS queries into artifacts (only meaningful when both stages ran)
@@ -558,6 +590,21 @@ def run_pipeline(
         attach_conn_uids(features.get("flows") or [], zeek_log_paths.get("conn.log"))
     except Exception:
         logger.warning("conn uid lineage failed", exc_info=True)
+
+    if parsing_checkpoint is not None:
+        parsing_checkpoint(
+            PipelineResult(
+                case_id=case_id,
+                packet_count=total_pkts or 0,
+                duration_seconds=time.time() - start,
+                stages_run=list(stages_run),
+                warnings=list(warnings),
+                features=features,
+                zeek_tables=zeek_tables,
+                zeek_log_paths=zeek_log_paths,
+                capture_metrics={"perf": perf.to_block()},
+            )
+        )
 
     # --- Stages 4-7: post-parse analysis fan-out ---
     # DNS + TLS read the full Zeek tables (zeek_full); beacon reads features["flows"]; carve reads only the

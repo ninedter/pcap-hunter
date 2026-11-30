@@ -385,8 +385,8 @@ make docker-down      # stop compose services
 
 Compose notes:
 
-- `./data` is mounted into the container, so PCAPs, carved files, Zeek logs, and
-  the case database live on the host. Put YARA rules under `./data/yara_rules`.
+- `./data` is mounted into the services, so PCAPs, carved files, saved Zeek
+  previews, and the case database live on the host. Put YARA rules under `./data/yara_rules`.
   Set `PCAP_HUNTER_DATA_BIND` to use a different host data directory.
 - **Linux bind-mount ownership:** the container runs as unprivileged `uid 1000`
   (`gid 1000`). On Linux hosts, `./data` (or the directory named by
@@ -600,7 +600,7 @@ The two host-side alternatives are **not equivalent** to it:
 
 ```bash
 make run         # LEGACY Streamlit interface, after python3 scripts/install.py
-make run-web     # v3 workbench on the host, for development (also needs Node.js/npm)
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-web  # v3 host development without Docker
 ```
 
 ---
@@ -620,9 +620,36 @@ Compose runs one `pcap-hunter-jobs` service for both the workbench and Integrati
 API. A standalone host server defaults to `PCAP_HUNTER_JOBS_MODE=in-process`, which
 runs the same jobs service for that server. When running the workbench and API as
 separate host processes, set `PCAP_HUNTER_JOBS_MODE=external` on both and run
-`make run-jobs` once from the same checkout. All three processes must use the same
+`PCAP_HUNTER_JOBS_MODE=external make run-jobs` once from the same checkout. All three processes must use the same
 case database, capture paths, and trusted egress settings. Configure runtime
 credentials and subscription-bridge access on the jobs process.
+
+Workers default to one network-disabled parser container per capture. Compose
+configures the jobs worker's Docker socket, local runtime image, disk-backed
+capture staging, and bounded tmpfs for parser results. The jobs worker uses
+temporary space for one capture copy per active analysis. A standalone worker
+using Docker needs `PCAP_HUNTER_JOB_IMAGE` set to a trusted local runtime image
+and `PCAP_HUNTER_JOB_STAGING` set to a private directory shared with the local
+Docker daemon. The staging directory must exist before submitting jobs.
+On Linux, set `DOCKER_GID` to the Docker socket's group for Compose. The
+launcher requires Docker Engine API 1.47 and the default seccomp profile.
+
+For socket-free host development, set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`
+on the jobs process or the server that embeds it. The jobs service checks for
+Docker socket access at startup and before parsing each capture. The offline
+`analyze` command and legacy Streamlit app also require a socket-free host.
+The saved egress receipt records `capture_execution` as `container` or `in-process`.
+
+Isolated jobs record the SHA-256 and byte count of the capture snapshot they
+parsed. The worker relays progress, preserves completed parsing evidence at a
+hard deadline, and periodically reconciles abandoned containers using deployment labels.
+The result transfer sizes its row budgets from the requested packet limit,
+the capture size, per-flow sample limits, and the Zeek analysis row limit.
+Detector rows that fail validation are omitted and counted in the analysis
+warnings. A result that exceeds the worker's memory budget can fall back to an
+earlier valid checkpoint.
+Raw Zeek logs are ephemeral. Saved analyses retain bounded previews and derived
+JA3 evidence.
 
 If the external service is down, submitted jobs stay in SQLite and show
 **Waiting for jobs service** until a worker claims them. On a planned migration

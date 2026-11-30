@@ -365,6 +365,7 @@ class UiLlmReceipt(UiModel):
 
 class UiEgressReceipt(UiModel):
     policy: Literal["offline", "intel-only", "full"]
+    capture_execution: Literal["container", "in-process"] | None = None
     rdns: UiRdnsReceipt | None = None
     osint_requests: dict[str, int] = Field(default_factory=dict)
     llm: UiLlmReceipt | None = None

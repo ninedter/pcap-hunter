@@ -19,6 +19,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -303,6 +304,16 @@ def _skip_expired_stage(repo: CaseRepository, job_id: str, stage: str) -> None:
     _update_manual_stage(repo, job_id, stage, completed=True, message="Skipped: job deadline reached")
 
 
+def _configured_yara_rules() -> str:
+    try:
+        from app.utils.config_manager import get_config_manager
+
+        return (get_config_manager().load() or {}).get("cfg_yara_rules_dir") or ""
+    except Exception:
+        logger.info("ConfigManager unavailable; using default YARA rules")
+        return ""
+
+
 def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseRepository) -> dict | None:
     """Stage 8: YARA over carved files (mirrors app/main.py); returns results, or None when skipped or failed.
 
@@ -314,13 +325,7 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
         try:
             from app.pipeline.yara_scan import scan_carved_files
 
-            rules_dir = ""
-            try:
-                from app.utils.config_manager import get_config_manager
-
-                rules_dir = (get_config_manager().load() or {}).get("cfg_yara_rules_dir") or ""
-            except Exception:
-                logger.info("ConfigManager unavailable; using default YARA rules")
+            rules_dir = _configured_yara_rules()
             scan_options = {"deadline": result.deadline} if result.deadline is not None else {}
             yara_results = scan_carved_files(
                 result.carved_items, rules_dirs=[rules_dir] if rules_dir.strip() else None, **scan_options
@@ -1071,10 +1076,23 @@ def _persist_analysis(
                     "llm_auth_mode": provenance_options["_llm_auth_mode"],
                 }
             )
-        provenance = capture_provenance(job, provenance_options)
         metrics = result.capture_metrics or {}
-        provenance["egress"] = metrics.get("egress", {})
         perf = metrics.get("perf")
+        egress = metrics.get("egress", {})
+        if egress.get("capture_execution") == "container":
+            capture = result.capture_input
+            input_hash = capture.sha256 if capture is not None else ""
+            provenance = capture_provenance(
+                job,
+                provenance_options,
+                input_bytes=capture.byte_count if capture is not None else 0,
+                staged_rules_sha256=capture.rules_sha256 if capture is not None else None,
+            )
+            provenance["input_sha256"] = input_hash or None
+        else:
+            input_hash = _sha256_file(pcap_path)
+            provenance = capture_provenance(job, provenance_options)
+        provenance["egress"] = egress
         rdns_map = {
             ip: data["ptr"]
             for ip, data in (osint_data or {}).get("ips", {}).items()
@@ -1090,7 +1108,7 @@ def _persist_analysis(
             ),
             case_id=job.case_id,
             pcap_path=pcap_path,
-            pcap_hash=_sha256_file(pcap_path),
+            pcap_hash=input_hash,
             packet_count=result.packet_count,
             features=result.features,
             osint=osint_data or {},
@@ -1245,6 +1263,8 @@ def _worker_run(
     options_dict: dict,
     owner_token: str | None = None,
     lease: JobLease | None = None,
+    *,
+    capture_mode: str | None = None,
 ) -> None:
     """Top-level worker function (must be picklable for ProcessPoolExecutor).
 
@@ -1256,6 +1276,7 @@ def _worker_run(
         owner_token: Identity of the dispatching server process, recorded on
             the job so restart recovery knows whose job this is.
         lease: Execution attempt already claimed by the jobs service.
+        capture_mode: Operator setting read by the dispatching process for this attempt.
     """
     from app.utils.logger import get_logger
 
@@ -1303,6 +1324,7 @@ def _worker_run(
     # already closed this job, the late outcome is dropped instead of
     # overwriting it.
     with _JobHeartbeat(repo, job_id):
+        execution = None
         try:
             if job.kind == JobKind.UNKNOWN:
                 raise JobKindError("unknown_job_kind", "Job kind is unknown; resubmit this job.")
@@ -1321,30 +1343,52 @@ def _worker_run(
             if job.kind != JobKind.ANALYSIS or options_dict.get("_agent_id") or options_dict.get("_job_type"):
                 raise JobKindError("job_kind_mismatch", f"Job kind conflicts with analysis options: {job.kind}")
 
-            result = run_pipeline(
-                pcap_path=pcap_path,
-                case_id=job.case_id,
-                options=options,
-                progress=progress,
-                heartbeat=lambda: repo.touch_job_heartbeat(job_id),
-            )
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
+            from app.security.capture_guard import guarded_parser_commands
+            from app.services.capture_job import capture_execution, run_capture_job
+
+            execution = capture_execution(capture_mode)
+            yara_results = None
+            if execution == "container":
+                result, ja3, yara_results = run_capture_job(
+                    pcap_path,
+                    job.case_id,
+                    options,
+                    progress,
+                    rules_directory=_configured_yara_rules() if options.do_yara and options.do_carve else "",
+                    heartbeat=lambda: repo.touch_job_heartbeat(job_id),
+                )
+            else:
+                with guarded_parser_commands():
+                    result = run_pipeline(
+                        pcap_path=pcap_path,
+                        case_id=job.case_id,
+                        options=options,
+                        progress=progress,
+                        heartbeat=lambda: repo.touch_job_heartbeat(job_id),
+                    )
+                ja3 = derive_ja3_evidence(result.zeek_log_paths)
             result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
-            _egress_metrics(result, options.egress_policy)
-            yara_enabled = bool(opts.get("do_yara", True) and result.carved_items)
-            with result.time_optional_stage("yara_scan", enabled=yara_enabled) as mark_partial:
-                if _deadline_reached(result, mark_partial):
-                    yara_results = None
-                    result.stages_run.append("yara_scan_skipped")
-                    _skip_expired_stage(repo, job_id, "YARA Scanning")
-                else:
-                    yara_results = _run_yara_stage(result, opts, job_id, repo)
-                    if mark_partial is not None and yara_results is not None:
-                        from app.pipeline.yara_scan import scan_was_truncated
+            _egress_metrics(result, options.egress_policy)["capture_execution"] = execution
+            if execution == "in-process":
+                yara_enabled = bool(opts.get("do_yara", True) and result.carved_items)
+                with result.time_optional_stage("yara_scan", enabled=yara_enabled) as mark_partial:
+                    if _deadline_reached(result, mark_partial):
+                        result.stages_run.append("yara_scan_skipped")
+                        _skip_expired_stage(repo, job_id, "YARA Scanning")
+                    else:
+                        yara_results = _run_yara_stage(result, opts, job_id, repo)
+                        if mark_partial is not None and yara_results is not None:
+                            from app.pipeline.yara_scan import scan_was_truncated
 
-                        if scan_was_truncated(yara_results):
-                            mark_partial()
+                            if scan_was_truncated(yara_results):
+                                mark_partial()
+            elif _deadline_reached(result) and not yara_results:
+                if "yara_scan_skipped" not in result.stages_run:
+                    result.stages_run.append("yara_scan_skipped")
+                _skip_expired_stage(repo, job_id, "YARA Scanning")
             with result.time_optional_stage("osint", enabled=options.osint_enabled) as mark_partial:
                 if _deadline_reached(result, mark_partial):
                     osint_data = {"ips": {}, "domains": {}, "ja3": {}}
@@ -1352,9 +1396,6 @@ def _worker_run(
                 else:
                     osint_data = _run_osint_stage(result, opts, job_id, repo, on_truncated=mark_partial)
             result.refresh_perf()
-            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
-
-            ja3 = derive_ja3_evidence(result.zeek_log_paths)
             if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
                 result.warnings.append(WARNING_JA3_UNAVAILABLE)
             _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo, ja3)
@@ -1400,7 +1441,10 @@ def _worker_run(
                 if isinstance(exc, EvidencePersistenceError)
                 else "pipeline_error"
             )
-            if not repo.fail_job_if_active(job_id, code, str(exc)[:500]):
+            detail = str(exc)[:500]
+            if execution == "container" and code == "pipeline_error":
+                detail = "Isolated analysis failed. See jobs service logs for details."
+            if not repo.fail_job_if_active(job_id, code, detail):
                 logger.warning("Job %s failed after it was already closed; keeping the earlier outcome", job_id)
 
 
@@ -1489,7 +1533,16 @@ class InProcessJobQueue(JobQueue):
             if options.get("_agent_id") or (options.get("_job_type") and options.get("_job_type") != job.kind.value):
                 self._repo.fail_job_if_active(job.id, "job_kind_mismatch", "Job kind conflicts with its options.")
                 return
-            args = (_worker_run, job_id, str(self._repo._db_path), job.pcap_path, options, process_owner_token())
+            task = _worker_run
+            if job.kind == JobKind.ANALYSIS:
+                from app.services.capture_job import capture_execution
+
+                try:
+                    task = partial(_worker_run, capture_mode=capture_execution())
+                except ValueError as error:
+                    self._repo.fail_job_if_active(job.id, "capture_execution_unavailable", str(error))
+                    return
+            args = (task, job_id, str(self._repo._db_path), job.pcap_path, options, process_owner_token())
             if self._submit(args, job_id):
                 self._redispatch_after_rebuild(job_id)
 

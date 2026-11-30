@@ -1,0 +1,544 @@
+"""Run the upload parsing phase with a clean environment and no network."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import stat
+import tempfile
+import time
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, replace
+from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
+
+from app import config as C
+from app.contracts.analysis import CaptureInput, Ja3Evidence
+from app.contracts.blobs import encode_blob
+from app.contracts.perf import perf_block
+from app.pipeline.ja3 import derive_ja3_evidence
+from app.pipeline.progress import WARNING_JOB_DEADLINE, CallbackProgress, JobDeadline, Progress
+from app.pipeline.runner import (
+    PipelineOptions,
+    PipelineResult,
+    _carved_run_retention_seconds,
+    _prune_stale_run_dirs,
+    resolve_packet_limit,
+    run_pipeline,
+)
+from app.pipeline.yara_scan import scan_carved_files, scan_was_truncated
+from app.security.capture_guard import docker_socket_present, guard_worker_parser_commands, validate_socket_free_host
+from app.services.capture_transfer import (
+    DEFAULT_LIMITS,
+    RESULT_FIELDS,
+    ParserProgressReader,
+    ParserProgressWriter,
+    TransferLimits,
+    decode_checkpoint,
+    publish,
+    warn_dropped_rows,
+)
+from app.services.job_container import (
+    Docker,
+    bind_job_mounts,
+    container_spec,
+    job_container,
+    open_job_result,
+    read_job_result,
+)
+from app.services.paths import DataPaths
+from app.services.upload_attempts import PREFIX, UploadStaging
+
+PARSER_OPTIONS = (
+    "do_pyshark",
+    "do_zeek",
+    "do_carve",
+    "do_yara",
+    "pre_count",
+    "pyshark_packet_limit",
+    "detection_profile",
+)
+POLL_SECONDS = 0.2
+PARSE_CHECKPOINTS = {"pyshark_pass": "pyshark-pass.json", "zeek": "zeek-parse.json"}
+RESULT_CANDIDATES = ("result.json", "parsed.json", *PARSE_CHECKPOINTS.values(), "packet-count.json")
+logger = logging.getLogger(__name__)
+
+
+def capture_execution(mode: str | None = None) -> str:
+    """Select a parser once per job from operator settings."""
+    if mode is None:
+        mode = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    if mode not in {"container", "in-process"}:
+        raise ValueError("PCAP_HUNTER_CAPTURE_EXECUTION must be container or in-process")
+    if mode == "in-process":
+        validate_socket_free_host()
+    else:
+        # Retain configured socket paths and the service marker even if a
+        # long-running service is later reconfigured for host parsing.
+        docker_socket_present()
+    return mode
+
+
+def _capture_source(path: str, roots: tuple[Path, ...]) -> Path:
+    capture = Path(path).resolve(strict=True)
+    if (
+        capture.suffix.lower() not in {".pcap", ".pcapng"}
+        or not any(capture.is_relative_to(root.resolve()) for root in roots)
+        or not capture.is_file()
+    ):
+        raise ValueError("Invalid job capture")
+    return capture
+
+
+@contextmanager
+def _open_capture(source: Path):
+    """Open the approved absolute path without following a replaced component."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(source.anchor, directory_flags)
+    try:
+        for part in source.parts[1:-1]:
+            following = os.open(part, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = following
+        fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as capture:
+        if not stat.S_ISREG(os.fstat(capture.fileno()).st_mode):
+            raise ValueError("Job capture is not a regular file")
+        yield capture
+
+
+def _copy_snapshot(source: Path, target: Path, deadline: JobDeadline) -> CaptureInput | None:
+    digest = hashlib.sha256()
+    size = 0
+    with _open_capture(source) as incoming, target.open("xb") as copied:
+        while not deadline.expired():
+            block = incoming.read(1024**2)
+            if not block:
+                return CaptureInput(digest.hexdigest(), size)
+            copied.write(block)
+            digest.update(block)
+            size += len(block)
+    return None
+
+
+def _daemon_source(docker: Docker, mount: dict, staging: Path, volume: str | None) -> None:
+    if volume:
+        location = docker.json("GET", "/volumes/" + quote(volume, safe=""))["Mountpoint"]
+        mount["Source"] = str(Path(location) / Path(mount["Source"]).relative_to(staging.resolve()))
+
+
+def _docker() -> Docker:
+    socket_path = os.environ.get("PCAP_HUNTER_DOCKER_SOCKET")
+    return Docker(socket_path) if socket_path else Docker()
+
+
+def _upload_staging(staging: Path) -> UploadStaging:
+    return UploadStaging(Path(os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING") or staging), staging)
+
+
+def recover_upload_containers() -> None:
+    """Reconcile previous attempts on service startup when staging is configured."""
+    if staging := os.environ.get("PCAP_HUNTER_JOB_STAGING"):
+        _upload_staging(Path(staging)).reconcile(_docker())
+
+
+def _restore_carves(items: list[dict], output: Path, paths: DataPaths) -> list[dict]:
+    if len(items) > C.CARVE_MAX_FILES:
+        raise ValueError("Invalid parser result")
+    if not items:
+        return []
+    paths.carved.mkdir(parents=True, exist_ok=True)
+    restored = {}
+    missing = set()
+    total = 0
+    with tempfile.TemporaryDirectory(prefix=".collect-", dir=paths.carved) as temporary:
+        staged = Path(temporary)
+        destination = paths.carved / ("container_" + uuid4().hex)
+        for item in items:
+            digest = item["sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or digest in restored or digest in missing:
+                continue
+            name = digest + ".carved.gz"
+            try:
+                raw = read_job_result(output / name, C.CARVE_MAX_FILE_BYTES + 1024**2)
+            except (ValueError, OSError):
+                raw = None
+            if raw is None or total + len(raw) > C.CARVE_MAX_TOTAL_BYTES + 16 * 1024**2:
+                missing.add(digest)
+                continue
+            file = staged / name
+            file.write_bytes(raw)
+            file.chmod(0o400)
+            restored[digest] = str(destination / name)
+            total += len(raw)
+        if restored:
+            staged.rename(destination)
+    return [dict(item, path=restored[item["sha256"]]) for item in items if item["sha256"] in restored]
+
+
+def _stage_rules(source: Path, destination: Path, *, required: bool = False) -> tuple[bool, str | None]:
+    """Stage a bounded rule tree, including non-.yar include dependencies."""
+    root = source.resolve()
+    total = 0
+    hashes = {}
+    complete = root.is_dir() or (not root.exists() and not required)
+    for index, rule in enumerate(root.rglob("*")):
+        if index >= 4096:
+            complete = False
+            break
+        if rule.is_symlink():
+            complete = False
+            continue
+        if not rule.is_file():
+            continue
+        relative = rule.relative_to(root)
+        try:
+            with _open_capture(rule) as incoming:
+                contents = incoming.read(4 * 1024**2 + 1)
+            if len(contents) > 4 * 1024**2 or total + len(contents) > 32 * 1024**2:
+                raise ValueError("YARA file exceeds the staging budget")
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(contents)
+            target.chmod(0o444)
+            total += len(contents)
+            hashes[relative.as_posix()] = hashlib.sha256(contents).hexdigest()
+        except (ValueError, OSError):
+            complete = False
+            logger.warning("Could not stage YARA input %s", relative)
+    fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest() if hashes else None
+    return complete, fingerprint
+
+
+def _restore_yara_paths(yara: dict | None, items: list[dict]) -> dict | None:
+    if yara is None:
+        return None
+    paths = {item["sha256"]: item["path"] for item in items}
+    for row in yara["results"]:
+        row["file_path"] = paths.get(row.get("file_hash"), "")
+        for match in row["matches"]:
+            match["file_path"] = paths.get(match.get("file_hash"), "")
+    return yara
+
+
+def _collect_parser_result(files, limits: TransferLimits = DEFAULT_LIMITS):
+    def decode(name, limit, retained_bytes=0):
+        source = files.get(name)
+        if source is None:
+            return None, 0, 0
+        try:
+            raw = source.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("Isolated parser result exceeds its byte budget")
+            if name == "packet-count.json":
+                value = json.loads(raw)
+                if type(value) is not int or not 0 <= value < 2**64:
+                    raise ValueError("Invalid packet count checkpoint")
+                return value, len(raw), 0
+            value, heap = decode_checkpoint(raw, limits=limits, retained_bytes=retained_bytes)
+            return value, len(raw), heap
+        except (OSError, ValueError, RecursionError):
+            logger.warning("Ignoring an invalid isolated parser checkpoint")
+            return None, 0, 0
+
+    for name in ("result.json", "parsed.json"):
+        value, _, _ = decode(name, limits.max_bytes)
+        if value is not None:
+            return value, name
+
+    packet, used, heap = decode(PARSE_CHECKPOINTS["pyshark_pass"], limits.max_bytes)
+    zeek, _, _ = decode(PARSE_CHECKPOINTS["zeek"], limits.max_bytes - used, heap)
+    if packet is not None and zeek is not None:
+        fields, _, _ = packet
+        zeek_fields, ja3, _ = zeek
+        fields["packet_count"] = max(fields["packet_count"], zeek_fields["packet_count"])
+        fields["duration_seconds"] = max(fields["duration_seconds"], zeek_fields["duration_seconds"])
+        fields["stages_run"] = list(dict.fromkeys(fields["stages_run"] + zeek_fields["stages_run"]))
+        for warning in zeek_fields["warnings"]:
+            if warning.startswith("parser_invalid_rows_dropped:"):
+                warn_dropped_rows(fields["warnings"], int(warning.split(":", 1)[1]))
+            elif warning not in fields["warnings"]:
+                fields["warnings"].append(warning)
+        fields["features"]["coverage"] = zeek_fields["features"].get("coverage", {})
+        fields["zeek_tables"] = zeek_fields["zeek_tables"]
+        packet_perf = (fields["capture_metrics"] or {}).get("perf", {})
+        zeek_perf = (zeek_fields["capture_metrics"] or {}).get("perf", {})
+        if packet_perf or zeek_perf:
+            stages = zeek_perf.get("stages", {}) | packet_perf.get("stages", {})
+            if "zeek" in zeek_perf.get("stages", {}):
+                stages["zeek"] = zeek_perf["stages"]["zeek"]
+            groups = packet_perf.get("parallel_groups", {}) | zeek_perf.get("parallel_groups", {})
+            fields["capture_metrics"] = {"perf": perf_block(stages, groups)}
+        return (fields, ja3, None), "parse stages"
+    if packet is not None or zeek is not None:
+        return packet or zeek, "parse stage"
+    count, _, _ = decode("packet-count.json", 32)
+    return count, "packet-count.json"
+
+
+def run_capture_job(
+    pcap_path: str,
+    case_id: str,
+    options: PipelineOptions,
+    progress: Progress,
+    *,
+    roots: tuple[Path, ...] | None = None,
+    staging: Path | None = None,
+    rules_directory: str = "",
+    heartbeat: Callable[[], bool] | None = None,
+) -> tuple[PipelineResult, Ja3Evidence, dict | None]:
+    """Run a capture parser container and reconstruct the bounded JSON result."""
+    paths = DataPaths.resolve()
+    if roots is None:
+        roots = (paths.uploads, paths.root, *C.ALLOWED_PCAP_DIRS[1:])
+    source = _capture_source(pcap_path, roots)
+    deadline = options.deadline or JobDeadline.after(C.JOB_DEADLINE_SECONDS)
+    phase = progress.start_phase("Isolated capture parsing")
+    partial = PipelineResult(case_id=case_id, warnings=[WARNING_JOB_DEADLINE]), Ja3Evidence([], {}, "unavailable"), None
+    if deadline.expired():
+        phase.done("Skipped: job deadline reached")
+        return partial
+
+    docker = _docker()
+    image = docker.json("GET", "/images/" + quote(os.environ["PCAP_HUNTER_JOB_IMAGE"], safe="") + "/json")
+    platform = "linux/" + image["Architecture"]
+    if image["Os"] != "linux" or platform not in {"linux/amd64", "linux/arm64"}:
+        raise ValueError("Unsupported job image platform")
+    info = docker.json("GET", "/info")
+    if not any(s.startswith("name=seccomp,") and "unconfined" not in s for s in info["SecurityOptions"]):
+        raise ValueError("Docker's default seccomp policy is required")
+
+    staging = staging or Path(os.environ["PCAP_HUNTER_JOB_STAGING"])
+    attempts = _upload_staging(staging)
+    input_staging = attempts.input_root
+    result_volume = os.environ.get("PCAP_HUNTER_JOB_STAGING_VOLUME")
+    input_volume = os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME") or (
+        result_volume if input_staging == staging else None
+    )
+    attempts.reconcile(docker)
+    with attempts.attempt() as (attempt, uploads, result_dir), ExitStack() as checkpoints:
+        output = result_dir / "results"
+        output.mkdir()
+        capture = uploads / ("capture" + source.suffix.lower())
+        identity = _copy_snapshot(source, capture, deadline)
+        partial[0].capture_input = identity
+        if identity is None or deadline.expired():
+            phase.done("Stopped: job deadline reached")
+            return partial
+        capture.chmod(0o444)
+        limits = TransferLimits.for_capture(resolve_packet_limit(options.pyshark_packet_limit), identity.byte_count)
+        staging_warning = None
+        if options.do_carve and options.do_yara:
+            custom = bool(rules_directory.strip())
+            try:
+                staged, rules_hash = _stage_rules(
+                    Path(rules_directory) if custom else paths.yara_rules, output / "rules", required=custom
+                )
+            except (OSError, ValueError, RuntimeError):
+                staged, rules_hash = False, None
+            if identity is not None:
+                identity = replace(identity, rules_sha256=rules_hash)
+                partial[0].capture_input = identity
+            if not staged:
+                staging_warning = "yara_rules_staging_incomplete"
+                partial[0].warnings.append(staging_warning)
+        if deadline.expired():
+            phase.done("Stopped: job deadline reached")
+            return partial
+        # Bind only this leaf. The private parent prevents access by other host users.
+        output.chmod(0o733)
+        mounts = bind_job_mounts(capture, uploads, output)
+        _daemon_source(docker, mounts[0], input_staging, input_volume)
+        _daemon_source(docker, mounts[1], staging, result_volume)
+        remaining = deadline.remaining_seconds()
+        spec = container_spec(
+            image["Id"],
+            entrypoint=["python", "-m", "app.services.capture_job"],
+            command=[
+                mounts[0]["Target"],
+                case_id,
+                json.dumps({key: getattr(options, key) for key in PARSER_OPTIONS}),
+                str(max(0.001, remaining - min(5.0, remaining / 10))),
+                "--custom-rules" if rules_directory.strip() else "--default-rules",
+            ],
+            mounts=mounts,
+            labels=attempts.labels(attempt),
+        )
+        files = {}
+        progress_reader = ParserProgressReader(progress)
+        with job_container(docker, spec, name=PREFIX + attempt, platform=platform, reconcile=True) as container:
+            if not deadline.expired():
+                docker.request("POST", f"/containers/{container}/start")
+            next_heartbeat = time.monotonic()
+            while not deadline.expired():
+                if heartbeat is not None and time.monotonic() >= next_heartbeat:
+                    if not heartbeat():
+                        raise RuntimeError("Isolated parser lost its job lease")
+                    next_heartbeat = time.monotonic() + 5
+                state = docker.json("GET", f"/containers/{container}/json")["State"]
+                progress_reader.poll(output)
+                if deadline.expired():
+                    break
+                if not state["Running"]:
+                    break
+                time.sleep(min(POLL_SECONDS, deadline.remaining_seconds()))
+            # Hold inode references before force removal. Read and decode only
+            # after the launcher confirms the writer can no longer modify them.
+            for name in RESULT_CANDIDATES:
+                limit = 32 if name == "packet-count.json" else limits.max_bytes
+                try:
+                    files[name] = checkpoints.enter_context(open_job_result(output / name, limit))
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError):
+                    logger.warning("Ignoring an unreadable isolated parser checkpoint")
+        progress_reader.poll(output)
+        recovered, checkpoint = _collect_parser_result(files, limits)
+        expired = deadline.expired()
+        if checkpoint == "packet-count.json":
+            if recovered is not None:
+                partial[0].packet_count = recovered
+                partial[0].stages_run.append("pcap_count")
+            elif not expired:
+                raise ValueError("Isolated capture parser did not produce a usable result")
+            if not expired:
+                partial[0].warnings.remove(WARNING_JOB_DEADLINE)
+                partial[0].warnings.append("parser_result_incomplete")
+            phase.done("Stopped: job deadline reached" if expired else "Recovered partial parser results")
+            return partial
+        fields, ja3, yara = recovered
+        result = PipelineResult(case_id=case_id, capture_input=identity, **fields)
+        if staging_warning:
+            result.warnings.append(staging_warning)
+        if expired and WARNING_JOB_DEADLINE not in result.warnings:
+            result.warnings.append(WARNING_JOB_DEADLINE)
+        elif not expired and checkpoint != "result.json":
+            result.warnings.append("parser_result_incomplete")
+        if options.do_carve and (retention := _carved_run_retention_seconds()):
+            _prune_stale_run_dirs(paths.carved, retention)
+        restored = _restore_carves(result.carved_items, output, paths)
+        warn_dropped_rows(result.warnings, len(result.carved_items) - len(restored))
+        result.carved_items = restored
+        if not progress_reader.reported:
+            phase.done("Offline parsing complete")
+        return result, ja3, _restore_yara_paths(yara, result.carved_items)
+
+
+def _publish_result(
+    output: Path,
+    result: PipelineResult,
+    ja3: Ja3Evidence,
+    yara: dict | None,
+    *,
+    name: str = "result.json",
+    limits: TransferLimits = DEFAULT_LIMITS,
+) -> None:
+    data = {key: value for key, value in result.to_dict().items() if key in RESULT_FIELDS}
+    data.update(
+        features={
+            key: value
+            for key, value in result.features.items()
+            if key not in {"http_analysis", "notice_analysis", "zeek_file_hashes"}
+        },
+        carved_items=[{key: value for key, value in item.items() if key != "path"} for item in result.carved_items],
+        zeek_tables={
+            name: json.loads(table.to_json(orient="records", date_format="iso"))
+            for name, table in result.zeek_tables.items()
+        },
+    )
+    perf = (result.capture_metrics or {}).get("perf")
+    raw = encode_blob("job_result", {"result": data, "ja3": asdict(ja3), "yara": yara, "perf": perf})
+    if len(raw) > limits.max_bytes:
+        raise ValueError("Complete parser result exceeds the result limit")
+    publish(output, name, raw)
+
+
+def main() -> None:
+    """Container entry point: write one bounded result via atomic rename."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("capture")
+    parser.add_argument("case_id")
+    parser.add_argument("options")
+    parser.add_argument("budget", type=float)
+    parser.add_argument("--custom-rules", dest="custom_rules", action="store_true")
+    parser.add_argument("--default-rules", dest="custom_rules", action="store_false")
+    args = parser.parse_args()
+    validate_socket_free_host()
+    guard_worker_parser_commands()
+    # Backstop if the worker controlling the Docker API dies.
+    signal.setitimer(signal.ITIMER_REAL, max(0.001, args.budget + 15))
+    for name in ("tmp", "home", "work"):
+        Path("/job", name).mkdir(exist_ok=True)
+    options = PipelineOptions(
+        **json.loads(args.options), osint_enabled=False, llm_enabled=False, deadline=JobDeadline.after(args.budget)
+    )
+    limits = TransferLimits.for_capture(
+        resolve_packet_limit(options.pyshark_packet_limit), Path(args.capture).stat().st_size
+    )
+    output = Path("/job/results")
+    progress = CallbackProgress(ParserProgressWriter(output))
+
+    def save_parsed(parsed: PipelineResult, name: str = "parsed.json") -> None:
+        try:
+            if name == "parsed.json" and not options.pre_count:
+                parsed.packet_count = parsed.features.get("parse_stats", {}).get("lines_read", 0)
+            ja3 = derive_ja3_evidence(parsed.zeek_log_paths, max_rows=limits.analysis_rows)
+            _publish_result(output, parsed, ja3, None, name=name, limits=limits)
+        except (ValueError, OSError):
+            logger.warning("Could not publish the isolated parser checkpoint")
+
+    result = run_pipeline(
+        args.capture,
+        args.case_id,
+        options,
+        progress,
+        packet_count_checkpoint=lambda count: publish(output, "packet-count.json", json.dumps(count).encode()),
+        parsing_checkpoint=save_parsed,
+        parse_stage_checkpoint=lambda stage, parsed: save_parsed(parsed, PARSE_CHECKPOINTS[stage]),
+    )
+    for item in result.carved_items:
+        source = Path(item["path"])
+        destination = output / source.name
+        if not destination.exists():
+            shutil.copyfile(source, destination)
+    yara = None
+    ja3 = derive_ja3_evidence(result.zeek_log_paths, max_rows=limits.analysis_rows)
+    if options.do_yara and result.carved_items and not options.deadline.expired():
+        _publish_result(output, result, ja3, None, limits=limits)
+        rule_sources = [str(output / "rules")]
+        if not args.custom_rules:
+            rule_sources.insert(0, "/app/app/data/yara")
+        try:
+            with result.time_optional_stage("yara_scan") as mark_partial:
+                yara = scan_carved_files(
+                    result.carved_items,
+                    rules_dirs=rule_sources,
+                    phase=progress.start_phase("YARA Scanning"),
+                    deadline=options.deadline,
+                    isolated_rules=True,
+                )
+                if mark_partial is not None and scan_was_truncated(yara):
+                    mark_partial()
+            result.warnings.extend(warning for warning in yara["warnings"] if warning not in result.warnings)
+            result.stages_run.append("yara_scan")
+        except Exception:
+            logger.exception("Isolated YARA scan failed")
+            result.warnings.append("yara_failed")
+    else:
+        result.stages_run.append("yara_scan_skipped")
+    result.refresh_perf()
+    _publish_result(output, result, ja3, yara, limits=limits)
+
+
+if __name__ == "__main__":
+    main()

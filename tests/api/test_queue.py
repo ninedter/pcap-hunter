@@ -10,6 +10,7 @@ import shutil
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -28,6 +29,12 @@ from app.api.queue import (
 from app.contracts.llm import CitedReport
 from app.database.models import Analysis, Case, CaseStatus, Job, JobKind, JobStatus, Severity
 from app.database.repository import CaseRepository
+
+
+@pytest.fixture(autouse=True)
+def _explicit_host_execution(monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
 
 
 def _fake_cited_report(summary, kwargs):
@@ -125,12 +132,18 @@ def test_worker_rejects_unknown_kind_with_explicit_error(tmp_path, monkeypatch):
 FIXTURE_PCAP = pathlib.Path(__file__).parent.parent / "fixtures" / "tiny.pcap"
 
 
+def _socket_free_worker(*args, **kwargs):
+    with patch("app.security.capture_guard.docker_socket_present", return_value=False):
+        _worker_run(*args, **kwargs)
+
+
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tests/fixtures/tiny.pcap not present")
-def test_inprocess_queue_runs_a_job(tmp_path):
+def test_inprocess_queue_runs_a_job(tmp_path, monkeypatch):
     """Submit a real (tiny) pcap through the queue and verify the job lands in DONE."""
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     case_id = repo.create_case(Case(title="T"))
 
+    monkeypatch.setattr("app.services.job_worker._worker_run", _socket_free_worker)
     queue = InProcessJobQueue(repo=repo, max_workers=1, queue_depth=10)
     try:
         job_id = queue.enqueue(

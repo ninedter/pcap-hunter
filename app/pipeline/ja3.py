@@ -327,12 +327,15 @@ class Ja3ExtractionError(ValueError):
         self.frame = pd.DataFrame.from_records(rows)
 
 
-def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> pd.DataFrame:
+def extract_ja3_from_zeek(
+    ssl_log_path: str | Path, *, strict: bool = False, max_rows: int | None = None
+) -> pd.DataFrame:
     """Extract JA3/JA3S rows from JSON or tab-separated Zeek ssl.log.
 
     Args:
         ssl_log_path: Path to Zeek ssl.log file.
         strict: Raise with any valid rows attached when the log is incomplete.
+        max_rows: Maximum retained fingerprints before marking extraction incomplete.
 
     Returns:
         DataFrame with JA3 data and lookups.
@@ -340,7 +343,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
     from app.pipeline.zeek import parse_zeek_timestamp
     from app.services.lineage import clean_uid
 
-    rows = []
+    rows: list[dict[str, Any]] = []
     columns = None
     malformed = False
     try:
@@ -390,6 +393,9 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
                 ja3s = "" if ja3s in (None, "-") else ja3s
                 if not ja3 and not ja3s:
                     continue
+                if max_rows is not None and len(rows) >= max_rows:
+                    malformed = True
+                    break
                 default = "" if columns is not None else None
                 row = {
                     "src": record.get("id.orig_h", default),
@@ -476,11 +482,12 @@ def analyze_ja3_results(df: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
+def derive_ja3_evidence(zeek_log_paths: Mapping[str, str], *, max_rows: int | None = None) -> Ja3Evidence:
     """Materialize complete JA3 rows before a per-run Zeek directory can be pruned.
 
     Args:
         zeek_log_paths: Paths emitted by the current Zeek run.
+        max_rows: Optional analysis cap on retained fingerprints.
 
     Returns:
         Full JSON-safe rows and summary, with explicit extraction coverage.
@@ -496,7 +503,7 @@ def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
 
     coverage: Literal["complete", "unavailable"] = "complete"
     try:
-        frame = extract_ja3_from_zeek(ssl_log, strict=True)
+        frame = extract_ja3_from_zeek(ssl_log, strict=True, max_rows=max_rows)
     except Ja3ExtractionError as exc:
         logger.warning("JA3 evidence unavailable: the Zeek TLS log could not be read completely")
         coverage = "unavailable"

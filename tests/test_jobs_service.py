@@ -6,9 +6,10 @@ import json
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,12 +19,16 @@ from app.database.job_store import JobLeaseLostError
 from app.database.models import Analysis, Case, JobStatus
 from app.database.repository import CaseRepository
 from app.services import jobs
+from app.utils import config_manager
 
 CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
+    monkeypatch.setattr(config_manager, "_config_manager", config_manager.ConfigManager(tmp_path / "settings.json"))
     return CaseRepository(str(tmp_path / "cases.db"))
 
 
@@ -36,6 +41,15 @@ def enqueue(repo):
 
 def worker_exit(*args):
     os._exit(23)
+
+
+def worker_with_test_config(job_id, db_path, *args):
+    from app.api.queue import _worker_run
+
+    os.environ["PCAP_HUNTER_CAPTURE_EXECUTION"] = "in-process"
+    config_manager.get_config_manager(Path(db_path).with_name("settings.json"))
+    with patch("app.security.capture_guard.docker_socket_present", return_value=False):
+        _worker_run(job_id, db_path, *args)
 
 
 def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
@@ -73,12 +87,15 @@ def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
         with jobs.JobsService(repo, max_workers=1) as service:
             until = time.monotonic() + 30
             while time.monotonic() < until and any(repo.get_job(job_id).status != JobStatus.DONE for job_id in ids):
-                service.run_once()
+                service.run_once(execute=worker_with_test_config)
                 time.sleep(0.02)
         for job_id in ids:
             job = repo.get_job(job_id)
             assert job.status == JobStatus.DONE, job.error_detail
-            assert json.loads(job.result_json)["analysis_id"]
+            result = json.loads(job.result_json)
+            assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
+            saved = repo.get_analysis(result["analysis_id"])
+            assert saved.session_artifacts["evidence_provenance"]["egress"]["capture_execution"] == "in-process"
     finally:
         for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
             getter.cache_clear()
@@ -125,7 +142,7 @@ def test_cancel_queued_job_and_recover_after_worker_crash(repo):
         service.run_once(execute=worker_exit)
         until = time.monotonic() + 30
         while time.monotonic() < until and repo.get_job(next_job).status != JobStatus.DONE:
-            service.run_once()
+            service.run_once(execute=worker_with_test_config)
             time.sleep(0.02)
     assert repo.get_job(cancelled).status == JobStatus.CANCELLED
     assert repo.get_job(crashed).error_code == "worker_crashed"
@@ -135,7 +152,7 @@ def test_cancel_queued_job_and_recover_after_worker_crash(repo):
 def test_shutdown_drains_in_flight_job_and_keeps_queued_job(repo):
     active, waiting = enqueue(repo), enqueue(repo)
     with jobs.JobsService(repo, max_workers=1) as service:
-        service.run_once()
+        service.run_once(execute=worker_with_test_config)
         assert repo.get_job(active).status == JobStatus.RUNNING
     assert repo.get_job(active).status == JobStatus.DONE
     assert repo.get_job(waiting).status == JobStatus.QUEUED
@@ -143,10 +160,9 @@ def test_shutdown_drains_in_flight_job_and_keeps_queued_job(repo):
 
 def worker_with_expired_deadline(*args):
     from app import config
-    from app.api.queue import _worker_run
 
     config.JOB_DEADLINE_SECONDS = 0
-    _worker_run(*args)
+    worker_with_test_config(*args)
 
 
 def test_worker_persists_partial_result_at_deadline(repo):
@@ -157,6 +173,7 @@ def test_worker_persists_partial_result_at_deadline(repo):
     assert job.status == JobStatus.DONE, job.error_detail
     result = json.loads(job.result_json)
     assert "job_deadline" in result["warnings"]
+    assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
     assert repo.analysis_exists(result["analysis_id"])
 
 
@@ -165,6 +182,10 @@ def test_standalone_workbench_uses_same_jobs_service(repo, monkeypatch, tmp_path
     from app.web.app import create_app
 
     monkeypatch.delenv("PCAP_HUNTER_JOBS_MODE", raising=False)
+    run_once = jobs.JobsService.run_once
+    monkeypatch.setattr(
+        jobs.JobsService, "run_once", lambda service: run_once(service, execute=worker_with_test_config)
+    )
     monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(repo._db_path))
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("PCAP_HUNTER_API_WORKERS", "1")
@@ -186,3 +207,99 @@ def test_standalone_workbench_uses_same_jobs_service(repo, monkeypatch, tmp_path
     finally:
         for getter in (deps.get_repo, deps.get_queue, deps.get_settings):
             getter.cache_clear()
+
+
+def test_container_failure_does_not_execute_in_process(repo, monkeypatch):
+    from app.pipeline import runner
+    from app.services import capture_job, job_worker
+
+    job_id = enqueue(repo)
+    job = repo.get_job(job_id)
+    lease = jobs.claim_job(repo, job_id, expected_owner=job.owner_token)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+
+    def failed_container(*args, **kwargs):
+        raise RuntimeError("Isolated capture failed with private path /private/capture.pcap")
+
+    def unexpected_fallback(**kwargs):
+        pytest.fail("Container execution must never fall back")
+
+    monkeypatch.setattr(capture_job, "run_capture_job", failed_container)
+    monkeypatch.setattr(runner, "run_pipeline", unexpected_fallback)
+    job_worker._worker_run(job_id, str(repo._db_path), job.pcap_path, job_worker._job_options(job), lease=lease)
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.FAILED
+    assert job.error_code == "pipeline_error"
+    assert "/private/capture.pcap" not in job.error_detail
+    assert job.result_json is None
+
+
+def test_external_startup_refuses_in_process_with_docker_socket(monkeypatch, tmp_path):
+    socket = tmp_path / "docker.sock"
+    socket.touch()
+    monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr(jobs, "configured_worker_count", lambda: pytest.fail("worker pool must not start"))
+    with pytest.raises(ValueError, match="Docker socket"):
+        jobs.main()
+
+
+def test_container_worker_reconciles_on_startup(monkeypatch):
+    calls = []
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    monkeypatch.setattr("app.services.capture_job.recover_upload_containers", lambda: calls.append("reconcile"))
+    jobs._prepare_capture_worker()
+    assert calls == ["reconcile"]
+
+
+def test_dispatch_selects_current_capture_mode_without_allowing_socket_fallback(repo, monkeypatch):
+    submitted = []
+
+    class Executor:
+        def submit(self, task, *args):
+            submitted.append(task)
+            return Future()
+
+    service = jobs.JobsService(repo, 2)
+    service._executor = Executor()
+    socket = False
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: socket)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    enqueue(repo)
+    assert service.run_once()
+    assert submitted[0].keywords == {"capture_mode": "container"}
+
+    socket = True
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    blocked = enqueue(repo)
+    assert not service.run_once()
+    job = repo.get_job(blocked)
+    assert job.status == JobStatus.FAILED
+    assert job.error_code == "capture_execution_unavailable"
+    assert "Docker socket" in job.error_detail
+    assert len(submitted) == 1
+
+
+def test_idle_service_retries_orphan_recovery_after_docker_returns(repo, monkeypatch):
+    from app.services.job_container import DockerUnavailable
+
+    clock = 0.0
+    calls = []
+
+    class Stop:
+        def is_set(self):
+            return clock >= 3 * jobs.JOB_SWEEP_INTERVAL_SECONDS
+
+        def wait(self, interval):
+            nonlocal clock
+            clock += jobs.JOB_SWEEP_INTERVAL_SECONDS
+
+    def reconcile():
+        calls.append(clock)
+        if len(calls) == 1:
+            raise DockerUnavailable("daemon down")
+
+    monkeypatch.setattr(jobs.time, "monotonic", lambda: clock)
+    monkeypatch.setattr("app.services.capture_job.recover_upload_containers", reconcile)
+    jobs.JobsService(repo, 1).serve(Stop())
+    assert calls == [0, jobs.JOB_SWEEP_INTERVAL_SECONDS, 2 * jobs.JOB_SWEEP_INTERVAL_SECONDS]

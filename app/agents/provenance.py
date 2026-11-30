@@ -39,7 +39,7 @@ def selected_options(options):
     return {key: value for key, value in options.items() if key in RECEIPT_OPTIONS}
 
 
-def capture_provenance(job, options):
+def capture_provenance(job, options, *, input_bytes=None, staged_rules_sha256=None):
     versions = {}
     for package in ("pyshark", "scapy", "yara-python", "cryptography"):
         try:
@@ -58,7 +58,7 @@ def capture_provenance(job, options):
     path = Path(job.pcap_path)
     selected = selected_options(options)
     rule_hashes = []
-    if options.get("do_yara", True):
+    if options.get("do_yara", True) and input_bytes is None:
         try:
             configured = get_config_manager().load_saved().get("cfg_yara_rules_dir")
         except (OSError, ValueError):
@@ -78,12 +78,12 @@ def capture_provenance(job, options):
     except (OSError, ValueError):
         saved_settings = {}
     effective = RunSettings.resolve(explicit=options, saved=saved_settings, environ=os.environ)
-    rules_sha256 = digest(rule_hashes) if rule_hashes else None
+    rules_sha256 = staged_rules_sha256 or (digest(rule_hashes) if rule_hashes else None)
     return {
         "schema_version": "1",
         "run_id": job.id,
         "attempt_id": job.id,
-        "input_bytes": path.stat().st_size,
+        "input_bytes": path.stat().st_size if input_bytes is None else input_bytes,
         "options": selected,
         "egress": new_egress_receipt(
             options.get("egress_policy")
@@ -91,6 +91,6 @@ def capture_provenance(job, options):
         ),
         "tool_versions": versions,
         "rules_sha256": rules_sha256,
-        "rules_coverage": "hashed" if rule_hashes else "none_or_unavailable",
+        "rules_coverage": "hashed" if rules_sha256 else "none_or_unavailable",
         "run_profile": run_profile(effective, tool_versions=versions, rules_sha256=rules_sha256),
     }

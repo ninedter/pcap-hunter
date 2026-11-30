@@ -75,6 +75,20 @@ def test_checked_in_openapi_snapshot_is_current_and_excludes_setting_secrets():
     assert "cfg_future_private_token" not in render_openapi().decode()
 
 
+def test_bootstrap_opens_saved_analysis_with_capture_execution_receipt(monkeypatch, tmp_path):
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    case_id = repo.create_case(Case(title="Container receipt"))
+    saved = Analysis(
+        case_id=case_id,
+        pcap_path="capture.pcap",
+        capture_metrics={"egress": {"policy": "offline", "capture_execution": "container"}},
+    )
+    repo.save_analysis(saved)
+    response = client.get("/api/ui/bootstrap", params={"analysis_id": saved.id})
+    assert response.status_code == 200
+    assert response.json()["dashboard"]["egress"]["capture_execution"] == "container"
+
+
 def test_historical_analysis_can_express_unknown_correlations_and_timeline():
     from app.contracts.ui import UiAnalysisDetail
 

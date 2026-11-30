@@ -79,6 +79,15 @@ services:
     command: ["python", "-m", "app.services.jobs"]
     hostname: pcap-hunter
     environment:
+      PCAP_HUNTER_JOBS_MODE: external
+      PCAP_HUNTER_CAPTURE_EXECUTION: ${PCAP_HUNTER_CAPTURE_EXECUTION:-container}
+      PCAP_HUNTER_JOB_SOCKET_MOUNTED: "1"
+      PCAP_HUNTER_CAPTURE_OWNER: ${COMPOSE_PROJECT_NAME:-pcap-hunter}
+      PCAP_HUNTER_JOB_IMAGE: ${PCAP_HUNTER_IMAGE:-pcap-hunter:latest}
+      PCAP_HUNTER_JOB_STAGING: /job-staging
+      PCAP_HUNTER_JOB_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-staging
+      PCAP_HUNTER_JOB_INPUT_STAGING: /job-input-staging
+      PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-input-staging
       PCAP_HUNTER_API_WORKERS:
       # If overriding PCAP_HUNTER_CARVED_TTL_DAYS, use the same value in pcap-hunter-api.
       PCAP_HUNTER_EGRESS_POLICY:
@@ -88,11 +97,15 @@ services:
       PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL: "${PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL:-http://host.docker.internal:28765}"
       TMPDIR: /app/upload-tmp
     extra_hosts: ["host.docker.internal:host-gateway"]
+    group_add: ["${DOCKER_GID:-0}"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
       - pcap-hunter-upload-tmp:/app/upload-tmp
       - pcap-hunter-home:/home/runner
       - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
+      - pcap-hunter-job-staging:/job-staging
+      - pcap-hunter-job-input-staging:/job-input-staging
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     read_only: true
     tmpfs: ["/tmp:rw,nosuid,nodev,size=1g,mode=1777"]
     cap_drop: [ALL]
@@ -147,6 +160,14 @@ volumes:
   pcap-hunter-upload-tmp:
   pcap-hunter-home:
   pcap-hunter-config-keys:
+  # Capture snapshots are disk-backed. Only the parser's writable results use tmpfs.
+  pcap-hunter-job-input-staging:
+  pcap-hunter-job-staging:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=4g,uid=1000,gid=1000,mode=0700,nosuid,nodev
   pcap-hunter-agent-input:
   pcap-hunter-agent-output:
     driver: local

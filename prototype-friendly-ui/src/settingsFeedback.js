@@ -21,6 +21,7 @@ export const SETTINGS_FIELDS = {
   cfg_openai_key: { label: "LM Studio API key", section: "llm" },
   cfg_openai_cloud_key: { label: "OpenAI API key", section: "llm" },
   cfg_anthropic_key: { label: "Anthropic API key", section: "llm" },
+  cfg_egress_policy: { label: "Default network egress policy", section: "intel" },
   cfg_vt_key: { label: "VirusTotal API key", section: "intel" },
   cfg_abuseipdb_key: { label: "AbuseIPDB API key", section: "intel" },
   cfg_greynoise_key: { label: "GreyNoise API key", section: "intel" },

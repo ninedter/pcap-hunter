@@ -1,6 +1,6 @@
 # PCAP Hunter Integrations API
 
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.111+-009688.svg)](https://fastapi.tiangolo.com/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.135+-009688.svg)](https://fastapi.tiangolo.com/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](https://spec.openapis.org/oas/v3.1.0)
 
 The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, custom scripts) submit PCAPs for analysis and consume extracted IOCs as a feed. It runs as a separate `uvicorn` process alongside the web workbench, sharing the same pipeline, case database, and configuration.
@@ -23,6 +23,9 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
 - [Authentication](#authentication)
 - [API Key Management](#api-key-management)
 - [Endpoints Reference](#endpoints-reference)
+  - [OpenAPI Route Index](#openapi-route-index)
+  - [OpenAPI Operations](#openapi-operations)
+  - [OpenAPI Component Schemas](#openapi-component-schemas)
   - [Health](#health)
   - [PCAP Ingestion](#pcap-ingestion)
   - [Job Tracking](#job-tracking)
@@ -233,30 +236,587 @@ Two related paths exist:
 
 ## Endpoints Reference
 
-All routes implemented by the server, by router group:
+<!-- BEGIN GENERATED OPENAPI REFERENCE -->
 
-| Group | Method | Path | Auth |
-|-------|--------|------|------|
-| Health | GET | `/healthz` | none |
-| Health | GET | `/readyz` | none |
-| PCAP Ingestion | POST | `/api/v1/pcaps` | `full` |
-| Job Tracking | GET | `/api/v1/jobs/{job_id}` | `full` |
-| Job Tracking | GET | `/api/v1/jobs/{job_id}/result` | `full` |
-| Case Management | GET | `/api/v1/cases/{case_id}` | `full` |
-| Case Management | GET | `/api/v1/cases/{case_id}/report.pdf` | `full` |
-| Case Management | DELETE | `/api/v1/cases/{case_id}` | `full` |
-| IOC Feed | GET | `/api/v1/iocs.json` | `feed` |
-| IOC Feed | GET | `/api/v1/iocs.csv` | `feed` |
-| IOC Feed | GET | `/api/v1/iocs.stix` (alias: `/api/v1/iocs/stix`) | `feed` |
-| Admin | POST | `/api/v1/admin/keys` | `full` |
-| Admin | GET | `/api/v1/admin/keys` | `full` |
-| Admin | GET | `/api/v1/admin/keys/{key_id}` | `full` |
-| Admin | PATCH | `/api/v1/admin/keys/{key_id}` | `full` |
-| Admin | DELETE | `/api/v1/admin/keys/{key_id}` | `full` |
-| Admin | GET | `/api/v1/admin/keys/{key_id}/usage` | `full` |
-| Admin | GET | `/api/v1/admin/usage/summary` | `full` |
+> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`.
 
-(The framework also serves `GET /docs`, `GET /redoc`, and `GET /api/v1/openapi.json` — see [Authentication](#unauthenticated-documentation-endpoints).)
+### OpenAPI Route Index
+
+| Group | Method | Path | Summary | Status Codes |
+|-------|--------|------|---------|--------------|
+| Health | `GET` | `/healthz` | Healthz | `200` |
+| Health | `GET` | `/readyz` | Readyz | `200` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}` | Get Case | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `DELETE` | `/api/v1/cases/{case_id}` | Delete Case | `204`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}/report.pdf` | Get Case Report | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}` | Get Job | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}/result` | Get Job Result | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `POST` | `/api/v1/pcaps` | Submit Pcap | `202`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.csv` | Iocs Csv | `200`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.json` | Iocs Json | `200`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.stix` | Iocs Stix | `200`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs/stix` | Iocs Stix | `200`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/keys` | List Keys | `200`, `422` |
+| Admin (API Keys) | `POST` | `/api/v1/admin/keys` | Create Key | `201`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/keys/{key_id}` | Get Key | `200`, `422` |
+| Admin (API Keys) | `PATCH` | `/api/v1/admin/keys/{key_id}` | Update Key | `200`, `422` |
+| Admin (API Keys) | `DELETE` | `/api/v1/admin/keys/{key_id}` | Revoke Key | `200`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/keys/{key_id}/usage` | Get Key Usage | `200`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/usage/summary` | Get Usage Summary | `200`, `422` |
+| Agent Administration | `GET` | `/api/v1/admin/agents` | Admin List | `200`, `422` |
+| Agent Administration | `POST` | `/api/v1/admin/agents` | Admin Create | `201`, `422` |
+| Agent Administration | `DELETE` | `/api/v1/admin/agents/{actor_id}` | Admin Revoke | `204`, `422` |
+| Agent Administration | `GET` | `/api/v1/admin/agents/{actor_id}/audit` | Admin Audit | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/capabilities` | Capabilities | `200`, `422` |
+| Case-Scoped Agents | `POST` | `/api/v1/agent/captures` | Submit | `202`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/cases` | List Cases | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/cases/{case_id}` | Summary | `200`, `422` |
+| Case-Scoped Agents | `POST` | `/api/v1/agent/cases/{case_id}/drafts` | Append Draft | `201`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/cases/{case_id}/report.pdf` | Report | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/jobs/{job_id}` | Job Status | `200`, `422` |
+| Case-Scoped Agents | `POST` | `/api/v1/agent/jobs/{job_id}/cancel` | Cancel | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/evidence` | Evidence | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/evidence/{evidence_id}` | Detail | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/flows` | Flows | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/indicator` | Indicator | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/manifest` | Manifest | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/cases/{case_id}/analyses` | Analyses | `200`, `422` |
+
+### OpenAPI Operations
+
+#### Health (OpenAPI)
+
+**`GET /healthz`** — Healthz
+
+Responses: `200` (Successful Response: `application/json` (object)).
+
+**`GET /readyz`** — Readyz
+
+Responses: `200` (Successful Response: `application/json` (object)).
+
+#### Ingress (PCAPs, Jobs & Cases) (OpenAPI)
+
+**`GET /api/v1/cases/{case_id}`** — Get Case
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`DELETE /api/v1/cases/{case_id}`** — Delete Case
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `204` (Successful Response: —); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/cases/{case_id}/report.pdf`** — Get Case Report
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/jobs/{job_id}`** — Get Job
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `job_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json` (`JobStatusResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/jobs/{job_id}/result`** — Get Job Result
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `job_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/pcaps`** — Submit Pcap
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `multipart/form-data`
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `pcap` | binary file | yes | — | — |
+| `name` | string | no | — | — |
+| `tags` | string | no | — | — |
+| `severity_hint` | string | no | — | — |
+| `osint_enabled` | boolean | no | `false` | — |
+| `egress_policy` | string | no | — | enum: `offline`, `intel-only`, `full` |
+| `pyshark_packet_limit` | integer | no | — | — |
+
+Responses: `202` (Successful Response: `application/json` (`PcapSubmissionResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+#### Egress (IOC Feeds) (OpenAPI)
+
+**`GET /api/v1/iocs.csv`** — Iocs Csv
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `since` | `query` | string (nullable) | no | — | — |
+| `min_score` | `query` | integer | no | `0` | range: 0..100 |
+| `type` | `query` | string (nullable) | no | — | — |
+| `tag` | `query` | string (nullable) | no | — | — |
+| `case_id` | `query` | string (nullable) | no | — | — |
+| `limit` | `query` | integer | no | `1000` | range: 1..10000 |
+| `cursor` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/iocs.json`** — Iocs Json
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `since` | `query` | string (nullable) | no | — | — |
+| `min_score` | `query` | integer | no | `0` | range: 0..100 |
+| `type` | `query` | string (nullable) | no | — | — |
+| `tag` | `query` | string (nullable) | no | — | — |
+| `case_id` | `query` | string (nullable) | no | — | — |
+| `limit` | `query` | integer | no | `1000` | range: 1..10000 |
+| `cursor` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/iocs.stix`** — Iocs Stix
+
+STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor`` as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so rows can repeat or be skipped if the feed changes between pages (see ``_build_filter``). The bundle itself carries no cursor; request pages with ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `since` | `query` | string (nullable) | no | — | — |
+| `min_score` | `query` | integer | no | `0` | range: 0..100 |
+| `type` | `query` | string (nullable) | no | — | — |
+| `tag` | `query` | string (nullable) | no | — | — |
+| `case_id` | `query` | string (nullable) | no | — | — |
+| `limit` | `query` | integer | no | `1000` | range: 1..10000 |
+| `cursor` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/iocs/stix`** — Iocs Stix
+
+STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor`` as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so rows can repeat or be skipped if the feed changes between pages (see ``_build_filter``). The bundle itself carries no cursor; request pages with ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `since` | `query` | string (nullable) | no | — | — |
+| `min_score` | `query` | integer | no | `0` | range: 0..100 |
+| `type` | `query` | string (nullable) | no | — | — |
+| `tag` | `query` | string (nullable) | no | — | — |
+| `case_id` | `query` | string (nullable) | no | — | — |
+| `limit` | `query` | integer | no | `1000` | range: 1..10000 |
+| `cursor` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+#### Admin (API Keys) (OpenAPI)
+
+**`GET /api/v1/admin/keys`** — List Keys
+
+List all API keys (no raw key or hash exposed).
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `include_revoked` | `query` | boolean | no | `false` | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json` (array[object])); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/admin/keys`** — Create Key
+
+Create a new API key. The raw key is only shown once in the response.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `CreateKeyRequest`.
+
+Responses: `201` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/admin/keys/{key_id}`** — Get Key
+
+Get details for a single API key.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `key_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`PATCH /api/v1/admin/keys/{key_id}`** — Update Key
+
+Partially update an API key's mutable fields.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `key_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `UpdateKeyRequest`.
+
+Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`DELETE /api/v1/admin/keys/{key_id}`** — Revoke Key
+
+Revoke an API key (soft delete) and clear its rate limit state.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `key_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/admin/keys/{key_id}/usage`** — Get Key Usage
+
+Get daily usage history for a single API key.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `key_id` | `path` | string | yes | — | — |
+| `days` | `query` | integer | no | `30` | range: 1..365 |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/admin/usage/summary`** — Get Usage Summary
+
+Get aggregated daily usage across all API keys.
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `days` | `query` | integer | no | `30` | range: 1..365 |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+#### Agent Administration (OpenAPI)
+
+**`GET /api/v1/admin/agents`** — Admin List
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/admin/agents`** — Admin Create
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `CreateAgent`.
+
+Responses: `201` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`DELETE /api/v1/admin/agents/{actor_id}`** — Admin Revoke
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `actor_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `204` (Successful Response: —); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/admin/agents/{actor_id}/audit`** — Admin Audit
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `actor_id` | `path` | string | yes | — | — |
+| `limit` | `query` | integer | no | `100` | range: 1..500 |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+#### Case-Scoped Agents (OpenAPI)
+
+**`GET /api/v1/agent/capabilities`** — Capabilities
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/agent/captures`** — Submit
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `multipart/form-data` — schema `Body_submit_api_v1_agent_captures_post`.
+
+Responses: `202` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/agent/cases`** — List Cases
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/agent/cases/{case_id}`** — Summary
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/agent/cases/{case_id}/drafts`** — Append Draft
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Request body (required): `application/json` — schema `Draft`.
+
+Responses: `201` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/agent/cases/{case_id}/report.pdf`** — Report
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/agent/jobs/{job_id}`** — Job Status
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `job_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`POST /api/v1/agent/jobs/{job_id}/cancel`** — Cancel
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `job_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/analyses/{analysis_id}/evidence`** — Evidence
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `limit` | `query` | integer | no | `100` | range: 1..200 |
+| `cursor` | `query` | string (nullable) | no | — | maxLength: 2048 |
+| `snapshot_id` | `query` | string (nullable) | no | — | pattern: `^[a-f0-9]{64}$` |
+| `type` | `query` | string (nullable) | no | — | maxLength: 32 |
+| `value` | `query` | string (nullable) | no | — | maxLength: 512 |
+| `source` | `query` | string (nullable) | no | — | maxLength: 512 |
+| `destination` | `query` | string (nullable) | no | — | maxLength: 512 |
+| `protocol` | `query` | string (nullable) | no | — | pattern: `^[A-Za-z0-9_.-]{1,32}$` |
+| `start` | `query` | string (nullable) | no | — | maxLength: 40 |
+| `end` | `query` | string (nullable) | no | — | maxLength: 40 |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`** — Detail
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `evidence_id` | `path` | string | yes | — | — |
+| `snapshot_id` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/analyses/{analysis_id}/flows`** — Flows
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `limit` | `query` | integer | no | `100` | range: 1..200 |
+| `cursor` | `query` | string (nullable) | no | — | maxLength: 2048 |
+| `snapshot_id` | `query` | string (nullable) | no | — | pattern: `^[a-f0-9]{64}$` |
+| `type` | `query` | string (nullable) | no | — | maxLength: 32 |
+| `value` | `query` | string (nullable) | no | — | maxLength: 512 |
+| `source` | `query` | string (nullable) | no | — | maxLength: 512 |
+| `destination` | `query` | string (nullable) | no | — | maxLength: 512 |
+| `protocol` | `query` | string (nullable) | no | — | pattern: `^[A-Za-z0-9_.-]{1,32}$` |
+| `start` | `query` | string (nullable) | no | — | maxLength: 40 |
+| `end` | `query` | string (nullable) | no | — | maxLength: 40 |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/analyses/{analysis_id}/indicator`** — Indicator
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `value` | `query` | string | yes | — | length: 1..512 |
+| `snapshot_id` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/analyses/{analysis_id}/manifest`** — Manifest
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `analysis_id` | `path` | string | yes | — | — |
+| `snapshot_id` | `query` | string (nullable) | no | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+**`GET /api/v1/cases/{case_id}/analyses`** — Analyses
+
+| Parameter | In | Type | Required | Default | Notes |
+|-----------|----|------|----------|---------|-------|
+| `case_id` | `path` | string | yes | — | — |
+| `authorization` | `header` | string (nullable) | no | — | — |
+
+Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+
+### OpenAPI Component Schemas
+
+**`Body_submit_api_v1_agent_captures_post`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `pcap` | binary file | yes | — | — |
+
+**`CreateAgent`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `name` | string | yes | — | length: 1..100 |
+| `permissions` | array[string] | no | `["cases:read", "evidence:read", "jobs:read"]` | items: 1..6; items enum: `cases:read`, `evidence:read`, `jobs:read`, `captures:submit`, `notes:append`, `reports:read` |
+| `case_ids` | array[string] | no | — | maxItems: 100 |
+| `expires_in_days` | integer | no | `7` | range: 1..90 |
+| `requests_per_minute` | integer | no | `60` | range: 1..600 |
+| `daily_requests` | integer | no | `2000` | range: 1..100000 |
+| `daily_submissions` | integer | no | `5` | range: 0..100 |
+
+**`CreateKeyRequest`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `name` | string | yes | — | length: 1..100 |
+| `scope` | string | no | `"feed"` | pattern: `^(full\|feed)$` |
+| `description` | string | no | `""` | maxLength: 500 |
+| `rate_limit_rpm` | integer (nullable) | no | — | min: 1 |
+| `expires_in_days` | integer (nullable) | no | — | min: 1 |
+
+**`Draft`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `analysis_id` | string | yes | — | length: 1..128 |
+| `snapshot_id` | string | yes | — | pattern: `^[a-f0-9]{64}$` |
+| `content` | string | yes | — | length: 1..20000 |
+| `evidence_ids` | array[string] | yes | — | items: 1..100 |
+
+**`HTTPValidationError`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `detail` | array[`ValidationError`] | no | — | — |
+
+**`JobError`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `code` | string (nullable) | no | — | — |
+| `detail` | string (nullable) | no | — | — |
+
+**`JobLinks`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `status` | string | yes | — | — |
+| `result` | string | yes | — | — |
+| `case` | string | yes | — | — |
+
+**`JobProgress`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `stage` | string (nullable) | no | — | — |
+| `stages_done` | integer | no | `0` | — |
+| `stages_total` | integer | no | `10` | — |
+| `percent` | integer | no | `0` | — |
+
+**`JobStatusResponse`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `job_id` | string | yes | — | — |
+| `case_id` | string | yes | — | — |
+| `status` | string | yes | — | — |
+| `progress` | `JobProgress` | yes | — | — |
+| `submitted_at` | string (nullable) | yes | — | — |
+| `started_at` | string (nullable) | yes | — | — |
+| `finished_at` | string (nullable) | yes | — | — |
+| `error` | `JobError` (nullable) | yes | — | — |
+
+**`PcapSubmissionResponse`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `job_id` | string | yes | — | — |
+| `case_id` | string | yes | — | — |
+| `status` | string | yes | — | — |
+| `links` | `JobLinks` | yes | — | — |
+
+**`UpdateKeyRequest`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `name` | string (nullable) | no | — | length: 1..100 |
+| `scope` | string (nullable) | no | — | pattern: `^(full\|feed)$` |
+| `description` | string (nullable) | no | — | maxLength: 500 |
+| `rate_limit_rpm` | integer (nullable) | no | — | min: 0 |
+| `expires_at` | string (nullable) | no | — | — |
+
+**`ValidationError`**
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `loc` | array[string \| integer] | yes | — | — |
+| `msg` | string | yes | — | — |
+| `type` | string | yes | — | — |
+| `input` | any | no | — | — |
+| `ctx` | object | no | — | — |
+
+<!-- END GENERATED OPENAPI REFERENCE -->
+
+(The framework also serves `GET /docs`, `GET /redoc`, and `GET /api/v1/openapi.json` — see [Authentication](#unauthenticated-documentation-endpoints). Detailed usage guides, curl examples, and error tables for each endpoint group follow below.)
 
 ---
 
@@ -1491,7 +2051,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
-| `PCAP_HUNTER_API_WORKERS` | half the CPU count (min 1) | **Analysis worker processes** for the job queue's `ProcessPoolExecutor` — not uvicorn web workers |
+| `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | **Analysis worker processes** for the job queue's `ProcessPoolExecutor` — not uvicorn web workers |
 | `PCAP_HUNTER_API_CORS_ORIGINS` | (none — CORS disabled) | Comma-separated allowed origins. When set, CORS allows methods `GET, POST, DELETE` and headers `Authorization, Content-Type, If-None-Match, X-Request-ID`, without credentials |
 | `PCAP_HUNTER_API_REQUIRE_HTTPS` | `false` | Reserved — parsed but **not currently enforced**; terminate TLS at a reverse proxy |
 
@@ -1506,8 +2066,9 @@ All settings are read from environment variables at startup. Defaults are suitab
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PCAP_HUNTER_API_MAX_PCAP_BYTES` | `2147483648` (2 GiB) | Maximum upload size |
+| `PCAP_HUNTER_API_MAX_PCAP_BYTES` | `2147483648` (2 GiB) | Maximum upload size (checked early via `Content-Length` and enforced while streaming) |
 | `PCAP_HUNTER_API_QUEUE_DEPTH` | `100` | Maximum active (queued + running) jobs |
+| `JOB_DEADLINE_SECONDS` | `1800` (30 min) | Per-job wall-clock time budget; when reached, remaining optional stages are skipped and partial results are saved with warning `job_deadline` |
 | `PCAP_HUNTER_API_UPLOAD_TIMEOUT_SEC` | `600` | Reserved — parsed but **not currently enforced** |
 
 ### Retention
@@ -1525,7 +2086,8 @@ All settings are read from environment variables at startup. Defaults are suitab
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PCAP_HUNTER_API_DB_PATH` | (unset — two files) | When unset, cases live in `data/cases.db` and API keys in `data/api_keys.db`. When set, **both** repositories use this single SQLite file |
+| `PCAP_HUNTER_DATA_DIR` | `data` | Canonical writable data root (`DataPaths.resolve()`); explicit per-path overrides below still apply |
+| `PCAP_HUNTER_API_DB_PATH` | (unset — two files) | When unset, cases live in `<data>/cases.db` and API keys in `<data>/api_keys.db`. When set, **both** repositories use this single SQLite file |
 | `PCAP_HUNTER_API_UPLOADS_DIR` | `data/api_uploads` | Where submitted PCAPs are stored |
 | `PCAP_HUNTER_API_ARTIFACTS_DIR` | `data/carved` | Carved-artifact root swept by GC |
 | `PCAP_HUNTER_API_REPORTS_DIR` | `data/reports` | Cache directory for on-demand PDF reports (legacy alias: `PCAP_HUNTER_REPORTS_DIR`) |

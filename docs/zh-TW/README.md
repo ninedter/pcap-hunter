@@ -17,7 +17,7 @@
 
 > 公開文件與設計交付只使用 `[IP 01]`、`[HOST 01]`、`[CAPTURE 01]` 等不可逆替代標籤，不會嵌入原始位址、主機名稱、案件內容、擷取檔名、機密、電子郵件、本機路徑或精確住家位置。
 
-📖 **[使用手冊（繁體中文）](USER_MANUAL.md)** | **[User Manual (English)](../en/USER_MANUAL.md)**
+📖 **[v3 工作台使用手冊（繁體中文）](workbench-manual.md)** | **[v3 Workbench Manual (English)](../en/workbench-manual.md)** | **[預先建置映像檔安裝指南](install-prebuilt-image.md)**
 
 ---
 
@@ -101,13 +101,13 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 8. Raw data — 檢視底層證據
 
-流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。啟用已儲存資料保留時，原始 Zeek log 會繼續保留以重建 JA3；每次執行產生的提取檔則依下方說明，在超過 30 天後清除。
+流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。已儲存的 JA3 證據在過期的 Zeek 執行目錄被清除後依然可用；每次執行產生的提取檔則在超過 30 天後符合清除條件。
 
 ![PCAP Hunter v3 的 Raw data 工作區](../images/workbench-v3/08-raw-data.png)
 
 ### 9. Reports — 敘事與機器可讀交付
 
-產生或重新整理選用的 AI 威脅報告、確認納入的確定性證據來源、下載 PDF，或切換到結構化匯出格式，全程不需要重新執行封包分析。
+檢視已保存的 AI 威脅報告、以 **Refresh** 重新載入已保存狀態、確認納入的確定性證據來源與對外連線政策、下載 PDF，或切換到結構化匯出格式，全程不需要重新執行封包分析。
 
 ![PCAP Hunter v3 的 Reports 工作區](../images/workbench-v3/09-reports.png)
 
@@ -141,19 +141,11 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 - **擷取品質遙測** — 封包/流量規模、解析涵蓋率、時間範圍、取樣上限、管道警告與偵測器可視性缺口會與發現一併保存。
 - **攻擊敘事合成** — 將原始事件轉譯為連貫、可執行的資安事件故事。
 
-### IOC 優先級評分
-- **分層訊號架構** — 以三層模型動態將指標分級為嚴重（Critical）、高（High）、中（Medium）、低（Low）：
-  - **第一層（決定性）**：OSINT 確認（VirusTotal、GreyNoise 判定惡意）— 任何單一第一層命中即設定分數下限。
-  - **第二層（行為性）**：C2 信標、流量不對稱、DNS 通道、DGA 網域。
-  - **第三層（情境性）**：AbuseIPDB、自簽憑證、過期憑證、YARA 比對。
-- 僅有第三層訊號時，等級絕不會超過「中」；「高」或「嚴重」需要跨層級的交叉佐證。
-- **可解釋的風險** — 儀表板的「Why this risk level?」展開面板會精確列出促成判定的訊號。
-
-### 跨指標關聯引擎
+### 跨指標關聯與風險評分
 - **獨立互補公式** — 採用 `1 − Π(1 − wᵢsᵢ)`（貝氏獨立模型）取代線性加總，產生報酬遞減效果，同時讓多個弱訊號得以有意義地疊加。
-- **強訊號下限** — 已確認的 VirusTotal 偵測會自動設定最低分數，不受其他因素影響。
-- 彙整所有分析模組的訊號（OSINT、信標偵測、DNS、TLS、YARA、流量分析）。
-- 為每個指標產生複合威脅分數，附帶判定分類（嚴重 / 高 / 中 / 低）。
+- **分層佐證與強訊號下限** — 已確認的第一層 OSINT 偵測（如 VirusTotal 或 GreyNoise 惡意命中）會自動設定最低分數下限；單純的情境訊號維持在適中區間，而跨層級交叉佐證才會推升至高或嚴重等級。
+- **廣泛訊號彙整** — 彙整 OSINT、信標偵測、DNS（DGA、通道、Fast Flux）、TLS／JA3、YARA、流量分析與 Zeek `notice.log`／`http.log` 異常訊號，涵蓋 IPv4 與 IPv6 指標。
+- 為每個指標產生複合威脅分數與判定分類（嚴重 / 高 / 中 / 低），並隨每筆分析持久化保存關聯結果與攻擊時間軸。
 
 ### 流量分析與資料外洩偵測
 - **資料外洩偵測** — 辨識每對來源/目的端的可疑外送：接收位元組比率（預設門檻：10:1，最低 1 MB）。
@@ -170,7 +162,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 ### 並行管道執行
 - **TShark 欄位解析 + Zeek 平行執行** — 兩個最重的階段透過 ThreadPoolExecutor 同時執行。
 - **四路分析扇出** — 解析合流後，DNS、TLS、信標偵測與 HTTP 酬載提取全部同時執行。
-- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次執行提取時清除；Zeek 目錄只在未啟用已儲存案件保留時，於下次執行 Zeek 時清除。
+- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次執行提取時清除；超過 7 天的 Zeek 目錄會在下次執行 Zeek 時清除（即使啟用已儲存案件保留亦同；已保存的 JA3 證據留在資料庫中）。
 - **子行程逾時保護** — 每個外部工具呼叫（zeek、tshark 計數/提取/TLS 萃取）都有明確的逾時上限。
 - **Tshark `-c` 最佳化** — 封包上限直接在 tshark 層強制執行，I/O 零浪費。
 
@@ -180,7 +172,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### Zeek 整合
 - 上傳 PCAP 後自動執行 Zeek — 無需手動下指令。
-- 解析並關聯核心 Zeek log：`conn.log`、`dns.log`、`http.log`、`ssl.log`。
+- 解析並關聯核心 Zeek log（`conn.log`、`dns.log`、`http.log`、`ssl.log`），並在產生時一併收集 `files.log`、`notice.log`、`weird.log` 與 `x509.log`——呈現 `notice.log` 警示、偵測 `http.log` 異常（IP 字面值 `Host`、罕見 User-Agent、週期性 POST URI、明文 Basic 驗證），並將 `files.log` 檔案雜湊納入 IOC 匯出。
 
 ### 進階 DNS 與 TLS 鑑識
 - **DGA 偵測** — 基於夏農熵（Shannon Entropy）的網域生成演算法識別。

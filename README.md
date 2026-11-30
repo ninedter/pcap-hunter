@@ -17,7 +17,7 @@ See every current workspace in the [version 3 visual tour](#visual-tour).
 
 > Documentation and design-handoff images use irreversible replacement labels such as `[IP 01]`, `[HOST 01]`, and `[CAPTURE 01]`. Raw addresses, hostnames, case details, capture filenames, secrets, email addresses, local paths, and precise home-location data are never embedded in these files.
 
-📖 **[User Manual (English)](docs/en/USER_MANUAL.md)** | **[中文說明 (Traditional Chinese)](docs/zh-TW/README.md)**
+📖 **[v3 Workbench Manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Prebuilt Image Guide](docs/install-prebuilt-image.md)**
 
 ---
 
@@ -132,8 +132,8 @@ directories are pruned. Per-run carved files become eligible for pruning after 3
 
 ### 9. Reports — narrative and machine-readable handoff
 
-Generate or refresh the optional AI threat report, verify which deterministic
-evidence sources were included, download the PDF, and switch to structured export
+Review the saved AI threat report, reload saved state with **Refresh**, verify which deterministic
+evidence sources and egress policy applied, download the PDF, and switch to structured export
 formats without re-running packet analysis.
 
 ![Reports workspace in PCAP Hunter v3](docs/images/workbench-v3/09-reports.png)
@@ -172,19 +172,11 @@ secrets stay write-only and are encrypted at rest.
 - **Capture-quality telemetry** — Packet/flow scale, parse coverage, time window, sampling limits, pipeline warnings, and detector visibility gaps are recorded alongside findings.
 - **Attack Narrative Synthesis** — Translates raw events into a coherent, actionable security story.
 
-### IOC Priority Scoring
-- **Tiered Signal Architecture** — Dynamically ranks indicators as Critical, High, Medium, or Low using a three-tier model:
-  - **Tier 1 (Definitive)**: OSINT confirmations (VirusTotal, GreyNoise malicious) — any single Tier 1 hit sets a score floor.
-  - **Tier 2 (Behavioral)**: C2 beaconing, flow asymmetry, DNS tunneling, DGA domains.
-  - **Tier 3 (Contextual)**: AbuseIPDB, self-signed certs, expired certs, YARA matches.
-- Tier 3 signals alone never exceed "medium"; corroboration from multiple tiers is required for "high" or "critical".
-- **Explainable Risk** — the Dashboard's "Why this risk level?" expander shows exactly which signals drove the verdict.
-
-### Cross-Indicator Correlation Engine
+### Cross-Indicator Correlation & Risk Scoring
 - **Independence-complement formula** — Uses `1 − Π(1 − wᵢsᵢ)` (Bayesian independence model) instead of linear summation, producing diminishing returns while allowing multiple weak signals to compound meaningfully.
-- **Strong-signal floors** — A confirmed VirusTotal detection automatically sets a minimum score regardless of other factors.
-- Aggregates signals across all analysis modules (OSINT, beaconing, DNS, TLS, YARA, flow analysis).
-- Produces composite threat scores per indicator with verdict classification (critical / high / medium / low).
+- **Tiered corroboration & strong-signal floors** — Confirmed Tier 1 OSINT detections (such as VirusTotal or malicious GreyNoise hits) set a minimum score floor; contextual signals alone stay bounded while multi-tier corroboration elevates indicators to High or Critical.
+- **Broad signal coverage** — Aggregates signals across OSINT, beaconing, DNS (DGA, tunneling, fast flux), TLS/JA3, YARA, flow analysis, and Zeek `notice.log` / `http.log` anomalies, covering both IPv4 and IPv6 indicators.
+- Produces composite threat scores per indicator with verdict classification (critical / high / medium / low) and persists correlations and the attack timeline with every saved analysis.
 
 ### Flow Analysis & Exfiltration Detection
 - **Data Exfiltration Detection** — Identifies suspicious outbound:inbound byte ratios per src/dst pair (default threshold: 10:1, minimum 1 MB).
@@ -211,7 +203,7 @@ secrets stay write-only and are encrypted at rest.
 
 ### Zeek Integration
 - Automated Zeek execution on uploaded PCAPs — no manual CLI required.
-- Parses and correlates core Zeek logs: `conn.log`, `dns.log`, `http.log`, `ssl.log`.
+- Parses and correlates core Zeek logs (`conn.log`, `dns.log`, `http.log`, `ssl.log`) and collects optional `files.log`, `notice.log`, `weird.log`, and `x509.log` when present — surfacing `notice.log` alerts, `http.log` anomalies (IP-literal `Host`, rare UAs, periodic POST URIs, cleartext Basic auth), and `files.log` hashes in IOC exports.
 
 ### Advanced DNS & TLS Forensics
 - **DGA Detection** — Shannon entropy-based Domain Generation Algorithm identification.
@@ -284,7 +276,9 @@ PCAP Hunter ships a FastAPI-based REST API alongside the production React workbe
 platforms, SIEM systems, and custom scripts can submit PCAPs, poll job progress,
 retrieve cases/PDF reports, and pull IOC feeds (JSON / CSV / STIX 2.1)
 programmatically. It reuses the same 10-stage pipeline, SQLite case database, and
-configuration as the UI; DB-backed API keys are managed under **Settings → API access**.
+configuration as the UI; DB-backed API keys (`phk_`) are managed via the authenticated
+admin endpoints (`POST /api/v1/admin/keys`, etc.), while **Settings → API access** in the
+v3 workbench displays read-only status.
 Headless results include capture-quality metrics and ATT&CK hypotheses, while IOC
 feeds include the technique IDs associated with contributing analyses. Uploads are
 streamed and validated before queueing; queue or persistence failures remove the
@@ -304,39 +298,42 @@ make smoke-api   # end-to-end smoke test against the local API
 
 ```
 app/
-├── analysis/        # Correlation, flow/IOC scoring, narration, capture visibility
-├── api/             # FastAPI integrations API (REST endpoints, auth, key mgmt)
+├── agents/          # Case-scoped agent routes, local stdio MCP adapter, trusted launcher, spool
+├── analysis/        # Correlation, flow analysis, narration, capture visibility
+├── api/             # FastAPI integrations API (REST endpoints, auth, key mgmt, GC)
 │   ├── routers/     # health, pcaps, jobs, cases, iocs, admin
 │   ├── key_auth.py  # DB + env-var authentication pipeline
 │   ├── key_repository.py  # SQLite API key store
 │   ├── rate_limiter.py    # Sliding-window per-key rate limiter
-│   └── queue.py     # Background pipeline execution (ProcessPoolExecutor)
-├── database/        # Case management (SQLite)
-├── llm/             # LLM client + multi-provider dispatch (providers.py)
+│   └── queue.py     # Background pipeline execution (ProcessPoolExecutor, forkserver)
+├── contracts/       # Versioned persistence blobs, analysis/TLS/UI Pydantic wire contracts
+├── database/        # SQLite connection helper, user_version migrations, Case/Analysis/Job/Evidence stores
+├── llm/             # LLM client, multi-provider dispatch (providers.py), subscription CLI/bridge
 ├── pipeline/        # 10-stage analysis pipeline
-│   ├── runner.py    # Headless orchestrator (parallel stages, per-run dirs)
-│   ├── beacon.py    # C2 beaconing detection
-│   ├── carve.py     # HTTP payload carving
+│   ├── runner.py    # Headless orchestrator (parallel stages, per-run dirs, deadlines)
+│   ├── beacon.py    # C2 beaconing detection (flow + connection level)
+│   ├── carve.py     # HTTP payload carving (capped, SHA256-deduped, wrapped .carved.gz)
 │   ├── dns_analysis.py  # DGA, tunneling, fast flux
 │   ├── geoip.py     # GeoIP resolution
-│   ├── ja3.py       # JA3/JA3S fingerprinting
+│   ├── ja3.py       # JA3/JA3S fingerprinting & persisted session evidence
 │   ├── batch.py     # Multi-PCAP batch processing & correlation
-│   ├── osint.py     # OSINT provider queries (parallel)
+│   ├── osint.py     # OSINT provider queries (parallel, bounded retries & circuit breaker)
 │   ├── osint_cache.py   # SQLite OSINT caching layer
-│   ├── rdns_cache.py    # SQLite reverse-DNS caching layer
+│   ├── rdns_cache.py    # SQLite reverse-DNS caching layer (bounded top-N & timeout breaker)
 │   ├── tls_certs.py # Certificate validation
-│   └── yara_scan.py # YARA rule scanning
-├── reports/         # PDF report generation (WeasyPrint + kaleido charts)
-├── security/        # OPSEC hardening & data sanitization
+│   └── yara_scan.py # YARA rule scanning (bounded time budget)
+├── reports/         # PDF report generation (WeasyPrint + kaleido charts, chart/color modules)
+├── security/        # Egress policy, parser env/rlimit isolation, OPSEC hardening & sanitization
+├── services/        # Application services (finalize_analysis, RunSettings, DataPaths)
 ├── threat_intel/    # MITRE ATT&CK mapping
-├── web/             # Production FastAPI UI service + React static assets
-├── ui/              # Legacy Streamlit interface retained for standalone use
-├── utils/           # Export, GeoIP, config, binary discovery, CEF
+├── web/             # Production FastAPI UI service, optional launch token, React static assets
+├── ui/              # Optional legacy Streamlit interface (requires optional `legacy` extra)
+├── utils/           # Export, GeoIP, config, binary discovery, retention, CEF, STIX
 ├── config.py        # Application defaults
-└── main.py          # Legacy Streamlit entry point
+└── main.py          # Optional legacy Streamlit entry point (requires optional `legacy` extra)
 
 prototype-friendly-ui/
-├── src/             # React 19 workbench, linked filters, maps, and privacy mode
+├── src/             # React 19 workbench, linked filters, maps, privacy mode, generated .d.ts
 ├── worker/          # Frontend worker entry point
 └── vite.config.mjs  # Production frontend build
 ```
@@ -368,8 +365,14 @@ Zeek next runs, including when saved-case preservation is enabled.
 ### Option A — Docker (recommended)
 
 The canonical build-and-verify path. The image bakes in tshark, zeek, the
-WeasyPrint libraries, and all Python deps — nothing to install on the host but
-Docker itself.
+WeasyPrint libraries, Chrome Headless Shell, and all Python runtime deps —
+nothing to install on the host but Docker itself.
+
+**Want to skip compiling Zeek and TShark locally?** Pull a signed, multi-arch
+(`linux/amd64` + `linux/arm64`) release image from GHCR with SLSA provenance and
+CycloneDX SBOM attestations: see **[Install the prebuilt PCAP Hunter image](docs/install-prebuilt-image.md)**.
+
+To build and run from source:
 
 ```bash
 git clone https://github.com/ninedter/pcap-hunter.git
@@ -384,6 +387,10 @@ Compose notes:
 - `./data` is mounted into the container, so PCAPs, carved files, Zeek logs, and
   the case database live on the host. Put YARA rules under `./data/yara_rules`.
   Set `PCAP_HUNTER_DATA_BIND` to use a different host data directory.
+- **Linux bind-mount ownership:** the container runs as unprivileged `uid 1000`
+  (`gid 1000`). On Linux hosts, `./data` (or the directory named by
+  `PCAP_HUNTER_DATA_BIND`) must exist and be writable by `uid 1000` (for example
+  `mkdir -p ./data && chown -R 1000:1000 ./data`) before starting Compose.
 - The UI and API spool large multipart uploads in the disk-backed named volume
   `pcap-hunter-upload-tmp`, mounted at `/app/upload-tmp`. The image creates this
   private directory for uid 1000; the volume is independent of the `./data` bind
@@ -415,14 +422,21 @@ Compose notes:
 - A second compose service (`pcap-hunter-api`) serves the Integrations API on
   port 8000 from the same image.
 
-### Option B — Standalone install (legacy Streamlit interface)
+### Option B — Standalone install (host development & optional legacy Streamlit UI)
 
-> **This is not the v3 workbench.** `make run` starts the **legacy Streamlit
-> interface** (`app/main.py`). The React workbench shown in the visual tour is
-> served by `uvicorn app.web.app:create_app`, and **Docker (Option A) is the
-> supported way to run it**. Developers who need the workbench on the host can
-> use `make run-web` (needs Node.js/npm on top of this install; see
-> [Make targets](#make-targets)).
+> **This is not the supported production path for the v3 workbench.** **Docker
+> (Option A)** — or a [prebuilt GHCR image](docs/install-prebuilt-image.md) — is
+> the supported way to run the React workbench shown in the visual tour.
+> Developers who need the v3 workbench on the host can use `make run-web` (needs
+> Node.js/npm on top of this install; see [Make targets](#make-targets)).
+>
+> **Streamlit is an optional legacy extra:** the legacy Streamlit UI (`make run`,
+> `app/main.py` + `app/ui/`) is outside the production runtime lock and Docker
+> image. Core PDF/chart generation lives in `app/reports/` and does not require
+> Streamlit. Install the optional `legacy` extra (`pip install -e '.[legacy]'` or
+> `streamlit`) only if you specifically need `make run`. Unused runtime packages
+> such as `matplotlib`, `pyshark`, and `scapy` are also no longer runtime
+> dependencies — packet parsing runs `tshark` directly.
 >
 > **Python:** 3.13 is the supported, tested version — the Docker image, CI and
 > the hash-pinned `requirements*.lock` files all target it. The standalone
@@ -460,10 +474,11 @@ browser everything still works except chart images in PDF reports. (The Docker
 image ships a checksum-pinned Chrome Headless Shell, so this only concerns
 standalone installs.)
 
-Required Python packages are verified by name (streamlit,
-pandas, numpy, openai, anthropic, requests, cryptography,
-plotly, kaleido, markdown, jinja2, fastapi, uvicorn); `weasyprint` and
-`yara-python` are checked as optional — the app degrades gracefully without
+Required Python runtime packages are verified by name (pandas,
+numpy, openai, anthropic, requests, cryptography,
+plotly, kaleido, markdown, jinja2, fastapi, uvicorn); `streamlit` (only needed
+for the optional legacy `make run` UI), `weasyprint`, and
+`yara-python` are optional — the app degrades gracefully without
 them.
 
 Prefer your platform's usual workflow? These wrappers all delegate to the same
@@ -544,13 +559,13 @@ make run-web     # v3 workbench on the host, for development (also needs Node.js
 5. **Review** — Move from Dashboard and Findings into Evidence, Traffic, MITRE ATT&CK, Threat intelligence, Raw data, Reports, and Cases.
 6. **Export** — Download CSV/JSON data, PDF reports, STIX bundles, ATT&CK Navigator layers, or CEF syslog events.
 
-### Re-run Reports
+### Reviewing and Refreshing Reports
 
-Changed your LLM provider, model, or report language? Open **Reports** and click **Refresh** to regenerate only the AI report without re-processing the entire PCAP.
+Open **Reports → AI threat report** to view the saved narrative, evidence-coverage breakdown, and egress receipt. **Refresh** reloads saved state from the backend — it does **not** start a new LLM job. To generate a report with a different LLM provider, model, language, or egress policy, update **Settings → LLM & reports** (and save) before submitting a new analysis run. Deterministic evidence, PDFs, and structured exports remain available without an LLM.
 
 ### Data Management
 
-Use **Settings → Data & retention** to independently manage PCAP data, OSINT cache, and the Cases database.
+**Settings → Data & retention** displays retained case, analysis, and IOC counts plus retention status; destructive cleanup is intentionally kept out of the browser workbench. For deliberate deletion, use the authenticated `DELETE /api/v1/cases/{case_id}` endpoint on the Integrations API (with a `full`-scope key).
 
 The API's hourly garbage collection uses separate retention windows. Saved
 cases default to forever (`PCAP_HUNTER_CASE_TTL_DAYS=0`); uploaded raw captures
@@ -757,7 +772,7 @@ and precise locations in the application before pixels are captured.
 
 ```bash
 DOCS_DATA="$(mktemp -d)"
-cp data/sample.pcap "$DOCS_DATA/sample.pcap"
+cp tests/fixtures/e2e_small.pcap "$DOCS_DATA/e2e_small.pcap"
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
 # Capture each visual-tour route with ?privacy=1 at 1440 × 1000.
 ```
@@ -776,11 +791,14 @@ PCAP Hunter uses **production-shape test data**, not simplified inputs. See `tes
 
 ## Documentation
 
-- **[User Manual (English)](docs/en/USER_MANUAL.md)** — end-user guide
-- **[使用手冊 (Traditional Chinese)](docs/zh-TW/USER_MANUAL.md)** — 繁體中文使用手冊
-- **[Integrations API Reference](docs/API.md)** — REST endpoints, authentication, configuration
+- **[v3 Workbench Manual (English)](docs/en/workbench-manual.md)** — end-user guide for the React workbench
+- **[v3 工作台使用手冊 (Traditional Chinese)](docs/zh-TW/workbench-manual.md)** — 繁體中文工作台使用手冊
+- **[Install the Prebuilt Image (English)](docs/install-prebuilt-image.md)** · **[預先建置映像檔安裝指南 (繁體中文)](docs/zh-TW/install-prebuilt-image.md)** — pull and verify multi-arch GHCR releases
+- **[Integrations API Reference](docs/API.md)** — OpenAPI-generated route/schema reference, authentication, configuration
 - **[API Integration Guides](docs/api/README.md)** — SIEM / SOAR integration recipes
-- **[中文說明 (Traditional Chinese README)](docs/zh-TW/README.md)** — 繁體中文版
+- **[Agent Usage & MCP Setup](docs/AGENT_USAGE.md)** · **[代理程式操作說明 (繁體中文)](docs/zh-TW/AGENT_USAGE.md)** — case-scoped credentials and local stdio MCP
+- **[Legacy Streamlit User Manual (English)](docs/en/USER_MANUAL.md)** · **[舊版使用手冊 (繁體中文)](docs/zh-TW/USER_MANUAL.md)** — optional legacy `make run` interface
+- **[中文說明 (Traditional Chinese README)](docs/zh-TW/README.md)** — 繁體中文版 README
 
 ---
 

@@ -50,6 +50,9 @@ HIGH_RISK_SCORE_THRESHOLD = 0.5
 LONG_VALIDITY_DAYS = 3650  # 10 years
 EXPIRY_WARNING_DAYS = 30
 MAX_SERVER_IPS_PER_CERT = 20
+# Observations kept per fingerprint while certificates are grouped. Alerts use
+# these rows, not the first server's frame. The cap is stored on the certificate.
+MAX_CERT_OBSERVATIONS = 20
 WELL_KNOWN_PORT_MAX = 1023
 
 # tshark fields, in output order. New fields are appended so the leading six keep
@@ -128,6 +131,7 @@ class Certificate:
     cert_role: str = "server"  # "client" for a client certificate (mutual TLS)
     chain_length: int = 1
     frame_number: int | None = None
+    src_port: int = 0
     source: str = "tshark"
     zeek_uid: str | None = None
 
@@ -282,8 +286,10 @@ def _parse_tshark_cert_line(line: str) -> dict[str, Any] | None:
     from_client = 0 < receiver_port <= WELL_KNOWN_PORT_MAX and not 0 < sender_port <= WELL_KNOWN_PORT_MAX
     if from_client:
         server_ip, server_port, client_ip, role = receiver_ip, receiver_port, sender_ip, "client"
+        client_port = sender_port
     else:
         server_ip, server_port, client_ip, role = sender_ip, sender_port, receiver_ip, "server"
+        client_port = receiver_port
 
     return {
         "cert_der": cert_der,
@@ -291,6 +297,7 @@ def _parse_tshark_cert_line(line: str) -> dict[str, Any] | None:
         "server_ip": server_ip,
         "server_port": server_port,
         "client_ip": client_ip,
+        "client_port": client_port,
         "cert_role": role,
         "server_name": _first_occurrence(get("tls.handshake.extensions_server_name")),
         "observed_at": _parse_epoch(get("frame.time_epoch")),
@@ -333,6 +340,7 @@ def certificate_from_tshark_line(line: str, *, reference_time: datetime | None =
         signature_algorithm=cert_info.get("sig_alg", ""),
         server_name=parsed["server_name"],
         src_ip=parsed["client_ip"],
+        src_port=parsed["client_port"],
         dst_ip=parsed["server_ip"],
         dst_port=parsed["server_port"],
         observed_at=parsed["observed_at"],
@@ -791,7 +799,7 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
     if ssl_df is None or ssl_df.empty:
         return []
 
-    from app.services.lineage import clean_uid
+    from app.services.lineage import _float_or_none, clean_uid
 
     certs = []
     # to_dict("records") is much faster than iterrows(); the body only uses
@@ -803,6 +811,7 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
                 "src": str(row.get("id.orig_h", row.get("id_orig_h", ""))),
                 "dst": str(row.get("id.resp_h", row.get("id_resp_h", ""))),
                 "port": int(row.get("id.resp_p", row.get("id_resp_p", 0))),
+                "client_port": row.get("id.orig_p", row.get("id_orig_p")),
                 "server_name": str(row.get("server_name", "")),
                 "subject": str(row.get("subject", "")),
                 "issuer": str(row.get("issuer", "")),
@@ -816,6 +825,9 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
             uid = clean_uid(row.get("uid"))
             if uid:
                 cert["uid"] = uid
+            ts = _float_or_none(row.get("ts"))
+            if ts is not None:
+                cert["ts"] = ts
 
             # Check for issues
             issues = []
@@ -841,7 +853,9 @@ def extract_from_zeek_ssl(zeek_tables: dict[str, pd.DataFrame]) -> list[dict[str
     return certs
 
 
-def _zeek_certificate_alerts(zeek_certs: list[dict[str, Any]], seen: set[tuple[str, str]]) -> list[dict[str, Any]]:
+def _zeek_certificate_alerts(
+    zeek_certs: list[dict[str, Any]], seen: set[tuple[str, str]]
+) -> tuple[list[dict[str, Any]], bool]:
     """Alerts from Zeek ssl.log validation results not already covered by tshark.
 
     Args:
@@ -849,7 +863,7 @@ def _zeek_certificate_alerts(zeek_certs: list[dict[str, Any]], seen: set[tuple[s
         seen: ``(alert type, server ip)`` pairs already alerted; updated in place.
 
     Returns:
-        Additional alert dicts (Zeek judges expiry against capture time).
+        Additional alerts and whether the finding limit omitted a new alert.
     """
     alerts = []
     for entry in zeek_certs:
@@ -857,24 +871,28 @@ def _zeek_certificate_alerts(zeek_certs: list[dict[str, Any]], seen: set[tuple[s
         for issue, alert_type, severity in (("self-signed", "self_signed", "medium"), ("expired", "expired", "low")):
             if issue not in entry.get("issues", []) or not dst or (alert_type, dst) in seen:
                 continue
+            if len(seen) == MAX_CERTIFICATE_ALERTS:
+                return alerts, True
             seen.add((alert_type, dst))
             server_name = entry.get("server_name", "")
-            alerts.append(
-                {
-                    "type": alert_type,
-                    "severity": severity,
-                    "cert": server_name
-                    if server_name and server_name not in ("-", "nan")
-                    else entry.get("subject", ""),
-                    "dst_ip": dst,
-                    "dst_port": entry.get("port", 0),
-                    "server_name": server_name,
-                    "fingerprint_sha256": "",
-                    "timestamp": None,
-                    "source": "zeek",
-                }
-            )
-    return alerts
+            alert = {
+                "type": alert_type,
+                "severity": severity,
+                "cert": server_name if server_name and server_name not in ("-", "nan") else entry.get("subject", ""),
+                "dst_ip": dst,
+                "dst_port": entry.get("port", 0),
+                "server_name": server_name,
+                "fingerprint_sha256": "",
+                "timestamp": None,
+                "source": "zeek",
+            }
+            from app.services.lineage import evidence_for_zeek_ssl
+
+            evidence = evidence_for_zeek_ssl(entry)
+            if evidence:
+                alert["evidence"] = [evidence]
+            alerts.append(alert)
+    return alerts, False
 
 
 # Fields the certificate analyzer needs before it can skip the deep tshark
@@ -1077,6 +1095,7 @@ def certificates_from_zeek(
             signature_algorithm=_zeek_text(info.get("certificate.sig_alg")),
             server_name=_zeek_text(row.get("server_name")),
             src_ip=_zeek_text(row.get("id.orig_h")),
+            src_port=_zeek_int(row.get("id.orig_p")),
             dst_ip=_zeek_text(row.get("id.resp_h")),
             dst_port=_zeek_int(row.get("id.resp_p")),
             observed_at=_zeek_time(row.get("frame.time_epoch")),
@@ -1112,11 +1131,11 @@ def analyze_certificates(
 
     Returns:
         Dictionary with certificate analysis results. ``alerts`` holds aggregate
-        counters; ``certificate_alerts`` holds one dict per (alert type, server)
-        for consumers that need the endpoint (see
-        ``certificate_alerts_from_analysis``). In ``certificates``, ``dst_ip`` /
-        ``dst_port`` (duplicated as ``server_ip`` / ``server_port``) are the TLS
-        server and ``client_ip`` the client.
+        counters; ``certificate_alerts`` keeps service-level evidence for the
+        admitted (alert type, server) findings. ``certificate_alerts_truncated``
+        reports when the finding limit omitted additional findings. In
+        ``certificates``, ``dst_ip`` / ``dst_port`` (duplicated as ``server_ip`` /
+        ``server_port``) are the TLS server and ``client_ip`` the client.
     """
     if phase and phase.should_skip():
         phase.done("Certificate analysis skipped.")
@@ -1164,28 +1183,39 @@ def analyze_certificates(
         if z.get("server_name") and z["server_name"] not in ("-", "nan")
     }
 
-    # Deduplicate by fingerprint, remembering every server that presented it
+    # Deduplicate by fingerprint, remembering every server that presented it.
+    # Observations stay per server so a later alert does not inherit the first frame.
     unique_certs = []
     seen_fingerprints = set()
     servers_by_fp: dict[str, list[str]] = {}
-    zeek_by_endpoint: dict[tuple[str, str], Certificate] = {}
+    observations_by_fp: dict[str, list[dict[str, Any]]] = {}
+    truncated_fps: set[str] = set()
     for c in certificates:
         if not c.server_name:
             c.server_name = zeek_names.get((c.dst_ip, c.dst_port), "")
         servers = servers_by_fp.setdefault(c.fingerprint_sha256, [])
         if c.cert_role == "server" and c.dst_ip and c.dst_ip not in servers and len(servers) < MAX_SERVER_IPS_PER_CERT:
             servers.append(c.dst_ip)
-            if c.source == "zeek":
-                zeek_by_endpoint[c.fingerprint_sha256, c.dst_ip] = c
+        if c.cert_role == "server" and c.dst_ip:
+            bucket = observations_by_fp.setdefault(c.fingerprint_sha256, [])
+            if len(bucket) >= MAX_CERT_OBSERVATIONS:
+                truncated_fps.add(c.fingerprint_sha256)
+            else:
+                observed: dict[str, Any] = {"server_ip": c.dst_ip, "port": c.dst_port, "client_ip": c.src_ip}
+                if type(c.frame_number) is int and c.frame_number > 0:
+                    observed["frame_number"] = c.frame_number
+                if c.observed_at is not None:
+                    observed["epoch"] = c.observed_at.timestamp()
+                bucket.append(observed)
         if c.fingerprint_sha256 not in seen_fingerprints:
             unique_certs.append(c)
             seen_fingerprints.add(c.fingerprint_sha256)
 
     # Build summary
-    self_signed_count = sum(1 for c in unique_certs if c.is_self_signed)
-    expired_count = sum(1 for c in unique_certs if c.is_expired)
-    not_yet_valid_count = sum(1 for c in unique_certs if c.is_not_yet_valid)
-    high_risk_count = sum(1 for c in unique_certs if c.risk_score >= HIGH_RISK_SCORE_THRESHOLD)
+    self_signed_count = len({c.fingerprint_sha256 for c in certificates if c.is_self_signed})
+    expired_count = len({c.fingerprint_sha256 for c in certificates if c.is_expired})
+    not_yet_valid_count = len({c.fingerprint_sha256 for c in certificates if c.is_not_yet_valid})
+    high_risk_count = len({c.fingerprint_sha256 for c in certificates if c.risk_score >= HIGH_RISK_SCORE_THRESHOLD})
 
     cert_dicts = [
         {
@@ -1220,6 +1250,9 @@ def analyze_certificates(
             "chain_length": c.chain_length,
             "observed_at": c.observed_at.isoformat() if c.observed_at else "",
             "validity_reference": c.validity_reference,
+            "server_observations": list(observations_by_fp.get(c.fingerprint_sha256, [])),
+            "server_observations_cap": MAX_CERT_OBSERVATIONS,
+            "server_observations_truncated": c.fingerprint_sha256 in truncated_fps,
         }
         for c in unique_certs
     ]
@@ -1227,35 +1260,11 @@ def analyze_certificates(
         if type(cert.frame_number) is int and cert.frame_number > 0:
             payload["frame_number"] = cert.frame_number
 
-    from app.contracts.findings import EvidenceRef
-
-    certificate_alerts: list[dict[str, Any]] = []
-    for cert_dict in cert_dicts:
-        for alert in _certificate_alerts_for(cert_dict):
-            evidence_cert = zeek_by_endpoint.get((alert["fingerprint_sha256"], alert["dst_ip"]))
-            if evidence_cert is not None:
-                observed = evidence_cert.observed_at.timestamp() if evidence_cert.observed_at else None
-                alert.update(
-                    source="zeek",
-                    dst_port=evidence_cert.dst_port,
-                    server_name=evidence_cert.server_name,
-                    timestamp=evidence_cert.observed_at.isoformat() if evidence_cert.observed_at else None,
-                    cert=evidence_cert.subject_cn or evidence_cert.server_name or evidence_cert.fingerprint_sha256[:16],
-                )
-                alert["evidence"] = [
-                    EvidenceRef(
-                        source="zeek.ssl",
-                        uid=evidence_cert.zeek_uid,
-                        frames=[evidence_cert.frame_number] if evidence_cert.frame_number is not None else [],
-                        t0=observed,
-                        t1=observed,
-                        src=evidence_cert.src_ip,
-                        dst=evidence_cert.dst_ip,
-                    ).to_dict()
-                ]
-            certificate_alerts.append(alert)
-    alerted = {(a["type"], a["dst_ip"]) for a in certificate_alerts}
-    certificate_alerts.extend(_zeek_certificate_alerts(zeek_certs, alerted))
+    alerted: set[tuple[str, str]] = set()
+    certificate_alerts, observed_alerts_truncated = _observed_certificate_alerts(certificates, zeek_certs, alerted)
+    fallback_alerts, fallback_alerts_truncated = _zeek_certificate_alerts(zeek_certs, alerted)
+    certificate_alerts.extend(fallback_alerts)
+    alerts_truncated = observed_alerts_truncated or fallback_alerts_truncated
 
     result = {
         "total_certificates": len(unique_certs),
@@ -1275,7 +1284,8 @@ def analyze_certificates(
             "expired_count": expired_count,
             "high_risk_count": high_risk_count,
         },
-        "certificate_alerts": certificate_alerts[:MAX_CERTIFICATE_ALERTS],
+        "certificate_alerts": certificate_alerts,
+        "certificate_alerts_truncated": alerts_truncated,
         "timed_out": tls_timed_out,
         "tshark_scan_complete": bool(getattr(certificates, "scan_complete", False)),
     }
@@ -1295,11 +1305,80 @@ def analyze_certificates(
             summary += f", {len(zeek_certs)} SSL connections"
         if alert_msgs:
             summary += f". Alerts: {', '.join(alert_msgs)}"
+        if alerts_truncated:
+            summary += f" (limited to {MAX_CERTIFICATE_ALERTS} certificate findings)"
         if tls_timed_out:
             summary += " (timed out, partial results)"
         phase.done(summary)
 
-    from app.services.lineage import attach_tls_lineage
-
-    attach_tls_lineage(result)
     return result
+
+
+def _observed_certificate_alerts(
+    certificates: list[Certificate],
+    zeek_entries: list[dict[str, Any]],
+    seen: set[tuple[str, str]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Keep qualifying service observations for each admitted TLS finding."""
+    from app.contracts.findings import EvidenceRef
+    from app.services.lineage import cap_observation_evidence, evidence_for_certificate_server, index_ssl_sessions
+
+    grouped: dict[tuple[str, str, int, str], tuple[dict[str, Any], list[Certificate]]] = {}
+    truncated = False
+    for cert in certificates:
+        if cert.cert_role != "server" or not cert.dst_ip:
+            continue
+        alerts = _certificate_alerts_for(
+            {
+                "fingerprint_sha256": cert.fingerprint_sha256,
+                "subject_cn": cert.subject_cn,
+                "server_name": cert.server_name,
+                "server_ip": cert.dst_ip,
+                "server_port": cert.dst_port,
+                "observed_at": cert.observed_at.isoformat() if cert.observed_at else None,
+                "is_self_signed": cert.is_self_signed,
+                "is_expired": cert.is_expired,
+                "is_not_yet_valid": cert.is_not_yet_valid,
+            }
+        )
+        for alert in alerts:
+            # The registry merges generated alerts by type and IP. These alerts carry no subject key.
+            finding_key = alert["type"], cert.dst_ip
+            if finding_key not in seen and len(seen) == MAX_CERTIFICATE_ALERTS:
+                truncated = True
+                continue
+            seen.add(finding_key)
+            key = cert.fingerprint_sha256, cert.dst_ip, cert.dst_port, alert["type"]
+            alert["source"] = cert.source
+            grouped.setdefault(key, (alert, []))[1].append(cert)
+
+    ssl_sessions = index_ssl_sessions(zeek_entries)
+
+    def observation_ref(cert: Certificate) -> dict[str, Any] | None:
+        epoch = cert.observed_at.timestamp() if cert.observed_at else None
+        if cert.source == "zeek":
+            return EvidenceRef(
+                source="zeek.ssl",
+                uid=cert.zeek_uid,
+                frames=[cert.frame_number] if cert.frame_number else [],
+                t0=epoch,
+                t1=epoch,
+                src=cert.src_ip,
+                dst=cert.dst_ip,
+            ).to_dict()
+        return evidence_for_certificate_server(
+            server=cert.dst_ip,
+            port=cert.dst_port,
+            client=cert.src_ip,
+            client_port=cert.src_port,
+            frame=cert.frame_number,
+            epoch=epoch,
+            sessions=ssl_sessions,
+        )
+
+    results = []
+    for alert, observations in grouped.values():
+        refs = (ref for cert in observations if (ref := observation_ref(cert)) is not None)
+        alert.update(cap_observation_evidence(refs))
+        results.append(alert)
+    return results, truncated

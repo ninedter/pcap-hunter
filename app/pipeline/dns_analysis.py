@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 
 from app.pipeline.state import PhaseHandle
-from app.services.lineage import clean_uid, evidence_from_dns_records
+from app.services.lineage import clean_uid, dns_observation_evidence
 
 if TYPE_CHECKING:
     from app.detectors.profiles import DetectionProfile
@@ -887,19 +887,21 @@ def analyze_nxdomain(records: list[DNSRecord]) -> dict[str, Any]:
     if total == 0:
         return {"nxdomain_count": 0, "nxdomain_ratio": 0.0, "sources": []}
 
-    nxdomain_count = sum(1 for r in records if r.rcode in nxdomain_codes)
+    nxdomain_records = [record for record in records if record.rcode in nxdomain_codes]
+    nxdomain_count = len(nxdomain_records)
     nxdomain_ratio = nxdomain_count / total
 
     # Per-source breakdown
     src_total: dict[str, int] = defaultdict(int)
-    src_nxdomain: dict[str, int] = defaultdict(int)
+    src_nxdomain: dict[str, list[DNSRecord]] = defaultdict(list)
     for r in records:
         src_total[r.src] += 1
-        if r.rcode in nxdomain_codes:
-            src_nxdomain[r.src] += 1
+    for record in nxdomain_records:
+        src_nxdomain[record.src].append(record)
 
     sources = []
-    for src, nx_count in sorted(src_nxdomain.items(), key=lambda x: -x[1]):
+    for src, failures in sorted(src_nxdomain.items(), key=lambda item: -len(item[1])):
+        nx_count = len(failures)
         total_q = src_total[src]
         ratio = nx_count / total_q if total_q > 0 else 0
         if ratio > 0.1:  # Only include sources with >10% NXDOMAIN
@@ -910,6 +912,7 @@ def analyze_nxdomain(records: list[DNSRecord]) -> dict[str, Any]:
                     "total_queries": total_q,
                     "ratio": round(ratio, 3),
                     "is_suspicious": ratio > NXDOMAIN_RATIO_THRESHOLD,
+                    **dns_observation_evidence(failures),
                 }
             )
 
@@ -940,12 +943,13 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
         return []
 
     # Group by source IP
-    src_records: dict[str, list[float]] = defaultdict(list)
+    src_records: dict[str, list[DNSRecord]] = defaultdict(list)
     for r in records:
-        src_records[r.src].append(r.ts)
+        src_records[r.src].append(r)
 
     results = []
-    for src, timestamps in src_records.items():
+    for src, queries in src_records.items():
+        timestamps = [record.ts for record in queries]
         if len(timestamps) < 10:
             continue
 
@@ -979,6 +983,7 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
                 "qps": round(qps, 1),
                 "score": score,
                 "is_suspicious": qps > QUERY_VELOCITY_THRESHOLD,
+                **dns_observation_evidence(queries),
             }
         )
 
@@ -988,9 +993,7 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
 
 def _attach_dns_evidence(payload: dict[str, Any], records: list[DNSRecord]) -> dict[str, Any]:
     """Stamp Zeek uids onto one detection. Omit the key when none are usable."""
-    evidence = evidence_from_dns_records(records)
-    if evidence:
-        payload["evidence"] = evidence
+    payload.update(dns_observation_evidence(records))
     return payload
 
 

@@ -13,6 +13,7 @@ from typing import Any
 import pandas as pd
 
 from app.pipeline.zeek import parse_zeek_timestamp
+from app.services.lineage import cap_observation_evidence, zeek_observation
 
 # Substrings that mark a notice as an exploit, malware hit, or injection.
 # Matched on the lower-cased note name.
@@ -177,6 +178,7 @@ def analyze_notices(notice_log: pd.DataFrame | None) -> dict[str, Any]:
         dst = _endpoint(row, "dst", "id.resp_h")
         key = (note, src, dst)
         ts_value = parse_zeek_timestamp(row.get("ts"))
+        ref = zeek_observation("zeek.notice", uid=row.get("uid"), ts=ts_value, src=src, dst=dst)
         current = grouped.get(key)
         if current is None:
             role, subject = notice_attribution(note)
@@ -192,9 +194,12 @@ def analyze_notices(notice_log: pd.DataFrame | None) -> dict[str, Any]:
                 "proto": _text(row.get("proto")),
                 "ts": ts_value,
                 "count": 1,
+                **cap_observation_evidence([ref] if ref else []),
             }
             continue
         current["count"] += 1
+        if ref and ref not in (refs := current.get("evidence", [])):
+            current.update(cap_observation_evidence([*refs, ref]))
         if ts_value is not None and (current["ts"] is None or ts_value < current["ts"]):
             current["ts"] = ts_value
             if _text(row.get("uid")):

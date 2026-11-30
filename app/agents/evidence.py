@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from app.agents.registry import AgentRegistry, canonical, digest
 from app.database.evidence_store import EvidenceStore
 from app.database.evidence_store import safe_data as safe_data
+from app.services.lineage import read_flow_lineage
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 
@@ -137,7 +138,7 @@ class EvidenceService:
                 if not items:
                     raise HTTPException(413, "evidence_record_exceeds_response_limit")
                 break
-            items.append(json.loads(row[0]))
+            items.append(self._decode_record(row[0]))
         next_cursor = None
         if offset + len(items) < total:
             encoded = base64.urlsafe_b64encode(
@@ -195,4 +196,13 @@ class EvidenceService:
             raise HTTPException(404, "evidence_not_found")
         if len(row[0].encode()) > _MAX_RESPONSE_BYTES:
             raise HTTPException(413, "evidence_record_exceeds_response_limit")
-        return json.loads(row[0])
+        return self._decode_record(row[0])
+
+    @staticmethod
+    def _decode_record(raw):
+        payload = json.loads(raw)
+        if "lineage" in payload:
+            lineage = read_flow_lineage(payload.pop("lineage"))
+            if lineage is not None:
+                payload["lineage"] = lineage
+        return payload

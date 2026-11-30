@@ -62,6 +62,7 @@ class Finding:
     mitre_techniques: list[str] = field(default_factory=list)
     suppressed: bool = False
     suppression_reason: str | None = None
+    evidence_sampled: bool = False
 
     @classmethod
     def create(
@@ -77,6 +78,7 @@ class Finding:
         summary: str,
         entities: dict[str, list[str]],
         evidence_refs: list[EvidenceRef] | None = None,
+        evidence_sampled: bool = False,
         mitre_techniques: list[str] | None = None,
     ) -> Finding:
         """Build a content ID from the detector and immutable observation key."""
@@ -99,6 +101,7 @@ class Finding:
             summary=summary,
             entities=entities,
             evidence_refs=evidence_refs or [],
+            evidence_sampled=evidence_sampled,
             mitre_techniques=mitre_techniques or [],
         )
 
@@ -115,6 +118,7 @@ class Finding:
             "summary": self.summary,
             "entities": self.entities,
             "evidence_refs": [ref.to_dict() for ref in self.evidence_refs],
+            "evidence_sampled": self.evidence_sampled,
             "mitre_techniques": self.mitre_techniques,
             "suppressed": self.suppressed,
             "suppression_reason": self.suppression_reason,
@@ -139,6 +143,7 @@ class Finding:
             summary=str(value["summary"]),
             entities={str(k): [str(item) for item in items] for k, items in value.get("entities", {}).items()},
             evidence_refs=[EvidenceRef.from_dict(item) for item in value.get("evidence_refs", [])],
+            evidence_sampled=value.get("evidence_sampled") is True,
             mitre_techniques=[str(item) for item in value.get("mitre_techniques", [])],
             suppressed=bool(value.get("suppressed", False)),
             suppression_reason=value.get("suppression_reason"),

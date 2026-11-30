@@ -25,6 +25,7 @@ import pandas as pd
 
 from app.pipeline.beacon import jitter_score, periodicity_score
 from app.pipeline.zeek import parse_zeek_timestamp
+from app.services.lineage import cap_observation_evidence, zeek_observation
 
 if TYPE_CHECKING:
     from app.detectors.profiles import DetectionProfile
@@ -201,10 +202,10 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
     basic = _CappedFindings()
     suspicious = _CappedFindings()
     ua_counts: dict[str, int] = {}
-    ua_examples: dict[str, dict[str, str]] = {}
+    ua_examples: dict[str, dict[str, Any]] = {}
     untracked_ua_observations = 0
     total_requests = 0
-    post_groups: dict[tuple[str, str, str, str], tuple[str, list[float]]] = {}
+    post_groups: dict[tuple[str, str, str, str], tuple[str, list[tuple[float, int, str]]]] = {}
     post_counts: dict[tuple[str, str, str, str], int] = {}
     omitted_post_groups: set[tuple[str, str, str, str]] = set()
 
@@ -213,7 +214,10 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
         dst = _endpoint(row, "id.resp_h")
         host = _text(row.get("host"))
         stamp = parse_zeek_timestamp(row.get("ts"))
-        request_ref = {"uid": _text(row.get("uid")), "host": host, "uri": _text(row.get("uri"))}
+        uid = _text(row.get("uid"))
+        ref = zeek_observation("zeek.http", uid=uid, ts=stamp, src=src, dst=dst)
+        evidence = {"evidence": [ref]} if ref else {}
+        request_ref = {"uid": uid, "host": host, "uri": _text(row.get("uri")), **evidence}
         total_requests += 1
         if host_is_ip_literal(host):
             ip_hosts.add(
@@ -222,9 +226,10 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
                     "src": src,
                     "dst": dst,
                     "host": host,
-                    "uid": _text(row.get("uid")),
+                    "uid": uid,
                     "method": _text(row.get("method")).upper(),
                     "uri": _text(row.get("uri")),
+                    **evidence,
                 },
             )
 
@@ -241,6 +246,7 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
                     "uri": request_ref["uri"],
                     # Presence only. The secret is not copied out of the log.
                     "password_present": not _blank(row.get("password")),
+                    **evidence,
                 },
             )
 
@@ -272,10 +278,11 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
                 post_counts[group] = 0
             post_counts[group] += 1
             stamps = post_groups[group][1]
+            observation = (stamp, total_requests, uid)
             if len(stamps) < MAX_POST_TIMESTAMPS:
-                heapq.heappush(stamps, stamp)
-            elif stamp > stamps[0]:
-                heapq.heapreplace(stamps, stamp)
+                heapq.heappush(stamps, observation)
+            elif stamp > stamps[0][0]:
+                heapq.heapreplace(stamps, observation)
 
     for record in suspicious.rows:
         record["count"] = ua_counts.get(record["user_agent"])  # Unknown if UA frequency tracking was capped.
@@ -296,7 +303,8 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
     periodic: list[dict[str, Any]] = []
     for group, (host, stamps) in post_groups.items():
         src, dst, _, uri = group
-        ordered = sorted(stamps)
+        observations = sorted(stamps)
+        ordered = [stamp for stamp, _, _ in observations]
         if len(ordered) < POST_MIN_SAMPLES:
             continue
         stats = periodicity_score(ordered)
@@ -304,6 +312,11 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
         score = max(float(stats["score"]), float(jitter["jitter_score"]))
         if score <= POST_PERIOD_THRESHOLD:
             continue
+        refs = (
+            ref
+            for stamp, _, uid in observations
+            if (ref := zeek_observation("zeek.http", uid=uid, ts=stamp, src=src, dst=dst))
+        )
         finding = {
             "src": src,
             "dst": dst,
@@ -313,9 +326,11 @@ def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | N
             "count": post_counts[group],
             "mean_gap": stats["mean_gap"],
             "uid": "",
+            **cap_observation_evidence(refs),
         }
         if len(ordered) < post_counts[group]:
             finding["sample_count"] = len(ordered)
+            finding["evidence_sampled"] = True
         periodic.append(finding)
     periodic.sort(key=lambda item: item["score"], reverse=True)
     timestamp_population = sum(post_counts.values())

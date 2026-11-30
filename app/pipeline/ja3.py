@@ -337,6 +337,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
     Returns:
         DataFrame with JA3 data and lookups.
     """
+    from app.pipeline.zeek import parse_zeek_timestamp
     from app.services.lineage import clean_uid
 
     rows = []
@@ -401,6 +402,7 @@ def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> 
                     "version": record.get("version", ""),
                     "cipher": record.get("cipher", ""),
                     "uid": clean_uid(record.get("uid")) or "",
+                    "ts": parse_zeek_timestamp(record.get("ts")),
                 }
                 if ja3:
                     lookup = lookup_ja3(ja3) or {"client": "Unknown"}
@@ -445,7 +447,16 @@ def analyze_ja3_results(df: pd.DataFrame) -> dict[str, Any]:
     # Check for malware
     malware_rows = df[df["ja3_malware"].fillna(False)] if "ja3_malware" in df.columns else pd.DataFrame()
     malware_detected = len(malware_rows) > 0
-    malware_ja3 = malware_rows[["ja3", "ja3_client", "src", "dst"]].to_dict("records") if malware_detected else []
+    from app.services.lineage import zeek_observation
+
+    malware_ja3 = []
+    if malware_detected:
+        for row in malware_rows.to_dict("records"):
+            match = {key: row[key] for key in ("ja3", "ja3_client", "src", "dst")}
+            ref = zeek_observation("zeek.ssl", uid=row.get("uid"), ts=row.get("ts"), src=row["src"], dst=row["dst"])
+            if ref:
+                match["evidence"] = [ref]
+            malware_ja3.append(match)
 
     # Unknown JA3
     unknown_count = len(df[df.get("ja3_client", "") == "Unknown"]) if "ja3_client" in df.columns else 0

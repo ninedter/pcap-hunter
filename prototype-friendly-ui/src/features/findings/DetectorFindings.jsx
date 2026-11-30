@@ -1,7 +1,9 @@
 // @ts-check
 import { useEffect, useId, useRef, useState } from "react";
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "../../privacy.js";
+import { lineageQueryFromRecord } from "../../lib/lineage.js";
 import { responseJson } from "../../workbench.js";
+import { LineageDialog } from "../investigate/LineageDialog.jsx";
 import { findingPath } from "./dispositions.js";
 import { SuppressionDialog } from "./SuppressionDialog.jsx";
 
@@ -14,6 +16,7 @@ export function DetectorFindings({ analysisId }) {
   const [findings, setFindings] = useState(/** @type {Finding[]} */ ([]));
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState(/** @type {Finding | null} */ (null));
+  const [lineage, setLineage] = useState(/** @type {Finding | null} */ (null));
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -85,13 +88,19 @@ export function DetectorFindings({ analysisId }) {
                 <p><strong>Suppressed</strong>{item.suppression_reason && (privateView ? " · Reason hidden in privacy view" : ` · ${item.suppression_reason}`)}</p>
               )}
             </div>
-            {!item.suppressed && <button type="button" className="button secondary" aria-label={`Mark benign: ${item.title}`} onClick={() => { setNotice(""); setSelected(finding); }}>Mark benign</button>}
+            <div className="field-actions">
+              {!privateView && lineageQueryFromRecord(finding) && (
+                <button type="button" className="button secondary" aria-haspopup="dialog" onClick={() => setLineage(finding)}>Packet lineage</button>
+              )}
+              {!item.suppressed && <button type="button" className="button secondary" aria-label={`Mark benign: ${item.title}`} onClick={() => { setNotice(""); setSelected(finding); }}>Mark benign</button>}
+            </div>
           </article>
         );
       })}
       {selected && (
         <SuppressionDialog finding={selected} privateView={privateView} onClose={() => setSelected(null)} onSave={save} />
       )}
+      {!privateView && lineage && <LineageDialog analysisId={analysisId} record={lineage} onClose={() => setLineage(null)} />}
     </section>
   );
 }

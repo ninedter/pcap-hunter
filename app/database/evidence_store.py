@@ -9,7 +9,9 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
+from app.contracts.blobs import encode_blob
 from app.contracts.ja3 import ja3_artifact_contexts
+from app.services.lineage import flow_lineage_payload
 from app.utils.ioc_export import file_hash_contexts
 
 _FLOW_FIELDS = ("src", "dst", "sport", "dport", "proto", "count", "bytes", "first_ts", "last_ts")
@@ -132,6 +134,12 @@ class EvidenceStore:
             "yara": analysis.yara_results,
             "beacon": artifacts.get("beacon_records") or features.get("beacon_records"),
             "attack_mapping": analysis.attack_mapping,
+            "http": features.get("http_analysis"),
+            "notice": features.get("notice_analysis"),
+            "files": features.get("zeek_file_hashes"),
+            "ja3": {"malware_ja3": matches}
+            if (matches := (artifacts.get("ja3_analysis") or {}).get("malware_ja3"))
+            else None,
         }
         chunked_detectors = False
         for kind, data in detector_data.items():
@@ -149,7 +157,13 @@ class EvidenceStore:
                                 "severity": "observed",
                             }
                         )
-        flows = [safe_data({key: flow.get(key) for key in _FLOW_FIELDS}) for flow in features.get("flows") or []]
+        source_flows = [flow if isinstance(flow, dict) else {} for flow in features.get("flows") or []]
+        flows = []
+        for flow in source_flows:
+            row = safe_data({key: flow.get(key) for key in _FLOW_FIELDS})
+            if lineage := flow_lineage_payload(flow):
+                row["lineage"] = json.loads(encode_blob("flow_lineage", lineage))
+            flows.append(row)
         stages = list(artifacts.get("pipeline_stages") or [])
         warnings = list(artifacts.get("pipeline_warnings") or [])
         if chunked_detectors:
@@ -161,7 +175,7 @@ class EvidenceStore:
             "packet_parse": "partial_or_unknown",
             "packet_count": analysis.packet_count,
             "flow_count": len(flows),
-            "sampled_packets": any(f.get("pkt_times") for f in features.get("flows") or []),
+            "sampled_packets": any(flow.get("pkt_times") for flow in source_flows),
             "pipeline_stages": stages,
             "parser_limit": provenance.get("options", {}).get("pyshark_packet_limit"),
             "provenance": "ingest_receipt" if provenance else "legacy_saved_analysis",

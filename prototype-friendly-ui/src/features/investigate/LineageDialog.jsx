@@ -1,8 +1,8 @@
 // @ts-check
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { DownloadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { ModalDialog } from "../../components/ModalDialog.jsx";
-import { lineageQueryFromRecord } from "../../lib/lineage.js";
+import { lineageQueriesFromRecord } from "../../lib/lineage.js";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["LineageFilterResponse"]} LineageFilterResponse */
 
@@ -26,7 +26,10 @@ async function errorDetail(response) {
  * @param {{ analysisId?: string | null, record: unknown, onClose: () => void }} props
  */
 export function LineageDialog({ analysisId, record, onClose }) {
-  const built = lineageQueryFromRecord(record);
+  const titleId = useId();
+  const [selected, setSelected] = useState(0);
+  const selections = lineageQueriesFromRecord(record);
+  const built = selections[selected];
   const queryKey = built ? JSON.stringify(built.query) : "";
   const [commands, setCommands] = useState(/** @type {LineageFilterResponse | null} */ (null));
   const [error, setError] = useState("");
@@ -38,6 +41,7 @@ export function LineageDialog({ analysisId, record, onClose }) {
     const controller = new AbortController();
     setBusy(true);
     setError("");
+    setCopied("");
     setCommands(null);
     fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/lineage-filters`, {
       method: "POST",
@@ -60,9 +64,6 @@ export function LineageDialog({ analysisId, record, onClose }) {
 
   if (!analysisId || !built) return null;
   const { query, canExport } = built;
-  const context = record && typeof record === "object" ? /** @type {{ context?: unknown }} */ (record).context : null;
-  const chunkData = context && typeof context === "object" ? /** @type {{ data?: unknown }} */ (context).data : null;
-  const nestedList = Array.isArray(context) || Array.isArray(chunkData);
 
   const copy = async (label, text) => {
     if (!text) return;
@@ -107,20 +108,30 @@ export function LineageDialog({ analysisId, record, onClose }) {
   ].filter((entry) => typeof entry[1] === "string" && entry[1]);
 
   return (
-    <ModalDialog labelledBy="lineage-title" className="lineage-modal" onClose={onClose}>
+    <ModalDialog labelledBy={titleId} className="lineage-modal" onClose={onClose}>
       <div className="modal-head">
         <div>
-          <span className="eyebrow">Packet lineage</span>
-          <h2 id="lineage-title">Copy filters and export packets</h2>
-          <p>Commands use this record&apos;s addresses, ports, times, frames, and Zeek uid. The display filter is not free text.</p>
+          <h2 id={titleId}>Packet lineage</h2>
         </div>
         <button type="button" className="icon-button" onClick={onClose} aria-label="Close packet lineage">
           <X size={20} aria-hidden="true" />
         </button>
       </div>
-      {nestedList && (
-        <p>This saved part holds more than one record. Commands use the first record with a validated address, port, time, frame, or Zeek uid.</p>
+      {selections.length > 1 && (
+        <label>
+          Supporting observation
+          <select value={selected} onChange={(event) => setSelected(Number(event.target.value))}>
+            {selections.map(({ query }, index) => (
+              <option key={index} value={index}>
+                {index + 1}. {query.uid || query.dst || query.src || "Packet frames"}
+                {query.t0 != null ? ` · ${query.t0}` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
       )}
+      {built.evidenceSampled && <p>This detection retains a sample of its contributing observations.</p>}
+      {built.framesSampled && <p>The packet filter and download use the saved frame sample for this flow.</p>}
       {error && (
         <div className="error-notice" role="alert">
           <WarningCircle size={18} aria-hidden="true" />

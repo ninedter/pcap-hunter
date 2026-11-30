@@ -4,8 +4,8 @@ import ast
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -190,19 +190,21 @@ def test_prompt_goes_through_stdin_not_argv():
 
 def test_run_charges_status_checks_to_job_budget():
     out = json.dumps({"type": "result", "is_error": False, "result": "ok"})
+    clock = SimpleNamespace(now=100.0)
 
     def slow_status(cli, **kwargs):
-        assert kwargs["timeout"] <= 0.1
-        time.sleep(0.03)
+        assert kwargs["timeout"] == 5
+        clock.now += 3
         return _ready(cli)
 
     with (
+        patch.object(sc, "time", SimpleNamespace(monotonic=lambda: clock.now)),
         patch(f"{MOD}.cli_status", side_effect=slow_status),
         patch(f"{MOD}.shutil.which", _which),
         patch(f"{MOD}.subprocess.run", return_value=_cp(out)) as run,
     ):
-        assert run_subscription_cli("claude", system_prompt="s", prompt="p", timeout=0.2) == "ok"
-    assert 0 < run.call_args.kwargs["timeout"] < 0.19
+        assert run_subscription_cli("claude", system_prompt="s", prompt="p", timeout=10) == "ok"
+    assert run.call_args.kwargs["timeout"] == 7
 
 
 def test_claude_success_returns_result_text():

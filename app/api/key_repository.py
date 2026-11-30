@@ -9,6 +9,8 @@ from pathlib import Path
 
 from app.api.auth import Scope
 from app.api.key_models import EXPIRED_SENTINEL, APIKey, expiry_in_range, expiry_instant, to_stored_local
+from app.database.connection import connect_sqlite
+from app.database.migrations import migrate_keys_db
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -33,46 +35,13 @@ class KeyRepository:
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get database connection."""
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_sqlite(self._db_path)
 
     def _init_schema(self) -> None:
-        """Initialize database schema."""
+        """Migrate API key storage before exposing it to request handlers."""
         conn = self._get_conn()
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id TEXT PRIMARY KEY,
-                    key_hash TEXT NOT NULL UNIQUE,
-                    key_prefix TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    scope TEXT NOT NULL DEFAULT 'feed',
-                    description TEXT DEFAULT '',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    revoked_at TIMESTAMP,
-                    last_used_at TIMESTAMP,
-                    total_requests INTEGER DEFAULT 0,
-                    rate_limit_rpm INTEGER,
-                    source TEXT DEFAULT 'admin'
-                );
-
-                CREATE TABLE IF NOT EXISTS api_key_usage (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
-                    date TEXT NOT NULL,
-                    requests INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE(key_id, date)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
-                CREATE INDEX IF NOT EXISTS idx_api_key_usage_key_date ON api_key_usage(key_id, date);
-                """
-            )
-            conn.commit()
+            migrate_keys_db(conn)
         finally:
             conn.close()
 

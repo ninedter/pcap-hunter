@@ -1,0 +1,420 @@
+"""Job Store operations behind the CaseRepository facade."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+from app.contracts.blobs import UnsupportedBlobVersion, decode_blob, encode_blob
+from app.database.models import (
+    Job,
+    JobKind,
+    JobStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class JobStore:
+    """Job Store methods mixed into CaseRepository."""
+
+    @staticmethod
+    def _version_result(conn, job_id: str, result_json: bytes | None) -> bytes | None:
+        """Version a terminal result while keeping its payload fields flat."""
+        if result_json is None:
+            return None
+        row = conn.execute("SELECT kind FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            return result_json
+        payload = decode_blob("job_result", result_json)
+        return encode_blob("job_result", payload | {"kind": row["kind"]})
+
+    def create_job(self, job: Job) -> str:
+        if not job.id:
+            job.id = f"j_{uuid.uuid4().hex[:8]}"
+        options_json = job.options_json
+        if options_json is not None:
+            try:
+                options_json = encode_blob("job_options", decode_blob("job_options", options_json)).decode("utf-8")
+            except UnsupportedBlobVersion:
+                raise
+            except (TypeError, ValueError):
+                # Keep malformed receipts visible so recovery can classify
+                # them, without treating them as runnable analyses.
+                job.kind = JobKind.UNKNOWN
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                """
+                INSERT INTO jobs (id, case_id, pcap_path, options_json, status,
+                                  progress_stage, progress_done, progress_total,
+                                  progress_percent, progress_message,
+                                  submitted_at, heartbeat_at, owner_token, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.id,
+                    job.case_id,
+                    job.pcap_path,
+                    options_json,
+                    job.status.value,
+                    job.progress_stage,
+                    job.progress_done,
+                    job.progress_total,
+                    job.progress_percent,
+                    job.progress_message,
+                    job.submitted_at.isoformat(),
+                    datetime.now().isoformat(),
+                    job.owner_token,
+                    job.kind.value,
+                ),
+            )
+            conn.commit()
+            return job.id
+        finally:
+            conn.close()
+
+    def get_job(self, job_id: str) -> Job | None:
+        conn = self._get_conn()
+        try:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            return Job.from_dict(dict(row))
+        finally:
+            conn.close()
+
+    def list_jobs(
+        self,
+        *,
+        case_id: str | None = None,
+        statuses: list[JobStatus] | None = None,
+        limit: int = 100,
+    ) -> list[Job]:
+        """List recent jobs, optionally scoped to a case and lifecycle states."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if case_id:
+            clauses.append("case_id = ?")
+            params.append(case_id)
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")  # noqa: S608 - placeholders only
+            params.extend(status.value for status in statuses)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 1000)))
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM jobs {where} ORDER BY submitted_at DESC LIMIT ?",  # noqa: S608 - fixed clauses
+                params,
+            ).fetchall()
+            return [Job.from_dict(dict(row)) for row in rows]
+        finally:
+            conn.close()
+
+    def update_job_status(
+        self,
+        job_id: str,
+        status: JobStatus,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+        result_json: bytes | None = None,
+    ) -> bool:
+        """Move a job to ``status`` without ever leaving a terminal state.
+
+        Terminal writes (done/failed/cancelled) are compare-and-set: they only
+        apply while the job is still queued or running, so a late writer cannot
+        overwrite an earlier terminal outcome. A job that already finished is
+        likewise never moved back to running.
+
+        Args:
+            job_id: Job to update.
+            status: Target lifecycle state.
+            error_code: Machine-readable failure code (terminal states).
+            error_detail: Human-readable failure detail (terminal states).
+            result_json: Result payload (terminal states).
+
+        Returns:
+            True when a row changed; False when the job is missing or was
+            already terminal.
+        """
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        try:
+            if status == JobStatus.RUNNING:
+                cur = conn.execute(
+                    "UPDATE jobs SET status=?, started_at=?, heartbeat_at=? "
+                    "WHERE id=? AND status IN ('queued','running')",
+                    (status.value, now, now, job_id),
+                )
+            elif status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
+                result_json = self._version_result(conn, job_id, result_json)
+                cur = conn.execute(
+                    """UPDATE jobs SET status=?, finished_at=?, error_code=?,
+                                        error_detail=?, result_json=?
+                       WHERE id=? AND status IN ('queued','running')""",
+                    (status.value, now, error_code, error_detail, result_json, job_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE jobs SET status=? WHERE id=? AND status IN ('queued','running')", (status.value, job_id)
+                )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def start_job_if_queued(self, job_id: str, owner_token: str | None = None) -> bool:
+        """Atomically flip a QUEUED job to RUNNING; False if it is missing or no longer queued.
+
+        Args:
+            job_id: Job to start.
+            owner_token: Identity of the process running the job. When given it
+                replaces the dispatcher's token so restart recovery can tell
+                whose job this is; ``None`` keeps whatever is stored.
+        """
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE jobs SET status='running', started_at=?, heartbeat_at=?, "
+                "owner_token=COALESCE(?, owner_token) WHERE id=? AND status='queued'",
+                (now, now, owner_token, job_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def claim_queued_job(self, job_id: str, owner_token: str, *, expected_owner: str | None) -> bool:
+        """Atomically hand a still-QUEUED job to a new dispatcher.
+
+        Args:
+            job_id: Job to adopt.
+            owner_token: The adopting process's token.
+            expected_owner: Owner the caller observed (``None`` for legacy rows);
+                the claim fails if another process changed it in the meantime.
+
+        Returns:
+            True when this call took ownership.
+        """
+        conn = self._get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE jobs SET owner_token=? WHERE id=? AND status='queued' AND owner_token IS ?",
+                (owner_token, job_id, expected_owner),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def cancel_job_if_queued(self, job_id: str) -> bool:
+        """Atomically cancel a job only while it is still QUEUED; False if missing or already started."""
+        conn = self._get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE jobs SET status='cancelled', finished_at=?, error_code=NULL, error_detail=NULL, "
+                "result_json=NULL WHERE id=? AND status='queued'",
+                (datetime.now().isoformat(), job_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def complete_job(self, job_id: str, result_json: bytes, *, only_active: bool = True) -> bool:
+        """Mark a job done and reconcile its progress in one atomic write.
+
+        Skipped stages never emit progress events, so a finished job would
+        otherwise freeze at its last snapshot (e.g. 50%).
+
+        The write is compare-and-set: it only applies while the job is still
+        queued or running, so a late ``done`` cannot resurrect a job that was
+        already failed or cancelled (for example by restart recovery).
+
+        Args:
+            job_id: Job to finish.
+            result_json: Serialized result payload.
+            only_active: Retained for call-site compatibility; the write is
+                always conditional on an active job.
+
+        Returns:
+            True when the job was marked done by this call.
+        """
+        del only_active  # always enforced
+        now = datetime.now().isoformat()
+        conn = self._get_conn()
+        try:
+            result_json = self._version_result(conn, job_id, result_json)
+            cur = conn.execute(
+                "UPDATE jobs SET status='done', finished_at=?, heartbeat_at=?, error_code=NULL, "
+                "error_detail=NULL, result_json=?, progress_stage='Complete', progress_done=progress_total, "
+                "progress_percent=100, progress_message='All stages completed' "
+                "WHERE id=? AND status IN ('queued','running')",
+                (now, now, result_json, job_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def fail_job_if_active(
+        self,
+        job_id: str,
+        error_code: str,
+        error_detail: str | None = None,
+        *,
+        from_status: JobStatus | None = None,
+        stale_before: datetime | None = None,
+        owner_token: str | None = None,
+    ) -> bool:
+        """Compare-and-set a queued/running job to FAILED.
+
+        The optional guards are re-checked inside the UPDATE so recovery never
+        fails a job that changed between the caller's read and this write.
+
+        Args:
+            job_id: Job to fail.
+            error_code: Machine-readable failure code.
+            error_detail: Human-readable failure detail.
+            from_status: Only fail the job while it is in exactly this state.
+            stale_before: Only fail the job if its heartbeat is older than this
+                (naive local time, matching how heartbeats are written).
+            owner_token: Only fail the job if it is still held by this owner.
+
+        Returns:
+            True when the job was marked failed by this call.
+        """
+        clauses = ["id=?"]
+        params: list[Any] = [datetime.now().isoformat(), error_code, error_detail, job_id]
+        if from_status is not None:
+            clauses.append("status=?")
+            params.append(from_status.value)
+        else:
+            clauses.append("status IN ('queued','running')")
+        if stale_before is not None:
+            clauses.append("(heartbeat_at IS NULL OR heartbeat_at < ?)")
+            params.append(stale_before.isoformat())
+        if owner_token is not None:
+            clauses.append("owner_token=?")
+            params.append(owner_token)
+        conn = self._get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE jobs SET status='failed', finished_at=?, error_code=?, error_detail=? "  # noqa: S608 - fixed clauses
+                f"WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def update_job_progress(
+        self,
+        job_id: str,
+        stage: str,
+        done: int,
+        total: int,
+        progress_percent: int = 0,
+        progress_message: str | None = None,
+    ) -> None:
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                "UPDATE jobs SET progress_stage=?, progress_done=?, progress_total=?, "
+                "progress_percent=?, progress_message=?, heartbeat_at=? WHERE id=?",
+                (
+                    stage,
+                    done,
+                    total,
+                    max(0, min(int(progress_percent), 100)),
+                    progress_message,
+                    datetime.now().isoformat(),
+                    job_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def update_job_stage(
+        self,
+        job_id: str,
+        stage: str,
+        progress_percent: int = 0,
+        progress_message: str | None = None,
+    ) -> None:
+        """Update active-stage detail without rewriting the completed-stage counter."""
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, heartbeat_at=? WHERE id=?",
+                (
+                    stage,
+                    max(0, min(int(progress_percent), 100)),
+                    progress_message,
+                    datetime.now().isoformat(),
+                    job_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def complete_job_stage(self, job_id: str, stage: str, progress_message: str | None = None) -> None:
+        """Atomically finish one stage so parallel workers cannot lose increments."""
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                "UPDATE jobs SET progress_stage=?, "
+                "progress_done=MIN(progress_done + 1, progress_total), progress_percent=100, "
+                "progress_message=?, heartbeat_at=? WHERE id=?",
+                (stage, progress_message, datetime.now().isoformat(), job_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def touch_job_heartbeat(self, job_id: str) -> bool:
+        """Refresh a job's liveness stamp.
+
+        Returns:
+            True while the job is still active; False once it is missing or
+            terminal, which tells a heartbeat loop it can stop.
+        """
+        conn = self._get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE jobs SET heartbeat_at=? WHERE id=? AND status IN ('queued','running')",
+                (datetime.now().isoformat(), job_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def find_stale_running_jobs(self, stale_after_seconds: int = 120) -> list[Job]:
+        cutoff = (datetime.now() - timedelta(seconds=stale_after_seconds)).isoformat()
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status='running' AND (heartbeat_at IS NULL OR heartbeat_at < ?)",
+                (cutoff,),
+            ).fetchall()
+            return [Job.from_dict(dict(r)) for r in rows]
+        finally:
+            conn.close()
+
+    def count_active_jobs(self) -> int:
+        conn = self._get_conn()
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')").fetchone()
+            return int(row[0])
+        finally:
+            conn.close()

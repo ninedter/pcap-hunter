@@ -343,10 +343,13 @@ Submit a PCAP file for background analysis. The upload is streamed to disk in 1 
 | `name` | string | No | upload filename, else `api-<case_id>` | Case title |
 | `tags` | string | No | `[]` | JSON array (e.g. `["soar","edr"]`) or comma-separated list (`soar,edr`) |
 | `severity_hint` | string | No | `medium` | `low`, `medium`, `high`, or `critical`; unrecognized values fall back to `medium` |
-| `osint_enabled` | boolean | No | `true` | Run OSINT enrichment after analysis (see below) |
+| `egress_policy` | string | No | `offline` | `offline`, `intel-only`, or `full`; limits PTR, OSINT, and cloud LLM requests for this run |
+| `osint_enabled` | boolean | No | policy-derived | Legacy OSINT switch; `false` disables both PTR and OSINT even when policy permits them (see below) |
 | `pyshark_packet_limit` | integer | No | server default (200,000) | Cap on packets to deep-parse. Omit the field to use the default (`DEFAULT_PYSHARK_LIMIT`, 200,000); a positive value is a hard cap; `0` (or a negative value) means **unlimited** — every packet is parsed |
 
-**OSINT enrichment (`osint_enabled`):** when enabled, the worker enriches the top public IPs after analysis using provider keys from the saved application config (`cfg_*_key` values) or, as a fallback, the environment (`OTX_KEY`, `VT_KEY`, `ABUSEIPDB_KEY`, `GREYNOISE_KEY`, `SHODAN_KEY`). If no provider keys are configured, the job still completes — with the warning code `osint_not_configured` in the result. Public IPv6 addresses are enriched alongside IPv4. The worker honours the saved **OSINT response cache** setting (`cfg_osint_cache_enabled`, off by default): when it is on, cached provider answers are reused; when it is off, every lookup is sent fresh. At most 100 domains are queried per run (`OSINT_MAX_DOMAINS_DEFAULT`), with domains flagged by DNS analysis queried first. A provider answering `429` or `5xx` is retried up to twice (honouring `Retry-After` up to 30 seconds); after three consecutive lookups end that way — or a longer `Retry-After` — that provider is skipped for the rest of the run.
+**Egress policy:** `offline` sends no PTR or OSINT requests and blocks cloud LLM synthesis. A local LLM endpoint (loopback, `host.docker.internal`, RFC1918 or ULA literal) remains eligible. `intel-only` allows PTR and OSINT but blocks cloud LLM synthesis, including subscription CLIs. `full` allows all three. An explicit `egress_policy` is the upper bound: `osint_enabled=true` cannot override `offline`, while `osint_enabled=false` disables PTR and OSINT under any policy. To preserve older callers, an explicitly submitted `osint_enabled=true` without `egress_policy` selects `intel-only`; omitting both fields selects `offline`. This API does not request an LLM report by default. The workbench uses the saved `cfg_egress_policy` default (initially `offline`) and accepts a policy override for each upload or path run.
+
+**OSINT enrichment:** when the effective policy and switch allow it, the worker enriches the top public IPs after analysis using provider keys from saved config (`cfg_*_key` values) or, as a fallback, the environment (`OTX_KEY`, `VT_KEY`, `ABUSEIPDB_KEY`, `GREYNOISE_KEY`, `SHODAN_KEY`). If no provider keys are configured, the job still completes with `osint_not_configured`. Public IPv6 addresses are enriched alongside IPv4. The saved OSINT response cache (`cfg_osint_cache_enabled`, off by default) controls reuse. At most 100 domains are queried per run, with DNS-flagged domains first. A provider answering `429` or `5xx` is retried up to twice; after three consecutive failures or a long `Retry-After`, it is skipped for the rest of the run. PTR lookups are separately limited to the top 50 public IPs, 2 seconds per lookup and 10 seconds total, with a timeout breaker after three consecutive timeouts. The analysis `capture_metrics.egress` and provenance receipt record the effective policy, PTR coverage, provider request counts and LLM endpoint class.
 
 **Sample request:**
 
@@ -357,6 +360,7 @@ curl -X POST http://localhost:8000/api/v1/pcaps \
   -F "name=Incident 2026-0042" \
   -F 'tags=["soar:tines","source:edr_alert"]' \
   -F "severity_hint=high" \
+  -F "egress_policy=intel-only" \
   -F "osint_enabled=true" \
   -F "pyshark_packet_limit=100000"
 ```
@@ -595,6 +599,8 @@ curl http://localhost:8000/api/v1/jobs/j_7d4e9f21/result \
 | `analysis_persistence_failed` | Pipeline succeeded but the analysis could not be saved; `analysis_id` is null and the IOC feed will not include this run |
 | `osint_not_configured` | `osint_enabled` was true but no OSINT provider keys are configured (saved config or env) |
 | `osint_failed` | OSINT enrichment raised an error; analysis completed without enrichment |
+| `rdns_coverage_limited` | PTR lookup cap, timeout, or total budget limited reverse-DNS coverage |
+| `cloud_llm_blocked_by_egress_policy` | Saved cloud or subscription LLM was skipped under `offline` or `intel-only` |
 | `yara_failed` | YARA scan over carved files raised an error |
 
 Stage-level pipeline warnings may also appear (`pcap_count_unavailable`, `pyshark_failed`, `pyshark_no_data`, `zeek_failed`, `zeek_no_logs`, `dns_analysis_failed`, `tls_certs_failed`, `beacon_failed`, `carve_failed`) — each marks a stage that failed or produced no data without aborting the run.

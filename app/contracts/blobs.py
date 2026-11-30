@@ -1,0 +1,214 @@
+"""Bounded, versioned JSON encoding for persisted evidence and settings."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import math
+import re
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
+from typing import Literal, TypeAlias
+
+JsonValue: TypeAlias = "None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]"
+BlobKind: TypeAlias = Literal[
+    "features",
+    "osint",
+    "yara",
+    "dns",
+    "tls",
+    "attack_mapping",
+    "capture_metrics",
+    "session_artifacts",
+    "correlations",
+    "attack_timeline",
+    "job_options",
+    "job_result",
+    "evidence_manifest",
+    "evidence_record",
+    "agent_permissions",
+    "agent_cases",
+    "agent_retry",
+    "osint_cache",
+    "saved_config",
+]
+
+_VERSION = 1
+_MAX_DECODED_BYTES = 32 * 1024 * 1024
+_MAX_NESTING = 100
+_FLAT = frozenset({"job_options", "job_result", "evidence_manifest", "evidence_record", "agent_retry", "saved_config"})
+_LIST = frozenset({"correlations", "attack_timeline", "agent_permissions", "agent_cases"})
+_DICT = frozenset(
+    {
+        "features",
+        "osint",
+        "yara",
+        "dns",
+        "tls",
+        "attack_mapping",
+        "capture_metrics",
+        "session_artifacts",
+        "job_options",
+        "job_result",
+        "evidence_manifest",
+        "evidence_record",
+        "agent_retry",
+        "osint_cache",
+        "saved_config",
+    }
+)
+_CREDENTIAL_QUERY_RE = re.compile(
+    r"(?i)([?&](?:[A-Za-z0-9]+[-_])*"
+    r"(?:access[-_]?token|client[-_]?secret|api[-_]?key|apikey|authorization|password|secret|token|auth|key)=)"
+    r"([^&#\s\"']*)"
+)
+
+
+class UnsupportedBlobVersion(ValueError):
+    """Saved evidence was written by a newer, unsupported application version."""
+
+
+def redact_stored_osint(value: JsonValue) -> JsonValue:
+    """Remove credential query values recursively before case persistence."""
+    if isinstance(value, str):
+        return _CREDENTIAL_QUERY_RE.sub(lambda match: f"{match.group(1)}***", value)
+    if isinstance(value, dict):
+        return {key: redact_stored_osint(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_stored_osint(item) for item in value]
+    return value
+
+
+def _clean(value: object, depth: int = 0) -> JsonValue:
+    if depth > _MAX_NESTING:
+        raise ValueError("JSON nesting limit exceeded")
+    if is_dataclass(value) and not isinstance(value, type):
+        value = asdict(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    module = type(value).__module__.split(".")[0]
+    if module in {"numpy", "pandas"}:
+        if type(value).__name__ in {"NAType", "NaTType"}:
+            return None
+        if getattr(value, "shape", None) == () and callable(getattr(value, "item", None)):
+            return _clean(value.item(), depth)
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (list, tuple)):
+        return [_clean(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("JSON object keys must be strings")
+        return {key: _clean(item, depth + 1) for key, item in value.items()}
+    raise TypeError(f"Unsupported JSON value: {type(value).__name__}")
+
+
+def normalize_json(value: object) -> JsonValue:
+    """Convert supported scalar adapters and reject arbitrary evidence objects."""
+    return _clean(value)
+
+
+def _check_shape(kind: BlobKind, payload: JsonValue) -> JsonValue:
+    if kind in _LIST and not isinstance(payload, list):
+        raise ValueError(f"{kind} must be a list")
+    if kind in _DICT and not isinstance(payload, dict):
+        raise ValueError(f"{kind} must be an object")
+    return payload
+
+
+def encode_blob(kind: BlobKind, payload: JsonValue, *, gzip_bytes: bool = False) -> bytes:
+    """Encode a current-version payload, preserving its historical wire layout."""
+    data = _check_shape(kind, _clean(payload))
+    if kind in _FLAT:
+        envelope = dict(data)
+        envelope["schema_version"] = "1" if kind == "evidence_manifest" else _VERSION
+        if kind == "job_result":
+            envelope.setdefault("kind", "analysis")
+    else:
+        envelope = {"schema_version": _VERSION, "kind": kind, "data": data}
+    raw = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(raw) > _MAX_DECODED_BYTES:
+        raise ValueError("JSON blob size limit exceeded")
+    return gzip.compress(raw, compresslevel=6, mtime=0) if gzip_bytes else raw
+
+
+def _read_limited(raw: bytes | str, compressed: bool) -> bytes:
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    if len(raw) > _MAX_DECODED_BYTES:
+        raise ValueError("JSON blob size limit exceeded")
+    if compressed or raw.startswith(b"\x1f\x8b"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                content = stream.read(_MAX_DECODED_BYTES + 1)
+        except (OSError, EOFError) as exc:
+            raise ValueError("Invalid compressed JSON blob") from exc
+        if len(content) > _MAX_DECODED_BYTES:
+            raise ValueError("JSON blob size limit exceeded")
+        return content
+    return raw
+
+
+def _check_nesting(raw: bytes) -> None:
+    """Reject excessive container depth before JSON parser allocation."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 92:  # backslash
+                escaped = True
+            elif byte == 34:  # quote
+                in_string = False
+        elif byte == 34:
+            in_string = True
+        elif byte in (91, 123):  # [ {
+            depth += 1
+            if depth > _MAX_NESTING:
+                raise ValueError("JSON nesting limit exceeded")
+        elif byte in (93, 125):  # ] }
+            depth -= 1
+
+
+def upgrade_blob(kind: BlobKind, version: int, payload: JsonValue) -> JsonValue:
+    """Validate a version-zero or current payload without modifying saved bytes."""
+    if version not in (0, _VERSION):
+        raise UnsupportedBlobVersion(f"Unsupported {kind} blob version {version}")
+    cleaned = _clean(payload)
+    return _check_shape(kind, cleaned)
+
+
+def decode_blob(kind: BlobKind, raw: bytes | str | None, *, compressed: bool = False) -> JsonValue | None:
+    """Read old raw/gzip JSON and current envelopes with explicit safety bounds."""
+    if raw is None:
+        return None
+    content = _read_limited(raw, compressed)
+    _check_nesting(content)
+    try:
+        data = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid JSON blob") from exc
+    # _clean validates depth and normalizes historical non-finite JSON numbers.
+    data = _clean(data)
+    is_envelope = isinstance(data, dict) and (kind in _FLAT or ("kind" in data and "data" in data))
+    if is_envelope and "schema_version" in data:
+        marker = data["schema_version"]
+        if kind == "evidence_manifest" and marker == "1":
+            marker = 1
+        if type(marker) is not int:
+            raise ValueError("Invalid JSON blob schema version")
+        if marker != _VERSION:
+            raise UnsupportedBlobVersion(f"Unsupported {kind} blob version {marker}")
+        if kind in _FLAT:
+            if kind == "evidence_manifest":
+                return upgrade_blob(kind, marker, data)
+            return upgrade_blob(kind, marker, {key: value for key, value in data.items() if key != "schema_version"})
+        if data.get("kind") != kind or "data" not in data:
+            raise ValueError("JSON blob kind mismatch")
+        return upgrade_blob(kind, marker, data["data"])
+    return upgrade_blob(kind, 0, data)

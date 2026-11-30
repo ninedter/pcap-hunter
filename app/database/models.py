@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+
+from app.contracts.blobs import UnsupportedBlobVersion, decode_blob
 
 
 class JobStatus(str, Enum):
@@ -22,6 +25,22 @@ class JobStatus(str, Enum):
             return cls(value.lower())
         except ValueError:
             return cls.QUEUED
+
+
+class JobKind(str, Enum):
+    """Persisted job execution category; unknown legacy options cannot dispatch."""
+
+    ANALYSIS = "analysis"
+    LLM_REPORT = "llm_report"
+    AGENT_ANALYSIS = "agent_analysis"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def from_str(cls, value: str) -> "JobKind":
+        try:
+            return cls(value.lower())
+        except (AttributeError, ValueError):
+            return cls.UNKNOWN
 
 
 class CaseStatus(str, Enum):
@@ -158,8 +177,8 @@ class Analysis:
     tls_analysis: dict | None = None
     attack_mapping: dict | None = None
     capture_metrics: dict | None = None
-    correlations: list[dict] = field(default_factory=list)
-    attack_timeline: list[dict] = field(default_factory=list)
+    correlations: list[dict] | None = None
+    attack_timeline: list[dict] | None = None
     # UI-only evidence that is expensive to regenerate (bounded Zeek tables,
     # carved-file metadata, beacon rows, stage warnings, and run log paths).
     # Keeping it separate from ``features`` avoids leaking persistence details
@@ -228,8 +247,8 @@ class Analysis:
             tls_analysis=data.get("tls_analysis"),
             attack_mapping=data.get("attack_mapping"),
             capture_metrics=data.get("capture_metrics"),
-            correlations=data.get("correlations") or [],
-            attack_timeline=data.get("attack_timeline") or [],
+            correlations=data.get("correlations"),
+            attack_timeline=data.get("attack_timeline"),
             session_artifacts=data.get("session_artifacts"),
             iocs=iocs,
             report_updated_at=report_updated_at,
@@ -362,6 +381,7 @@ class Job:
     case_id: str = ""
     pcap_path: str = ""
     options_json: str | None = None
+    kind: JobKind = JobKind.ANALYSIS
     status: JobStatus = JobStatus.QUEUED
     progress_stage: str | None = None
     progress_done: int = 0
@@ -385,6 +405,7 @@ class Job:
             "case_id": self.case_id,
             "pcap_path": self.pcap_path,
             "options_json": self.options_json,
+            "kind": self.kind.value,
             "status": self.status.value,
             "progress_stage": self.progress_stage,
             "progress_done": self.progress_done,
@@ -401,6 +422,21 @@ class Job:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Job":
+        options_json = data.get("options_json")
+        invalid_options = False
+        if options_json:
+            try:
+                options_json = json.dumps(decode_blob("job_options", options_json), separators=(",", ":"))
+            except UnsupportedBlobVersion:
+                raise
+            except (TypeError, ValueError):
+                invalid_options = True  # Keep malformed historical options visible, but never dispatch them.
+        result_json = data.get("result_json")
+        if result_json:
+            result = decode_blob("job_result", result_json)
+            if "schema_version" in json.loads(result_json):
+                result.pop("kind", None)
+                result_json = json.dumps(result, separators=(",", ":"))
         submitted_at = data.get("submitted_at")
         started_at = data.get("started_at")
         finished_at = data.get("finished_at")
@@ -419,7 +455,8 @@ class Job:
             id=data.get("id", ""),
             case_id=data.get("case_id", ""),
             pcap_path=data.get("pcap_path", ""),
-            options_json=data.get("options_json"),
+            options_json=options_json,
+            kind=JobKind.UNKNOWN if invalid_options else JobKind.from_str(data.get("kind", "analysis")),
             status=JobStatus.from_str(data.get("status", "queued")),
             progress_stage=data.get("progress_stage"),
             progress_done=data.get("progress_done", 0),
@@ -432,6 +469,6 @@ class Job:
             heartbeat_at=heartbeat_at,
             error_code=data.get("error_code"),
             error_detail=data.get("error_detail"),
-            result_json=data.get("result_json"),
+            result_json=result_json,
             owner_token=data.get("owner_token"),
         )

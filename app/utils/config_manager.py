@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from filelock import FileLock
 
 from app import config as C
+from app.contracts.blobs import UnsupportedBlobVersion, decode_blob
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ _UNUSABLE_PROVIDER_KEYS_WARNED: set[str] = set()
 
 # Default configuration values
 DEFAULT_CONFIG = {
+    "cfg_egress_policy": "offline",
     "cfg_llm_endpoint": C.LM_BASE_URL,
     "cfg_llm_model": C.LM_MODEL,
     "cfg_llm_language": "US English",
@@ -221,9 +223,14 @@ class ConfigManager:
 
     def _read_saved(self) -> dict[str, Any]:
         try:
-            saved = json.loads(self.config_path.read_text(encoding="utf-8"))
-            return saved if isinstance(saved, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError):
+            raw = self.config_path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        try:
+            return decode_blob("saved_config", raw)
+        except UnsupportedBlobVersion:
+            raise
+        except (TypeError, ValueError):
             return {}
 
     def _legacy_fernet(self, saved: dict) -> Fernet:
@@ -338,9 +345,9 @@ class ConfigManager:
 
     def _save_locked(self, config: dict[str, Any], explicit: set[str]) -> None:
         names = sorted(key for key in explicit if isinstance(key, str) and not key.startswith("_") and key in config)
-        saved: dict[str, Any] = {"_encryption_version": 2, _EXPLICIT_RECORD: names}
+        saved: dict[str, Any] = {"schema_version": 1, "_encryption_version": 2, _EXPLICIT_RECORD: names}
         for key, value in config.items():
-            if isinstance(key, str) and not key.startswith("_"):
+            if isinstance(key, str) and key != "schema_version" and not key.startswith("_"):
                 saved[key] = self._encrypt(str(value) if value else "") if key in SENSITIVE_KEYS else value
         fd, name = tempfile.mkstemp(prefix=".pcap-config-", dir=self.config_path.parent)
         try:

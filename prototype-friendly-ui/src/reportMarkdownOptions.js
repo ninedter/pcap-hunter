@@ -4,8 +4,8 @@ import { createElement } from "react";
 // URLs, HTTP headers). Never let it make the analyst's browser fetch a remote
 // resource, and never hand a clicked link the workbench's referrer or opener.
 
-function SafeLink({ href, title, children }) {
-  return createElement("a", { href, title, target: "_blank", rel: "noreferrer noopener" }, children);
+function SafeLink({ children }) {
+  return createElement("span", { className: "report-link-text" }, children);
 }
 
 function ImagePlaceholder({ alt }) {

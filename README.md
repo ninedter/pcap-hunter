@@ -580,6 +580,20 @@ and `0` (no pruning).
   parser binaries are discovered by the runtime. The legacy Streamlit UI still
   supports those local path settings.
 
+### Network egress policy and parser boundary
+
+New runs default to **Offline**. The run setup and Settings also offer **Intel only**
+(rDNS and OSINT) and **Full** (cloud AI as well). Offline still permits a local
+LLM endpoint. The saved analysis records the effective policy and outbound
+request counts.
+
+Every TShark parser invocation uses `-n`, and every parser child receives
+`ZEEK_DNS_FAKE=1`, which Zeek documents as disabling DNS lookups. These controls
+prevent parser name resolution; the hard network boundary for parsers is the
+container network. Agent job containers are networkless today. Ordinary
+workbench/API uploads still use the application container's network; Phase 5
+SEC-1B is planned to put all uploads behind the container network boundary.
+
 ### LLM subscription mode
 
 OpenAI and Anthropic can write the report through your own subscription instead of an API key.

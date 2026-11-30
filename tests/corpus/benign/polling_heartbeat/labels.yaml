@@ -1,0 +1,12 @@
+schema: 1
+description: NTP sync, periodic telemetry, and software update checks
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+limitations:
+- No approved-destination inventory is provided to the beacon scorer.

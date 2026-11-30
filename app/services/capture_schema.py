@@ -142,10 +142,11 @@ _FLOW = _row(
 _BEACON = _row(
     {
         **_ENDPOINTS,
-        **_group(_SHORT, "sport dport proto aggregation"),
+        **_group(_SHORT, "dport proto aggregation"),
         **_group(_uint, "pkts connections"),
         **_group(_nullable(_number), "mean_gap std_gap cv entropy dominant_interval jitter_pct first_ts last_ts"),
         **_EVIDENCE,
+        "sport": _nullable(_SHORT),  # A connection series spans multiple ephemeral source ports.
         "score": _ratio,
     },
     "src dst score",

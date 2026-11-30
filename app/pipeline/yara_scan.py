@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app import config as C
 from app.pipeline.carve import WRAPPED_CARVE_HEADER, read_carved
@@ -18,10 +20,10 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 WARNING_YARA_BUDGET_EXCEEDED = "yara_budget_exceeded"
-_YARA_COMMENT = r"//[^\r\n]*|/\*[\s\S]*?\*/"
-_YARA_LITERAL = r'"(?:[^"\\\r\n]|\\.)*"|/(?:[^/\\\r\n]|\\.)+/[is]*'
+_YARA_COMMENT = rb"//[^\r\n]*|/\*[\s\S]*?\*/"
+_YARA_LITERAL = rb'"(?:[^"\\\r\n]|\\.)*"|/(?:[^/\\\r\n]|\\.)+/[is]*'
 _YARA_INCLUDE = re.compile(
-    rf'(?:{_YARA_COMMENT}|{_YARA_LITERAL})|\binclude\b(?:\s|{_YARA_COMMENT})*"(?P<name>[^"\r\n]+)"'
+    rb'(?:%s|%s)|\binclude\b(?:\s|%s)*"(?P<name>[^"\r\n]+)"' % (_YARA_COMMENT, _YARA_LITERAL, _YARA_COMMENT)
 )
 _RULE_FILE_BYTES = 4 * 1024**2
 _RULE_TREE_BYTES = 32 * 1024**2
@@ -29,53 +31,55 @@ _INCLUDE_DEPTH = 16
 
 
 def _compile_contained_rules(files: dict[str, str], roots: list[Path]):
-    """Give libyara stable canonical aliases instead of relative include spellings."""
-    aliases: dict[tuple[Path, Path], str] = {}
-    sources: dict[str, str] = {}
+    """Expand checked includes as bytes, then let libyara read each namespace from disk."""
     total = 0
 
-    def load(path: Path, root: Path, ancestors: tuple[Path, ...]) -> str:
+    def write_source(path: Path, root: Path, ancestors: tuple[Path, ...], output: BinaryIO) -> None:
         nonlocal total
         if path in ancestors or len(ancestors) >= _INCLUDE_DEPTH:
             raise ValueError("Circular or overly nested staged YARA include")
-        key = (root, path)
-        if key in aliases:
-            return aliases[key]
         with path.open("rb") as handle:
             data = handle.read(_RULE_FILE_BYTES + 1)
         total += len(data)
         if len(data) > _RULE_FILE_BYTES or total > _RULE_TREE_BYTES:
             raise ValueError("Staged YARA rules exceed the compilation budget")
 
-        def replace(match: re.Match[str]) -> str:
+        cursor = 0
+        for match in _YARA_INCLUDE.finditer(data):
             name = match.group("name")
             if name is None:
-                return match.group()
-            target = path.parent / name
+                continue
+            relative = Path(os.fsdecode(name))
+            if relative.is_absolute():
+                raise ValueError("YARA include must be relative to its staged rule tree")
+            target = path.parent / relative
             resolved = target.resolve(strict=True)
-            if Path(name).is_absolute() or target.is_symlink() or not resolved.is_relative_to(root):
+            if target.is_symlink() or not resolved.is_relative_to(root):
                 raise ValueError("YARA include is outside its staged rule tree")
-            alias = load(resolved, root, (*ancestors, path))
-            return match[0][: match.start("name") - match.start()] + alias + '"'
+            output.write(data[cursor : match.start()])
+            output.write(b"\n")
+            write_source(resolved, root, (*ancestors, path), output)
+            output.write(b"\n")
+            cursor = match.end()
+        output.write(data[cursor:])
 
-        rewritten = _YARA_INCLUDE.sub(replace, data.decode())
-        alias = f"staged_rule_{len(sources)}"
-        sources[alias] = rewritten
-        aliases[key] = alias
-        return alias
+    with tempfile.TemporaryDirectory(prefix="yara-rules-") as scratch:
+        namespaces = {}
+        try:
+            for index, (namespace, filename) in enumerate(files.items()):
+                path = Path(filename).resolve(strict=True)
+                root = next((root for root in roots if path.is_relative_to(root)), None)
+                if root is None:
+                    raise ValueError("YARA rule is outside its staged rule tree")
+                compiled_input = Path(scratch) / f"{index}.yar"
+                with compiled_input.open("wb") as output:
+                    write_source(path, root, (), output)
+                namespaces[namespace] = str(compiled_input)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise yara.Error("Could not read a contained YARA rule or include") from error
 
-    namespaces = {}
-    try:
-        for namespace, filename in files.items():
-            path = Path(filename).resolve(strict=True)
-            root = next((root for root in roots if path.is_relative_to(root)), None)
-            if root is None:
-                raise ValueError("YARA rule is outside its staged rule tree")
-            namespaces[namespace] = sources[load(path, root, ())]
-    except (OSError, ValueError, RuntimeError) as error:
-        raise yara.Error("Could not read a contained YARA rule or include") from error
-
-    return yara.compile(sources=namespaces, include_callback=lambda name, _source, _namespace: sources.get(name))
+        # A directive the preprocessor did not handle cannot open a file.
+        return yara.compile(filepaths=namespaces, includes=False)
 
 
 def _is_safe_path(base_path: str | Path, target_path: str | Path) -> bool:

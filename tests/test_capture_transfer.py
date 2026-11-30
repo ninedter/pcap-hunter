@@ -1,6 +1,8 @@
 """Defensive controls for the parser-to-worker transfer."""
 
 import json
+import shutil
+from dataclasses import asdict
 
 import pandas as pd
 import pytest
@@ -14,6 +16,7 @@ from app.pipeline.yara_scan import YARA_AVAILABLE, scan_carved_files
 from app.services import capture_transfer
 from app.services.capture_job import _publish_result, _stage_rules
 from app.services.capture_transfer import ParserProgressReader, ParserProgressWriter
+from tests.corpus.harness import case_dirs
 
 
 @pytest.mark.parametrize(
@@ -174,6 +177,102 @@ def test_bad_dns_score_preserves_other_findings_and_stages(tmp_path):
     assert fields["stages_run"] == result.stages_run
     assert fields["features"]["flows"] == [_flow(0)]
     assert fields["warnings"] == ["parser_invalid_rows_dropped:1"]
+
+
+def test_connection_beacon_retains_null_source_port_in_transfer(tmp_path):
+    from app.pipeline.beacon import AGG_CONNECTION, rank_beaconing
+
+    flows = []
+    for index in range(25):
+        stamp = 1700000000.0 + index * 60
+        flows.append(
+            _flow(index)
+            | {
+                "src": "192.0.2.10",
+                "sport": str(49152 + index),
+                "first_ts": stamp,
+                "last_ts": stamp,
+                "pkt_times": [stamp],
+            }
+        )
+    rows = rank_beaconing(flows).to_dict("records")
+    assert rows[0]["aggregation"] == AGG_CONNECTION
+    assert rows[0]["sport"] is None and rows[0]["score"] > 0.5
+    _publish_result(tmp_path, PipelineResult(beacon_df_records=rows), Ja3Evidence([], {}, "not_run"), None)
+    parsed, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert parsed["beacon_df_records"] == rows
+    assert parsed["warnings"] == []
+
+
+def _assert_pipeline_transfer(tmp_path, result, *, limits=capture_transfer.DEFAULT_LIMITS, yara=None):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    ja3 = derive_ja3_evidence(result.zeek_log_paths, max_rows=limits.analysis_rows)
+    _publish_result(tmp_path, result, ja3, yara, limits=limits)
+    raw = (tmp_path / "result.json").read_bytes()
+    expected = json.loads(raw)
+    received, received_ja3, received_yara = capture_transfer.decode_result(raw, limits=limits)
+    for key, value in expected["result"].items():
+        if key == "features":
+            assert {name: received[key].get(name) for name in value} == value
+        else:
+            assert received[key] == value, key
+    assert asdict(received_ja3) == expected["ja3"]
+    assert received_yara == expected["yara"]
+
+
+@pytest.mark.skipif(not (shutil.which("zeek") and shutil.which("tshark")), reason="requires Zeek and Tshark")
+def test_seeded_bench_capture_preserves_real_pipeline_output(tmp_path, monkeypatch):
+    from app.pipeline.runner import PipelineOptions, run_pipeline
+    from scripts.make_bench_capture import SIZES, write_capture
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "data"))
+    capture = tmp_path / "seeded-bench.pcap"
+    generated = write_capture(capture, size_bytes=SIZES["10MB"])
+    result = run_pipeline(
+        str(capture),
+        "bench",
+        PipelineOptions(osint_enabled=False, llm_enabled=False, do_yara=False),
+        CallbackProgress(lambda _: None),
+    )
+    assert {"pyshark_pass", "zeek", "dns_analysis", "tls_certs", "carve", "beacon"} <= set(result.stages_run)
+    assert result.packet_count == generated["packets"]
+    assert result.features["flows"] and result.carved_items and result.tls_analysis["certificates"]
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "bench.yar").write_bytes(b"rule BenchArtifact { condition: filesize > 0 }")
+    yara = scan_carved_files(result.carved_items, [str(rules)], isolated_rules=True)
+    if YARA_AVAILABLE:
+        assert yara["matched"] == len(result.carved_items)
+    limits = capture_transfer.TransferLimits.for_capture(None, generated["bytes"])
+    _assert_pipeline_transfer(tmp_path, result, limits=limits, yara=yara)
+
+
+@pytest.mark.parametrize("labels", case_dirs(), ids=lambda labels: labels.parent.name)
+def test_corpus_pipeline_output_survives_transfer(tmp_path, monkeypatch, labels):
+    from app.pipeline import runner
+    from tests.corpus.harness import _read_features
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "data"))
+    logs = {source.name: str(shutil.copyfile(source, tmp_path / source.name)) for source in labels.parent.glob("*.log")}
+    features = _read_features(labels.with_name("flow_features.json"))
+    profile = runner.load_detection_profile(path=labels.parents[2] / "detection-profile.yaml")
+    analyze_tls = runner.analyze_certificates
+    monkeypatch.setattr(runner, "load_detection_profile", lambda name: profile)
+    monkeypatch.setattr(runner, "parse_pcap_pyshark", lambda *args, **kwargs: features)
+    monkeypatch.setattr(runner, "run_zeek", lambda *args, **kwargs: logs)
+    monkeypatch.setattr(runner, "analyze_certificates", lambda **opts: analyze_tls(**(opts | {"pcap_path": None})))
+    capture = tmp_path / "fixture.pcap"
+    capture.touch()
+    result = runner.run_pipeline(
+        str(capture),
+        "corpus",
+        runner.PipelineOptions(pre_count=False, do_carve=False, do_yara=False, osint_enabled=False, llm_enabled=False),
+        CallbackProgress(lambda _: None),
+    )
+    assert "pyshark_pass" in result.stages_run
+    assert not any(warning.endswith("_failed") for warning in result.warnings)
+    _assert_pipeline_transfer(tmp_path, result)
 
 
 def test_ja3_at_analysis_cap_keeps_the_valid_prefix_and_marks_coverage(tmp_path):
@@ -396,16 +495,40 @@ def test_isolated_yara_resolves_repeated_include_spelling_at_three_levels(tmp_pa
 
 
 @pytest.mark.skipif(not YARA_AVAILABLE, reason="YARA runtime required for rule compilation")
-def test_isolated_yara_rejects_canonical_cycle_without_rewriting_literals(tmp_path):
+def test_isolated_yara_rejects_canonical_cycle_and_outside_include(tmp_path):
     rules = tmp_path / "rules"
     (rules / "sub").mkdir(parents=True)
     (rules / "loop.yar").write_text('include "sub/loop.inc"')
     (rules / "sub" / "loop.inc").write_text('include "../sub/loop.inc"')
+    (rules / "escape.yar").write_text('include "../outside.inc"')
+    (tmp_path / "outside.inc").write_text("rule Outside { condition: true }")
     (rules / "good.yar").write_text(
         '/* include "absent.inc" */\nrule Good {\n strings: $a = /include "absent\\.inc"/\n condition: $a\n}\n'
     )
     artifact = tmp_path / "artifact.bin"
     artifact.write_bytes(b'include "absent.inc"')
     result = scan_carved_files([{"path": str(artifact)}], [str(rules)], isolated_rules=True)
-    assert result["rule_errors"] == ["loop"]
-    assert result["results"][0]["matches"][0]["rule_name"] == "Good"
+    assert result["rule_errors"] == ["escape", "loop"]
+    assert [match["rule_name"] for match in result["results"][0]["matches"]] == ["Good"]
+
+
+@pytest.mark.skipif(not YARA_AVAILABLE, reason="YARA runtime required for rule compilation")
+def test_staged_yara_compiles_original_bytes_in_root_and_include(tmp_path):
+    source = tmp_path / "original"
+    source.mkdir()
+    (source / "good.yar").write_bytes(b'// caf\xe9\ninclude "match.inc"\n')
+    (source / "match.inc").write_bytes(b"// pi\xf1ata\nrule Latin1 { condition: true }")
+    (source / "ascii.yar").write_bytes(b"rule Ascii { condition: true }")
+    staged = tmp_path / "staged"
+    assert _stage_rules(source, staged)[0]
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b"fixture")
+    inputs = [{"path": str(artifact)}]
+    original = scan_carved_files(inputs, [str(source)])
+    isolated = scan_carved_files(inputs, [str(staged)], isolated_rules=True)
+
+    def matches(scan):
+        return {match["rule_name"] for row in scan["results"] for match in row["matches"]}
+
+    assert matches(isolated) == matches(original) == {"Latin1", "Ascii"}
+    assert isolated["warnings"] == []

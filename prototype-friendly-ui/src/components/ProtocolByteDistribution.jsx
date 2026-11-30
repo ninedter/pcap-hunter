@@ -8,14 +8,14 @@ import { ChartEmptyState } from "./ChartEmptyState.jsx";
 export function ProtocolByteDistribution({
   protocols = [],
   activeProtocol = "All",
-  onProtocolSelect,
+  onProtocolSelect = undefined,
   description = "Parsed byte volume by protocol.",
   showDonut = false,
   defaultVisibleCount = 10,
   expandByDefault = false,
-  onOpenTraffic,
+  onOpenTraffic = undefined,
   title = "Protocol distribution",
-  sectionId,
+  sectionId = undefined,
 }) {
   const [showAll, setShowAll] = useState(expandByDefault);
   const rows = useMemo(

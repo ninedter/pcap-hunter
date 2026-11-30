@@ -6,7 +6,6 @@ const AnalysisScope = lazy(() => import("./EvidenceExplorer.jsx").then((module) 
 import {
   ArrowLeft,
   ArrowRight,
-  ArrowsLeftRight,
   Bell,
   Brain,
   CaretDown,
@@ -21,7 +20,6 @@ import {
   DownloadSimple,
   File,
   FileArrowDown,
-  FileText,
   FolderSimple,
   Funnel,
   GlobeHemisphereWest,
@@ -34,11 +32,9 @@ import {
   Pulse,
   ShareNetwork,
   ShieldCheck,
-  ShieldWarning,
   SlidersHorizontal,
   Sparkle,
   Target,
-  Warning,
   WarningCircle,
   Waveform,
   X,
@@ -70,7 +66,7 @@ import worldGeography from "world-atlas/countries-110m.json";
 const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
 import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, summarizeStageCoverage } from "./progress.js";
-import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, describeEgressSkippedStages, describeMappedDestinations, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
+import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, describeEgressSkippedStages, describeMappedDestinations, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
 import { aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLabel, getMapAggregationLevel, getNextMapZoom } from "./mapAggregation.js";
 import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, isCurrentRoute } from "./dashboardFilters.js";
 import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
@@ -94,6 +90,7 @@ import { CaptureMetricCards, CaptureScope, EndpointRanking } from "./components/
 import { ProtocolByteDistribution } from "./components/ProtocolByteDistribution.jsx";
 import { TrafficOverview } from "./components/TrafficOverview.jsx";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
+const FindingsScreen = lazy(() => import("./features/findings/FindingsScreen.jsx"));
 
 const investigateTabs = [
   { id: "evidence", label: "Evidence", icon: MagnifyingGlass },
@@ -114,51 +111,6 @@ const settingsNavigation = [
   { id: "data", label: "Data & retention", icon: Database },
   { id: "logs", label: "Runtime logs", icon: Code },
 ];
-
-const verdictIcons = { high: ShieldWarning, medium: Warning, low: CheckCircle, neutral: Pulse, error: WarningCircle };
-
-function SearchPanel({ query, setQuery, evidenceType, setEvidenceType, items = [], totalCount = 0, onResult }) {
-  const scope = summarizeIndicatorCount(items, totalCount);
-  const filtered = useMemo(() => items.filter((item) => (evidenceType === "All evidence" || item.type === evidenceType) && (!query.trim() || `${item.value} ${item.context} ${item.type}`.toLowerCase().includes(query.toLowerCase()))), [items, query, evidenceType]);
-  const active = query.trim() || evidenceType !== "All evidence";
-  return (
-    <div className="search-wrap">
-      <div className={`global-search ${active ? "searching" : ""}`}><MagnifyingGlass size={22} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search IPs, domains, hashes, JA3…" aria-label="Search IPs, domains, hashes, and JA3" />{query && <button className="clear-search" onClick={() => setQuery("")} aria-label="Clear search"><X size={17} /></button>}<div className="search-separator" /><Funnel size={19} /><select value={evidenceType} onChange={(event) => setEvidenceType(event.target.value)} aria-label="Evidence type">{["All evidence", "IP", "Domain", "Hash", "JA3"].map((type) => <option key={type}>{type}</option>)}</select></div>
-      {active && <div className="search-results" role="status"><div className="search-results-head"><span>{filtered.length} matching {filtered.length === 1 ? "item" : "items"}{scope.capped ? ` · searched the ${scope.label} indicators loaded here; Investigate → Evidence searches all of them` : ""}</span><button onClick={() => { setQuery(""); setEvidenceType("All evidence"); }}>Clear search</button></div>{filtered.map((item) => <button className="evidence-result" key={item.value} onClick={() => onResult?.(item)} aria-label={`Open ${item.value} in the evidence workspace`}><span className="evidence-type">{item.type}</span><span className="evidence-value">{item.value}</span><span className="evidence-context">{item.context}</span><span className="evidence-status"><Check size={14} /> {item.status}</span><ArrowRight size={17} /></button>)}</div>}
-    </div>
-  );
-}
-
-function Findings({ onNavigate, workbench }) {
-  const [query, setQuery] = useState("");
-  const [evidenceType, setEvidenceType] = useState("All evidence");
-  const dashboard = workbench.dashboard;
-  const evidenceRows = dashboard.evidence || [];
-  const indicators = summarizeIndicatorCount(evidenceRows, dashboard.evidence_total);
-  const verdict = deriveFindingsVerdict({ loading: workbench.loading, loaded: workbench.loaded, error: workbench.error, hasAnalysis: Boolean(workbench.analysis_complete || workbench.active_analysis_id), dashboard });
-  const skippedByPolicy = describeEgressSkippedStages(dashboard);
-  const VerdictIcon = verdictIcons[verdict.tone] || Pulse;
-  const summaryMetrics = [
-    { label: "Packets", value: dashboard.packets, icon: Copy }, { label: "Flows", value: dashboard.flows, icon: ArrowsLeftRight },
-    { label: indicators.capped ? `Indicators · first ${indicators.loaded.toLocaleString()} loaded here` : "Indicators", value: indicators.total, icon: ShieldCheck }, { label: "Alerts", value: dashboard.alerts, icon: Bell },
-  ];
-  return (
-    <div className="screen findings-screen">
-      <button className="back-button upper-layer-back" onClick={() => onNavigate("dashboard")}><ArrowLeft size={16} /> Back to Dashboard</button>
-      <PageHeading title="Findings" description={`${workbench.capture_count} ${workbench.capture_count === 1 ? "capture" : "captures"} · ${workbench.analysis_complete ? "Analysis complete" : "Waiting for analysis"} · ${summarizeStageCoverage(dashboard.stages).available} stages recorded`} actions={<button className="button secondary" onClick={() => onNavigate("reports")}><FileText size={17} /> Open report</button>} />
-      <SearchPanel query={query} setQuery={setQuery} evidenceType={evidenceType} setEvidenceType={setEvidenceType} items={evidenceRows} totalCount={dashboard.evidence_total} onResult={(item) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: item.value })} />
-      <section className={`risk-summary tone-${verdict.tone}`} aria-live="polite" aria-busy={verdict.state === "loading"}><VerdictIcon size={51} aria-hidden="true" /><div><h2>{verdict.title}</h2><p>{verdict.detail}</p>{verdict.state === "verdict" && <button className="text-button" onClick={() => onNavigate("investigate")}>Why this verdict?</button>}{verdict.state === "empty" && <button className="text-button" onClick={() => onNavigate("analyze")}>Analyze a capture</button>}{verdict.state === "error" && <button className="text-button" onClick={workbench.refresh}>Retry loading</button>}</div>{verdict.state === "verdict" && <span className="coverage-badge">{summarizeStageCoverage(dashboard.stages).available}/{pipelineStages.length} stages recorded</span>}</section>
-      {skippedByPolicy.length > 0 && <section className="panel egress-skip-note" role="status"><h2>Stages skipped by network policy</h2><ul>{skippedByPolicy.map((item) => <li key={item}>{item}</li>)}</ul></section>}
-      <section className="metric-grid">{summaryMetrics.map(({ label, value, icon: Icon }) => <article className="metric" key={label}><span className="metric-icon"><Icon size={29} weight="duotone" /></span><span className="metric-value">{value}</span><span className="metric-label">{label}</span></article>)}</section>
-      <section className="recommended-section"><h2>Recommended next steps</h2><div className="recommended-list">
-        <article className="recommended-row"><span className="step-icon"><ChartPieSlice size={23} /></span><div className="step-copy"><h3>Review capture coverage</h3><p>Confirm the batch covers the expected time range and endpoints.</p></div><button className="button primary" onClick={() => onNavigate("investigate", { investigateTab: "mitre", mitreView: "coverage" })}>Review coverage</button></article>
-        <article className="recommended-row"><span className="step-icon"><GlobeHemisphereWest size={23} /></span><div className="step-copy"><h3>Enrich the {indicators.total.toLocaleString()} observed indicators</h3><p>Configured providers and missing coverage stay visibly distinct.{indicators.capped ? ` Threat intel lists the first ${indicators.loaded.toLocaleString()} loaded here.` : ""}</p></div><button className="button secondary" onClick={() => onNavigate("investigate", { investigateTab: "intel" })}>Open threat intel</button></article>
-        <article className="recommended-row"><span className="step-icon"><ArrowsLeftRight size={23} /></span><div className="step-copy"><h3>Inspect traffic</h3><p>Replay flows and compare protocols, endpoints, and timing for the active analysis.</p></div><button className="button secondary" onClick={() => onNavigate("investigate", { investigateTab: "traffic" })}>Explore traffic</button></article>
-      </div></section>
-      <TrafficOverview data={dashboard} />
-    </div>
-  );
-}
 
 function FlowDestinationTree({ flows, selected, onSelect }) {
   const hierarchy = useMemo(() => buildMapFlowHierarchy(flows), [flows]);
@@ -891,7 +843,7 @@ export function App() {
     if (screen === "reports") return <Reports workbench={workbench} />;
     if (screen === "cases") return <Cases onNavigate={navigate} workbench={workbench} />;
     if (screen === "settings") return <Settings workbench={workbench} />;
-    return <Findings onNavigate={navigate} workbench={workbench} />;
+    return <FindingsScreen onNavigate={navigate} workbench={workbench} />;
   };
   return <div className="app-shell"><a className="skip-link" href="#main-content">Skip to main content</a><Header onNavigate={navigate} workbench={workbench} /><Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} /><main className="main-content" id="main-content" tabIndex={-1}>{workbench.error && <div className="global-error" role="alert"><WarningCircle size={19} aria-hidden="true" /><span>{workbench.error}</span><button type="button" onClick={workbench.refresh}>Retry</button></div>}{shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && <Notice tone="warning" onClose={dismissEgressNotice}>Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS (PTR), and cloud AI reports will be skipped. <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>Choose a policy in Settings</button></Notice>}<Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>{renderScreen()}</Suspense></main></div>;
 }

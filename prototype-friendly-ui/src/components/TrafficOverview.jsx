@@ -34,9 +34,9 @@ export function TrafficOverview({
   data,
   activeProtocol = "All",
   activeTime = "",
-  onProtocolSelect,
-  onTimeSelect,
-  onClearFilters,
+  onProtocolSelect = undefined,
+  onTimeSelect = undefined,
+  onClearFilters = undefined,
   filterTarget = "overview",
   contextMode = "linked",
 }) {

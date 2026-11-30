@@ -72,6 +72,8 @@ WARNING_PYSHARK_LINES_SKIPPED = "pyshark_lines_skipped"  # malformed tshark line
 WARNING_PYSHARK_TIMEOUT = "pyshark_timeout"  # PYSHARK_TIMEOUT_SECONDS hit; flows are partial
 WARNING_ZEEK_ROWS_CAPPED = "zeek_rows_capped"  # a log exceeded ZEEK_ANALYSIS_MAX_ROWS
 WARNING_ZEEK_BAD_LINES = "zeek_bad_lines"  # malformed Zeek log lines skipped
+WARNING_TLS_CERTS_TIMEOUT = "tls_certs_timeout"  # TLS_EXTRACT_TIMEOUT_SECONDS hit; certs are partial
+WARNING_CARVE_TIMEOUT = "carve_timeout"  # CARVE_TIMEOUT_SECONDS hit; carved files are partial
 WARNING_DNS_ANALYSIS_FAILED = "dns_analysis_failed"
 WARNING_TLS_CERTS_FAILED = "tls_certs_failed"
 WARNING_BEACON_FAILED = "beacon_failed"
@@ -97,8 +99,6 @@ def _prune_stale_run_dirs(base_dir: pathlib.Path, max_age_seconds: float) -> Non
     Only directories are touched — loose files from the old flat layout are left
     alone. Errors are swallowed: pruning must never break an analysis run.
     """
-    if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1":
-        return
     try:
         entries = list(base_dir.iterdir())
     except OSError:
@@ -261,7 +261,8 @@ def run_pipeline(
     run_id = _derive_run_id(case_id)
     zeek_run_dir = C.ZEEK_DIR / run_id
     carve_run_dir = C.CARVE_DIR / run_id
-    if options.do_zeek:
+    # Saved analyses still re-read ssl.log for JA3 on reopen/report refresh.
+    if options.do_zeek and os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") != "1":
         _prune_stale_run_dirs(C.ZEEK_DIR, C.RUN_DIR_RETENTION_SECONDS)
     if options.do_carve:
         _prune_stale_run_dirs(C.CARVE_DIR, C.RUN_DIR_RETENTION_SECONDS)
@@ -434,9 +435,12 @@ def run_pipeline(
 
     def _run_tls(h) -> None:
         try:
-            outcomes["tls_certs"] = {
-                "result": analyze_certificates(pcap_path=pcap_path, zeek_tables=zeek_full, phase=h) or {}
-            }
+            tls_out = analyze_certificates(pcap_path=pcap_path, zeek_tables=zeek_full, phase=h) or {}
+            entry: dict = {"result": tls_out}
+            if isinstance(tls_out, dict) and tls_out.get("timed_out"):
+                logger.warning("TLS certificate extraction for %s timed out; results are partial", filename)
+                entry["partial_warning"] = WARNING_TLS_CERTS_TIMEOUT
+            outcomes["tls_certs"] = entry
             h.done("TLS analysis complete.")
         except Exception as exc:
             logger.error("TLS analysis failed: %s", exc)
@@ -476,16 +480,21 @@ def run_pipeline(
             carve_warnings: list[str] = []
             carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
             carve_options = {"deadline": options.deadline} if options.deadline is not None else {}
-            carved_items = carve_http_payloads(
+            carved_out = carve_http_payloads(
                 pcap_path, str(carve_run_dir), phase=carve_phase, warnings=carve_warnings, **carve_options
             )
+            entry: dict = {"result": list(carved_out), "warnings": carve_warnings}
+            if getattr(carved_out, "timed_out", False) and not getattr(carved_out, "deadline_hit", False):
+                if options.deadline is None or not options.deadline.expired():
+                    logger.warning("HTTP carving for %s timed out; results are partial", filename)
+                    entry["partial_warning"] = WARNING_CARVE_TIMEOUT
             if (
                 options.deadline is not None
                 and options.deadline.expired()
                 and WARNING_JOB_DEADLINE not in carve_warnings
             ):
                 carve_warnings.append(WARNING_JOB_DEADLINE)
-            outcomes["carve"] = {"result": carved_items, "warnings": carve_warnings}
+            outcomes["carve"] = entry
             h.done("HTTP carving complete.")
         except CarveError as exc:
             logger.error("HTTP carving failed: %s", exc)
@@ -526,6 +535,8 @@ def run_pipeline(
         if "warning" in out:
             warnings.append(out["warning"])
             continue
+        if "partial_warning" in out:
+            warnings.append(out["partial_warning"])
         stages_run.append(name)
         warnings.extend(out.get("warnings", []))
         if name == "dns_analysis":

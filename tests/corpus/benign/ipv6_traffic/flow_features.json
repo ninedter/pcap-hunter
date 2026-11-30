@@ -1,0 +1,49 @@
+{
+  "artifacts": {
+    "domains": [],
+    "hashes": [],
+    "ips": [
+      "2001:4860:4860::8888",
+      "fd00::5"
+    ],
+    "ja3": [],
+    "macs": [
+      "02:00:00:00:00:01",
+      "02:00:00:00:00:02"
+    ],
+    "urls": []
+  },
+  "flows": [
+    {
+      "bytes": 360,
+      "count": 3,
+      "dport": "443",
+      "dst": "2001:4860:4860::8888",
+      "first_ts": 1700000000.0,
+      "last_ts": 1700000001.5,
+      "mac_dst": "02:00:00:00:00:02",
+      "mac_src": "02:00:00:00:00:01",
+      "pkt_lens": [
+        120,
+        120,
+        120
+      ],
+      "pkt_times": [
+        1700000000.0,
+        1700000000.1,
+        1700000001.5
+      ],
+      "proto": "tcp",
+      "sport": "40500",
+      "src": "fd00::5"
+    }
+  ],
+  "parse_stats": {
+    "error": null,
+    "limit_reached": false,
+    "lines_read": 3,
+    "packet_limit": 0,
+    "skipped_lines": 0,
+    "timed_out": false
+  }
+}

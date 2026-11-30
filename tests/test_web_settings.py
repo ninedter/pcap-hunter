@@ -83,6 +83,27 @@ def test_invalid_setting_is_rejected_with_a_per_field_message(client, manager, k
     assert manager.load() == before, "a rejected save changes nothing, including the valid fields"
 
 
+@pytest.mark.parametrize("key", ["cfg_vt_key", "cfg_shodan_key", "cfg_openai_key", "cfg_anthropic_key"])
+@pytest.mark.parametrize("value", ["AB", "ABC", "1234567"])
+def test_provider_api_key_shorter_than_8_characters_is_rejected(client, manager, key, value):
+    before = manager.load()
+
+    response = client.put("/api/ui/settings", json={key: value, "cfg_llm_language": "Traditional Chinese"})
+
+    assert response.status_code == 422
+    body = response.json()
+    assert key in body["detail"]
+    assert body["errors"] == [{"field": key, "message": "must be at least 8 characters"}]
+    assert manager.load() == before
+
+
+def test_provider_api_key_of_8_characters_is_saved(client, manager):
+    response = client.put("/api/ui/settings", json={"cfg_vt_key": "12345678"})
+
+    assert response.status_code == 200, response.text
+    assert manager.load()["cfg_vt_key"] == "12345678"
+
+
 def test_valid_settings_are_saved_and_normalised(client, manager):
     response = client.put(
         "/api/ui/settings",
@@ -183,11 +204,11 @@ def test_new_key_in_the_same_request_is_kept_for_the_new_host(client, manager):
 
     response = client.put(
         "/api/ui/settings",
-        json={"cfg_openai_base_url": "https://gateway.example/v1", "cfg_openai_cloud_key": "sk-new"},
+        json={"cfg_openai_base_url": "https://gateway.example/v1", "cfg_openai_cloud_key": "sk-new-key"},
     )
 
     assert response.json() == {"saved": True}
-    assert manager.load()["cfg_openai_cloud_key"] == "sk-new"
+    assert manager.load()["cfg_openai_cloud_key"] == "sk-new-key"
 
 
 @pytest.mark.parametrize(

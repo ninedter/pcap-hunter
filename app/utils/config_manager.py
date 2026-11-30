@@ -33,6 +33,14 @@ SENSITIVE_KEYS = {
     "cfg_anthropic_key",  # Anthropic provider key
 }
 
+# On-disk record of keys the user actually set. Underscore keys are not settings.
+_EXPLICIT_RECORD = "_explicit_keys"
+_MISSING = object()
+# Provider API keys shorter than this are rejected at both settings saves.
+MIN_PROVIDER_KEY_LENGTH = 8
+# Setting names already reported as too short to send. One warning per name.
+_UNUSABLE_PROVIDER_KEYS_WARNED: set[str] = set()
+
 # Default configuration values
 DEFAULT_CONFIG = {
     "cfg_llm_endpoint": C.LM_BASE_URL,
@@ -61,6 +69,47 @@ DEFAULT_CONFIG = {
     "cfg_openai_cloud_key": "",
     "cfg_anthropic_key": "",
 }
+
+
+def _values_match(left: Any, right: Any) -> bool:
+    """True when two setting values are the same, without treating bools as ints."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left is right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    return type(left) is type(right) and left == right
+
+
+def usable_stored_provider_key(key: str, value: Any) -> str:
+    """Return a stored provider key that is long enough to send.
+
+    Legacy files can still hold a 1–7 character secret. Those values stay in
+    ``load()`` but are unset for provider calls, so they are never placed on a
+    request or copied into an error string. Empty and whitespace stay unset
+    without a warning. The warning names the setting and is logged once per
+    key name.
+
+    Args:
+        key: Config setting name, used only in the warning.
+        value: Stored secret. The secret itself is not logged.
+
+    Returns:
+        The stripped key, or ``""`` when it is missing or shorter than
+        ``MIN_PROVIDER_KEY_LENGTH``.
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return ""
+    if len(text) >= MIN_PROVIDER_KEY_LENGTH:
+        return text
+    if key not in _UNUSABLE_PROVIDER_KEYS_WARNED:
+        _UNUSABLE_PROVIDER_KEYS_WARNED.add(key)
+        logger.warning(
+            "Ignoring stored %s: provider API keys shorter than %s characters are unset",
+            key,
+            MIN_PROVIDER_KEY_LENGTH,
+        )
+    return ""
 
 
 class ConfigManager:
@@ -177,13 +226,84 @@ class ConfigManager:
                 if key in SENSITIVE_KEYS and value and not value.startswith("ENC2["):
                     migration = True
             if migration:
-                self._save_locked(config)
+                # The pre-migration file has no explicit-key record. Keep only
+                # keys that were really stored and differ from the built-in
+                # default; do not promote the merged defaults being rewritten.
+                # A credential that still needs encryption stays explicit.
+                explicit = self._explicit_from_raw(saved)
+                for key, value in saved.items():
+                    if (
+                        isinstance(key, str)
+                        and key in SENSITIVE_KEYS
+                        and isinstance(value, str)
+                        and value
+                        and not value.startswith("ENC2[")
+                    ):
+                        explicit.add(key)
+                self._save_locked(config, explicit)
             return config
 
-    def _save_locked(self, config: dict[str, Any]) -> None:
-        saved = {"_encryption_version": 2}
+    def _explicit_from_raw(self, raw: dict[str, Any]) -> set[str]:
+        """Keys the user set, from the on-disk record or a legacy file.
+
+        A file written by this version lists them in ``_explicit_keys``. A legacy
+        file has no record. When that file is sparse (it holds half or fewer of
+        ``DEFAULT_CONFIG``), every stored key is explicit, including a value
+        equal to the default — that file is a chosen save, not a dump of
+        defaults. When the file materialized most of ``DEFAULT_CONFIG``, a
+        stored value equal to the default is not explicit. That is the one
+        compromise for save-all files: a user who saved the default itself
+        before the record existed cannot be told apart until they save again.
+        """
+        recorded = raw.get(_EXPLICIT_RECORD)
+        if isinstance(recorded, list):
+            return {key for key in recorded if isinstance(key, str) and key and not key.startswith("_")}
+        present = [key for key in raw if isinstance(key, str) and key and not key.startswith("_")]
+        materialized = sum(1 for key in DEFAULT_CONFIG if key in raw)
+        if materialized * 2 <= len(DEFAULT_CONFIG):
+            return set(present)
+        explicit: set[str] = set()
+        for key in present:
+            value = raw[key]
+            decoded = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+            default = DEFAULT_CONFIG.get(key, _MISSING)
+            if default is _MISSING or not _values_match(decoded, default):
+                explicit.add(key)
+        return explicit
+
+    def load_saved(self) -> dict[str, Any]:
+        """Return only keys the user explicitly saved, with secrets decrypted.
+
+        Unlike :meth:`load`, built-in defaults are not merged in, and defaults
+        that a writer materialized into the file are omitted. A key listed in
+        ``_explicit_keys`` is returned even when its value equals the default.
+
+        Returns:
+            The decoded explicit configuration, without ``DEFAULT_CONFIG`` fillers.
+        """
+        with self._lock:
+            raw = self._read_saved()
+            saved: dict[str, Any] = {}
+            for key in self._explicit_from_raw(raw):
+                if key not in raw:
+                    continue
+                value = raw[key]
+                saved[key] = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+            return saved
+
+    def explicit_keys(self) -> set[str]:
+        """Return keys the user saved, excluding defaults filled in by :meth:`load`.
+
+        See :meth:`_explicit_from_raw` for legacy files that have no record.
+        """
+        with self._lock:
+            return self._explicit_from_raw(self._read_saved())
+
+    def _save_locked(self, config: dict[str, Any], explicit: set[str]) -> None:
+        names = sorted(key for key in explicit if isinstance(key, str) and not key.startswith("_") and key in config)
+        saved: dict[str, Any] = {"_encryption_version": 2, _EXPLICIT_RECORD: names}
         for key, value in config.items():
-            if not key.startswith("_"):
+            if isinstance(key, str) and not key.startswith("_"):
                 saved[key] = self._encrypt(str(value) if value else "") if key in SENSITIVE_KEYS else value
         fd, name = tempfile.mkstemp(prefix=".pcap-config-", dir=self.config_path.parent)
         try:
@@ -195,20 +315,40 @@ class ConfigManager:
         finally:
             Path(name).unlink(missing_ok=True)
 
-    def save(self, config: dict[str, Any]) -> None:
+    def save(self, config: dict[str, Any], *, explicit: set[str] | None = None) -> None:
+        """Write ``config``.
+
+        ``explicit`` is the full set of keys the user has set. When it is omitted,
+        every non-reserved key in ``config`` is recorded as explicit — that is a
+        direct write of chosen keys, including a value equal to the default.
+        Callers that persist a merged default dict (``set``, settings save,
+        legacy migration) must pass the real set so untouched defaults stay
+        overridable by the environment.
+        """
         if not isinstance(config, dict):
             raise TypeError("Config must be a dictionary")
+        if explicit is None:
+            chosen = {key for key in config if isinstance(key, str) and not key.startswith("_")}
+        else:
+            chosen = set(explicit)
         with self._lock:
-            self._save_locked(config)
+            self._save_locked(config, chosen)
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.load().get(key, default)
 
     def set(self, key: str, value: Any) -> None:
+        """Set one key and remember it as explicit, even when it equals the default.
+
+        The merged configuration is what gets written, but keys filled in from
+        ``DEFAULT_CONFIG`` are not added to the explicit-key record.
+        """
         with self._lock:
+            explicit = self._explicit_from_raw(self._read_saved())
+            explicit.add(key)
             config = self.load()
             config[key] = value
-            self._save_locked(config)
+            self._save_locked(config, explicit)
 
     def clear(self) -> None:
         with self._lock:

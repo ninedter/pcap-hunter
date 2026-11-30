@@ -1,0 +1,50 @@
+# Install the prebuilt PCAP Hunter image
+
+Release tags beginning with `v` publish one GHCR image for Linux amd64 and arm64. The release workflow builds on native runners, runs the same container acceptance controls as CI, checks the runtime with Trivy, and publishes only after those checks pass. A CycloneDX SBOM is attested for each platform image; the multi-platform image and both platform images have SLSA provenance attestations.
+
+## Pull and start
+
+Use the Compose file from the same release tag as the image. Replace `vX.Y.Z` with a published release tag (for example, the tag shown on the GitHub Releases page). The GHCR package must be public for anonymous pulls; if this is the first publication and a pull is denied, ask the maintainer to set the package visibility to public.
+
+```bash
+git clone https://github.com/ninedter/pcap-hunter.git
+cd pcap-hunter
+git fetch --tags
+VERSION=vX.Y.Z
+git checkout "$VERSION"
+export PCAP_HUNTER_IMAGE="ghcr.io/ninedter/pcap-hunter:$VERSION"
+docker pull "$PCAP_HUNTER_IMAGE"
+docker compose pull
+docker compose up -d --no-build
+curl -fsS http://127.0.0.1:8501/healthz
+```
+
+Open <http://127.0.0.1:8501>. Compose uses `PCAP_HUNTER_IMAGE` for the UI, API, and agent worker. Keep that variable set for subsequent `docker compose` commands; `--no-build` ensures Compose does not compile Zeek or TShark locally. The Compose file keeps case data in `./data` and the `pcap-hunter-home` volume. Keep the volume and its encryption key together when backing up or upgrading.
+
+On Linux, the agent worker needs the Docker socket's group ID. Before `docker compose up`, set `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` if the socket does not belong to group `0`. The UI can run without using the agent worker.
+
+## Verify the published image
+
+Install Docker Buildx, `jq`, and GitHub CLI (`gh`), then sign in with `gh auth login`. GitHub's [attestation verification guide](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) describes registry authentication if your CLI requires it.
+
+```bash
+docker buildx imagetools inspect "$PCAP_HUNTER_IMAGE"
+gh attestation verify "oci://$PCAP_HUNTER_IMAGE" \
+  -R ninedter/pcap-hunter \
+  --signer-workflow ninedter/pcap-hunter/.github/workflows/release.yml
+
+for arch in amd64 arm64; do
+  digest=$(docker buildx imagetools inspect --raw "$PCAP_HUNTER_IMAGE" |
+    jq -r --arg arch "$arch" \
+      '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+  test "$digest" != null && test -n "$digest"
+  gh attestation verify "oci://ghcr.io/ninedter/pcap-hunter@$digest" \
+    -R ninedter/pcap-hunter \
+    --signer-workflow ninedter/pcap-hunter/.github/workflows/release.yml \
+    --predicate-type https://cyclonedx.org/bom
+done
+```
+
+The first verification checks the multi-platform manifest's SLSA provenance. The loop verifies the signed CycloneDX SBOM for each platform digest. The release workflow also uploads the full per-platform SBOM and Trivy results as Actions artifacts for 14 days. To pin an installation to the exact manifest after inspection, set `PCAP_HUNTER_IMAGE=ghcr.io/ninedter/pcap-hunter@sha256:<manifest-digest>` and run `docker compose up -d --no-build` again.
+
+Stable releases move the `MAJOR.MINOR` and `latest` aliases when they are the newest eligible release. Prereleases receive only their full `vMAJOR.MINOR.PATCH-suffix` tag.

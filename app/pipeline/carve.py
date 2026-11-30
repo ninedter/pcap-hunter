@@ -14,6 +14,15 @@ class CarveError(Exception):
     """Raised when HTTP payload carving fails."""
 
 
+class CarveResults(list):
+    """List of carved HTTP payload dicts carrying whether tshark timed out."""
+
+    def __init__(self, iterable=(), *, timed_out: bool = False, deadline_hit: bool = False) -> None:
+        super().__init__(iterable)
+        self.timed_out = timed_out
+        self.deadline_hit = deadline_hit
+
+
 def _decode_tshark_file_data(value: str | bytes) -> bytes:
     """Decode tshark field output for http.file_data into payload bytes.
 
@@ -24,13 +33,17 @@ def _decode_tshark_file_data(value: str | bytes) -> bytes:
     if isinstance(value, bytes):
         return value
 
-    text = value.strip()
-    compact = text.replace(":", "").replace(" ", "")
-    if compact and len(compact) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in compact):
+    compact = value.strip().replace(":", "").replace(" ", "")
+    if compact:
         try:
-            return bytes.fromhex(compact)
+            decoded = bytes.fromhex(compact)
         except ValueError:
             pass
+        else:
+            # bytes.fromhex ignores ASCII whitespace (\t, \n, \r, \x0b, \x0c);
+            # checking the decoded length guarantees every char in compact was hex.
+            if len(decoded) * 2 == len(compact):
+                return decoded
     return value.encode("utf-8", "surrogateescape")
 
 
@@ -57,7 +70,7 @@ def carve_http_payloads(
     phase=None,
     warnings: list[str] | None = None,
     deadline: JobDeadline | None = None,
-) -> list[dict]:
+) -> CarveResults:
     import hashlib
     import logging
     import pathlib
@@ -80,13 +93,13 @@ def carve_http_payloads(
 
     if phase and phase.should_skip():
         phase.done("HTTP carving skipped.")
-        return []
+        return CarveResults()
     if deadline is not None and deadline.expired():
         if warnings is not None and WARNING_JOB_DEADLINE not in warnings:
             warnings.append(WARNING_JOB_DEADLINE)
         if phase:
             phase.done("HTTP carving skipped: job deadline reached.")
-        return []
+        return CarveResults(deadline_hit=True)
 
     if phase:
         phase.set(5, "Running tshark…")
@@ -119,16 +132,83 @@ def carve_http_payloads(
         "-e",
         "ipv6.dst",
     ]
-    try:
-        # Stream stdout line by line instead of buffering every carved body in
-        # RAM at once — this is a full-file tshark pass with no upfront size cap.
-        # stderr is never read here: DEVNULL it so a chatty tshark can't fill the
-        # OS pipe buffer and deadlock the stage.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    except Exception as e:
+    results: list[dict] = []
+    stored: dict[str, pathlib.Path] = {}
+    stored_bytes = 0
+    truncated = False
+    processed = 0
+    lines_read = 0
+    skipped_early = False
+
+    def _consume_line(raw_line: str) -> None:
+        nonlocal processed, lines_read, stored_bytes, truncated
+        lines_read += 1
+        if len(results) >= C.CARVE_MAX_FILES:
+            truncated = True
+            return
+        line = raw_line.rstrip("\r\n")
+        parts = line.split("\t")
+        if len(parts) < 5:
+            return
+        ts, stream_id, ctype, clen, body = parts[:5]
+        extra = parts[5:9] + [""] * 4
+        # Tunnelled frames list several addresses comma-joined; the first is the outer header.
+        src_ip = (extra[0] or extra[2]).split(",")[0].strip()
+        dst_ip = (extra[1] or extra[3]).split(",")[0].strip()
+        data_bytes = _decode_tshark_file_data(body)
+        if len(data_bytes) > C.CARVE_MAX_FILE_BYTES:
+            truncated = True
+            return
+        h = hashlib.sha256(data_bytes).hexdigest()
+        fpath = stored.get(h)
+        if fpath is None:
+            if stored_bytes + len(data_bytes) > C.CARVE_MAX_TOTAL_BYTES:
+                truncated = True
+                return
+            fpath = pathlib.Path(out_dir) / f"{h}.carved.gz"
+            created_here = False
+            try:
+                descriptor = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+                created_here = True
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(WRAPPED_CARVE_HEADER)
+                    output.write(gzip.compress(data_bytes, mtime=0))
+                    os.fchmod(output.fileno(), 0o400)
+            except OSError as e:
+                if created_here:
+                    fpath.unlink(missing_ok=True)
+                logger.warning("Failed to write carved file %s: %s", fpath, e)
+                return
+            stored[h] = fpath
+            stored_bytes += len(data_bytes)
+        results.append(
+            {
+                "time": ts,
+                "tcp_stream": stream_id,
+                "content_type": ctype,
+                "content_length": clen,
+                "sha256": h,
+                "path": str(fpath),
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+            }
+        )
+        processed += 1
         if phase:
-            phase.done("tshark failed.")
-        raise CarveError(f"tshark exec failed: {e}") from e
+            # Total line count is unknown while streaming: capped monotone progression.
+            phase.set(min(90, 10 + processed), f"Carved {processed}")
+
+    def _consume_timeout_output(exc: subprocess.TimeoutExpired) -> None:
+        if lines_read > 0 or not exc.output:
+            return
+        partial = exc.output.decode("utf-8", errors="surrogateescape") if isinstance(exc.output, bytes) else exc.output
+        for raw_line in partial.splitlines(keepends=True):
+            if not raw_line.endswith(("\n", "\r")):
+                logger.debug("Discarding unterminated final carve fragment from timed-out output")
+                continue
+            if phase and phase.should_skip():
+                break
+            _consume_line(raw_line)
 
     # Read at call time (not import time) so config/monkeypatch changes apply.
     timeout_s = (
@@ -137,100 +217,95 @@ def carve_http_payloads(
     deadline_limited = deadline is not None and timeout_s < C.CARVE_TIMEOUT_SECONDS
     timed_out = threading.Event()
 
-    def _kill() -> None:
-        timed_out.set()
-        proc.kill()
-
-    watchdog = threading.Timer(timeout_s, _kill)
-    watchdog.start()
-
-    results = []
-    stored: dict[str, pathlib.Path] = {}
-    stored_bytes = 0
-    truncated = False
-    processed = 0
-    skipped_early = False
     try:
-        for line in proc.stdout:
-            if phase and phase.should_skip():
-                skipped_early = True
-                break
-            if len(results) >= C.CARVE_MAX_FILES:
-                truncated = True
-                skipped_early = True
-                break
-            line = line.rstrip("\n")
-            parts = line.split("\t")
-            if len(parts) < 5:
-                continue
-            ts, stream_id, ctype, clen, body = parts[:5]
-            extra = parts[5:9] + [""] * 4
-            # Tunnelled frames list several addresses comma-joined; the first is the outer header.
-            src_ip = (extra[0] or extra[2]).split(",")[0].strip()
-            dst_ip = (extra[1] or extra[3]).split(",")[0].strip()
-            data_bytes = _decode_tshark_file_data(body)
-            if len(data_bytes) > C.CARVE_MAX_FILE_BYTES:
-                truncated = True
-                continue
-            h = hashlib.sha256(data_bytes).hexdigest()
-            fpath = stored.get(h)
-            if fpath is None:
-                if stored_bytes + len(data_bytes) > C.CARVE_MAX_TOTAL_BYTES:
-                    truncated = True
-                    continue
-                fpath = pathlib.Path(out_dir) / f"{h}.carved.gz"
-                created_here = False
-                try:
-                    descriptor = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-                    created_here = True
-                    with os.fdopen(descriptor, "wb") as output:
-                        output.write(WRAPPED_CARVE_HEADER)
-                        output.write(gzip.compress(data_bytes, mtime=0))
-                        os.fchmod(output.fileno(), 0o400)
-                except OSError as e:
-                    if created_here:
-                        fpath.unlink(missing_ok=True)
-                    logger.warning("Failed to write carved file %s: %s", fpath, e)
-                    continue
-                stored[h] = fpath
-                stored_bytes += len(data_bytes)
-            results.append(
-                {
-                    "time": ts,
-                    "tcp_stream": stream_id,
-                    "content_type": ctype,
-                    "content_length": clen,
-                    "sha256": h,
-                    "path": str(fpath),
-                    "src_ip": src_ip,
-                    "dst_ip": dst_ip,
-                }
-            )
-            processed += 1
-            if phase:
-                # Total line count is unknown while streaming: capped monotone progression.
-                phase.set(min(90, 10 + processed), f"Carved {processed}")
-        if not skipped_early:
-            # Watchdog is still armed here, so a child that closed stdout but
-            # refuses to exit is killed rather than hanging the pool thread.
-            proc.wait()
-    finally:
-        watchdog.cancel()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-
-    deadline_hit = timed_out.is_set() and deadline_limited
-    if timed_out.is_set() and not deadline_hit:
+        # Stream stdout line by line instead of buffering every carved body in
+        # RAM at once — this is a full-file tshark pass with no upfront size cap.
+        # stderr is never read here: DEVNULL it so a chatty tshark can't fill the
+        # OS pipe buffer and deadlock the stage.
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except subprocess.TimeoutExpired as exc:
+        timed_out.set()
+        _consume_timeout_output(exc)
+        proc = None
+    except Exception as e:
         if phase:
-            phase.done("tshark carve timed out.")
-        raise CarveError(f"tshark carve timed out after {timeout_s}s")
+            phase.done("tshark failed.")
+        raise CarveError(f"tshark exec failed: {e}") from e
 
+    if proc is not None:
+
+        def _kill() -> None:
+            timed_out.set()
+            proc.kill()
+
+        watchdog = threading.Timer(timeout_s, _kill)
+        watchdog.daemon = True
+        watchdog.start()
+
+        unterminated_fragment: str | None = None
+        try:
+            for raw_line in proc.stdout:
+                if phase and phase.should_skip():
+                    skipped_early = True
+                    break
+                if len(results) >= C.CARVE_MAX_FILES:
+                    truncated = True
+                    skipped_early = True
+                    break
+                if not raw_line.endswith(("\n", "\r")):
+                    # Hold an unterminated trailing fragment until we know tshark
+                    # exited cleanly; if killed mid-line on timeout, discard it so
+                    # a truncated body is never written or hashed as IOC evidence.
+                    unterminated_fragment = (unterminated_fragment or "") + raw_line
+                    continue
+                if unterminated_fragment is not None:
+                    raw_line = unterminated_fragment + raw_line
+                    unterminated_fragment = None
+                _consume_line(raw_line)
+            if not skipped_early:
+                # Watchdog is still armed here, so a child that closed stdout but
+                # refuses to exit is killed rather than hanging the pool thread.
+                proc.wait()
+            if (
+                unterminated_fragment is not None
+                and not timed_out.is_set()
+                and not skipped_early
+                and proc.returncode in (0, None)
+            ):
+                _consume_line(unterminated_fragment)
+            elif unterminated_fragment is not None:
+                logger.debug("Discarding unterminated final carve fragment after interrupted tshark exit")
+        except subprocess.TimeoutExpired as exc:
+            timed_out.set()
+            _consume_timeout_output(exc)
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # pragma: no cover - unkillable child / mocked wait
+                    pass
+
+    deadline_hit = deadline is not None and (deadline.expired() or (timed_out.is_set() and deadline_limited))
     if deadline_hit and warnings is not None and WARNING_JOB_DEADLINE not in warnings:
         warnings.append(WARNING_JOB_DEADLINE)
-
     if truncated and warnings is not None and WARNING_CARVE_TRUNCATED not in warnings:
         warnings.append(WARNING_CARVE_TRUNCATED)
+
+    if timed_out.is_set():
+        logger.warning(
+            "tshark carve timed out after %ss; keeping %d carved payload(s)",
+            timeout_s,
+            len(results),
+        )
+        if phase:
+            phase.done(
+                f"HTTP carving stopped: job deadline reached (kept {len(results)} bodies)."
+                if deadline_hit
+                else f"tshark carve timed out (kept {len(results)} bodies)."
+            )
+        return CarveResults(results, timed_out=True, deadline_hit=deadline_hit)
 
     if phase:
         if deadline_hit:
@@ -239,4 +314,4 @@ def carve_http_payloads(
             phase.done("HTTP carving skipped.")
         else:
             phase.done(f"Carved {len(results)} bodies{' (limit reached)' if truncated else ''}.")
-    return results
+    return CarveResults(results, timed_out=False, deadline_hit=deadline_hit)

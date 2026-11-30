@@ -73,6 +73,14 @@ TSHARK_CERT_FIELDS = (
 _FIELD_INDEX = {name: idx for idx, name in enumerate(TSHARK_CERT_FIELDS)}
 
 
+class CertificateResults(list):
+    """List of Certificate objects carrying whether tshark extraction timed out."""
+
+    def __init__(self, iterable=(), *, timed_out: bool = False) -> None:
+        super().__init__(iterable)
+        self.timed_out = timed_out
+
+
 @dataclass
 class Certificate:
     """Parsed X.509 certificate data."""
@@ -325,125 +333,157 @@ def extract_certificates_tshark(
         *field_args,
     ]
 
+    certificates: list[Certificate] = []
+    parse_failures = 0
+    lines_read = 0
+    i = -1
+
+    def _consume_line(raw_line: str) -> None:
+        nonlocal parse_failures, lines_read, i
+        lines_read += 1
+        i += 1
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            return
+
+        if phase and i % 10 == 0:
+            # Total line count is unknown while streaming: capped monotone progression.
+            phase.set(min(70, 10 + i // 10), f"Processing certificate {i + 1}...")
+
+        try:
+            parsed = _parse_tshark_cert_line(line)
+            if parsed is None:
+                return
+            cert_bytes = parsed["cert_der"]
+
+            # Calculate fingerprints
+            sha256_fp = hashlib.sha256(cert_bytes).hexdigest()
+            sha1_fp = hashlib.sha1(cert_bytes).hexdigest()
+
+            # Extract certificate details using cryptography library (with openssl fallback)
+            cert_info = _parse_cert_with_cryptography(cert_bytes)
+
+            cert = Certificate(
+                serial=cert_info.get("serial", ""),
+                subject_cn=cert_info.get("subject_cn", ""),
+                subject_o=cert_info.get("subject_o", ""),
+                issuer_cn=cert_info.get("issuer_cn", ""),
+                issuer_o=cert_info.get("issuer_o", ""),
+                not_before=cert_info.get("not_before"),
+                not_after=cert_info.get("not_after"),
+                fingerprint_sha256=sha256_fp,
+                fingerprint_sha1=sha1_fp,
+                sans=cert_info.get("sans", []),
+                key_type=cert_info.get("key_type", ""),
+                key_bits=cert_info.get("key_bits", 0),
+                signature_algorithm=cert_info.get("sig_alg", ""),
+                server_name=parsed["server_name"],
+                src_ip=parsed["client_ip"],
+                dst_ip=parsed["server_ip"],
+                dst_port=parsed["server_port"],
+                observed_at=parsed["observed_at"],
+                cert_role=parsed["cert_role"],
+                chain_length=parsed["chain_length"],
+            )
+
+            # Analyze certificate
+            _analyze_certificate(cert, reference_time=reference_time)
+            certificates.append(cert)
+
+        except Exception as e:
+            # A line tshark emitted for a Certificate frame that we cannot
+            # parse is lost evidence, not noise: count it and say so below.
+            parse_failures += 1
+            logger.debug("Failed to parse certificate line: %s", e)
+
+    def _consume_timeout_output(exc: subprocess.TimeoutExpired) -> None:
+        if lines_read > 0 or not exc.output:
+            return
+        partial = exc.output.decode("utf-8", errors="replace") if isinstance(exc.output, bytes) else exc.output
+        for raw_line in partial.splitlines():
+            _consume_line(raw_line)
+
+    timeout_s = C.TLS_EXTRACT_TIMEOUT_SECONDS
+    timed_out = threading.Event()
+    stderr_lines: list[str] = []
+
     try:
         # Stream stdout line by line: each line can carry hex-encoded DER
         # certificates, so buffering the full output is the largest allocation
         # in the pipeline on TLS-heavy captures.
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except subprocess.TimeoutExpired as exc:
+        timed_out.set()
+        _consume_timeout_output(exc)
+        proc = None
     except Exception as e:
         logger.error("Failed to run tshark: %s", e)
-        return []
-
-    timed_out = threading.Event()
-
-    def _kill() -> None:
-        timed_out.set()
-        proc.kill()
-
-    watchdog = threading.Timer(C.TLS_EXTRACT_TIMEOUT_SECONDS, _kill)
-    watchdog.start()
-
-    # Drain stderr on a daemon thread so a chatty tshark can't fill the OS pipe
-    # buffer and stall the stdout loop; the collected text feeds the rc!=0 warning.
-    stderr_lines: list[str] = []
-
-    def _drain_stderr() -> None:
-        try:
-            for err_line in proc.stderr:
-                stderr_lines.append(err_line)
-        except (OSError, ValueError):  # pragma: no cover - pipe closed during kill
-            pass
+        return CertificateResults([], timed_out=False)
 
     stderr_thread: threading.Thread | None = None
-    if proc.stderr is not None:
-        stderr_thread = threading.Thread(target=_drain_stderr, name="tls-stderr-drain", daemon=True)
-        stderr_thread.start()
+    if proc is not None:
 
-    certificates = []
-    parse_failures = 0
-    i = -1
-    try:
-        for raw_line in proc.stdout:
-            i += 1
-            line = raw_line.rstrip("\n")
-            if not line.strip():
-                continue
-
-            if phase and i % 10 == 0:
-                # Total line count is unknown while streaming: capped monotone progression.
-                phase.set(min(70, 10 + i // 10), f"Processing certificate {i + 1}...")
-
-            try:
-                parsed = _parse_tshark_cert_line(line)
-                if parsed is None:
-                    continue
-                cert_bytes = parsed["cert_der"]
-
-                # Calculate fingerprints
-                sha256_fp = hashlib.sha256(cert_bytes).hexdigest()
-                sha1_fp = hashlib.sha1(cert_bytes).hexdigest()
-
-                # Extract certificate details using cryptography library (with openssl fallback)
-                cert_info = _parse_cert_with_cryptography(cert_bytes)
-
-                cert = Certificate(
-                    serial=cert_info.get("serial", ""),
-                    subject_cn=cert_info.get("subject_cn", ""),
-                    subject_o=cert_info.get("subject_o", ""),
-                    issuer_cn=cert_info.get("issuer_cn", ""),
-                    issuer_o=cert_info.get("issuer_o", ""),
-                    not_before=cert_info.get("not_before"),
-                    not_after=cert_info.get("not_after"),
-                    fingerprint_sha256=sha256_fp,
-                    fingerprint_sha1=sha1_fp,
-                    sans=cert_info.get("sans", []),
-                    key_type=cert_info.get("key_type", ""),
-                    key_bits=cert_info.get("key_bits", 0),
-                    signature_algorithm=cert_info.get("sig_alg", ""),
-                    server_name=parsed["server_name"],
-                    src_ip=parsed["client_ip"],
-                    dst_ip=parsed["server_ip"],
-                    dst_port=parsed["server_port"],
-                    observed_at=parsed["observed_at"],
-                    cert_role=parsed["cert_role"],
-                    chain_length=parsed["chain_length"],
-                )
-
-                # Analyze certificate
-                _analyze_certificate(cert, reference_time=reference_time)
-                certificates.append(cert)
-
-            except Exception as e:
-                # A line tshark emitted for a Certificate frame that we cannot
-                # parse is lost evidence, not noise: count it and say so below.
-                parse_failures += 1
-                logger.debug("Failed to parse certificate line: %s", e)
-                continue
-
-        # Watchdog is still armed here, so a child that closed stdout but
-        # refuses to exit is killed rather than hanging the pool thread.
-        proc.wait()
-    finally:
-        watchdog.cancel()
-        if proc.poll() is None:
+        def _kill() -> None:
+            timed_out.set()
             proc.kill()
-            proc.wait()
 
-    # The process is dead here (waited or killed), so stderr has hit EOF and the
-    # drain thread is finishing; the timeout is a guard against pathological pipes.
-    if stderr_thread is not None:
-        stderr_thread.join(timeout=5)
+        watchdog = threading.Timer(timeout_s, _kill)
+        watchdog.daemon = True
+        watchdog.start()
+
+        # Drain stderr on a daemon thread so a chatty tshark can't fill the OS pipe
+        # buffer and stall the stdout loop; the collected text feeds the rc!=0 warning.
+        def _drain_stderr() -> None:
+            try:
+                for err_line in proc.stderr:
+                    stderr_lines.append(err_line)
+            except (OSError, ValueError):  # pragma: no cover - pipe closed during kill
+                pass
+
+        if proc.stderr is not None:
+            stderr_thread = threading.Thread(target=_drain_stderr, name="tls-stderr-drain", daemon=True)
+            stderr_thread.start()
+
+        try:
+            for raw_line in proc.stdout:
+                _consume_line(raw_line)
+
+            # Watchdog is still armed here, so a child that closed stdout but
+            # refuses to exit is killed rather than hanging the pool thread.
+            proc.wait()
+        except subprocess.TimeoutExpired as exc:
+            timed_out.set()
+            _consume_timeout_output(exc)
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # pragma: no cover - unkillable child / mocked wait
+                    pass
+
+        # The process is dead here (waited or killed), so stderr has hit EOF and the
+        # drain thread is finishing; the timeout is a guard against pathological pipes.
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5)
 
     if timed_out.is_set():
-        logger.error("tshark timed out during certificate extraction")
-        return []
+        logger.warning(
+            "tshark timed out during certificate extraction after %ss; keeping %d parsed certificate(s)",
+            timeout_s,
+            len(certificates),
+        )
+        if phase:
+            phase.set(80, f"Timed out (found {len(certificates)} certificates)")
+        return CertificateResults(certificates, timed_out=True)
 
     # A killed process exits non-zero and tshark sometimes writes warnings to
     # stderr with rc=0, so only treat a non-zero rc as failure when it produced
     # no parseable certificates at all.
-    if proc.returncode != 0 and not certificates:
+    if proc is not None and proc.returncode != 0 and not certificates:
         logger.warning("tshark returned %s: %s", proc.returncode, "".join(stderr_lines).strip())
-        return []
+        return CertificateResults([], timed_out=False)
 
     if parse_failures:
         logger.warning(
@@ -453,7 +493,7 @@ def extract_certificates_tshark(
     if phase:
         phase.set(80, f"Found {len(certificates)} certificates")
 
-    return certificates
+    return CertificateResults(certificates, timed_out=False)
 
 
 def _parse_cert_with_cryptography(cert_der: bytes) -> dict[str, Any]:
@@ -921,9 +961,10 @@ def analyze_certificates(
         phase.set(5, "Starting certificate analysis...")
 
     # Try full extraction from PCAP first
-    certificates = []
+    certificates: list[Certificate] = []
     if pcap_path:
         certificates = extract_certificates_tshark(pcap_path, phase, reference_time=reference_time)
+    tls_timed_out = bool(getattr(certificates, "timed_out", False))
 
     # Fall back to Zeek ssl.log if no full extraction
     zeek_certs = []
@@ -1022,6 +1063,7 @@ def analyze_certificates(
             "high_risk_count": high_risk_count,
         },
         "certificate_alerts": certificate_alerts[:MAX_CERTIFICATE_ALERTS],
+        "timed_out": tls_timed_out,
     }
 
     if phase:
@@ -1039,6 +1081,8 @@ def analyze_certificates(
             summary += f", {len(zeek_certs)} SSL connections"
         if alert_msgs:
             summary += f". Alerts: {', '.join(alert_msgs)}"
+        if tls_timed_out:
+            summary += " (timed out, partial results)"
         phase.done(summary)
 
     return result

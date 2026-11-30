@@ -528,6 +528,77 @@ def test_prune_stale_run_dirs_removes_only_old_dirs(tmp_path):
     assert loose_file.exists(), "loose files must not be touched"
 
 
+def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(monkeypatch, tmp_path):
+    """A persisted analysis still needs its ssl.log for legacy restore and report refresh."""
+    import hashlib
+    import os
+    import struct
+    import time
+    from pathlib import Path
+
+    from app.database.models import Analysis, Case
+    from app.database.repository import CaseRepository
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+    from app.pipeline.zeek import extract_ja3_from_zeek_tables
+
+    _stub_stage_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
+    pcap = tmp_path / "saved.pcap"
+    pcap.write_bytes(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+    zeek_dir = tmp_path / "zeek" / "saved_run"
+    carved_dir = tmp_path / "carved" / "saved_run"
+    zeek_dir.mkdir()
+    carved_dir.mkdir()
+    ssl_log = zeek_dir / "ssl.log"
+    ssl_log.write_text(
+        '{"id.orig_h":"192.168.1.1","id.resp_h":"8.8.8.8",'
+        '"id.orig_p":54321,"id.resp_p":443,"ja3":"72a589da586844d7f0818ce684948eea",'
+        '"ja3s":"efgh5678efgh5678efgh5678efgh5678","server_name":"example.com"}\n'
+    )
+    payload = carved_dir / "payload.bin"
+    payload.write_bytes(b"MZ")
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Saved JA3 evidence"))
+    analysis_id = repo.save_analysis(
+        Analysis(
+            case_id=case_id,
+            pcap_path=str(pcap),
+            features={"flows": [], "artifacts": {"ips": []}},
+            session_artifacts={
+                "zeek_log_paths": {"ssl.log": str(ssl_log)},
+                "carved": [
+                    {
+                        "path": str(payload),
+                        "sha256": hashlib.sha256(b"MZ").hexdigest(),
+                        "content_length": 2,
+                        "content_type": "application/octet-stream",
+                    }
+                ],
+            },
+        )
+    )
+    stale_ts = time.time() - 8 * 24 * 3600
+    for directory in (zeek_dir, carved_dir):
+        os.utime(directory, (stale_ts, stale_ts))
+
+    run_pipeline(
+        pcap_path=str(pcap),
+        case_id=case_id,
+        options=_zeek_carve_only_options(),
+        progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
+    )
+
+    saved = repo.get_analysis(analysis_id)
+    assert saved is not None
+    saved_ssl_log = Path(saved.session_artifacts["zeek_log_paths"]["ssl.log"])
+    assert saved_ssl_log.exists()
+    assert not carved_dir.exists()
+    ja3_rows, ja3_summary = extract_ja3_from_zeek_tables(saved.session_artifacts["zeek_log_paths"])
+    assert ja3_rows["ja3"].tolist() == ["72a589da586844d7f0818ce684948eea"]
+    assert ja3_summary["malware_detected"] is True
+
+
 def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):
     """run_pipeline prunes expired run dirs under both base dirs on entry."""
     import os
@@ -536,6 +607,7 @@ def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import run_pipeline
 
+    monkeypatch.delenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", raising=False)
     _stub_stage_dirs(monkeypatch, tmp_path)
     pcap = tmp_path / "fake.pcap"
     pcap.write_bytes(b"")

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { formatFileSize, hasCaptureExtension, validateCaptureFiles } from "../src/uploads.js";
+import { formatFileSize, hasCaptureExtension, resolveCaptureLimits, validateCaptureFiles } from "../src/uploads.js";
 
 const GB = 1024 ** 3;
 const file = (name, size = 2048) => ({ name, size });
@@ -51,4 +51,15 @@ test("batch count and total size limits include files already queued", () => {
   assert.deepEqual(overTotal.accepted.map((item) => item.name), ["c.pcap"]);
   assert.deepEqual(overTotal.rejected.map((item) => item.name), ["d.pcap", "small.pcap"]);
   assert.match(overTotal.message, /would exceed the 5\.0 GB batch limit/);
+});
+
+test("bootstrap limits control acceptance and legacy bootstrap uses fallbacks", () => {
+  const limits = resolveCaptureLimits({ maxFiles: 2, maxFileBytes: 2 * GB, maxTotalBytes: 3 * GB });
+  assert.deepEqual(limits, { maxFiles: 2, maxFileBytes: 2 * GB, maxTotalBytes: 3 * GB });
+  assert.equal(validateCaptureFiles([file("two-gib.pcap", 2 * GB)], [], limits).accepted.length, 1);
+  assert.equal(validateCaptureFiles([file("third.pcap", 1)], [file("one.pcap"), file("two.pcap")], limits).rejected.length, 1);
+  assert.equal(validateCaptureFiles([file("too-large.pcap", 2 * GB + 1)], [], limits).rejected.length, 1);
+  assert.equal(validateCaptureFiles([file("overflow.pcap", 2 * GB)], [file("queued.pcap", 2 * GB)], limits).rejected.length, 1);
+  assert.deepEqual(resolveCaptureLimits(undefined), { maxFiles: 50, maxFileBytes: GB, maxTotalBytes: 5 * GB });
+  assert.deepEqual(resolveCaptureLimits({ maxFiles: 0, maxFileBytes: -1, maxTotalBytes: "unknown" }), resolveCaptureLimits());
 });

@@ -1,0 +1,12 @@
+schema: 1
+description: Authorized CDN pool rotating answers with low TTL
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+limitations:
+- The .test name is synthetic and has no real CDN allowlist entry.

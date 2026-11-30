@@ -395,8 +395,9 @@ def test_dispatch_rebuilds_a_broken_worker_pool(repo, tmp_path):
             pass
 
     class _Fresh:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, mp_context=None):
             self.max_workers = max_workers
+            self.mp_context = mp_context
 
         def submit(self, *args):
             submitted.append(args)
@@ -639,7 +640,7 @@ def test_pool_rebuild_redispatches_this_process_own_queued_jobs(repo, tmp_path, 
     submitted: list[str] = []
 
     class _Fresh:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, mp_context=None):
             pass
 
         def submit(self, *args):
@@ -676,7 +677,7 @@ def test_concurrent_dispatch_never_submits_to_an_executor_another_thread_shut_do
     start = threading.Barrier(len(jobs))
 
     class _Pool:
-        def __init__(self, max_workers=1, broken=False):
+        def __init__(self, max_workers=1, broken=False, mp_context=None):
             self.broken, self.shut_down = broken, False
             if not broken:
                 built.append(self)

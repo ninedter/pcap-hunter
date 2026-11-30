@@ -478,6 +478,25 @@ def test_prune_stale_run_dirs_removes_only_old_dirs(tmp_path):
     assert loose_file.exists(), "loose files must not be touched"
 
 
+def test_preserve_saved_data_does_not_preserve_stale_run_dirs(monkeypatch, tmp_path):
+    """Saved-case retention must not retain re-creatable Zeek or carve output."""
+    import os
+    import time
+
+    from app.pipeline.runner import _prune_stale_run_dirs
+
+    monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
+    stale_ts = time.time() - 8 * 24 * 3600
+    for name in ("zeek", "carved"):
+        base = tmp_path / name
+        stale = base / "old_run"
+        stale.mkdir(parents=True)
+        (stale / "evidence.bin").write_bytes(b"derived")
+        os.utime(stale, (stale_ts, stale_ts))
+        _prune_stale_run_dirs(base, max_age_seconds=7 * 24 * 3600)
+        assert not stale.exists(), name
+
+
 def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):
     """run_pipeline prunes expired run dirs under both base dirs on entry."""
     import os

@@ -1,6 +1,5 @@
 """Fail the release build if a remediated native component regresses."""
 
-import argparse
 import json
 import os
 import re
@@ -56,18 +55,6 @@ def version_output(executable):
     return result.stdout
 
 
-def xml_contract():
-    from lxml import etree
-
-    require(etree.LIBXML_VERSION >= (2, 15, 4), f"Affected XML library still linked: {etree.LIBXML_VERSION}")
-    require(etree.LIBXML_COMPILED_VERSION >= (2, 15, 4), "XML binding used old headers")
-    require(etree.fromstring(b"<capture><packet id='1'/></capture>")[0].get("id") == "1", "XML control failed")
-    return {
-        "binding": ".".join(map(str, etree.LXML_VERSION[:3])),
-        "linked_libxml2": ".".join(map(str, etree.LIBXML_VERSION)),
-    }
-
-
 def verify():
     require("ID=wolfi" in Path("/etc/os-release").read_text().splitlines(), "Unexpected runtime distribution")
     packages = {}
@@ -116,7 +103,6 @@ def verify():
     )
     return {
         "schema_version": 1,
-        "xml": xml_contract(),
         "tools": tools,
         "browser": text.strip(),
         "pillow_libtiff": tiff,
@@ -127,7 +113,4 @@ def verify():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--xml-only", action="store_true")
-    args = parser.parse_args()
-    print(json.dumps(xml_contract() if args.xml_only else verify(), indent=2))
+    print(json.dumps(verify(), indent=2))

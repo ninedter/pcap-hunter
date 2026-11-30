@@ -2,18 +2,15 @@
 streamlit>=1.66.1,<2
 pandas>=2.3,<3
 numpy>=1.26,<3
-matplotlib>=3.10,<4
-pyshark>=0.6,<1
-scapy>=2.6,<3
 openai>=2.0,<3
 anthropic>=0.49,<1
 requests>=2.32.5,<3
 urllib3>=2.8,<3
 certifi>=2026.10.23
-tqdm>=4.66,<5
+# Explicit floor for pandas and python-whois' transitive dateutil dependency.
 python-dateutil>=2.9,<3
+# Phase 4 detection profiles and corpus labels.yaml will load YAML at runtime.
 pyyaml>=6,<7
-ujson>=5.9,<6
 cryptography>=50.0.2,<51
 filelock>=4.2.1,<5
 plotly>=6.8,<7
@@ -24,6 +21,7 @@ yara-python>=4.3,<5
 weasyprint>=70,<71
 pydyf>=0.12,<1
 pillow>=13,<14
+# Explicit floor for WeasyPrint/fonttools' transitive Brotli dependency.
 brotli>=1.2.1,<2
 Jinja2>=3.1.6,<4
 markdown>=3.5,<4

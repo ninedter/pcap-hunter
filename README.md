@@ -275,17 +275,18 @@ Integrates with leading threat intelligence providers:
 PCAP Hunter ships a FastAPI-based REST API alongside the production React workbench so SOAR
 platforms, SIEM systems, and custom scripts can submit PCAPs, poll job progress,
 retrieve cases/PDF reports, and pull IOC feeds (JSON / CSV / STIX 2.1)
-programmatically. It reuses the same 10-stage pipeline, SQLite case database, and
-configuration as the UI; DB-backed API keys (`phk_`) are managed via the authenticated
-admin endpoints (`POST /api/v1/admin/keys`, etc.), while **Settings → API access** in the
-v3 workbench displays read-only status.
-Headless results include capture-quality metrics and ATT&CK hypotheses, while IOC
-feeds include the technique IDs associated with contributing analyses. Uploads are
-streamed and validated before queueing; queue or persistence failures remove the
-provisional file and case instead of leaving orphans.
+programmatically. It shares the pipeline, SQLite case database and configuration
+with the workbench. Manage database-backed integration keys (`phk_`) through
+authenticated admin endpoints such as `POST /api/v1/admin/keys`. The workbench’s
+**Settings → API access** displays status.
+Headless results include capture quality and ATT&CK hypotheses. IOC feeds
+include technique IDs from contributing analyses. Uploads are streamed and
+validated before queueing. Failed submissions roll back their provisional
+files and case. A queued job that later fails to save evidence reports
+`evidence_persistence_failed`.
 
 ```bash
-make run-api     # http://localhost:8000
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api  # socket-free host dev on :8000
 make smoke-api   # end-to-end smoke test against the local API
 ```
 
@@ -307,7 +308,8 @@ app/
 │   ├── rate_limiter.py    # Sliding-window per-key rate limiter
 │   └── queue.py     # Compatibility import for the former API worker module
 ├── contracts/       # Versioned persistence blobs, analysis/TLS/UI Pydantic wire contracts
-├── database/        # SQLite connection helper, user_version migrations, Case/Analysis/Job/Evidence stores
+├── database/        # SQLite connection helper, user_version migrations and dedicated stores
+├── detectors/       # Finding registry and analysis profiles
 ├── llm/             # LLM client, multi-provider dispatch (providers.py), subscription CLI/bridge
 ├── pipeline/        # 10-stage analysis pipeline
 │   ├── runner.py    # Headless orchestrator (parallel stages, per-run dirs, deadlines)
@@ -324,7 +326,7 @@ app/
 │   └── yara_scan.py # YARA rule scanning (bounded time budget)
 ├── reports/         # PDF report generation (WeasyPrint + SVG charts, charts.py & colors.py)
 ├── security/        # Egress policy, parser env/rlimit isolation, OPSEC hardening & sanitization
-├── services/        # Application services (jobs.py shared queue and pool, analysis, settings, paths)
+├── services/        # Shared jobs, isolated capture execution, analysis saves, settings, paths and lineage
 ├── threat_intel/    # MITRE ATT&CK mapping
 ├── web/             # Production FastAPI UI service, optional launch token, React static assets
 ├── ui/              # Optional legacy Streamlit interface (`pip install -e '.[legacy]'`)
@@ -341,7 +343,7 @@ web/
 
 ### Analysis Pipeline (10 Stages)
 
-1. **Packet Counting** — Fast preliminary count via tshark
+1. **Packet Counting** — Fast preliminary count via Capinfos, with TShark as a fallback
 2. **Packet Parsing** — Deep inspection up to 200,000 packets (configurable)
 3. **Zeek Processing** — Automated Zeek execution and log parsing
 4. **DNS Analysis** — DGA, tunneling, fast flux, NXDOMAIN, query velocity
@@ -353,11 +355,11 @@ web/
 10. **LLM Report Generation** — AI-powered threat synthesis
 
 Stages 2–3 (TShark field parsing, Zeek) run in parallel; after that parse join, stages 4–7
-(DNS, TLS, beaconing, carving) run concurrently. Zeek and carve write into
-per-run output directories (`data/zeek|carved/<case>_<uuid8>/`) so concurrent
-runs never clobber each other. Carved directories older than 30 days are pruned
-when carving next runs. Zeek directories older than 7 days are pruned when
-Zeek next runs, including when saved-case preservation is enabled.
+(DNS, TLS, beaconing, carving) can run concurrently. TLS uses Zeek certificate
+evidence when sufficient. If TLS needs deep extraction and HTTP carving also
+runs, they share one TShark capture read. Each capture has its own scratch
+space. Isolated parsing returns bounded Zeek samples, JA3/JA3S evidence and
+wrapped carved files. Full Zeek logs are temporary.
 
 ---
 
@@ -416,9 +418,10 @@ Compose notes:
   disk: persisted case evidence (analysis metadata, Zeek display samples,
   JA3/JA3S records, correlations, timelines, and IOCs) stays in SQLite so
   reopened analyses and refreshed reports do not depend on raw Zeek logs, while
-  raw per-run Zeek directories older than 7 days are still pruned on every
-  Zeek-enabled run and carved run directories older than 30 days are still
-  pruned on the next carve run (and by API GC). Legacy loose files are outside
+  isolated parser jobs discard full Zeek logs with their scratch storage.
+  A Zeek-enabled host run prunes its own output directories after 7 days.
+  Carved run directories older than 30 days are pruned on the next carve run
+  (and by API GC). Legacy loose files are outside
   run-directory pruning; paths to removed carved files no longer resolve. Note
   also that the hourly retention sweep runs only inside `pcap-hunter-api` — a
   UI-only deployment has no hourly cleanup of old uploads, cached PDFs, or
@@ -479,7 +482,7 @@ Include any separate upload mount in the data backup.
 > **This is not the supported production path for the v3 workbench.** **Docker
 > (Option A)** — or a [prebuilt GHCR image](docs/install-prebuilt-image.md) — is
 > the supported way to run the React workbench shown in the visual tour.
-> Developers who need the v3 workbench on the host can use `make run-web` (needs
+> For socket-free host development, use `PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-web` (needs
 > Node.js/npm on top of this install; see [Make targets](#make-targets)).
 >
 > **Streamlit is an optional legacy extra:** the legacy Streamlit UI (`make run`,
@@ -596,7 +599,7 @@ change the env var and recreate the container with
 every UI restart either way). The default is off for the loopback Docker quick
 start.
 
-The two host-side alternatives are **not equivalent** to it:
+For development on a socket-free host, or to run the optional legacy UI:
 
 ```bash
 make run         # LEGACY Streamlit interface, after python3 scripts/install.py
@@ -624,31 +627,41 @@ separate host processes, set `PCAP_HUNTER_JOBS_MODE=external` on both and run
 case database, capture paths, and trusted egress settings. Configure runtime
 credentials and subscription-bridge access on the jobs process.
 
-Workers default to one network-disabled parser container per capture. Compose
-configures the jobs worker's Docker socket, local runtime image, disk-backed
-capture staging, and bounded tmpfs for parser results. The jobs worker uses
-temporary space for one capture copy per active analysis. A standalone worker
-using Docker needs `PCAP_HUNTER_JOB_IMAGE` set to a trusted local runtime image
-and `PCAP_HUNTER_JOB_STAGING` set to a private directory shared with the local
-Docker daemon. The staging directory must exist before submitting jobs.
-On Linux, set `DOCKER_GID` to the Docker socket's group for Compose. The
-launcher requires Docker Engine API 1.47 and the default seccomp profile.
+Workers default to `PCAP_HUNTER_CAPTURE_EXECUTION=container`. Each workbench or
+API capture analysis, including a workbench path submission, gets a disposable
+Docker parser container with networking disabled. Compose mounts the Docker
+socket on `pcap-hunter-jobs` and on the separate agent launcher. The UI, API
+and parser containers have no socket. The jobs service uses the disk-backed
+`pcap-hunter-job-input-staging` volume for one snapshot per active capture and
+the bounded `pcap-hunter-job-staging` tmpfs volume for parser results. Both are
+temporary. On Linux, set `DOCKER_GID` to the socket's group. Use Docker Engine
+API 1.47 or newer with the default seccomp profile.
+
+A standalone Docker worker needs `PCAP_HUNTER_JOB_IMAGE` set to a trusted local
+runtime image and `PCAP_HUNTER_JOB_STAGING` set to an existing private directory
+accessible to the local Docker daemon. Set `PCAP_HUNTER_JOB_INPUT_STAGING` to
+use a separate input directory. If the parser cannot start, the job fails
+without switching to host parsing.
 
 For socket-free host development, set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`
-on the jobs process or the server that embeds it. The jobs service checks for
-Docker socket access at startup and before parsing each capture. The offline
-`analyze` command and legacy Streamlit app also require a socket-free host.
-The saved egress receipt records `capture_execution` as `container` or `in-process`.
+on the jobs process or the server that embeds it. This mode rejects a Docker
+socket at startup and before parsing. The legacy Streamlit analysis path and
+the offline `pcap-hunter analyze <capture.pcap>` command also require a
+socket-free environment. The command writes JSON to stdout and does not save
+a case. Install the CLI with `pip install -e .`.
 
-Isolated jobs record the SHA-256 and byte count of the capture snapshot they
-parsed. The worker relays progress, preserves completed parsing evidence at a
-hard deadline, and periodically reconciles abandoned containers using deployment labels.
+The saved `capture_metrics.egress.capture_execution` receipt identifies
+`container` or `in-process` for workbench and API analyses. Isolated jobs also
+record the capture snapshot's SHA-256 and byte count. At the job deadline, the
+worker stops the parser and can recover valid partial evidence from completed
+checkpoints. Abandoned containers and staging directories are reconciled by
+deployment and attempt.
+
 The result transfer sizes its row budgets from the requested packet limit,
 the capture size, per-flow sample limits, and the Zeek analysis row limit.
 Detector rows that fail validation are omitted and counted in the analysis
 warnings. A result that exceeds the worker's memory budget can fall back to an
-earlier valid checkpoint.
-Raw Zeek logs are ephemeral. Saved analyses retain bounded previews and derived
+earlier valid checkpoint. Saved analyses retain bounded Zeek previews and derived
 JA3 evidence.
 
 If the external service is down, submitted jobs stay in SQLite and show
@@ -666,18 +679,16 @@ Open **Reports → AI threat report** to view the saved narrative, evidence-cove
 
 The Integrations API schedules an hourly garbage-collection sweep with separate
 retention windows (this hourly sweep runs **only** in the `pcap-hunter-api`
-service; a UI-only deployment such as `make run-web` or running `pcap-hunter-ui`
-alone has no hourly cleanup of old uploads, cached PDFs, or finished jobs, and
-relies solely on pipeline per-run pruning of Zeek and carved directories). Saved
-cases default to forever (`PCAP_HUNTER_CASE_TTL_DAYS=0`); uploaded raw captures
+service). A deployment with just the workbench and jobs service has no hourly
+cleanup of old uploads, cached PDFs or finished jobs. Saved cases default to forever (`PCAP_HUNTER_CASE_TTL_DAYS=0`); uploaded raw captures
 default to 7 days (`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`); carved files default to
 30 days (`PCAP_HUNTER_CARVED_TTL_DAYS=30`). Set any window to `0` to keep that
 category forever. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` guards **only**
-saved-case expiry in API GC — raw uploads, carved directories, and raw per-run
-Zeek log directories (pruned after 7 days on every Zeek-enabled run regardless
-of the flag, while persisted case evidence remains in SQLite) still expire on
-their own schedules. Existing `PCAP_HUNTER_API_PCAP_TTL_DAYS` and
-`PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` remain fallbacks when the corresponding new
+saved-case expiry in API GC. Raw uploads and carved directories follow their own
+schedules. Isolated jobs discard raw Zeek logs at the end of the run.
+In-process Zeek runs prune local Zeek directories older than 7 days.
+Existing `PCAP_HUNTER_API_PCAP_TTL_DAYS` and `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`
+remain fallbacks when the corresponding new
 variable is unset. Cached PDFs and finished jobs retain their existing 30-day
 defaults. The same carved TTL also controls pruning when the next carve run
 starts, including the legacy fallback and `0` (no pruning). In Compose, set
@@ -707,17 +718,19 @@ New runs default to **Offline**. The run setup and Settings also offer **Intel o
 LLM endpoint. The saved analysis records the effective policy and outbound
 request counts.
 
-WHOIS/RDAP lookups, model discovery, and subscription checks use the saved
-egress policy, falling back to `PCAP_HUNTER_EGRESS_POLICY` and then **Offline**.
-**Intel only** permits WHOIS/RDAP and local model discovery. Cloud model discovery
-and subscription checks require **Full**.
+WHOIS/RDAP lookups, legacy OSINT provider tests, model discovery and subscription
+checks use the saved policy, then `PCAP_HUNTER_EGRESS_POLICY`, then **Offline**.
+**Intel only** permits WHOIS/RDAP, OSINT provider tests and local model probes.
+Cloud model discovery and subscription checks require **Full**.
 
-Every TShark parser invocation uses `-n`, and every parser child receives
-`ZEEK_DNS_FAKE=1`, which Zeek documents as disabling DNS lookups. These controls
-prevent parser name resolution; the hard network boundary for parsers is the
-container network. In Compose, ordinary workbench and Integrations API jobs
-run in the shared `pcap-hunter-jobs` service and use its container network.
-The separate agent job containers run without a network.
+Capture analysis uses `tshark -n`, `ZEEK_DNS_FAKE=1`, a scrubbed parser
+environment and resource limits. By default the disposable analysis container
+has no network, regardless of the egress policy. Where allowed, PTR, OSINT and
+LLM requests run in the trusted jobs service. Agent capture jobs use their
+separate offline launcher and never perform enrichment or synthesis. Supporting
+PCAP export is a separate operator request that reads the saved capture from a
+verified snapshot. [Running the jobs service](#running-the-jobs-service) ·
+[Supporting PCAP export](docs/API.md#supporting-pcap-export)
 
 ### LLM subscription mode
 
@@ -780,7 +793,7 @@ Check each provider's terms before use:
 | TShark field-parse limit | 200,000 packets | Deep-parse cap |
 | Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
 | Carved run-dir retention | 30 days | Expired `data/carved/` run dirs are pruned on the next carve run; `PCAP_HUNTER_CARVED_TTL_DAYS` overrides legacy `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` (`0` keeps them) |
-| Zeek run-dir retention | 7 days | Expired `data/zeek/` run dirs are pruned on the next Zeek run, including with saved-case preservation |
+| Host Zeek run-dir retention | 7 days | The next in-process Zeek run prunes expired local directories. Isolated jobs discard full logs at the end of each run. |
 | Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
 
 ---
@@ -793,13 +806,13 @@ Check each provider's terms before use:
 make verify     # format check + lint + full test suite
 ```
 
-Required before every commit. CI runs the canonical Python 3.13 Docker
-checks on native amd64 and arm64 runners on every push/PR to `main` (and twice a
-week on `main`, so the image is rebuilt and rescanned even without a push); a
-separate `quick` job reports Ruff and frontend unit-test failures within
-minutes, without waiting for the image build. For build-shaped verification (dependency
-changes, install paths, release checks) use `make docker-verify` — it runs the
-identical gate inside the runtime image, independent of the host Python setup.
+The gate runs Ruff format and lint, mypy on `app/pipeline` and `app/api`
+with configured exclusions, and the full Python suite with a 66% coverage
+floor. The frontend lives in `web/`. The required CI check combines `quick`
+(lint, types, locks, docs and frontend checks) and `python-fast` (Python and API
+contracts). The separate native amd64 and arm64 jobs verify and scan the
+container. For build-backed verification, use `make docker-verify`, which
+builds and runs the Dockerfile's `test` stage.
 
 ### Container security maintenance
 
@@ -822,7 +835,9 @@ container distribution, so rebuild and rescan before each release. A successful
 scan covers known advisories in its feeds, not every possible vulnerability.
 First native builds can take tens of minutes; BuildKit retains Zeek objects
 across interrupted builds. Local Docker instructions and the agent trust
-boundary are in [the agent guide](docs/AGENT_USAGE.md). Agent submissions use a fresh, bounded, networkless container with only its own read-only input. A separate trusted launcher owns the Docker socket; packet parsers, UI and API never receive it. Containers share the host kernel, and the launcher remains a Docker administrator.
+boundary are described in the agent guide. The jobs service and agent launcher
+have Docker administration access even with a read-only socket mount. Parser
+containers share the host kernel. [Agent guide](docs/AGENT_USAGE.md)
 
 ### Make targets
 
@@ -837,13 +852,14 @@ boundary are in [the agent guide](docs/AGENT_USAGE.md). Agent submissions use a 
 | `make test` | Run the test suite with coverage |
 | `make test-pdf` | Focused PDF + charts test suite |
 | `make verify` | Pre-commit gate: format + lint + full tests |
-| `make lint` / `make format` | Ruff check / Ruff format |
+| `make lint` / `make format` | Ruff check plus scoped mypy / Ruff format |
 | `make clean` | Remove caches |
 | `make docker-build` | Build the runtime image (`pcap-hunter:latest`) |
 | `make docker-up` | Build + start the v3 workbench container on :8501 (supported path) |
 | `make docker-down` | Stop compose services |
 | `make docker-verify` | Format + lint + full tests inside the image |
 | `make run-api` / `make run-api-dev` | Start the Integrations API on :8000 (dev adds --reload) |
+| `make run-jobs` | Run the shared jobs service for servers using external jobs mode |
 | `make smoke-api` | End-to-end smoke test against the local API |
 | `make subscription-bridge` | Run the host helper that lets the Docker workbench use your signed-in Claude Code / Codex subscription |
 | `make lock` | Recompile the three hash-pinned lock files with `uv` |

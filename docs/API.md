@@ -30,6 +30,7 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
   - [PCAP Ingestion](#pcap-ingestion)
   - [Job Tracking](#job-tracking)
   - [Case Management](#case-management)
+  - [Supporting PCAP export](#supporting-pcap-export)
   - [IOC Feed](#ioc-feed)
   - [Admin / Key Management](#admin--key-management)
 - [Rate Limiting](#rate-limiting)
@@ -1258,6 +1259,9 @@ curl http://localhost:8000/api/v1/jobs/j_7d4e9f21 \
 > - `interrupted_restart` applies to a legacy running job without a lease after two consecutive sweeps observe the same stale heartbeat.
 > - `input_missing_after_restart` means the claimed job's capture or saved analysis input is missing.
 > - `worker_crashed` means a worker or its pool exited before the job finished.
+> - `capture_execution_unavailable` means the worker rejected its parser execution configuration at dispatch.
+> - `pipeline_error` can indicate that isolated parsing could not start or return a usable result. Check the jobs service logs.
+> - `evidence_persistence_failed` means the job could not save the analysis or complete its report update.
 >
 > A terminal state is final: once a job is `done`, `failed` or `cancelled`, a late write from a worker or from recovery never changes it.
 
@@ -1316,13 +1320,17 @@ curl http://localhost:8000/api/v1/jobs/j_7d4e9f21/result \
 }
 ```
 
-**`analysis_id` is always set on success.** The worker persists the analysis and its extracted IOCs to the case database after the pipeline finishes — this is what feeds the [IOC Feed](#ioc-feed) endpoints. If persistence fails, the job still completes (`status: done`) but with the warning `analysis_persistence_failed` and a null `analysis_id`; the raw pipeline result remains available from this endpoint.
+New jobs reach `done` only after saving an analysis. The saved IOCs feed the [IOC Feed](#ioc-feed) endpoints. If persistence fails, the worker records `evidence_persistence_failed`. Historical results may still carry a null `analysis_id` and `analysis_persistence_failed`.
+
+New results include the execution mode under `capture_metrics.egress.capture_execution` (`container` or `in-process`). The saved analysis also records the input SHA-256 and byte count for isolated parsing. When available, `capture_metrics.perf` contains versioned stage measurements (wall time, child CPU, RSS high-water marks, byte counts and partial flags). Group CPU measurements can cover overlapping stages, so individual stage measurements are not additive. Historical analyses and partial jobs may have fewer measurements. [Benchmark metrics](benchmarks/README.md)
 
 **Worker warning codes** (in `warnings`):
 
 | Code | Meaning |
 |------|---------|
-| `analysis_persistence_failed` | Pipeline succeeded but the analysis could not be saved; `analysis_id` is null and the IOC feed will not include this run |
+| `job_deadline` | The job reached its time budget. The response can contain partial results from validated checkpoints. |
+| `parser_result_incomplete` | The isolated parser ended early and the worker recovered a valid checkpoint. |
+| `analysis_persistence_failed` | Historical result saved without an analysis ID or IOC feed entries. |
 | `osint_not_configured` | `osint_enabled` was true but no OSINT provider keys are configured (saved config or env) |
 | `osint_failed` | OSINT enrichment raised an error; analysis completed without enrichment |
 | `rdns_coverage_limited` | PTR lookup cap, timeout, or total budget limited reverse-DNS coverage |
@@ -1537,7 +1545,19 @@ Example `409`:
 
 ---
 
-### IOC Feed
+#### Supporting PCAP export
+
+Use `POST /api/v1/analyses/{analysis_id}/lineage-filters` to get display filters
+and copy-ready commands from saved evidence. With a `full` integration key,
+send the same lineage query to `POST /api/v1/analyses/{analysis_id}/supporting.zip`
+to receive `supporting.pcapng` and `manifest.json`. Export requires access to the
+original capture and a matching saved hash. Both hashing and extraction read
+the same private snapshot. The export is bounded to 10,000 packets and 32 MiB.
+Check `truncated` and `incomplete_search` in the manifest before using the
+result as evidence. Export is a separate operator action handled by the
+serving process, outside the queued analysis container.
+
+## IOC Feed
 
 All feed endpoints require `feed` scope (a `full`-scope key also works), are read-only/idempotent, and support conditional requests via ETag. All three formats accept the **same query parameters** and apply the same dedup/ordering semantics — they differ only in serialization.
 
@@ -2222,7 +2242,10 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
-| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. `in-process` is available for socket-free host development. The worker checks for Docker socket access at startup and before parsing each capture. The analysis egress receipt records the mode. |
+| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. `in-process` is available for socket-free host development. The worker rejects in-process mode when a Docker socket is configured or present and rechecks before parsing. See `capture_metrics.egress.capture_execution` in the result. |
+| `PCAP_HUNTER_JOB_IMAGE` | Set by Compose | Trusted local runtime image used for parser containers. A standalone Docker worker must set it. |
+| `PCAP_HUNTER_JOB_STAGING` | Set by Compose | Private parser-result staging directory accessible to the local Docker daemon. A standalone Docker worker must set it. |
+| `PCAP_HUNTER_JOB_INPUT_STAGING` | Same as result staging for a standalone worker | Alternate directory for the per-capture snapshot. Compose uses a separate disk-backed input volume. |
 | `PCAP_HUNTER_JOBS_MODE` | `in-process` (`external` in Compose) | Runs the jobs service inside a standalone server or submits to an external jobs service |
 | `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | Sizes the jobs service's analysis process pool. In Compose, set it on `pcap-hunter-jobs` |
 | `PCAP_HUNTER_API_CORS_ORIGINS` | (none — CORS disabled) | Comma-separated allowed origins. When set, CORS allows methods `GET, POST, DELETE` and headers `Authorization, Content-Type, If-None-Match, X-Request-ID`, without credentials |
@@ -2242,7 +2265,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_MAX_PCAP_BYTES` | `2147483648` (2 GiB) | Maximum upload size (checked early via `Content-Length` and enforced while streaming) |
 | `PCAP_HUNTER_API_QUEUE_DEPTH` | `100` | Maximum active (queued + running) jobs |
-| `JOB_DEADLINE_SECONDS` | `1800` (30 min) | Per-job wall-clock time budget; when reached, remaining optional stages are skipped and partial results are saved with warning `job_deadline` |
+| `JOB_DEADLINE_SECONDS` | `1800` (30 min) | Per-job wall-clock budget. At the deadline the worker stops the isolated parser and skips remaining optional stages. Valid checkpoints can supply partial results with warning `job_deadline`. |
 | `PCAP_HUNTER_API_UPLOAD_TIMEOUT_SEC` | `600` | Reserved — parsed but **not currently enforced** |
 
 ### Retention
@@ -2377,11 +2400,13 @@ API-submitted PCAPs create regular Cases that appear in the workbench's Cases vi
 
 Compose runs one `pcap-hunter-jobs` service for workbench and Integrations API analyses. Both frontends use `PCAP_HUNTER_JOBS_MODE=external` and submit jobs to the shared SQLite database. A standalone server defaults to `in-process` and runs the same jobs service internally. The jobs service owns the `ProcessPoolExecutor`. Set `PCAP_HUNTER_API_WORKERS` on `pcap-hunter-jobs` in Compose to size that pool. Each worker:
 
-1. Receives a job submission with PCAP path and options
-2. Calls `run_pipeline()` with a `CallbackProgress` adapter
-3. Updates job progress in the database at each stage transition
-4. Refreshes the job's heartbeat every 15 seconds throughout the run, including during long OSINT or LLM stages
-5. Stores the full result JSON on completion
+1. Claims the job and snapshots the approved PCAP path into a private staging directory.
+2. Starts the default network-disabled job container. It receives only the job's own read-only input and temporary scratch or result mounts. The Docker socket is on `pcap-hunter-jobs` and the separate agent launcher.
+3. Updates progress and the job heartbeat. At a deadline, it stops the parser and can use validated checkpoints for partial coverage.
+4. Validates bounded outputs and saves the evidence. Isolated jobs discard the full raw Zeek logs and persist bounded samples and derived evidence. Workbench jobs can generate an optional report. Integrations API jobs can perform policy-permitted PTR and OSINT after parsing.
+5. Stores the result JSON and marks the job complete. A parser startup failure never falls back to in-process execution.
+
+The explicit `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` mode runs on a socket-free development host.
 
 SQLite retains queued jobs across restarts. The jobs service claims available work in submission order, including eligible legacy workbench and API rows. Each claim gets a new internal lease token. If a capture or analysis input is missing when a job is claimed, the job fails with `input_missing_after_restart`.
 
@@ -2458,7 +2483,7 @@ Request counts are accumulated in memory and flushed to the SQLite database ever
 
 ## Workbench UI API
 
-The v3 workbench (port 8501) serves its own same-origin API under `/api/ui/*` for the bundled React client. It is **not** an integration surface: it has no API keys, accepts only loopback `Host` values and same-origin requests, and its shape may change with the client. Use `/api/v1/*` for integrations. Errors here are plain `{"detail": "..."}` JSON, not problem documents. The behaviors below matter to anyone scripting against a local workbench or reading its responses in browser tools.
+The v3 workbench (port 8501) serves its own same-origin API under `/api/ui/*` for the bundled React client. It is **not** an integration surface: it has no API keys, accepts only loopback `Host` values and same-origin requests, and can require a launch-token session cookie. Its shape may change with the bundled client. Use `/api/v1/*` for integrations. Errors here are plain `{"detail": "..."}` JSON, not problem documents. The behaviors below matter to anyone scripting against a local workbench or reading its responses in browser tools.
 
 **Response headers.** Every workbench response — pages, static files, `/api/ui/*` answers and the middleware's own rejections — carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` and this Content-Security-Policy (`/api/ui/*` responses also carry `Cache-Control: no-store`):
 
@@ -2467,6 +2492,12 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 ```
 
 The AI report is rendered as Markdown in this origin, so the policy blocks inline and remote script, any request or image load to another origin, and framing. Images referenced by report Markdown are not fetched; the client shows an `[image omitted]` placeholder instead.
+
+**Operator egress.** The workbench reads the saved policy, then
+`PCAP_HUNTER_EGRESS_POLICY`, then `offline`. WHOIS/RDAP and local model
+discovery need at least `intel-only`. Cloud model discovery and subscription
+checks require `full`. These routes return HTTP `403` when the operator policy
+denies the request. Local report synthesis is allowed under `offline`.
 
 **`GET /api/ui/jobs`** returns only the job list, `{"jobs": [...]}`, in the same shape as the `jobs` array of the bootstrap payload (`id`, `case_id`, `name`, `status`, `stage`, `progress`, `completed_stages`, `total_stages`, `stage_progress`, `stage_message`, `submitted_at`, `started_at`, `finished_at`, `error`). The client polls it for run progress instead of rebuilding the whole workbench state.
 

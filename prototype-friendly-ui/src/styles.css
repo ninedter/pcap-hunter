@@ -2307,6 +2307,11 @@ button.table-row:hover { background: #f8fafc; }
 .evidence-record small { grid-column: 1 / -1; color: #62708a; line-height: 1.5; }
 .evidence-pagination { display: flex; justify-content: space-between; gap: 12px; margin-top: 18px; }
 .evidence-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.6; }
+.lineage-modal { width: min(760px, 100%); max-height: min(760px, calc(100vh - 48px)); overflow-y: auto; }
+.lineage-modal .lineage-note { margin: 8px 0 0; color: var(--muted); }
+.lineage-actions { display: grid; gap: 10px; margin: 12px 0 4px; }
+.lineage-command { display: grid; gap: 8px; }
+.lineage-command pre { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); overflow-wrap: anywhere; white-space: pre-wrap; }
 @media (max-width: 600px) { .evidence-record { grid-template-columns: minmax(0, 1fr); } .evidence-query { align-items: stretch; flex-direction: column; } }
 .provider-config-list small.field-feedback,
 .binary-row small.field-feedback { font-size: 11px; }

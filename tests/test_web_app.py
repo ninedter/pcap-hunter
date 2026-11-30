@@ -1,4 +1,5 @@
 from datetime import datetime
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -6,6 +7,7 @@ from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
 from app.database.repository import CaseRepository
+from app.utils.config_manager import ConfigManager
 from app.web import app as web_app
 
 
@@ -77,6 +79,9 @@ def test_local_pdf_route_uses_shared_report_generator(monkeypatch, tmp_path):
 
 def test_whois_route_returns_json_safe_domain_record(monkeypatch, tmp_path):
     client = _client(monkeypatch, tmp_path)
+    manager = ConfigManager(tmp_path / "config.json")
+    manager.set("cfg_egress_policy", "intel-only")
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: manager)
     monkeypatch.setattr(
         web_app,
         "get_whois_info",
@@ -89,6 +94,26 @@ def test_whois_route_returns_json_safe_domain_record(monkeypatch, tmp_path):
     assert response.json()["target"] == "example.com"
     assert response.json()["record"]["creation_date"] == "1995-08-14T00:00:00"
     assert sorted(response.json()["record"]["name_servers"]) == ["A", "B"]
+
+
+@pytest.mark.parametrize("saved_policy", [None, "offline"])
+@pytest.mark.parametrize("target", ["example.com", "1.1.1.1"])
+def test_whois_route_blocks_offline_domain_and_ip_lookups(monkeypatch, tmp_path, saved_policy, target):
+    client = _client(monkeypatch, tmp_path)
+    manager = ConfigManager(tmp_path / "config.json")
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: manager)
+    monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
+    if saved_policy is not None:
+        manager.set("cfg_egress_policy", saved_policy)
+        monkeypatch.setenv("PCAP_HUNTER_EGRESS_POLICY", "full")
+    lookup = MagicMock(return_value={"name": target})
+    monkeypatch.setattr(web_app, "get_whois_info", lookup)
+
+    response = client.get("/api/ui/whois", params={"target": target, "egress_policy": "full"})
+
+    assert response.status_code == 403
+    assert "offline egress policy" in response.json()["detail"]
+    lookup.assert_not_called()
 
 
 def test_whois_route_rejects_private_ip_without_lookup(monkeypatch, tmp_path):

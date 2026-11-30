@@ -65,6 +65,8 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 
 - **升級提醒：** 只有在尚未明確保存 `cfg_egress_policy`，**且**已保存設定中包含至少一組既有對外連線憑證——任一 OSINT 金鑰（`cfg_otx_key`、`cfg_vt_key`、`cfg_abuseipdb_key`、`cfg_greynoise_key`、`cfg_shodan_key`）、`cfg_openai_cloud_key`（OpenAI 雲端）、`cfg_anthropic_key`（Anthropic），或雲端訂閱模式（`openai`／`anthropic` 設為 `subscription`）——時，工作台才會顯示升級提醒；一旦明確保存任何 `cfg_egress_policy`，提醒即不再顯示。唯一排除在觸發條件外的是 `cfg_openai_key`（舊版欄位名稱，對應本機 **LM Studio** 金鑰，在 **Offline** 下仍可使用）；另請留意，僅由環境變數提供而未保存於設定檔中的金鑰不會觸發這項設定檔升級提醒。
 - **略過項目與稽核記錄：** 在 **Offline** 政策下，OSINT 與 PTR 查詢會被略過；在 **Offline** 或 **Intel only** 下，雲端 LLM 報告（包含 OpenAI／Anthropic 訂閱模式 CLI）會被封鎖並記錄 `cloud_llm_blocked_by_egress_policy` 警告。**Run setup**、**Findings** 與 **Coverage & gaps** 會明確列出被政策略過的階段，而非留下無聲空白。每筆已保存的分析皆會記錄對外連線收據（實際套用的政策、PTR 查詢次數、各 OSINT 供應商請求數，以及 LLM 端點類別與呼叫狀態）。
+
+手動執行 WHOIS／RDAP 查詢、載入模型清單或檢查訂閱時，會套用 **Settings → Threat intelligence** 中已保存的預設政策。若未保存，則使用部署環境變數 `PCAP_HUNTER_EGRESS_POLICY`。**Offline** 會封鎖這些操作。**Intel only** 允許 WHOIS／RDAP 查詢及載入本機端點的模型清單。載入雲端模型清單或檢查訂閱前，請先保存 **Full** 政策。
 - **解析器邊界：** 每次呼叫 TShark 皆加上 `-n`，每個 Zeek 子程序皆帶入 `ZEEK_DNS_FAKE=1`，並以清理後的環境變數與資源上限（`RLIMIT_AS`、`RLIMIT_FSIZE`、`RLIMIT_NOFILE`）執行。
 
 ### 封包深度設定、工作期限與涵蓋範圍

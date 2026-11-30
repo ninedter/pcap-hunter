@@ -17,7 +17,9 @@ from app.pipeline.osint import (
     probe_providers,
 )
 from app.pipeline.osint_cache import get_osint_cache
+from app.security.egress import EgressDenied, require_intel_egress, require_llm_probe_egress
 from app.services.paths import DataPaths
+from app.services.settings import read_trusted_egress_policy
 from app.utils import geo_data
 from app.utils.config_manager import (
     MIN_PROVIDER_KEY_LENGTH,
@@ -308,6 +310,27 @@ def _active_provider_credentials() -> tuple[str, str, str]:
     )
 
 
+def _fetch_provider_models(provider: str) -> None:
+    base_url, api_key, _ = _active_provider_credentials()
+    local_compatible = provider == llm_providers.PROVIDER_LMSTUDIO
+    if provider == llm_providers.PROVIDER_OPENAI and not base_url:
+        base_url = "https://api.openai.com/v1"
+    policy = read_trusted_egress_policy(get_config_manager)
+    try:
+        require_llm_probe_egress(policy, provider, base_url)
+    except EgressDenied as exc:
+        st.error(str(exc))
+        return
+
+    with st.spinner("Fetching models..."):
+        models = fetch_models(base_url, api_key, local_compatible=local_compatible, egress_policy=policy)
+    if models:
+        st.session_state[f"available_models_{provider}"] = models
+        st.success(f"Found {len(models)} models.")
+    else:
+        st.error("Could not fetch models. Check the endpoint and API key.")
+
+
 def _render_llm_integration():
     """Render the provider selector and the active provider's fields."""
     st.markdown("#### LLM Integration")
@@ -361,17 +384,7 @@ def _render_llm_integration():
                 st.rerun()
 
         if do_fetch:
-            with st.spinner("Fetching models..."):
-                models = fetch_models(
-                    st.session_state.get("cfg_lm_base_url"),
-                    st.session_state.get("cfg_lm_api_key"),
-                    local_compatible=True,
-                )
-                if models:
-                    st.session_state["available_models_lmstudio"] = models
-                    st.success(f"Found {len(models)} models.")
-                else:
-                    st.error("Could not fetch models. Check URL/Key.")
+            _fetch_provider_models(selected_provider)
 
         available = st.session_state.get("available_models_lmstudio", [])
         current_model = st.session_state.get("cfg_lm_model", "")
@@ -396,16 +409,7 @@ def _render_llm_integration():
             placeholder="https://api.openai.com/v1",
         )
         if st.button("Fetch Models", key="openai_fetch_models"):
-            with st.spinner("Fetching models..."):
-                models = fetch_models(
-                    st.session_state.get("cfg_openai_base_url") or "https://api.openai.com/v1",
-                    st.session_state.get("cfg_openai_api_key"),
-                )
-                if models:
-                    st.session_state["available_models_openai"] = models
-                    st.success(f"Found {len(models)} models.")
-                else:
-                    st.error("Could not fetch models. Check Key/Base URL.")
+            _fetch_provider_models(selected_provider)
 
         available = st.session_state.get("available_models_openai", [])
         current_model = st.session_state.get("cfg_openai_model", C.OPENAI_MODEL_DEFAULT)
@@ -431,9 +435,17 @@ def _render_llm_integration():
 
     # ---- Shared Test Connection result ----
     if do_test:
-        with st.spinner("Testing connection..."):
-            base_url, api_key, model = _active_provider_credentials()
-            ok, msg = llm_providers.probe_provider(selected_provider, base_url=base_url, api_key=api_key, model=model)
+        base_url, api_key, model = _active_provider_credentials()
+        policy = read_trusted_egress_policy(get_config_manager)
+        try:
+            require_llm_probe_egress(policy, selected_provider, base_url)
+        except EgressDenied as exc:
+            ok, msg = False, str(exc)
+        else:
+            with st.spinner("Testing connection..."):
+                ok, msg = llm_providers.probe_provider(
+                    selected_provider, base_url=base_url, api_key=api_key, model=model, egress_policy=policy
+                )
         if ok:
             st.success(f"✅ {msg}")
         else:
@@ -525,8 +537,14 @@ def render_config_tab():
             "GREYNOISE_KEY": st.session_state.get("cfg_greynoise", ""),
             "SHODAN_KEY": st.session_state.get("cfg_shodan", ""),
         }
-        with st.spinner("Probing OSINT providers…"):
-            probe_results = probe_providers(probe_keys)
+        try:
+            require_intel_egress(read_trusted_egress_policy(get_config_manager), "OSINT provider tests")
+        except EgressDenied as exc:
+            st.error(str(exc))
+            probe_results = []
+        else:
+            with st.spinner("Probing OSINT providers…"):
+                probe_results = probe_providers(probe_keys)
         for row in probe_results:
             provider, status, detail = row["provider"], row["status"], row.get("detail", "")
             if status == PROBE_RESULT_OK:

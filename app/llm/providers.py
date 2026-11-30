@@ -1010,6 +1010,7 @@ def probe_provider(
     api_key: str,
     model: str,
     auth_mode: str = AUTH_API_KEY,
+    egress_policy: EgressPolicy = EgressPolicy.FULL,
 ) -> tuple[bool, str]:
     """Connection-test the active provider.
 
@@ -1037,6 +1038,7 @@ def probe_provider(
         api_key,
         model,
         local_compatible=provider == PROVIDER_LMSTUDIO,
+        egress_policy=egress_policy,
     )
     if err:
         return False, err

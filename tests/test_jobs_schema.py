@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 
+import app.database.models as database_models
 from app.database.models import Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
+from app.pipeline.runner import PipelineResult
 
 
 def test_jobs_table_exists(tmp_path):
@@ -104,3 +106,42 @@ def test_job_results_are_flat_versioned_and_hydrate_without_metadata(tmp_path):
     with repo._get_conn() as conn:
         conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (b'{"legacy":true}', status_job_id))
     assert json.loads(repo.get_job(status_job_id).result_json) == {"legacy": True}
+
+
+def test_large_pipeline_result_finalizes_and_legacy_listing_is_lazy(tmp_path, monkeypatch):
+    detections = [
+        {
+            "query": f"{index:06d}.example.invalid",
+            "source": "zeek_dns",
+            "score": 0.98,
+            "reason": "Unusually long encoded DNS label with repeated outbound queries and high entropy " * 2,
+        }
+        for index in range(170_000)
+    ]
+    result = PipelineResult(
+        case_id="case", analysis_id="analysis", packet_count=170_000, dns_analysis={"suspicious_queries": detections}
+    )
+    raw = json.dumps(result.to_dict(), separators=(",", ":")).encode("utf-8")
+    assert len(raw) > 32 * 1024 * 1024
+
+    repo = CaseRepository(str(tmp_path / "jobs.db"))
+    job_id = repo.create_job(Job(case_id="case", pcap_path="capture.pcap"))
+    assert repo.complete_job(job_id, raw)
+    assert repo.get_job(job_id).status is JobStatus.DONE
+    with repo._get_conn() as conn:
+        stored = conn.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+        assert json.loads(stored)["schema_version"] == 1
+        conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (raw, job_id))
+
+    original_decode = database_models.decode_blob
+
+    def no_result_decode(kind, payload, **kwargs):
+        if kind == "job_result":
+            raise AssertionError("job listing parsed a terminal result")
+        return original_decode(kind, payload, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(database_models, "decode_blob", no_result_decode)
+        listed = repo.list_jobs(case_id="case")
+    assert len(listed) == 1 and listed[0].status is JobStatus.DONE
+    assert len(json.loads(repo.get_job(job_id).result_json)["dns_analysis"]["suspicious_queries"]) == 170_000

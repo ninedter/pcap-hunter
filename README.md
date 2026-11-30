@@ -259,7 +259,7 @@ Integrates with leading threat intelligence providers:
 - Multi-page PDF reports with executive summary, key findings, technical analysis, and recommendations.
 - **Self-consistent section registry** — section numbering and the table of contents are generated from one registry, so they always agree; LLM-authored headings are demoted below section level.
 - **Risk Matrix & IOC Summary** — rendered as real tables in the PDF, not prose.
-- **Embedded dashboard charts** — protocol distribution, top talkers, flow timeline, network graph, world map — rendered to PNG via kaleido for static handoff.
+- **Embedded dashboard charts** — protocol distribution, top talkers, flow timeline, network graph, world map — embedded as SVG for static handoff.
 - **Timezone-aware timestamps** plus configurable TLP classification and analyst metadata.
 
 ### Export Formats
@@ -322,7 +322,7 @@ app/
 │   ├── rdns_cache.py    # SQLite reverse-DNS caching layer (bounded top-N & timeout breaker)
 │   ├── tls_certs.py # Certificate validation
 │   └── yara_scan.py # YARA rule scanning (bounded time budget)
-├── reports/         # PDF report generation (WeasyPrint + kaleido charts)
+├── reports/         # PDF report generation (WeasyPrint + SVG charts)
 ├── security/        # Egress policy, parser env/rlimit isolation, OPSEC hardening & sanitization
 ├── services/        # Application services (finalize_analysis, RunSettings, DataPaths)
 ├── threat_intel/    # MITRE ATT&CK mapping
@@ -365,7 +365,7 @@ Zeek next runs, including when saved-case preservation is enabled.
 ### Option A — Docker (recommended)
 
 The canonical build-and-verify path. The image bakes in tshark, zeek, the
-WeasyPrint libraries, Chrome Headless Shell, and all Python runtime deps —
+WeasyPrint libraries, and all Python runtime deps —
 nothing to install on the host but Docker itself.
 
 **Want to skip compiling Zeek and TShark locally?** Pull a signed, multi-arch
@@ -472,19 +472,11 @@ What it installs per platform:
 
 It then pip-installs `requirements.txt` and runs the dependency checker.
 
-PDF chart images are rendered by `kaleido>=1.5,<2`, which **does not bundle a
-browser** — it drives a Chrome or Chromium that must already be on the host.
-The installer renders a test chart and prints a warning if none is found. To
-fix it, either run `plotly_get_chrome` (installed with Plotly; downloads a
-private Chrome), or install Chrome/Chromium yourself and, if it is not
-detected automatically, set `BROWSER_PATH` to its executable. Without a
-browser everything still works except chart images in PDF reports. (The Docker
-image ships a checksum-pinned Chrome Headless Shell, so this only concerns
-standalone installs.)
+PDF reports embed vector charts as SVG and render them offline with WeasyPrint.
 
 Required Python runtime packages are verified by name (streamlit, pandas,
 numpy, openai, anthropic, requests, cryptography,
-plotly, kaleido, markdown, jinja2, fastapi, uvicorn); `weasyprint` and
+plotly, markdown, jinja2, fastapi, uvicorn); `weasyprint` and
 `yara-python` are optional — the app degrades gracefully without
 them (`streamlit` is slated to move to an optional legacy extra in the upcoming
 packaging update).
@@ -716,10 +708,9 @@ identical gate inside the runtime image, independent of the host Python setup.
 ### Container security maintenance
 
 The runtime uses signed packages from the public Wolfi repository. Debian is
-used only in isolated Node/browser build stages; those operating systems are
+used only in the isolated Node build stage; its operating system is
 not copied into the runtime. TShark 4.6.9 and Zeek 9.0.1 LTS are compiled from
-checksum-pinned upstream sources. Offline chart export uses a checksum-pinned
-Chrome Headless Shell bundle. Native versions, source URLs and hashes are in
+checksum-pinned upstream sources. Native versions, source URLs and hashes are in
 [`docker/native-components.json`](docker/native-components.json).
 
 The image build checks TShark's linkage to the patched system XML library,

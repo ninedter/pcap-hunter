@@ -1601,7 +1601,7 @@ with tab_llm:
                     )
                 else:
                     # Pre-compute GeoIP data for the world map in the PDF.
-                    # We only geo-locate public IPs and cap the list so kaleido
+                    # We only geo-locate public IPs and cap the list so rendering
                     # renders quickly even on very large captures.
                     _geoip_data: list = []
                     try:

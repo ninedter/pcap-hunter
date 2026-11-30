@@ -155,7 +155,6 @@ PYTHON_PACKAGES: list[tuple[str, bool]] = [
     ("requests", True),
     ("cryptography", True),
     ("plotly", True),
-    ("kaleido", True),
     ("markdown", True),
     ("jinja2", True),
     ("fastapi", True),

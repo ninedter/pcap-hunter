@@ -28,16 +28,6 @@
       "source": "https://www.wireshark.org/download/src/all-versions/wireshark-4.6.9.tar.xz",
       "sha256": "d062d416a1ab3a49975aafe3a671c882dde0562ccd71b078808ceb59d465fc0f",
       "license": "GPL-2.0-or-later"
-    },
-    {
-      "name": "chrome-headless-shell",
-      "version": "156.0.8078.73",
-      "source": "https://storage.googleapis.com/chrome-for-testing-public/156.0.8078.73/{platform}/chrome-headless-shell-{platform}.zip",
-      "bundles": {
-        "linux-arm64": "98c084708f0f1fa4ed589ad601cc79b437f0cebe60ffc9794af78a085c01a2a7",
-        "linux64": "77eb8d52798efc7a857ab61abcc62a456d8ea9635b02341d06dffee2761768c8"
-      },
-      "license": "See LICENSE.headless_shell in browser bundle"
     }
   ]
 }

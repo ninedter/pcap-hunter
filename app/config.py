@@ -132,9 +132,6 @@ PARSER_RLIMIT_AS_BYTES = int(os.getenv("PCAP_HUNTER_PARSER_AS_BYTES", str(3 * 10
 PARSER_RLIMIT_FSIZE_BYTES = int(os.getenv("PCAP_HUNTER_PARSER_FSIZE_BYTES", str(2 * 1024**3)))
 PARSER_RLIMIT_NOFILE = int(os.getenv("PCAP_HUNTER_PARSER_NOFILE", "1024"))
 
-# Kaleido headless-Chrome chart rendering timeouts (seconds).
-KALEIDO_BATCH_TIMEOUT_SECONDS = 60.0  # Total wall-clock budget for one PDF's chart worker process
-KALEIDO_RENDER_TIMEOUT_SECONDS = 30.0  # Per-figure timeout passed to Kaleido(timeout=...)
 
 # Per-flow cap on stored packet timestamps/lengths. Beacon statistics are stable far
 # below this; keep-first preserves true inter-arrival deltas (sampling would not).

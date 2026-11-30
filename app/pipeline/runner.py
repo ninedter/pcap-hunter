@@ -285,6 +285,8 @@ def run_pipeline(
     options: PipelineOptions,
     progress: Progress,
     heartbeat: Callable[[], None] | None = None,
+    *,
+    packet_count_checkpoint: Callable[[int], None] | None = None,
 ) -> PipelineResult:
     """Run the 10-stage pipeline against ``pcap_path`` and return a structured result.
 
@@ -363,6 +365,8 @@ def run_pipeline(
             h.done("Count unavailable.")
         else:
             stages_run.append("pcap_count")
+            if packet_count_checkpoint is not None:
+                packet_count_checkpoint(total_pkts)
             h.done(f"Found ~{total_pkts:,} packets.")
         _emit_heartbeat()
 

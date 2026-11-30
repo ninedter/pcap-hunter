@@ -581,9 +581,20 @@ Compose runs one `pcap-hunter-jobs` service for both the workbench and Integrati
 API. A standalone host server defaults to `PCAP_HUNTER_JOBS_MODE=in-process`, which
 runs the same jobs service for that server. When running the workbench and API as
 separate host processes, set `PCAP_HUNTER_JOBS_MODE=external` on both and run
-`make run-jobs` once from the same checkout. All three processes must use the same
+`PCAP_HUNTER_JOBS_MODE=external make run-jobs` once from the same checkout. All three processes must use the same
 case database, capture paths, and trusted egress settings. Configure runtime
 credentials and subscription-bridge access on the jobs process.
+
+External workers default to a dedicated network-disabled parser container per
+capture. Compose configures the worker's Docker socket, trusted local image, and
+private staging volume. A host jobs process using container execution needs
+`PCAP_HUNTER_JOB_IMAGE` and `PCAP_HUNTER_JOB_STAGING` set to a trusted local runtime
+image and a private directory on the Docker daemon host. Set
+`PCAP_HUNTER_CAPTURE_EXECUTION=in-process` on the jobs process to explicitly
+select host parsing when a container runtime is unavailable. Standalone embedded
+workbench and API deployments retain the in-process default. Job egress receipts
+record the selected capture execution mode. Container startup failures fail the
+job and require an explicit retry.
 
 If the external service is down, submitted jobs stay in SQLite and show
 **Waiting for jobs service** until a worker claims them. On a planned migration

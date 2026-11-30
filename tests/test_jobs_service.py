@@ -47,6 +47,7 @@ def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
     monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(repo._db_path))
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", "external")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
         getter.cache_clear()
 
@@ -157,6 +158,7 @@ def test_worker_persists_partial_result_at_deadline(repo):
     assert job.status == JobStatus.DONE, job.error_detail
     result = json.loads(job.result_json)
     assert "job_deadline" in result["warnings"]
+    assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
     assert repo.analysis_exists(result["analysis_id"])
 
 
@@ -186,3 +188,27 @@ def test_standalone_workbench_uses_same_jobs_service(repo, monkeypatch, tmp_path
     finally:
         for getter in (deps.get_repo, deps.get_queue, deps.get_settings):
             getter.cache_clear()
+
+
+def test_container_failure_does_not_execute_in_process(repo, monkeypatch):
+    from app.pipeline import runner
+    from app.services import capture_job, job_worker
+
+    job_id = enqueue(repo)
+    job = repo.get_job(job_id)
+    lease = jobs.claim_job(repo, job_id, expected_owner=job.owner_token)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+
+    def failed_container(*args, **kwargs):
+        raise RuntimeError("Isolated capture parser failed")
+
+    def unexpected_fallback(**kwargs):
+        pytest.fail("Container execution must never fall back")
+
+    monkeypatch.setattr(capture_job, "run_capture_job", failed_container)
+    monkeypatch.setattr(runner, "run_pipeline", unexpected_fallback)
+    job_worker._worker_run(job_id, str(repo._db_path), job.pcap_path, job_worker._job_options(job), lease=lease)
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.FAILED
+    assert job.error_code == "pipeline_error"
+    assert job.result_json is None

@@ -300,6 +300,16 @@ def _skip_expired_stage(repo: CaseRepository, job_id: str, stage: str) -> None:
     _update_manual_stage(repo, job_id, stage, completed=True, message="Skipped: job deadline reached")
 
 
+def _configured_yara_rules() -> str:
+    try:
+        from app.utils.config_manager import get_config_manager
+
+        return (get_config_manager().load() or {}).get("cfg_yara_rules_dir") or ""
+    except Exception:
+        logger.info("ConfigManager unavailable; using default YARA rules")
+        return ""
+
+
 def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseRepository) -> dict | None:
     """Stage 8: YARA over carved files (mirrors app/main.py); returns results, or None when skipped or failed.
 
@@ -311,13 +321,7 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
         try:
             from app.pipeline.yara_scan import scan_carved_files
 
-            rules_dir = ""
-            try:
-                from app.utils.config_manager import get_config_manager
-
-                rules_dir = (get_config_manager().load() or {}).get("cfg_yara_rules_dir") or ""
-            except Exception:
-                logger.info("ConfigManager unavailable; using default YARA rules")
+            rules_dir = _configured_yara_rules()
             scan_options = {"deadline": result.deadline} if result.deadline is not None else {}
             yara_results = scan_carved_files(
                 result.carved_items, rules_dirs=[rules_dir] if rules_dir.strip() else None, **scan_options
@@ -1314,31 +1318,45 @@ def _worker_run(
             if job.kind != JobKind.ANALYSIS or options_dict.get("_agent_id") or options_dict.get("_job_type"):
                 raise JobKindError("job_kind_mismatch", f"Job kind conflicts with analysis options: {job.kind}")
 
-            result = run_pipeline(
-                pcap_path=pcap_path,
-                case_id=job.case_id,
-                options=options,
-                progress=progress,
-                heartbeat=lambda: repo.touch_job_heartbeat(job_id),
-            )
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
+            from app.services.capture_job import capture_execution, run_capture_job
+
+            execution = capture_execution()
+            yara_results = None
+            if execution == "container":
+                result, ja3, yara_results = run_capture_job(
+                    pcap_path,
+                    job.case_id,
+                    options,
+                    progress,
+                    rules_directory=_configured_yara_rules() if options.do_yara and options.do_carve else "",
+                    heartbeat=lambda: repo.touch_job_heartbeat(job_id),
+                )
+            else:
+                result = run_pipeline(
+                    pcap_path=pcap_path,
+                    case_id=job.case_id,
+                    options=options,
+                    progress=progress,
+                    heartbeat=lambda: repo.touch_job_heartbeat(job_id),
+                )
+                ja3 = derive_ja3_evidence(result.zeek_log_paths)
             result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
-            _egress_metrics(result, options.egress_policy)
-            if _deadline_reached(result):
+            _egress_metrics(result, options.egress_policy)["capture_execution"] = execution
+            if _deadline_reached(result) and (execution == "in-process" or not yara_results):
                 yara_results = None
-                result.stages_run.append("yara_scan_skipped")
+                if "yara_scan_skipped" not in result.stages_run:
+                    result.stages_run.append("yara_scan_skipped")
                 _skip_expired_stage(repo, job_id, "YARA Scanning")
-            else:
+            elif execution == "in-process":
                 yara_results = _run_yara_stage(result, opts, job_id, repo)
             if _deadline_reached(result):
                 osint_data = {"ips": {}, "domains": {}, "ja3": {}}
                 _skip_expired_stage(repo, job_id, "OSINT enrichment")
             else:
                 osint_data = _run_osint_stage(result, opts, job_id, repo)
-            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
-
-            ja3 = derive_ja3_evidence(result.zeek_log_paths)
             if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
                 result.warnings.append(WARNING_JA3_UNAVAILABLE)
             _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo, ja3)

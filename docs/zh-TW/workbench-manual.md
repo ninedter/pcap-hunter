@@ -16,17 +16,17 @@ make docker-up
 Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API（`http://localhost:8000`）繫結在本機 loopback 位址。
 
 - **資料目錄：** 主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。在 Linux 主機上，請確認實際綁定掛載目錄對容器內的 `uid 1000` 具備寫入權限（若您的主機 UID 不是 1000，請以提權方式變更擁有者，例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`，或授予 `uid 1000` 等效寫入權限）。
-- **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。**備份或還原前請先停止 UI 與 API 兩個服務，並一併保存這兩個 volume**；若只還原設定而缺少對應金鑰，已保存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
+- **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
 - **停止服務：** `make docker-down`。
 
 ### 選用的 UI 啟動權杖（共用主機與跳板主機）
 
 本機 loopback 的工作台預設不需登入。若部署在共用主機或跳板主機上，可為 `pcap-hunter-ui` 啟用選用的 Jupyter 風格啟動權杖：
 
-1. 在 `docker-compose.yml` 中取消 `PCAP_HUNTER_UI_AUTH: token` 的註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選密鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器。請勿使用 `docker compose restart`，該指令會保留舊的容器環境變數。
-2. 從 `pcap-hunter-ui` 容器的啟動記錄中取得 `http://localhost:8501/?token=...` 啟動網址（若使用 `PCAP_HUNTER_UI_TOKEN`，則開啟 `/?token=<自選密鑰>`）。
+1. 在 `docker-compose.yml` 中取消 `PCAP_HUNTER_UI_AUTH: token` 的註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選金鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器。請勿使用 `docker compose restart`，該指令會保留舊的容器環境變數。
+2. 從 `pcap-hunter-ui` 容器的啟動記錄中取得 `http://localhost:8501/?token=...` 啟動網址（若使用 `PCAP_HUNTER_UI_TOKEN`，則開啟 `/?token=<自選金鑰>`）。
 3. 透過本機連接埠轉送開啟該網址。伺服器會將權杖交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie，並從網址列移除權杖；之後所有 `/api/ui/*` 請求都需要該 Cookie。
-4. **重複使用與輪替：** 交換 Cookie 並**不會**消耗該權杖——只要該密鑰仍有效，啟動網址即可**重複使用**，因此請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重新啟動或重建 `pcap-hunter-ui` 都會產生新的隨機啟動權杖；使用 `PCAP_HUNTER_UI_TOKEN` 時，啟動密鑰會維持不變，直到修改環境變數並執行 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，內部工作階段 Cookie 密鑰都會在每次 UI 重啟時輪替）。
+4. **重複使用與輪替：** 交換 Cookie 並**不會**消耗該權杖——只要該金鑰仍有效，啟動網址即可**重複使用**，因此請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重新啟動或重建 `pcap-hunter-ui` 都會產生新的隨機啟動權杖；使用 `PCAP_HUNTER_UI_TOKEN` 時，啟動金鑰會維持不變，直到修改環境變數並執行 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，內部工作階段 Cookie 金鑰都會在每次 UI 重啟時輪替）。
 
 若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台。`make run` 啟動的是舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
 
@@ -45,7 +45,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 
 將 `.pcap` 或 `.pcapng` 檔案拖曳到 **Analyze**，或使用檔案選擇器。
 
-- **串流上傳與上限：** 工作台會向伺服器取得目前的容量上限——預設為**單檔 2 GiB**（`PCAP_HUNTER_API_MAX_PCAP_BYTES`）、**最多 50 個非空白檔案**、**每批總計 5 GiB**（`UPLOAD_MAX_BATCH_BYTES`）。超過上限的請求會先透過 `Content-Length` 提早拒絕，並在串流過程中再次檢查。工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）皆會將請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp`（`TMPDIR=/app/upload-tmp`）中另外暫存第二份副本。請確保實際資料目的地（`./data` 或 `PCAP_HUNTER_DATA_BIND`）有足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決工作台或 `POST /api/v1/pcaps` 的資料綁定掛載已滿問題。（相對地，限案件範圍的代理程式擷取提交端點 `POST /api/v1/agent/captures` 使用 FastAPI `UploadFile`／`request.form()`，會先透過 Starlette 暫存至 `TMPDIR=/app/upload-tmp` 再複製至 `./data/uploads`，上限為 **100 MiB**。）
+- **串流上傳與上限：** 工作台會向伺服器取得目前的容量上限——預設為**單檔 2 GiB**（`PCAP_HUNTER_API_MAX_PCAP_BYTES`）、**最多 50 個非空白檔案**、**每批總計 5 GiB**（`UPLOAD_MAX_BATCH_BYTES`）。超過上限的請求會先透過 `Content-Length` 提早拒絕，並在串流過程中再次檢查。工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）皆會將請求區塊**直接**串流寫入預設目錄 `./data/api_uploads`（Compose 容器內為 `/app/data/api_uploads`）。若以獨立伺服器執行，可在其環境中設定 `PCAP_HUNTER_API_UPLOADS_DIR`。使用 Compose 時，請在 UI 和 API 服務中設定相同的容器路徑，並透過共用掛載讓工作服務能從相同路徑讀取檔案。請參考[自訂 Compose 上傳目錄的範例](README.md#自訂-compose-上傳目錄)，並確認目的地有足夠的可用空間。代理程式擷取提交端點 `POST /api/v1/agent/captures` 則先由 Starlette 解析 multipart 請求。較小的檔案暫存在記憶體，較大的檔案寫到 `TMPDIR`（Compose 容器內為 `/app/upload-tmp`）。複製到上傳目錄時，檔案大小上限為 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 與 **100 MiB** 中較小的值。先前的暫存檔可能超過此上限，請另外預留暫存空間。
 - **格式驗證與失敗回滾：** 系統會檢查每個檔案的 `.pcap`／`.pcapng` magic bytes；若串流寫入、大小或數量驗證、magic bytes 檢查或排入佇列失敗，該批次已建立的檔案會一併刪除，暫時建立的案件也會移除。加入多個檔案時，系統會建立一個批次案件，並為每個檔案建立工作；如果部分工作失敗，只有已完成的工作會提供結果。
 - **容器內路徑：** 也可以輸入**容器內路徑**並選取 **Add path**。在標準 Docker 設定中，請把擷取檔放在主機掛載的 `./data` 目錄下，然後使用其 `/app/data/...` 路徑；伺服器只接受允許的擷取目錄內、可讀取的 PCAP/PCAPNG 檔案。上傳檔案與容器路徑必須分批提交。未掛載到容器的主機路徑無法直接使用。
 
@@ -55,7 +55,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 
 ### 對外連線政策（Egress policy）
 
-新分析預設採用 **Offline** 政策，避免在分析未受信任的擷取檔時，意外將封包中的 IP、網域或內容外洩至外部 DNS、OSINT 或雲端 AI 服務。您可以在 **Settings** 設定預設值（`cfg_egress_policy`），或在 **Analyze → Upload & configure** 針對單次提交覆寫。
+新分析預設採用 **Offline** 政策，避免在分析未受信任的擷取檔時，意外將封包中的 IP、網域或內容外洩至外部 DNS、OSINT 或雲端 AI 服務。您可以在 **Settings** 儲存政策（`cfg_egress_policy`），並在 **Analyze → Upload & configure** 選擇這次提交的政策。工作執行時，工作程序會套用提交時選擇的政策與當時已儲存的政策中較嚴格的一項。若未儲存政策，工作程序會查閱環境變數 `PCAP_HUNTER_EGRESS_POLICY`。例如，已儲存的政策若為 **Offline**，即使提交時選擇 **Full**，仍會以 **Offline** 執行。
 
 | 政策 | 反向 DNS（PTR） | OSINT 情資豐富化 | 雲端 AI／訂閱模式 CLI | 本機 LLM（loopback／`host.docker.internal`／RFC1918／ULA） |
 | --- | --- | --- | --- | --- |
@@ -119,7 +119,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 **Settings → Data & retention** 只顯示保留數量，不提供刪除功能。自動清理分別在兩個不同位置觸發：
 
 - **整合 API 每小時清理（僅限 `pcap-hunter-api`）：** 每小時保留期限掃描**僅**由整合 API 的生命週期排程。若為**純 UI 部署**（例如 `make run-web` 或僅啟動 `pcap-hunter-ui` 而未啟動 `pcap-hunter-api`），舊的上傳擷取檔、快取 PDF、已完成工作與過期案件**不會**有每小時自動清理，只會執行分析管道的單次執行目錄清理。
-- **分析管道單次執行目錄清理（每次 Zeek／酬載提取執行時）：** 獨立於 API 清理之外，每次啟用 Zeek 的分析都會清除超過 7 天的原始單次執行 Zeek log 目錄，每次啟用酬載提取的分析都會清除超過 `PCAP_HUNTER_CARVED_TTL_DAYS` 的提取目錄。
+- **分析管道單次執行目錄清理（每次 Zeek／酬載提取執行時）：** 獨立於 API 清理之外，每次啟用 Zeek 的分析都會清除超過 7 天的原始單次執行 Zeek log 目錄，每次啟用酬載提取的分析都會清除超過保存期限的提取目錄。在 Compose 中，請在 `pcap-hunter-api` 和 `pcap-hunter-jobs` 設定相同的 `PCAP_HUNTER_CARVED_TTL_DAYS`。
 
 將下列任一可設定的 TTL 環境變數設為 `0`，即可永久保留該類別（Zeek 單次執行目錄則固定為 7 天）：
 
@@ -131,13 +131,13 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 | 原始單次執行 Zeek log 目錄 | *（固定 7 天）* | `7` 天 | 下次啟用 Zeek 的分析 | **不會**被 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 保留——不論該旗標是否啟用，每次執行 Zeek 時皆會清除超過 7 天的原始目錄。持久化案件證據（含 JA3 紀錄與 Zeek 顯示樣本）仍留在 SQLite。 |
 | 快取 PDF 與已完成工作 | `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`／`PCAP_HUNTER_API_JOB_TTL_DAYS` | `30` 天 | API 每小時清理 | 快取 PDF 可依需要重新產生。純 UI 部署不會自動清理。 |
 
-在 Docker Compose 部署中，`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 只保護 **SQLite 中的已保存案件**（即使設定了 `PCAP_HUNTER_CASE_TTL_DAYS`），並**不會**阻止磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔過期清除。若要明確刪除案件，具有 `full` 權限的維運人員可呼叫經驗證的整合 API `DELETE /api/v1/cases/{case_id}`。若該案件有正在執行的工作，會回傳 HTTP `409` 阻止刪除；否則端點會先刪除案件的資料庫紀錄，並回傳 HTTP `204` 確認**資料庫刪除完成**。隨後的磁碟檔案清理採**盡力而為（best effort）**模式：系統會嘗試刪除 `data/uploads/` 下的上傳擷取檔（`<case_id>.pcap` 與 `<case_id>_<n>.pcap|pcapng`）、快取 PDF（`data/reports/<case_id>.pdf` 與 `.pdf.findings`），以及符合名稱的 `data/zeek/<case_id>_<hex8>/` 與 `data/carved/<case_id>_<hex8>/` 執行目錄。回傳 `204` 並不保證所有檔案都已自磁碟移除（例如權限不足時可能殘留），而透過既有容器路徑提交的擷取檔（`POST /api/ui/paths`）亦不在此清理範圍內。操作前請閱讀[案件刪除規格](../API.md#case-management)。代理程式憑證不能刪除案件。
+在 Docker Compose 部署中，`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 只保護 **SQLite 中的已保存案件**（即使設定了 `PCAP_HUNTER_CASE_TTL_DAYS`），並**不會**阻止磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔過期清除。若要明確刪除案件，具有 `full` 權限的維運人員可呼叫經驗證的整合 API `DELETE /api/v1/cases/{case_id}`。若該案件有正在執行的工作，會回傳 HTTP `409` 阻止刪除；否則端點會先刪除案件的資料庫紀錄，並回傳 HTTP `204` 確認**資料庫刪除完成**。隨後的磁碟檔案清理採**盡力而為（best effort）**模式：系統會嘗試刪除上傳目錄下的擷取檔（預設為 `data/api_uploads/`，可用 `PCAP_HUNTER_API_UPLOADS_DIR` 調整）（`<case_id>.pcap` 與 `<case_id>_<n>.pcap|pcapng`）、快取 PDF（`data/reports/<case_id>.pdf` 與 `.pdf.findings`），以及符合名稱的 `data/zeek/<case_id>_<hex8>/` 與 `data/carved/<case_id>_<hex8>/` 執行目錄。回傳 `204` 並不保證所有檔案都已自磁碟移除（例如權限不足時可能殘留），而透過既有容器路徑提交的擷取檔（`POST /api/ui/paths`）亦不在此清理範圍內。操作前請閱讀[案件刪除規格](../API.md#case-management)。代理程式憑證不能刪除案件。
 
 ## 報告與匯出
 
 **Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。
 
-- **Download PDF：** 會以**該案件最新的一筆分析**產生或取得快取的 PDF；若先前在 Investigate 選了較舊的分析，下載前請核對案件。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。圖表繪製在獨立工作程序中執行，總時間預算為 60 秒（單張圖表上限 30 秒）；若任何圖表繪製失敗、逾時，或獨立安裝環境缺少無頭瀏覽器，PDF 仍會正常產生，並在文件中加入明確的**圖表省略說明**，標示省略數量與原因。
+- **Download PDF：** 會以**該案件最新的一筆分析**產生或取得快取的 PDF；若先前在 Investigate 選了較舊的分析，下載前請核對案件。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。PDF 產生器會直接嵌入 SVG 圖表。若有圖表轉換成 SVG 時失敗，**視覺化總覽（Visual Overview）** 會顯示省略的圖表數量，報告的其他內容仍可產生。
 - **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。
 - **MITRE 與整合 API 匯出：** **Investigate → MITRE ATT&CK → Exports** 提供 ATT&CK Navigator 圖層與技術證據 JSON。獨立的[整合 API](../API.md#ioc-feed) 另提供 JSON、CSV 與 STIX 格式的 IOC feed（包含檔案雜湊）。
 
@@ -164,11 +164,11 @@ OpenAI 與 Anthropic 的 **Subscription** 模式使用您已登入的 `codex` �
 | 現象 | 檢查與處理方式 |
 | --- | --- |
 | 升級後 OSINT、rDNS 或雲端 AI 被略過 | 新分析預設採用 **Offline** 對外連線政策。請在 **Settings** 或 **Analyze → Upload & configure** 改選 **Intel only**（rDNS + OSINT）或 **Full**（另開放雲端 AI）。 |
-| 要求輸入啟動權杖，或 `/api/ui/*` 回傳 `401` | 已啟用 `PCAP_HUNTER_UI_AUTH=token` 或 `PCAP_HUNTER_UI_TOKEN`。請開啟 `pcap-hunter-ui` 啟動記錄中的可重複使用 `/?token=...` 網址（或自選密鑰）以建立工作階段 Cookie；若剛修改 `docker-compose.yml`，請以 `docker compose up -d pcap-hunter-ui` 重建容器。 |
+| 要求輸入啟動權杖，或 `/api/ui/*` 回傳 `401` | 已啟用 `PCAP_HUNTER_UI_AUTH=token` 或 `PCAP_HUNTER_UI_TOKEN`。請開啟 `pcap-hunter-ui` 啟動記錄中的可重複使用 `/?token=...` 網址（或自選金鑰）以建立工作階段 Cookie；若剛修改 `docker-compose.yml`，請以 `docker compose up -d pcap-hunter-ui` 重建容器。 |
 | 顯示 Tool check needed，或缺少封包／Zeek 階段 | 開啟 **Settings → Tools & YARA**。主機安裝可執行 `make doctor`，或使用內含工具的受支援 Docker 映像檔。解讀結果前請檢查 **Coverage & gaps**。 |
-| 上傳遭到拒絕 | 確認副檔名為 `.pcap`／`.pcapng`、檔案非空且格式有效、未超過伺服器上限（預設單檔 2 GiB、每批 5 GiB、50 個檔案），並確認實際資料目的地（`./data` 或 `PCAP_HUNTER_DATA_BIND`）有足夠可用空間（上傳直接串流寫入 `./data/uploads`，擴充 `pcap-hunter-upload-tmp` 無法解決資料目錄已滿的問題）。Linux 主機請確認綁定路徑對 `uid 1000` 可寫入（例如 `sudo chown -R 1000:1000 <綁定路徑>` 或等效授權）。使用路徑提交時，必須是容器**內部**可見且允許的路徑。 |
+| 上傳遭到拒絕 | 確認副檔名為 `.pcap`／`.pcapng`、檔案非空且格式有效、未超過伺服器上限（預設單檔 2 GiB、每批 5 GiB、50 個檔案），並確認上傳目錄有足夠可用空間（預設為 `./data/api_uploads`，可用 `PCAP_HUNTER_API_UPLOADS_DIR` 調整）。Linux 主機請確認綁定路徑對 `uid 1000` 可寫入（例如 `sudo chown -R 1000:1000 <綁定路徑>` 或等效授權）。使用路徑提交時，必須是容器**內部**可見且允許的路徑。 |
 | 分析完成但出現 `job_deadline` 警告 | 分析超過 `JOB_DEADLINE_SECONDS`（預設 1,800 秒）。已取得的結果會部分保存；可改用較低封包上限（**Fast triage**／**Balanced**）或調高 `JOB_DEADLINE_SECONDS`。 |
 | 工作失敗或磁碟空間不足 | 查看 **Analyze → Run queue** 的個別失敗原因，並檢查 `./data`（或 `PCAP_HUNTER_DATA_BIND`）、Docker 儲存空間及 `pcap-hunter-upload-tmp`（工具暫存空間）。手動清理前，先匯出需要保留的案件資料。 |
-| 還原後已保存的 API 金鑰無法讀取 | 請確認在停止 UI 與 API 服務的狀態下，同時備份並還原了 `pcap-hunter-home` 與 `pcap-hunter-config-keys` 兩個 volume。 |
+| 還原後已保存的 API 金鑰無法讀取 | 確認 `pcap-hunter-home` 與 `pcap-hunter-config-keys` 來自同一份備份，並依上方的服務停止與還原步驟操作。 |
 | 無法連接 LLM | 可先關閉選用的 AI 報告，執行確定性的分析。LM Studio 須啟動伺服器並核對 Docker 主機 URL；雲端金鑰須核對端點、模型、金鑰，並將對外連線政策設為 **Full**；訂閱模式須啟動主機橋接程式、設為 **Full** 政策，並使用 **Check subscription**。 |
 | 無法下載 PDF 或圖表被省略 | 使用內含 PDF 函式庫的 Docker 執行環境，或檢查主機的 WeasyPrint／Pango 安裝。若有 SVG 圖表轉譯失敗，視覺化總覽會顯示省略數量。案件必須有已完成且保存的分析。 |

@@ -188,6 +188,18 @@ def test_repository_documentation_has_no_broken_links():
     assert broken == [], "\n".join(checker.format_broken_link(item, checker.REPO_ROOT) for item in broken)
 
 
+def test_scratch_docs_are_excluded_even_when_reviews_are_included(tmp_path: Path):
+    scratch = tmp_path / "docs" / "superpowers" / "plans"
+    scratch.mkdir(parents=True)
+    (scratch / "plan.md").write_text("[Scratch link](missing.md)\n", encoding="utf-8")
+    reviews = tmp_path / "docs" / "reviews"
+    reviews.mkdir()
+    (reviews / "review.md").write_text("[Review link](missing.md)\n", encoding="utf-8")
+
+    assert checker.check_repository(tmp_path) == []
+    assert [link.source for link in checker.check_repository(tmp_path, include_reviews=True)] == [reviews / "review.md"]
+
+
 def test_docker_test_stage_and_dockerignore_expose_doc_and_openapi_inputs():
     dockerignore_lines = [
         line.strip()
@@ -196,6 +208,7 @@ def test_docker_test_stage_and_dockerignore_expose_doc_and_openapi_inputs():
     ]
     assert "docs/" not in dockerignore_lines
     assert "!docs/**/*.md" in dockerignore_lines
+    assert dockerignore_lines.index("docs/superpowers/**") > dockerignore_lines.index("!docs/**/*.md")
     assert "!docs/api/openapi.json" in dockerignore_lines
     assert "!docs/api/ui-openapi.json" in dockerignore_lines
     assert "!docs/images/workbench-v3/*.png" in dockerignore_lines

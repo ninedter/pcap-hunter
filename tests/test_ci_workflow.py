@@ -164,14 +164,21 @@ def test_web_e2e_uses_the_ci_python_environment_and_runs_playwright() -> None:
     python = next(step for step in steps if '"$RUNNER_TEMP/e2e-venv/bin/python"' in step.get("run", ""))
     chromium = next(step for step in steps if step.get("run") == "npx playwright install --with-deps chromium")
     smoke = next(step for step in steps if step.get("run") == "npm run test:e2e")
-    for step in (build, python, chromium, smoke):
+    disable_docker = next(
+        step for step in steps if "systemctl stop docker.socket docker.service" in step.get("run", "")
+    )
+    for step in (build, python, chromium, disable_docker, smoke):
         _assert_normal_step(step)
     assert all(step.get("working-directory") == "web" for step in (build, chromium, smoke))
     assert {"npm ci", "npm run build:web"} <= set(_executable_lines(build["run"]))
     assert '"$uv" venv --python 3.13 "$RUNNER_TEMP/e2e-venv"' in _executable_lines(python["run"])
     assert "--require-hashes -r requirements-test.lock" in python["run"]
+    assert {"test ! -e /var/run/docker.sock", "test ! -L /var/run/docker.sock"} <= set(
+        _executable_lines(disable_docker["run"])
+    )
     assert smoke["env"]["PCAP_HUNTER_PYTHON"] == "${{ runner.temp }}/e2e-venv/bin/python"
-    assert all(steps.index(step) < steps.index(smoke) for step in (build, python, chromium))
+    assert smoke["env"]["PCAP_HUNTER_CAPTURE_EXECUTION"] == "in-process"
+    assert all(steps.index(step) < steps.index(smoke) for step in (build, python, chromium, disable_docker))
 
 
 def test_python_fast_job_covers_contracts_and_fast_python_subset() -> None:

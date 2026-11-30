@@ -286,7 +286,7 @@ files and case. A queued job that later fails to save evidence reports
 `evidence_persistence_failed`.
 
 ```bash
-PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api  # socket-free host dev on :8000
+make run-api  # socket-free host dev on :8000
 make smoke-api   # end-to-end smoke test against the local API
 ```
 
@@ -482,7 +482,7 @@ Include any separate upload mount in the data backup.
 > **This is not the supported production path for the v3 workbench.** **Docker
 > (Option A)** — or a [prebuilt GHCR image](docs/install-prebuilt-image.md) — is
 > the supported way to run the React workbench shown in the visual tour.
-> For socket-free host development, use `PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-web` (needs
+> For socket-free host development, use `make run-web` (needs
 > Node.js/npm on top of this install; see [Make targets](#make-targets)).
 >
 > **Streamlit is an optional legacy extra:** the legacy Streamlit UI (`make run`,
@@ -603,7 +603,7 @@ For development on a socket-free host, or to run the optional legacy UI:
 
 ```bash
 make run         # LEGACY Streamlit interface, after python3 scripts/install.py
-PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-web  # v3 host development without Docker
+make run-web  # v3 host development without Docker
 ```
 
 ---
@@ -643,9 +643,10 @@ accessible to the local Docker daemon. Set `PCAP_HUNTER_JOB_INPUT_STAGING` to
 use a separate input directory. If the parser cannot start, the job fails
 without switching to host parsing.
 
-For socket-free host development, set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`
-on the jobs process or the server that embeds it. This mode rejects a Docker
-socket at startup and before parsing. The legacy Streamlit analysis path and
+For socket-free host development, `make run-web`, `make run-jobs`, `make run-api`
+and `make run-api-dev` set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`. For direct
+launches, set it on the jobs process or the server that embeds it. This mode
+rejects a Docker socket at startup and before parsing. The legacy Streamlit analysis path and
 the offline `pcap-hunter analyze <capture.pcap>` command also require a
 socket-free environment. The command writes JSON to stdout and does not save
 a case. Install the CLI with `pip install -e .`.

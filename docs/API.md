@@ -56,11 +56,11 @@ PCAP_HUNTER_CAPTURE_EXECUTION=in-process uvicorn app.api.app:create_app --factor
 Or with the Makefile:
 
 ```bash
-PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api       # 127.0.0.1:8000
-PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api-dev   # --reload + debug logging
+make run-api       # 127.0.0.1:8000
+make run-api-dev   # --reload + debug logging
 ```
 
-These host examples explicitly enable parsing in the worker process. The default
+These socket-free host examples enable parsing in the worker process. The default
 uses a network-disabled Docker parser per capture. See the jobs configuration for
 standalone Docker workers. [Running the Jobs Service](../README.md#running-the-jobs-service)
 

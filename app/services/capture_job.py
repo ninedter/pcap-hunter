@@ -48,6 +48,8 @@ from app.services.capture_transfer import (
 )
 from app.services.job_container import (
     Docker,
+    DockerError,
+    DockerUnavailable,
     bind_job_mounts,
     container_spec,
     job_container,
@@ -70,6 +72,13 @@ POLL_SECONDS = 0.2
 PARSE_CHECKPOINTS = {"pyshark_pass": "pyshark-pass.json", "zeek": "zeek-parse.json"}
 RESULT_CANDIDATES = ("result.json", "parsed.json", *PARSE_CHECKPOINTS.values(), "packet-count.json")
 logger = logging.getLogger(__name__)
+
+
+class CaptureConfigurationError(ValueError):
+    """An operator-facing configuration error safe to store in the job."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"{detail} For socket-free host development, set PCAP_HUNTER_CAPTURE_EXECUTION=in-process.")
 
 
 def capture_execution(mode: str | None = None) -> str:
@@ -131,15 +140,60 @@ def _copy_snapshot(source: Path, target: Path, deadline: JobDeadline) -> Capture
     return None
 
 
-def _daemon_source(docker: Docker, mount: dict, staging: Path, volume: str | None) -> None:
-    if volume:
-        location = docker.json("GET", "/volumes/" + quote(volume, safe=""))["Mountpoint"]
-        mount["Source"] = str(Path(location) / Path(mount["Source"]).relative_to(staging.resolve()))
+def _volume_root(docker: Docker, setting: str) -> Path | None:
+    if not (volume := os.environ.get(setting)):
+        return None
+    try:
+        info = docker.json("GET", "/volumes/" + quote(volume, safe=""))
+    except DockerError as exc:
+        raise CaptureConfigurationError(f"Set {setting} to an existing Docker staging volume.") from exc
+    location = info.get("Mountpoint") if isinstance(info, dict) else None
+    if not isinstance(location, str) or not Path(location).is_absolute():
+        raise CaptureConfigurationError(f"Set {setting} to a Docker staging volume with a valid mountpoint.")
+    return Path(location)
 
 
 def _docker() -> Docker:
     socket_path = os.environ.get("PCAP_HUNTER_DOCKER_SOCKET")
     return Docker(socket_path) if socket_path else Docker()
+
+
+def _parser_image(docker: Docker, image: str) -> tuple[str, str]:
+    try:
+        inspected = docker.json("GET", "/images/" + quote(image, safe="") + "/json")
+        info = docker.json("GET", "/info")
+    except DockerUnavailable as exc:
+        raise CaptureConfigurationError(
+            "Cannot reach Docker for isolated parsing. Check PCAP_HUNTER_DOCKER_SOCKET and Docker access."
+        ) from exc
+    except DockerError as exc:
+        raise CaptureConfigurationError(
+            "Check Docker access and set PCAP_HUNTER_JOB_IMAGE to a trusted local PCAP Hunter runtime image."
+        ) from exc
+    image_id = inspected.get("Id") if isinstance(inspected, dict) else None
+    architecture = inspected.get("Architecture") if isinstance(inspected, dict) else None
+    if (
+        not isinstance(image_id, str)
+        or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id)
+        or inspected.get("Os") != "linux"
+        or architecture not in ("amd64", "arm64")
+    ):
+        raise CaptureConfigurationError("PCAP_HUNTER_JOB_IMAGE must resolve to a Linux amd64 or arm64 runtime image.")
+    security = info.get("SecurityOptions") if isinstance(info, dict) else None
+    if not isinstance(security, list) or not any(
+        isinstance(option, str) and option.startswith("name=seccomp,") and "unconfined" not in option
+        for option in security
+    ):
+        raise CaptureConfigurationError("Enable Docker's default seccomp profile for isolated parsing.")
+    return image_id, f"linux/{architecture}"
+
+
+def _staging_directory(value: str | Path | None, setting: str) -> Path:
+    if value is not None and str(value).strip():
+        directory = Path(value)
+        if directory.is_dir() and os.access(directory, os.W_OK | os.X_OK):
+            return directory
+    raise CaptureConfigurationError(f"Set {setting} to an existing, writable private staging directory.")
 
 
 def _upload_staging(staging: Path) -> UploadStaging:
@@ -309,22 +363,19 @@ def run_capture_job(
         phase.done("Skipped: job deadline reached")
         return partial
 
-    docker = _docker()
-    image = docker.json("GET", "/images/" + quote(os.environ["PCAP_HUNTER_JOB_IMAGE"], safe="") + "/json")
-    platform = "linux/" + image["Architecture"]
-    if image["Os"] != "linux" or platform not in {"linux/amd64", "linux/arm64"}:
-        raise ValueError("Unsupported job image platform")
-    info = docker.json("GET", "/info")
-    if not any(s.startswith("name=seccomp,") and "unconfined" not in s for s in info["SecurityOptions"]):
-        raise ValueError("Docker's default seccomp policy is required")
+    image = os.environ.get("PCAP_HUNTER_JOB_IMAGE", "")
+    if not image.strip():
+        raise CaptureConfigurationError("Set PCAP_HUNTER_JOB_IMAGE to a trusted local PCAP Hunter runtime image.")
 
-    staging = staging or Path(os.environ["PCAP_HUNTER_JOB_STAGING"])
+    staging = _staging_directory(staging or os.environ.get("PCAP_HUNTER_JOB_STAGING"), "PCAP_HUNTER_JOB_STAGING")
     attempts = _upload_staging(staging)
-    input_staging = attempts.input_root
-    result_volume = os.environ.get("PCAP_HUNTER_JOB_STAGING_VOLUME")
-    input_volume = os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME") or (
-        result_volume if input_staging == staging else None
-    )
+    input_staging = _staging_directory(attempts.input_root, "PCAP_HUNTER_JOB_INPUT_STAGING")
+    docker = _docker()
+    image_id, platform = _parser_image(docker, image)
+    result_root = _volume_root(docker, "PCAP_HUNTER_JOB_STAGING_VOLUME")
+    input_root = _volume_root(docker, "PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME")
+    if input_root is None and input_staging == staging:
+        input_root = result_root
     attempts.reconcile(docker)
     with attempts.attempt() as (attempt, uploads, result_dir), ExitStack() as checkpoints:
         output = result_dir / "results"
@@ -358,11 +409,13 @@ def run_capture_job(
         # Bind only this leaf. The private parent prevents access by other host users.
         output.chmod(0o733)
         mounts = bind_job_mounts(capture, uploads, output)
-        _daemon_source(docker, mounts[0], input_staging, input_volume)
-        _daemon_source(docker, mounts[1], staging, result_volume)
+        if input_root is not None:
+            mounts[0]["Source"] = str(input_root / Path(mounts[0]["Source"]).relative_to(input_staging.resolve()))
+        if result_root is not None:
+            mounts[1]["Source"] = str(result_root / Path(mounts[1]["Source"]).relative_to(staging.resolve()))
         remaining = deadline.remaining_seconds()
         spec = container_spec(
-            image["Id"],
+            image_id,
             entrypoint=["python", "-m", "app.services.capture_job"],
             command=[
                 mounts[0]["Target"],

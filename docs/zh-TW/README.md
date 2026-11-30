@@ -439,6 +439,22 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 使用 **Settings → Data & retention** 分別管理 PCAP 資料、OSINT 快取與案件資料庫。
 
+API 每小時執行一次清理，三類資料可分別設定保存期限：已儲存案件預設永久保留
+（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天
+（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天
+（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。
+`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 會保留已儲存案件，但原始封包檔與提取檔案
+仍依各自的期限清理。若未設定新的封包檔或提取檔案期限，原有的
+`PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為
+預設值。快取 PDF 與已完成工作維持原有預設 30 天。
+
+在共用主機或跳板主機上，可取消 `docker-compose.yml` 的
+`PCAP_HUNTER_UI_AUTH: token` 註解並重新啟動 UI 服務。啟動日誌會列出一次性的
+`http://localhost:8501/?token=...` 網址；請透過本機連接埠轉送開啟。網址中的
+token 會交換成 HttpOnly、SameSite=Strict 的瀏覽器 Cookie，並從網址列移除。
+此後 `/api/ui` 請求都需要該 Cookie。也可在 UI 服務設定自選的
+`PCAP_HUNTER_UI_TOKEN`，再開啟 `/?token=<自選密鑰>` 一次。預設不啟用。
+
 ---
 
 ## 設定

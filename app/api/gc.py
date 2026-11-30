@@ -9,6 +9,7 @@ import shutil
 import time
 from datetime import datetime, timedelta
 
+from app import config as C
 from app.api.settings import APISettings
 from app.database.repository import CaseRepository
 
@@ -27,14 +28,23 @@ def gc_sweep(
         reports_dir = pathlib.Path(
             os.environ.get("PCAP_HUNTER_API_REPORTS_DIR") or os.environ.get("PCAP_HUNTER_REPORTS_DIR", "data/reports")
         )
-    pcaps_deleted = _gc_files(uploads_dir, settings.pcap_ttl_days)
-    artifacts_deleted = _gc_files(artifacts_dir, settings.artifact_ttl_days)
+    case_ttl = _retention_days("PCAP_HUNTER_CASE_TTL_DAYS", C.CASE_TTL_DAYS_DEFAULT)
+    capture_ttl = _retention_days(
+        "PCAP_HUNTER_CAPTURE_TTL_DAYS", getattr(settings, "pcap_ttl_days", C.CAPTURE_TTL_DAYS_DEFAULT)
+    )
+    carved_ttl = _retention_days(
+        "PCAP_HUNTER_CARVED_TTL_DAYS", getattr(settings, "artifact_ttl_days", C.CARVED_TTL_DAYS_DEFAULT)
+    )
+    cases_deleted = 0 if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1" else _gc_old_cases(repo, case_ttl)
+    pcaps_deleted = _gc_files(uploads_dir, capture_ttl)
+    artifacts_deleted = _gc_files(artifacts_dir, carved_ttl)
     # Cached PDFs are derived artifacts — reaping them is safe because the report
     # route regenerates on demand (cache-miss triggers a fresh render).
     pdfs_deleted = _gc_files(reports_dir, settings.artifact_ttl_days)
     jobs_deleted = _gc_old_jobs(repo, settings.job_ttl_days)
     orphaned_rows_deleted = _gc_orphaned_case_rows(repo)
     stats = {
+        "cases_deleted": cases_deleted,
         "pcaps_deleted": pcaps_deleted,
         "artifacts_deleted": artifacts_deleted,
         "pdfs_deleted": pdfs_deleted,
@@ -45,6 +55,44 @@ def gc_sweep(
     return stats
 
 
+def _retention_days(env_name: str, default: int) -> int:
+    """Read a nonnegative TTL; invalid values fail safe by preserving data."""
+    value = os.environ.get(env_name)
+    if value is None:
+        value = str(default)
+    try:
+        days = int(value)
+    except ValueError:
+        days = -1
+    if days < 0:
+        logger.warning("gc: invalid %s; keeping this data category", env_name)
+        return 0
+    return days
+
+
+def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
+    """Delete expired saved cases after excluding recently active work."""
+    if ttl_days == 0:
+        return 0
+    cutoff = (datetime.now() - timedelta(days=ttl_days)).isoformat()
+    conn = repo._get_conn()
+    try:
+        rows = conn.execute(
+            """SELECT c.id FROM cases c
+               WHERE datetime(c.updated_at) < datetime(?)
+                 AND NOT EXISTS (SELECT 1 FROM analyses a WHERE a.case_id=c.id
+                                 AND datetime(a.analyzed_at) >= datetime(?))
+                 AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.case_id=c.id
+                                 AND datetime(COALESCE(n.updated_at,n.created_at)) >= datetime(?))
+                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.case_id=c.id
+                                 AND j.status IN ('queued','running'))""",
+            (cutoff, cutoff, cutoff),
+        ).fetchall()
+    finally:
+        conn.close()
+    return sum(bool(repo.delete_case(row["id"])) for row in rows)
+
+
 def _gc_files(dir_path: pathlib.Path, ttl_days: int) -> int:
     """Remove expired entries directly under ``dir_path``.
 
@@ -52,7 +100,7 @@ def _gc_files(dir_path: pathlib.Path, ttl_days: int) -> int:
     directories (carve output now lives in ``data/carved/<run_id>/``).
     Symlinks are skipped so GC never follows a link out of the data dir.
     """
-    if not dir_path.exists():
+    if ttl_days == 0 or not dir_path.exists():
         return 0
     cutoff = time.time() - (ttl_days * 86400)
     count = 0
@@ -72,6 +120,8 @@ def _gc_files(dir_path: pathlib.Path, ttl_days: int) -> int:
 
 
 def _gc_old_jobs(repo: CaseRepository, ttl_days: int) -> int:
+    if ttl_days == 0:
+        return 0
     cutoff = (datetime.now() - timedelta(days=ttl_days)).isoformat()
     conn = repo._get_conn()
     try:

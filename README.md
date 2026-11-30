@@ -493,6 +493,16 @@ make docker-up   # v3 workbench in Docker (supported path) → http://localhost:
 Open `http://localhost:8501` in your browser. Docker is the supported way to run
 the v3 workbench described in this README.
 
+For a shared host or jump box, enable the optional UI launch token in the
+`pcap-hunter-ui` service: uncomment `PCAP_HUNTER_UI_AUTH: token` in
+`docker-compose.yml`, then restart that service. Its startup log prints a
+one-time `http://localhost:8501/?token=...` URL. Open that URL through a local
+port forward; the token is exchanged for an HttpOnly, SameSite=Strict browser
+cookie and removed from the address bar. The `/api/ui` routes then require
+the cookie. Alternatively set `PCAP_HUNTER_UI_TOKEN` to a chosen secret in the
+UI service environment and open `/?token=<your secret>` once. The default is
+off for the loopback Docker quick start. Keep the launch URL private.
+
 The two host-side alternatives are **not equivalent** to it:
 
 ```bash
@@ -518,6 +528,16 @@ Changed your LLM provider, model, or report language? Open **Reports** and click
 ### Data Management
 
 Use **Settings → Data & retention** to independently manage PCAP data, OSINT cache, and the Cases database.
+
+The API's hourly garbage collection uses separate retention windows. Saved
+cases default to forever (`PCAP_HUNTER_CASE_TTL_DAYS=0`); uploaded raw captures
+default to 7 days (`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`); carved files default to
+30 days (`PCAP_HUNTER_CARVED_TTL_DAYS=30`). Set any window to `0` to keep that
+category forever. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` keeps saved cases even if
+a case TTL is configured; capture and carved-file cleanup continues. Existing
+`PCAP_HUNTER_API_PCAP_TTL_DAYS` and `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` remain
+fallbacks when the corresponding new variable is unset. Cached PDFs and
+finished jobs retain their existing 30-day defaults.
 
 ---
 

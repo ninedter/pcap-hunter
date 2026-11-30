@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta
 
+import pytest
+
+from app.api import app as api_app
 from app.api.feed import IOCFilter, query_iocs
 from app.api.gc import gc_sweep
 from app.api.settings import APISettings
@@ -242,3 +247,162 @@ def test_gc_sweeps_old_report_pdfs(tmp_path):
     assert not old_pdf.exists()
     assert not old_tmp.exists()
     assert fresh_pdf.exists()
+
+
+def test_gc_uses_independent_case_capture_and_carved_ttls(tmp_path, monkeypatch):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    repo.create_case(Case(id="old-case", title="saved analysis"))
+    repo.create_case(Case(id="new-case", title="recent analysis"))
+    old_time = (datetime.now() - timedelta(days=10)).timestamp()
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE cases SET updated_at=? WHERE id='old-case'",
+            (datetime.fromtimestamp(old_time).isoformat(),),
+        )
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    old_capture = uploads / "old.pcap"
+    old_capture.write_bytes(b"pcap")
+    carved = tmp_path / "carved"
+    carved.mkdir()
+    old_run = carved / "old-run"
+    old_run.mkdir()
+    (old_run / "payload.bin").write_bytes(b"payload")
+    os.utime(old_capture, (old_time, old_time))
+    os.utime(old_run, (old_time, old_time))
+
+    monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "5")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", "0")
+    monkeypatch.setenv("PCAP_HUNTER_CARVED_TTL_DAYS", "2")
+    stats = gc_sweep(repo, _settings(tmp_path), uploads, carved)
+
+    assert stats["cases_deleted"] == 1
+    assert repo.get_case("old-case") is None
+    assert repo.get_case("new-case") is not None
+    assert stats["pcaps_deleted"] == 0 and old_capture.exists()
+    assert stats["artifacts_deleted"] == 1 and not old_run.exists()
+
+
+def test_gc_preserve_saved_data_keeps_cases_but_reaps_raw_files(tmp_path, monkeypatch):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    repo.create_case(Case(id="saved-case", title="saved analysis"))
+    old_time = (datetime.now() - timedelta(days=10)).timestamp()
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE cases SET updated_at=? WHERE id='saved-case'",
+            (datetime.fromtimestamp(old_time).isoformat(),),
+        )
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    old_capture = uploads / "old.pcap"
+    old_capture.write_bytes(b"pcap")
+    os.utime(old_capture, (old_time, old_time))
+
+    monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
+    monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "1")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", "1")
+    stats = gc_sweep(repo, _settings(tmp_path), uploads, tmp_path / "carved")
+
+    assert stats["cases_deleted"] == 0
+    assert repo.get_case("saved-case") is not None
+    assert stats["pcaps_deleted"] == 1 and not old_capture.exists()
+
+
+def test_gc_zero_ttls_keep_cases_captures_and_carved_files(tmp_path, monkeypatch):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    repo.create_case(Case(id="saved-case", title="saved analysis"))
+    old_time = (datetime.now() - timedelta(days=10)).timestamp()
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE cases SET updated_at=? WHERE id='saved-case'",
+            (datetime.fromtimestamp(old_time).isoformat(),),
+        )
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    old_capture = uploads / "old.pcap"
+    old_capture.write_bytes(b"pcap")
+    carved = tmp_path / "carved"
+    carved.mkdir()
+    old_payload = carved / "payload.bin"
+    old_payload.write_bytes(b"payload")
+    for path in (old_capture, old_payload):
+        os.utime(path, (old_time, old_time))
+
+    monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "0")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", "0")
+    monkeypatch.setenv("PCAP_HUNTER_CARVED_TTL_DAYS", "0")
+    stats = gc_sweep(repo, _settings(tmp_path), uploads, carved)
+
+    assert stats["cases_deleted"] == 0 and repo.get_case("saved-case") is not None
+    assert stats["pcaps_deleted"] == 0 and old_capture.exists()
+    assert stats["artifacts_deleted"] == 0 and old_payload.exists()
+
+
+def test_gc_keeps_old_case_with_recent_analysis_or_active_job(tmp_path, monkeypatch):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    repo.create_case(Case(id="recent-analysis", title="recent analysis"))
+    repo.save_analysis(Analysis(case_id="recent-analysis", pcap_path="capture.pcap"))
+    repo.create_case(Case(id="active-job", title="active job"))
+    repo.create_job(Job(case_id="active-job", pcap_path="capture.pcap"))
+    old = (datetime.now() - timedelta(days=10)).isoformat()
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET updated_at=?", (old,))
+
+    monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "1")
+    stats = gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", tmp_path / "carved")
+
+    assert stats["cases_deleted"] == 0
+    assert repo.get_case("recent-analysis") is not None
+    assert repo.get_case("active-job") is not None
+
+
+def test_api_gc_loop_still_sweeps_raw_files_when_cases_are_preserved(tmp_path, monkeypatch):
+    from app.api import deps, gc
+
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    old_capture = uploads / "old.pcap"
+    old_capture.write_bytes(b"pcap")
+    old_time = (datetime.now() - timedelta(days=10)).timestamp()
+    os.utime(old_capture, (old_time, old_time))
+    monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", "1")
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(uploads))
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACTS_DIR", str(tmp_path / "carved"))
+    monkeypatch.setattr(deps, "get_repo", lambda: repo)
+    monkeypatch.setattr(api_app, "get_settings", lambda: _settings(tmp_path))
+    observed = []
+    real_sweep = gc.gc_sweep
+
+    def sweep(*args, **kwargs):
+        observed.append(real_sweep(*args, **kwargs))
+
+    async def stop_after_sweep(_seconds):
+        raise RuntimeError("stop_gc_test")
+
+    monkeypatch.setattr(gc, "gc_sweep", sweep)
+    monkeypatch.setattr(api_app.asyncio, "sleep", stop_after_sweep)
+    with pytest.raises(RuntimeError, match="stop_gc_test"):
+        asyncio.run(api_app._gc_loop())
+
+    assert observed[0]["pcaps_deleted"] == 1
+    assert not old_capture.exists()
+
+
+def test_negative_legacy_capture_ttl_preserves_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", raising=False)
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    capture = uploads / "old.pcap"
+    capture.write_bytes(b"pcap")
+    old_time = (datetime.now() - timedelta(days=10)).timestamp()
+    os.utime(capture, (old_time, old_time))
+
+    settings = replace(_settings(tmp_path), pcap_ttl_days=-1)
+    stats = gc_sweep(repo, settings, uploads, tmp_path / "carved")
+
+    assert stats["pcaps_deleted"] == 0
+    assert capture.exists()

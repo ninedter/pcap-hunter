@@ -15,6 +15,13 @@ ZEEK_DIR = DATA_DIR / "zeek"
 # Run dirs older than this window are pruned at the start of the next run.
 RUN_DIR_RETENTION_SECONDS = 7 * 24 * 3600  # 7 days
 
+# Hourly API garbage collection. Saved cases default to unlimited retention;
+# raw captures and carved payloads have independent expiry windows. A zero
+# value for any window disables that category's expiry.
+CASE_TTL_DAYS_DEFAULT = 0
+CAPTURE_TTL_DAYS_DEFAULT = 7
+CARVED_TTL_DAYS_DEFAULT = 30
+
 # LM Studio defaults
 LM_BASE_URL = os.getenv("LM_BASE_URL", "http://localhost:1234/v1")
 LM_API_KEY = os.getenv("LM_API_KEY", "lm-studio")

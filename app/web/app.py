@@ -13,6 +13,7 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -385,6 +386,8 @@ def _discover_llm_models(provider: str, *, base_url: str, api_key: str) -> list[
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    if app.state.generated_ui_token:
+        logger.warning("Workbench launch URL: http://localhost:8501/?token=%s", app.state.generated_ui_token)
     # Fails this service's jobs from a previous boot, re-dispatches its orphaned
     # queued jobs, and leaves the API process's live jobs alone.
     recover_jobs_at_boot(get_repo(), get_queue, role="web")
@@ -476,7 +479,13 @@ def _create_batch_case(names: list[str], *, path_submission: bool = False) -> Ca
 
 def create_app() -> FastAPI:
     app = FastAPI(title="PCAP Threat Hunting Workbench", docs_url=None, redoc_url=None, lifespan=_lifespan)
-    app.add_middleware(LocalWorkbenchMiddleware)
+    launch_token = os.environ.get("PCAP_HUNTER_UI_TOKEN") or None
+    generated_token = None
+    if launch_token is None and os.environ.get("PCAP_HUNTER_UI_AUTH", "").lower() == "token":
+        generated_token = secrets.token_urlsafe(32)
+        launch_token = generated_token
+    app.state.generated_ui_token = generated_token
+    app.add_middleware(LocalWorkbenchMiddleware, launch_token=launch_token)
     app.include_router(local_agent_router)
 
     @app.get("/healthz")

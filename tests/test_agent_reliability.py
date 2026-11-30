@@ -333,6 +333,40 @@ def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
     assert saved.capture_metrics["detectors"]["correlation"] == "available"
 
 
+@pytest.mark.parametrize(
+    ("perf", "valid"),
+    [
+        ({"yara_scan": {"wall_seconds": 0.25, "partial": True, "extra": "dropped field"}}, True),
+        ({"yara_scan": {"wall_seconds": 10**400}}, False),
+        ("bad block", False),
+    ],
+)
+def test_broker_saves_evidence_with_sanitized_optional_perf(broker, caplog, perf, valid):
+    repo, root, source, job = broker
+    success(
+        root,
+        source,
+        job.id,
+        result={
+            "packet_count": 1,
+            "features": {"flows": [], "artifacts": {"ips": ["192.0.2.1"]}},
+            "capture_metrics": {"perf": perf},
+        },
+    )
+    collect(repo)
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert saved.packet_count == 1
+    if valid:
+        stage = saved.capture_metrics["perf"]["stages"]["yara_scan"]
+        assert stage["wall_seconds"] == 0.25
+        assert stage["partial"] is True
+        assert "extra" not in stage
+    else:
+        assert "perf" not in saved.capture_metrics
+        assert "dropping invalid perf block" in caplog.text
+
+
 def test_agent_submission_then_collection_persists_broker_trusted_offline_run_profile(tmp_path, monkeypatch):
     from pathlib import Path
 

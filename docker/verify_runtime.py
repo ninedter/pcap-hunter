@@ -1,5 +1,6 @@
 """Fail the release build if a remediated native component regresses."""
 
+import importlib.util
 import json
 import os
 import re
@@ -56,6 +57,7 @@ def version_output(executable):
 
 
 def verify():
+    require(importlib.util.find_spec("streamlit") is None, "Legacy Streamlit must not be installed in runtime")
     require("ID=wolfi" in Path("/etc/os-release").read_text().splitlines(), "Unexpected runtime distribution")
     packages = {}
     for block in Path("/lib/apk/db/installed").read_text().split("\n\n"):

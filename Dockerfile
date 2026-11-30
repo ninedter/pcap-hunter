@@ -65,7 +65,7 @@ RUN npm run build:web
 
 FROM os-base AS runtime-base
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
- STREAMLIT_BROWSER_GATHER_USAGE_STATS=false PYTHONPATH=/app \
+ PYTHONPATH=/app \
  PATH="/opt/venv/bin:/opt/zeek/bin:/opt/wireshark/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
  LD_LIBRARY_PATH="/opt/zeek/lib:/opt/zeek/lib64:/opt/wireshark/lib" BROWSER_PATH=/opt/chrome/chrome-headless-shell
 RUN apk update && apk upgrade && apk add --no-cache python-3.13 pango cairo font-opensans 'libpcap>=1.10.7' libstdc++ openssl zlib glib libgcrypt pcre2 'c-ares>=1.34.9' 'libxml2>=2.15.4-r1' libxslt nghttp2 lz4 zstd libmaxminddb speexdsp zeromq \
@@ -87,7 +87,6 @@ RUN apk update && apk upgrade \
  && rm -rf /app/app
 WORKDIR /app
 COPY app/ ./app/
-COPY .streamlit/ ./.streamlit/
 COPY docker/verify_runtime.py docker/native-components.json /usr/share/pcap-hunter/
 COPY --from=web-builder /web/dist/client/ ./app/web/static/
 RUN ln -sf /opt/wireshark/bin/tshark /usr/bin/tshark \
@@ -109,6 +108,12 @@ RUN apk add --no-cache py3.13-pip
 COPY requirements-test.lock /tmp/requirements-test.lock
 RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-test.lock
 COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject.toml Makefile ./
+COPY --chown=runner:runner README.md CHANGELOG.md ./
+COPY --chown=runner:runner docs/API.md ./docs/API.md
+COPY --chown=runner:runner docs/zh-TW/README.md ./docs/zh-TW/README.md
+COPY --chown=runner:runner requirements*.txt requirements*.lock ./
+COPY --chown=runner:runner prototype-friendly-ui/package.json ./prototype-friendly-ui/package.json
+COPY --chown=runner:runner prototype-friendly-ui/package-lock.json ./prototype-friendly-ui/package-lock.json
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 # Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.

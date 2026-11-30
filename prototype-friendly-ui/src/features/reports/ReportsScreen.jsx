@@ -22,6 +22,9 @@ import { PageHeading } from "../../components/PageHeading.jsx";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { EgressReceipt } from "../../components/EgressControls.jsx";
 
+import { isPrivacyMode } from "../../privacy.js";
+import { ReportClaims } from "./ReportClaims.jsx";
+
 const ReportMarkdown = lazy(() => import("../../ReportMarkdown.jsx"));
 
 export function ReportsScreen({ workbench }) {
@@ -58,6 +61,7 @@ export function ReportsScreen({ workbench }) {
   };
 
   const dashboard = workbench.dashboard;
+  const analysisId = workbench.activeResourceId?.();
   const config = workbench.config || {};
   const provider = config.cfg_llm_provider || "Not configured";
   const llmKeys = getLlmFieldKeys(config);
@@ -145,6 +149,14 @@ export function ReportsScreen({ workbench }) {
               <Suspense fallback={<div role="status">Rendering report…</div>}>
                 <ReportMarkdown>{report}</ReportMarkdown>
               </Suspense>
+              {dashboard.llm_report && (
+                <ReportClaims
+                  key={JSON.stringify([analysisId, dashboard.llm_report.snapshot_id, dashboard.llm_report.claims])}
+                  report={dashboard.llm_report}
+                  analysisId={analysisId}
+                  privacyMode={isPrivacyMode(window.location.search)}
+                />
+              )}
             </div>
           </article>
           <aside className="report-sidebar">

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     import pandas as pd
 
-from app.ui.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
+from app.reports.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -171,6 +171,7 @@ class PDFReportGenerator:
     # intra-document links rely on them.
     SECTION_REGISTRY: tuple[tuple[str, str], ...] = (
         ("summary", "Executive Summary"),
+        ("llm-claims", "Evidence-Cited AI Claims"),
         ("charts", "Visual Overview"),
         ("correlations", "Threat Correlation Summary"),
         ("iocs", "Indicators of Compromise"),
@@ -231,6 +232,7 @@ class PDFReportGenerator:
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
+        cited_report: dict | None = None,
     ) -> PDFReport | None:
         """
         Generate a complete PDF report.
@@ -267,6 +269,7 @@ class PDFReportGenerator:
                 correlations=correlations,
                 geoip_data=geoip_data,
                 attack_timeline=attack_timeline,
+                cited_report=cited_report,
             )
 
             # Generate PDF with accurate page count
@@ -310,6 +313,7 @@ class PDFReportGenerator:
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
+        cited_report: dict | None = None,
     ) -> str:
         """Build the complete HTML document."""
         # --- Section assembly: render first, number after (see _h2). ---
@@ -322,6 +326,8 @@ class PDFReportGenerator:
 
         # Executive Summary (from LLM report)
         candidates.append(("summary", self._render_executive_summary(report_md)))
+        if cited_report:
+            candidates.append(("llm-claims", self._render_llm_claims_section(cited_report)))
 
         # Visual dashboard (charts embedded as PNG)
         if self.config.include_charts:
@@ -477,6 +483,45 @@ class PDFReportGenerator:
 <div class="page-break"></div>
 """
 
+    def _render_llm_claims_section(self, cited_report: dict) -> str:
+        """Render only resolved claims; escape every model and evidence value."""
+        from pydantic import ValidationError
+
+        from app.contracts.llm import CitedReport
+
+        try:
+            report = CitedReport.model_validate(cited_report)
+        except ValidationError:
+            logger.warning("Omitting invalid saved cited report from PDF")
+            return ""
+        rows = []
+        for claim in report.claims:
+            ids = ", ".join(self._escape(record_id) for record_id in claim.evidence_ids)
+            techniques = ", ".join(self._escape(item) for item in claim.techniques)
+            rows.append(
+                "<tr>"
+                f"<td>{self._escape(claim.statement)}</td>"
+                f"<td>{self._escape(claim.severity)}</td>"
+                f"<td>{self._escape(claim.confidence)}</td>"
+                f"<td class='hash'>{ids}</td>"
+                f"<td>{techniques}</td>"
+                "</tr>"
+            )
+        if not rows:
+            rows.append("<tr><td colspan='5'>No evidence-supported AI claims.</td></tr>")
+        return f"""
+<section id="llm-claims">
+    {self._h2("llm-claims")}
+    <p>Outcome: {self._escape(report.outcome)}. Snapshot: {self._escape(report.snapshot_id)}.
+    Rejected claims: {report.dropped_claims}.</p>
+    <table class="ioc-table">
+        <thead><tr><th>Claim</th><th>Severity</th><th>Confidence</th>
+        <th>Evidence IDs</th><th>Techniques</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
+    </table>
+</section>
+"""
+
     def _render_charts_section(
         self,
         features: dict,
@@ -501,7 +546,7 @@ class PDFReportGenerator:
 
         # 1) Protocol distribution — pie chart of packets per protocol
         try:
-            from app.ui.charts import plot_protocol_distribution
+            from app.reports.charts import plot_protocol_distribution
 
             proto_counts: dict[str, int] = {}
             for f in flows:
@@ -519,7 +564,7 @@ class PDFReportGenerator:
 
         # 2) Top talkers — stacked bar of top source/destination IPs and ports
         try:
-            from app.ui.charts import plot_top_n_charts
+            from app.reports.charts import plot_top_n_charts
 
             src_counts: dict[str, int] = {}
             dst_counts: dict[str, int] = {}
@@ -555,7 +600,7 @@ class PDFReportGenerator:
 
         # 3) Flow timeline — packets-per-minute over the capture window
         try:
-            from app.ui.charts import plot_flow_timeline
+            from app.reports.charts import plot_flow_timeline
 
             if flows:
                 fig = plot_flow_timeline(flows)
@@ -565,7 +610,7 @@ class PDFReportGenerator:
 
         # 4) Network graph — IP-to-IP connectivity
         try:
-            from app.ui.charts import plot_network_graph
+            from app.reports.charts import plot_network_graph
 
             if flows:
                 fig = plot_network_graph(flows)
@@ -575,7 +620,7 @@ class PDFReportGenerator:
 
         # 5) World map — geographic distribution of external IPs
         try:
-            from app.ui.charts import plot_world_map
+            from app.reports.charts import plot_world_map
 
             if geoip_data:
                 fig = plot_world_map(geoip_data)
@@ -594,7 +639,7 @@ class PDFReportGenerator:
         # 6) Attack timeline — ATT&CK-mapped events ordered by severity/time
         try:
             if attack_timeline:
-                from app.ui.charts import plot_attack_timeline
+                from app.reports.charts import plot_attack_timeline
 
                 fig = plot_attack_timeline(attack_timeline)
                 specs.append(ChartSpec(title="Attack Timeline", fig=fig, alt="Attack timeline", width=900, height=420))
@@ -1448,6 +1493,7 @@ def generate_pdf_report(
     correlations: list | None = None,
     geoip_data: list | None = None,
     attack_timeline: list | None = None,
+    cited_report: dict | None = None,
 ) -> PDFReport | None:
     """
     Convenience function to generate a PDF report.
@@ -1478,4 +1524,5 @@ def generate_pdf_report(
         correlations=correlations,
         geoip_data=geoip_data,
         attack_timeline=attack_timeline,
+        cited_report=cited_report,
     )

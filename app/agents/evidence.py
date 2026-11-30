@@ -59,7 +59,18 @@ class EvidenceService:
     def _missing():
         raise HTTPException(404, "snapshot_not_found")
 
-    def query(self, analysis, actor, *, kind="evidence", limit=100, cursor=None, snapshot_id=None, **filters):
+    def query(
+        self,
+        analysis,
+        actor,
+        *,
+        kind="evidence",
+        limit=100,
+        cursor=None,
+        snapshot_id=None,
+        order_by_severity=False,
+        **filters,
+    ):
         if kind not in {"evidence", "flows"} or not 1 <= limit <= 200:
             raise HTTPException(422, "invalid_evidence_query")
         columns = {
@@ -89,7 +100,10 @@ class EvidenceService:
                     raise HTTPException(422, "UTC_or_offset_flow_time_required") from None
         if "start" in filters and "end" in filters and filters["start"] > filters["end"]:
             raise HTTPException(422, "invalid_flow_time_range")
-        binding = digest([actor, analysis.id, kind, filters])
+        binding_parts = [actor, analysis.id, kind, filters]
+        if order_by_severity:
+            binding_parts.append("severity")
+        binding = digest(binding_parts)
         offset = 0
         if cursor:
             try:
@@ -115,7 +129,7 @@ class EvidenceService:
             clauses.append(columns[name] + operator + "?")
             params.append(value)
         where = " AND ".join(clauses)
-        total, rows = self._page(where, params, limit, offset)
+        total, rows = self._page(where, params, limit, offset, order_by_severity=order_by_severity)
         items, size = [], 0
         for row in rows:
             size += len(row[0].encode())
@@ -147,14 +161,21 @@ class EvidenceService:
             "untrusted_data": True,
         }
 
-    def _page(self, where, params, limit, offset):
+    def _page(self, where, params, limit, offset, *, order_by_severity=False):
+        order = "position"
+        if order_by_severity:
+            order = (
+                "CASE json_extract(record, '$.severity') "
+                "WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 "
+                "ELSE 4 END, position"
+            )
         try:
             with self.registry.connection() as conn:
                 deadline = time.monotonic() + 3
                 conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
                 total = conn.execute("SELECT count(*) FROM evidence_records WHERE " + where, params).fetchone()[0]
                 rows = conn.execute(
-                    "SELECT record FROM evidence_records WHERE " + where + " ORDER BY position LIMIT ? OFFSET ?",
+                    "SELECT record FROM evidence_records WHERE " + where + f" ORDER BY {order} LIMIT ? OFFSET ?",
                     params + [limit, offset],
                 ).fetchall()
                 return total, rows

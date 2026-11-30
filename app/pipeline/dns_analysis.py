@@ -175,6 +175,18 @@ TUNNELING_CONFIRMED_THRESHOLD = 0.5
 TUNNELING_MIN_SUBDOMAINS = 5
 FAST_FLUX_SCORE_THRESHOLD = 0.2
 FAST_FLUX_CONFIRMED_THRESHOLD = 0.5
+# A quiet second half is not proof of a CDN. Malware can introduce a fixed
+# proxy set and then stop. Late novelty is recorded as context on every such
+# series. The score is discounted only when that quiet half also shows reuse:
+# unique addresses are at most half the responses, so the pool was visited
+# again rather than enumerated once. Eight responses put four in the second
+# half, so "no new addresses" is not a one-response fluke. 0.25 pulls a mild
+# 0.55 score under the 0.5 gate. A single pass keeps its full score, including
+# a low-TTL pass. The name whitelist still multiplies on its own when it matches.
+STABLE_POOL_MIN_RESPONSES = 8
+STABLE_POOL_LATE_NOVELTY = 0.25
+STABLE_POOL_PENALTY = 0.25
+STABLE_POOL_REUSE_RATIO = 0.5
 FAST_FLUX_TOP_DOMAINS = 50
 NXDOMAIN_RATIO_THRESHOLD = 0.3
 QUERY_VELOCITY_THRESHOLD = 50  # queries per second
@@ -682,6 +694,31 @@ def detect_tunneling(
     )
 
 
+def _late_address_novelty(response_sets: list[frozenset[str]]) -> float | None:
+    """Fraction of second-half responses that introduce an address not seen yet.
+
+    Args:
+        response_sets: Address sets in time order, one per response that had IPs.
+
+    Returns:
+        None when there are fewer than ``STABLE_POOL_MIN_RESPONSES`` responses.
+        Otherwise a value in ``[0, 1]``.
+    """
+    if len(response_sets) < STABLE_POOL_MIN_RESPONSES:
+        return None
+    midpoint = len(response_sets) // 2
+    seen: set[str] = set()
+    for addresses in response_sets[:midpoint]:
+        seen |= addresses
+    late = response_sets[midpoint:]
+    novel = 0
+    for addresses in late:
+        if not addresses <= seen:
+            novel += 1
+        seen |= addresses
+    return novel / len(late)
+
+
 def detect_fast_flux(
     dns_records: list[DNSRecord],
     domain: str,
@@ -784,6 +821,17 @@ def detect_fast_flux(
             reasons.append(f"frequent IP changes ({changes_per_minute:.1f}/min)")
         elif changes_per_minute > 0.5:
             score += 0.1
+
+    # Late novelty is context. Reuse is the benign evidence: a round-robin
+    # that revisits its pool, not a set that was introduced once and then
+    # repeated. TTL is not that evidence — a CDN and a fixed proxy can share it.
+    late_novelty = _late_address_novelty(response_sets)
+    reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
+    if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
+        reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
+        if reused:
+            score *= STABLE_POOL_PENALTY
+            reasons.append("address pool reused")
 
     # CDNs and cloud load balancers rotate large low-TTL pools by design
     if is_whitelisted_domain(domain):

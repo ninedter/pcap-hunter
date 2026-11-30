@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.utils.export import _sanitize_csv_value
 
 # Namespace UUID for deterministic STIX ID generation
@@ -105,19 +106,34 @@ class IOCExporter:
                 )
             )
 
-        # Extract hashes
+        # Extract hashes. Carved bodies are bare strings. Zeek files.log rows
+        # (features["zeek_file_hashes"]) carry the same digests plus conn uids
+        # and hosts; a digest that appears in both is exported once, with the
+        # files.log context, because that is the one that names the transfer.
+        zeek_hashes = self._zeek_file_hash_index()
+        hash_values: list[str] = []
+        seen_hashes: set[str] = set()
         for hash_value in artifacts.get("hashes", []):
+            text = str(hash_value or "").strip().lower()
+            if text and text not in seen_hashes:
+                seen_hashes.add(text)
+                hash_values.append(text)
+        for text in zeek_hashes:
+            if text not in seen_hashes:
+                seen_hashes.add(text)
+                hash_values.append(text)
+        for hash_value in hash_values:
             iocs.append(
                 IOCRecord(
                     ioc_type="hash",
                     value=hash_value,
-                    context="Carved file",
+                    context=self._hash_context(hash_value, zeek_hashes.get(hash_value)),
                     priority_score=self.scores.get(hash_value, 0.0),
                 )
             )
 
         # Extract JA3 fingerprints
-        for ja3 in artifacts.get("ja3", []):
+        for ja3, context in ja3_artifact_contexts(artifacts).items():
             ja3_info = self.osint.get("ja3", {}).get(ja3, {})
             tags = []
             if ja3_info.get("malware"):
@@ -129,7 +145,7 @@ class IOCExporter:
                 IOCRecord(
                     ioc_type="ja3",
                     value=ja3,
-                    context="TLS handshake",
+                    context=context,
                     priority_score=self.scores.get(ja3, 0.0),
                     osint_summary=ja3_info,
                     tags=tags,
@@ -149,6 +165,47 @@ class IOCExporter:
 
         self._iocs = iocs
         return iocs
+
+    def _zeek_file_hash_index(self) -> dict[str, dict]:
+        """Map each md5/sha1/sha256 from files.log onto its file record."""
+        index: dict[str, dict] = {}
+        records = self.features.get("zeek_file_hashes") or []
+        if not isinstance(records, list):
+            return index
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            for key in ("md5", "sha1", "sha256", "hash"):
+                text = str(record.get(key) or "").strip().lower()
+                if text and text not in index:
+                    index[text] = record
+        return index
+
+    @staticmethod
+    def _hash_context(hash_value: str, record: dict | None) -> str:
+        """Describe where a hash was observed.
+
+        Args:
+            hash_value: Hex digest. Unused except to keep the call site obvious.
+            record: files.log record, or None for a carved body.
+
+        Returns:
+            Context string stored on the IOC and copied into STIX descriptions.
+        """
+        del hash_value
+        if not record:
+            return "Carved file"
+        parts = ["Zeek files.log"]
+        fuids = record.get("fuids") or ([record["fuid"]] if record.get("fuid") else [])
+        if fuids:
+            parts.append("fuid=" + ",".join(str(fuid) for fuid in fuids))
+        if record.get("conn_uids"):
+            parts.append("conn_uids=" + ",".join(str(uid) for uid in record["conn_uids"]))
+        if record.get("tx_hosts"):
+            parts.append("tx_hosts=" + ",".join(str(host) for host in record["tx_hosts"]))
+        if record.get("rx_hosts"):
+            parts.append("rx_hosts=" + ",".join(str(host) for host in record["rx_hosts"]))
+        return " ".join(parts)
 
     def _get_osint_for_ip(self, ip: str) -> dict:
         """Get OSINT data for an IP."""

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
-from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -27,7 +25,6 @@ class DetectionContext:
     correlations: list[dict[str, Any]] | None = None
     asymmetry: list[Any] = field(default_factory=list)
     ja3_records: list[dict[str, Any]] = field(default_factory=list)
-    zeek_tables: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     profile: DetectionProfile = field(default_factory=load_detection_profile)
 
 
@@ -310,22 +307,19 @@ def _correlation(ctx: DetectionContext) -> list[Finding]:
 
 def _notice(ctx: DetectionContext) -> list[Finding]:
     result = []
-    for row in ctx.zeek_tables.get("notice.log") or []:
-        note = str(row.get("note") or "")
-        if not note:
-            continue
-        src, dst = str(row.get("src") or row.get("id.orig_h") or ""), str(row.get("dst") or row.get("id.resp_h") or "")
+    for row in (ctx.features.get("notice_analysis") or {}).get("findings", []):
+        note, src, dst = row["note"], row["src"], row["dst"]
         result.append(
             _finding(
                 "notice",
-                {"uid": row.get("uid"), "note": note, "src": src, "dst": dst},
+                {"note": note, "src": src, "dst": dst},
                 category="notice",
-                severity="medium",
+                severity=row["severity"],
                 confidence=0.7,
                 title=f"Zeek notice: {note}",
-                summary=str(row.get("msg") or note),
+                summary=row["msg"] or note,
                 entities={"ips": [ip for ip in (src, dst) if ip]},
-                ref=EvidenceRef(source="zeek:notice.log", uid=row.get("uid"), src=src, dst=dst),
+                ref=EvidenceRef(source="zeek:notice.log", uid=row["uid"] or None, t0=row["ts"], src=src, dst=dst),
             )
         )
     return result
@@ -333,60 +327,58 @@ def _notice(ctx: DetectionContext) -> list[Finding]:
 
 def _files(ctx: DetectionContext) -> list[Finding]:
     result = []
-    for row in ctx.zeek_tables.get("files.log") or []:
-        digest = str(row.get("sha256") or "")
-        if not digest:
-            continue
+    for row in ctx.features.get("zeek_file_hashes") or []:
+        digest = row["hash"]
+        hashes = [row[key] for key in ("sha256", "sha1", "md5") if row[key]]
+        ips = list(dict.fromkeys(row["tx_hosts"] + row["rx_hosts"]))
         result.append(
             _finding(
                 "files",
-                {"sha256": digest},
+                {"hash": digest},
                 category="file",
                 severity="low",
                 confidence=1.0,
                 title="Observed file hash",
-                summary=f"SHA-256 {digest}",
-                entities={"hashes": [digest]},
-                ref=EvidenceRef(source="zeek:files.log", uid=row.get("fuid")),
+                summary=digest,
+                entities={"hashes": hashes, "ips": ips},
+                ref=EvidenceRef(source="zeek:files.log", uid=next(iter(row["conn_uids"]), row["fuid"] or None)),
             )
         )
     return result
 
 
+_HTTP_FINDINGS = (
+    ("ip_literal_hosts", ("host",), "IP literal HTTP Host", "medium"),
+    ("suspicious_user_agents", ("user_agent",), "Suspicious HTTP User-Agent", "medium"),
+    ("periodic_posts", ("host", "uri"), "Periodic HTTP POST", "medium"),
+    ("basic_auth", ("host",), "Cleartext HTTP Basic authentication", "high"),
+)
+
+
 def _http(ctx: DetectionContext) -> list[Finding]:
-    rows = ctx.zeek_tables.get("http.log") or []
-    agents = Counter(str(row.get("user_agent") or "") for row in rows)
+    analysis = ctx.features.get("http_analysis") or {}
     result = []
-    for row in rows:
-        host = str(row.get("host") or "")
-        agent = str(row.get("user_agent") or "")
-        indicators = []
-        try:
-            ipaddress.ip_address(host)
-            indicators.append("IP literal Host")
-        except ValueError:
-            pass
-        if agent and agents[agent] <= ctx.profile.get("http_rare_user_agent_max_uses"):
-            indicators.append("rare User-Agent")
-        if str(row.get("username") or "") or str(row.get("password") or ""):
-            indicators.append("cleartext HTTP authentication")
-        if not indicators:
-            continue
-        uid = str(row.get("uid") or "")
-        src, dst = str(row.get("id.orig_h") or ""), str(row.get("id.resp_h") or "")
-        result.append(
-            _finding(
-                "http",
-                {"uid": uid, "host": host, "uri": row.get("uri"), "signals": indicators},
-                category="http",
-                severity="high" if "cleartext HTTP authentication" in indicators else "medium",
-                confidence=0.75,
-                title="HTTP anomaly",
-                summary=", ".join(indicators),
-                entities={"ips": [ip for ip in (src, dst) if ip], "domains": [host] if host else []},
-                ref=EvidenceRef(source="zeek:http.log", uid=uid or None, src=src, dst=dst),
+    for bucket, identity_fields, title, severity in _HTTP_FINDINGS:
+        for row in analysis.get(bucket, []):
+            src, dst = row["src"], row["dst"]
+            identity = {field: row[field] if field == "uri" else row[field].lower() for field in identity_fields}
+            host = row.get("host") or ""
+            entities = {"ips": [ip for ip in (src, dst) if ip]}
+            if host:
+                entities["hosts"] = [host]
+            result.append(
+                _finding(
+                    "http",
+                    {"signal": bucket, "src": src, "dst": dst, **identity},
+                    category="http",
+                    severity=severity,
+                    confidence=row.get("score", 0.75),
+                    title=title,
+                    summary=row.get("reason") or host or title,
+                    entities=entities,
+                    ref=EvidenceRef(source="zeek:http.log", uid=row.get("uid") or None, src=src, dst=dst),
+                )
             )
-        )
     return result
 
 
@@ -409,8 +401,13 @@ for _name, _inputs, _function in (
     ("yara", ("yara",), _yara),
     ("osint_reputation", ("osint",), _osint),
     ("correlation", ("correlations",), _correlation),
-    ("notice", ("zeek_tables",), _notice),
-    ("files", ("zeek_tables",), _files),
-    ("http", ("zeek_tables",), _http),
+    ("notice", ("features.notice_analysis",), _notice),
+    ("files", ("features.zeek_file_hashes",), _files),
+    ("http", ("features.http_analysis",), _http),
 ):
-    register(_Adapter(_name, "1.0.0", _inputs, _function))
+    _version = (
+        "2.0.0"
+        if _name in {"beacon", "dns_fast_flux", "flow_exfil", "notice", "files", "http", "correlation"}
+        else "1.0.0"
+    )
+    register(_Adapter(_name, _version, _inputs, _function))

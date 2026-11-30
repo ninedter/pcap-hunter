@@ -205,3 +205,31 @@ def test_empty_finding_metadata_does_not_add_bootstrap_blob_reads(tmp_path, monk
 
     monkeypatch.setattr(analysis_store, "decode_blob", check_decode)
     assert build_workbench_state(repo)["active_analysis_id"] == analysis.id
+
+
+def test_zeek_adapters_use_authoritative_detector_outputs():
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.pipeline.http_analysis import analyze_http
+    from app.pipeline.zeek import load_zeek_any
+    from app.pipeline.zeek_files import extract_file_hashes
+    from app.pipeline.zeek_notice import analyze_notices
+    from tests.corpus.harness import CORPUS_ROOT
+
+    def table(relative_path):
+        return load_zeek_any(str(CORPUS_ROOT / relative_path))
+
+    notice = analyze_notices(table("malicious/zeek_port_scan/notice.log"))
+    files = extract_file_hashes(table("malicious/malware_upload/files.log"))["files"]
+    http = analyze_http(table("malicious/http_cleartext_c2/http.log"))
+    findings, _ = run_detectors(
+        DetectionContext(features={"notice_analysis": notice, "zeek_file_hashes": files, "http_analysis": http})
+    )
+    notices = [finding for finding in findings if finding.detector == "notice"]
+    assert [(finding.severity, finding.evidence_refs[0].uid) for finding in notices] == [
+        (record["severity"], record["uid"] or None) for record in notice["findings"]
+    ]
+    (file_finding,) = [finding for finding in findings if finding.detector == "files"]
+    assert file_finding.entities["hashes"] == [files[0][algorithm] for algorithm in ("sha256", "sha1", "md5")]
+    assert len([finding for finding in findings if finding.detector == "http"]) == sum(http["alerts"].values())
+    assert any(finding.title == "Periodic HTTP POST" for finding in findings)
+    assert not any("example-user" in finding.summary for finding in findings)

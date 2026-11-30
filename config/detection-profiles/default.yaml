@@ -18,4 +18,4 @@ thresholds:
   flow_asymmetry_ratio: 10.0
   flow_asymmetry_elevated_ratio: 5.0
   c2_ports: [4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337]
-  http_rare_user_agent_max_uses: 2
+  http_rare_user_agent_max_uses: 1

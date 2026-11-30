@@ -1,0 +1,2 @@
+{"conn_state": "SF", "duration": 20000.0, "id.orig_h": "10.17.0.5", "id.orig_p": 45020, "id.resp_h": "93.184.216.36", "id.resp_p": 443, "orig_bytes": 180000000, "proto": "tcp", "resp_bytes": 0, "ts": 1700000000.0, "uid": "C0000000"}
+{"conn_state": "SF", "duration": 16.85056757926941, "id.orig_h": "93.184.216.36", "id.orig_p": 443, "id.resp_h": "10.17.0.5", "id.resp_p": 45020, "orig_bytes": 10000, "proto": "tcp", "resp_bytes": 0, "ts": 1700000000.0, "uid": "C0000001"}

@@ -7,6 +7,7 @@ The records imitate Zeek JSON logs and the flow-feature object returned by
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 from pathlib import Path
@@ -25,7 +26,27 @@ COBALT_STRIKE_JA3S = "b742b407517bac9536a77a7b0fee28e9"
 ORDINARY_JA3S = "3f4e5d6c7b8a9012a3b4c5d6e7f8091a"
 UNKNOWN_JA3 = "0" * 32
 FLOW_SAMPLE_CAP = 5000  # app.config.MAX_FLOW_SAMPLES at corpus creation
-DETECTORS = ("beacon", "dga", "dns_tunnel", "fast_flux", "tls_cert_alerts", "ja3_malware", "exfil")
+DETECTORS = (
+    "beacon",
+    "dga",
+    "dns_tunnel",
+    "fast_flux",
+    "tls_cert_alerts",
+    "ja3_malware",
+    "exfil",
+    "zeek_notice",
+    "zeek_file_hash",
+    "http_ip_host",
+    "http_suspicious_ua",
+    "http_periodic_post",
+    "http_basic_auth",
+)
+HELD_OUT_IP = "93.184.216.35"
+THEFT_IP = "93.184.216.36"
+# Documentation ranges are not public indicators, so correlation would never
+# score them. This address is a routable neighbor of the Fastly example already
+# used as BENIGN_IP, which lets the monitoring case exercise the HTTP verdict.
+MONITOR_IP = "151.101.1.70"
 
 
 def _dns(query: str, index: int, *, qtype: str = "A", answers: list[str] | None = None, ttl: int = 300) -> dict:
@@ -162,6 +183,76 @@ def _conn(flow: dict, index: int) -> dict:
     }
 
 
+def _http(
+    index: int,
+    dst: str,
+    *,
+    method: str = "GET",
+    host: str = "www.service.test",
+    uri: str = "/",
+    user_agent: str = "Mozilla/5.0 (compatible; SyntheticBrowser/1.0)",
+    ts: float | None = None,
+    username: str | None = None,
+    status_code: int = 200,
+    sport: int = 52000,
+) -> dict:
+    """One Zeek http.log JSON row. Passwords are never written."""
+    row = {
+        "ts": EPOCH if ts is None else ts,
+        "uid": f"H{index:07d}",
+        "id.orig_h": CLIENT,
+        "id.orig_p": sport,
+        "id.resp_h": dst,
+        "id.resp_p": 80,
+        "method": method,
+        "host": host,
+        "uri": uri,
+        "user_agent": user_agent,
+        "status_code": status_code,
+    }
+    if username is not None:
+        row["username"] = username
+    return row
+
+
+def _notice(index: int, note: str, src: str, dst: str, *, ts: float | None = None) -> dict:
+    """One Zeek notice.log JSON row."""
+    return {
+        "ts": EPOCH if ts is None else ts,
+        "uid": f"N{index:07d}",
+        "note": note,
+        "msg": note,
+        "src": src,
+        "dst": dst,
+        "id.orig_h": src,
+        "id.resp_h": dst,
+        "proto": "tcp",
+    }
+
+
+def _file_row(fuid: str, payload: bytes, *, algorithms: tuple[str, ...] = ("sha256",)) -> tuple[dict, str]:
+    """One files.log row and the preferred (sha256, else sha1, else md5) digest."""
+    digests = {
+        "md5": hashlib.md5(payload).hexdigest(),
+        "sha1": hashlib.sha1(payload).hexdigest(),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    row = {
+        "ts": EPOCH,
+        "fuid": fuid,
+        "conn_uids": ["Cfile000"],
+        "tx_hosts": [CLIENT],
+        "rx_hosts": [EXAMPLE_IP],
+        "mime_type": "application/octet-stream",
+        "source": "HTTP",
+        "filename": f"{fuid}.bin",
+    }
+    for name, digest in digests.items():
+        row[name] = digest if name in algorithms else "-"
+    preferred = next(digests[name] for name in ("sha256", "sha1", "md5") if name in algorithms)
+    return row, preferred
+
+
 def _case(
     kind: str,
     name: str,
@@ -171,6 +262,8 @@ def _case(
     dns: list[dict] | None = None,
     ssl: list[dict] | None = None,
     http: list[dict] | None = None,
+    notice: list[dict] | None = None,
+    files: list[dict] | None = None,
     expected: dict[str, list] | None = None,
     limitations: list[str] | None = None,
 ) -> tuple[str, str, dict[str, object]]:
@@ -189,6 +282,10 @@ def _case(
         logs["ssl.log"] = ssl
     if http:
         logs["http.log"] = http
+    if notice:
+        logs["notice.log"] = notice
+    if files:
+        logs["files.log"] = files
     return kind, name, logs
 
 
@@ -209,7 +306,11 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             "NTP sync, periodic telemetry, and software update checks",
             flows=polling,
             dns=[_dns("telemetry.service.test", 0, answers=[BENIGN_IP])],
-            limitations=["No approved-destination inventory is provided to the beacon scorer."],
+            limitations=[
+                "A fixed 60s or 180s timer on port 443 is the same shape as a perfect C2 beacon. "
+                "The web-port prior is 0.8, so those series stay above 0.7. Penalising them would "
+                "hide the beacons the aggregation tests require."
+            ],
         )
     )
 
@@ -286,7 +387,11 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     "status_code": 200,
                 }
             ],
-            limitations=["Authorization context is absent from flow asymmetry analysis."],
+            limitations=[
+                "Suppressed because it is one successful POST to a hostname at 48MB, under the "
+                "100MB large-volume tier. The hostname is not authorization. A one-shot upload "
+                "above that tier stays suspicious. No password is stored in the fixture."
+            ],
         )
     )
 
@@ -297,7 +402,11 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             "noisy_cdn_dns",
             "Authorized CDN pool rotating answers with low TTL",
             dns=cdn_dns,
-            limitations=["The .test name is synthetic and has no real CDN allowlist entry."],
+            limitations=[
+                "The pool is recycled across more responses than it has addresses, so the "
+                "stable-pool penalty applies. A single pass that introduces a fixed set and then "
+                "stops is not suppressed. The penalty does not use a CDN name list."
+            ],
         )
     )
 
@@ -335,7 +444,10 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                 for i in range(5)
             ],
             expected={"beacon": [{"src": CLIENT, "dst": EXAMPLE_IP, "port": 443}]},
-            limitations=["Only five sessions are present; the current score may stay below the 0.5 consumer gate."],
+            limitations=[
+                "Five sessions over four days. The long window, not the packet count, is what "
+                "clears the 0.5 consumer gate."
+            ],
         )
     )
 
@@ -460,6 +572,303 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             },
             limitations=[
                 "Tests detector reachability beyond early samples, not UI payload rendering or packet lineage."
+            ],
+        )
+    )
+
+    cases.append(
+        _case(
+            "benign",
+            "notice_capture_loss",
+            "A capture-loss notice is operational, not a finding",
+            notice=[_notice(0, "CaptureLoss::Too_Much_Loss", CLIENT, EXAMPLE_IP)],
+            limitations=["Info and low notices stay on the analyzer result and are not corpus findings."],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "zeek_port_scan",
+            "A repeated port-scan notice and a SQL-injection notice",
+            notice=[
+                _notice(0, "Scan::Port_Scan", CLIENT, EXAMPLE_IP, ts=EPOCH),
+                _notice(1, "Scan::Port_Scan", CLIENT, EXAMPLE_IP, ts=EPOCH + 5),
+                _notice(2, "HTTP::SQL_Injection_Attacker", CLIENT, EXAMPLE_IP, ts=EPOCH + 9),
+            ],
+            expected={
+                "zeek_notice": [
+                    {"note": "Scan::Port_Scan", "src": CLIENT, "dst": EXAMPLE_IP},
+                    {"note": "HTTP::SQL_Injection_Attacker", "src": CLIENT, "dst": EXAMPLE_IP},
+                ]
+            },
+        )
+    )
+
+    benign_file, benign_hash = _file_row("Fbenign", b"pcap-hunter-corpus-benign-file")
+    cases.append(
+        _case(
+            "benign",
+            "downloaded_file",
+            "A transferred file whose only hash is a synthetic sha256",
+            files=[benign_file],
+            expected={"zeek_file_hash": [benign_hash]},
+            limitations=["Extracting a benign file is a true positive for the hash detector, not a false positive."],
+        )
+    )
+    malware_file, malware_hash = _file_row(
+        "Fmalware", b"pcap-hunter-corpus-malicious-file", algorithms=("md5", "sha1", "sha256")
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "malware_upload",
+            "A transferred file carrying md5, sha1, and sha256",
+            files=[malware_file],
+            expected={"zeek_file_hash": [malware_hash]},
+            limitations=["The corpus identity is the preferred sha256. Export tests cover the other two algorithms."],
+        )
+    )
+
+    browsing = [
+        _http(i, BENIGN_IP, uri=f"/page{i}", ts=EPOCH + i * 17 + (i % 3) * 4.5, sport=53000 + i) for i in range(10)
+    ]
+    cases.append(
+        _case(
+            "benign",
+            "web_browsing",
+            "A short named-host browsing session with one ordinary user agent",
+            http=browsing,
+            limitations=["Fewer than 20 requests, so a unique agent is not rare."],
+        )
+    )
+
+    cleartext = [_http(i, BENIGN_IP, uri=f"/page{i}", ts=EPOCH + i, sport=54000) for i in range(21)]
+    cleartext.append(
+        _http(
+            30,
+            "198.51.100.10",
+            host="198.51.100.10",
+            uri="/once",
+            user_agent="curl/8.5.0",
+            ts=EPOCH + 40,
+            sport=54001,
+        )
+    )
+    cleartext.extend(
+        _http(
+            40 + i,
+            EXAMPLE_IP,
+            method="POST",
+            host=EXAMPLE_IP,
+            uri="/gate",
+            user_agent="curl/8.5.0",
+            ts=EPOCH + 100 + i * 60,
+            sport=54002,
+        )
+        for i in range(8)
+    )
+    cleartext.append(
+        _http(
+            50,
+            BENIGN_IP,
+            host="login.service.test",
+            uri="/session",
+            username="example-user",
+            ts=EPOCH + 700,
+            sport=54003,
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "http_cleartext_c2",
+            "Cleartext HTTP with an IP Host, a tooling agent, periodic posts, and Basic auth",
+            http=cleartext,
+            expected={
+                "http_ip_host": [
+                    {"src": CLIENT, "dst": "198.51.100.10", "host": "198.51.100.10"},
+                    {"src": CLIENT, "dst": EXAMPLE_IP, "host": EXAMPLE_IP},
+                ],
+                "http_suspicious_ua": [
+                    {"src": CLIENT, "dst": "198.51.100.10", "user_agent": "curl/8.5.0"},
+                    {"src": CLIENT, "dst": EXAMPLE_IP, "user_agent": "curl/8.5.0"},
+                ],
+                "http_periodic_post": [{"src": CLIENT, "dst": EXAMPLE_IP, "uri": "/gate"}],
+                "http_basic_auth": [{"src": CLIENT, "dst": BENIGN_IP, "host": "login.service.test"}],
+            },
+            limitations=[
+                "The Basic username is the synthetic value example-user. The password field is omitted "
+                "so the fixture contains no credential."
+            ],
+        )
+    )
+
+    # Held-out cases were specified from the pre-change scores. They are not
+    # copies of polling_heartbeat, noisy_cdn_dns, or backup_upload.
+    hourly_times = [EPOCH]
+    for _ in range(7):
+        hourly_times.append(hourly_times[-1] + 3600 + rng.uniform(-72, 72))
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_hourly_beacon",
+            "Eight hourly HTTPS check-ins on separate connections, jittered by about two percent",
+            flows=[
+                _flow(CLIENT, EXAMPLE_IP, 46000 + i, 443, [stamp, stamp + 0.02]) for i, stamp in enumerate(hourly_times)
+            ],
+            expected={"beacon": [{"src": CLIENT, "dst": EXAMPLE_IP, "port": 443}]},
+            limitations=[
+                "The interval is outside the 20s–5min fixed-timer band, so only the long-window scale applies."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "benign",
+            "heldout_stable_dns_pool",
+            "Twenty-four answers rotating through six addresses at TTL 120",
+            dns=[_dns("edge.cdn.test", i * 2, answers=[f"198.51.100.{(i % 6) + 1}"], ttl=120) for i in range(24)],
+            limitations=[
+                "Six addresses across twenty-four answers is reuse, which is what drops the score. "
+                "TTL 120 is outside the fast-flux TTL band and is not the suppressor."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_growing_flux",
+            "Fourteen answers, each a new address, at TTL 90",
+            dns=[_dns("node.flux.test", i * 8, answers=[f"203.0.113.{i + 1}"], ttl=90) for i in range(14)],
+            expected={"fast_flux": ["node.flux.test"]},
+            limitations=["TTL is 90, so this case stays positive without requiring TTL under 60."],
+        )
+    )
+    cases.append(
+        _case(
+            "benign",
+            "heldout_named_upload",
+            "One successful PUT of 15 MB to a hostname on port 443",
+            flows=[
+                _flow(CLIENT, EXAMPLE_IP, 45001, 443, [EPOCH, EPOCH + 0.4, EPOCH + 1.2], total_bytes=15_000_000),
+                _flow(EXAMPLE_IP, CLIENT, 443, 45001, [EPOCH + 0.2, EPOCH + 0.8], total_bytes=20_000),
+            ],
+            http=[
+                _http(
+                    0,
+                    EXAMPLE_IP,
+                    method="PUT",
+                    host="sync.backup.test",
+                    uri="/sync",
+                    user_agent="SyntheticSync/2.0",
+                    status_code=201,
+                    sport=45001,
+                    ts=EPOCH,
+                )
+            ],
+            limitations=[
+                "Different port, size, method, and host from backup_upload. Still one named-host "
+                "upload under the 100MB tier."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_raw_upload",
+            "Eight megabytes outbound with no HTTP log, so the named-upload shape does not apply",
+            flows=[
+                _flow(CLIENT, HELD_OUT_IP, 45010, 443, [EPOCH, EPOCH + 0.5, EPOCH + 1.1], total_bytes=8_000_000),
+                _flow(HELD_OUT_IP, CLIENT, 443, 45010, [EPOCH + 0.3, EPOCH + 0.9], total_bytes=10_000),
+            ],
+            expected={"exfil": [{"src": CLIENT, "dst": HELD_OUT_IP}]},
+            limitations=["8 MB is under the 10 MB volume bonus. The extreme ratio alone is the finding."],
+        )
+    )
+    fixed_pool = [f"203.0.113.{i + 1}" for i in range(16)]
+    fixed_dns = [_dns("pool.fixed.test", i, answers=fixed_pool[i * 2 : i * 2 + 2], ttl=30) for i in range(8)] + [
+        _dns("pool.fixed.test", 8 + i, answers=fixed_pool[i * 2 : i * 2 + 2], ttl=30) for i in range(8)
+    ]
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_fixed_pool",
+            "Sixteen addresses introduced in the first half and then repeated, at TTL 30",
+            dns=fixed_dns,
+            expected={"fast_flux": ["pool.fixed.test"]},
+            limitations=[
+                "Late novelty is zero and the TTL is inside the fast-flux band. The series stays "
+                "positive because each address is seen about once, not reused across the responses."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_named_theft",
+            "One successful 180MB POST to a hostname, above the named-upload tier",
+            flows=[
+                _flow(
+                    CLIENT,
+                    THEFT_IP,
+                    45020,
+                    443,
+                    _bursty_times(rng, EPOCH, FLOW_SAMPLE_CAP),
+                    lengths=[1500] * FLOW_SAMPLE_CAP,
+                    count=120_000,
+                    total_bytes=180_000_000,
+                    last_ts=EPOCH + 20000,
+                ),
+                _flow(THEFT_IP, CLIENT, 443, 45020, _bursty_times(rng, EPOCH, 80), total_bytes=10_000),
+            ],
+            http=[
+                _http(
+                    0,
+                    THEFT_IP,
+                    method="POST",
+                    host="drop.unknown.test",
+                    uri="/put",
+                    status_code=200,
+                    sport=45020,
+                )
+            ],
+            expected={"exfil": [{"src": CLIENT, "dst": THEFT_IP}]},
+            limitations=[
+                "The hostname would clear a 48MB backup. It does not clear a transfer in the "
+                "large-volume tier. The name is not an authorization list."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "benign",
+            "heldout_monitoring_http",
+            "Scheduled cleartext health checks: IP Host, curl, periodic POSTs, empty-user Basic",
+            http=[
+                _http(
+                    i,
+                    MONITOR_IP,
+                    method="POST",
+                    host=MONITOR_IP,
+                    uri="/health",
+                    user_agent="curl/8.5.0",
+                    username="",
+                    ts=EPOCH + i * 60,
+                    sport=47000,
+                )
+                for i in range(20)
+            ],
+            expected={
+                "http_ip_host": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP}],
+                "http_suspicious_ua": [{"src": CLIENT, "dst": MONITOR_IP, "user_agent": "curl/8.5.0"}],
+                "http_periodic_post": [{"src": CLIENT, "dst": MONITOR_IP, "uri": "/health"}],
+                "http_basic_auth": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP}],
+            },
+            limitations=[
+                "The four HTTP observations are real and are labelled. They share one request "
+                "stream, so correlation must not call the host high without an independent signal. "
+                "The Basic username is empty. The password field is omitted. The destination is a "
+                "routable address because documentation ranges are not correlation candidates."
             ],
         )
     )

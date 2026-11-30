@@ -1,0 +1,19 @@
+schema: 1
+description: One successful PUT of 15 MB to a hostname on port 443
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- Different port, size, method, and host from backup_upload. Still one named-host
+  upload under the 100MB tier.

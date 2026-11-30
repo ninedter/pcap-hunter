@@ -75,6 +75,15 @@ MIN_BEACON_SAMPLES = 4
 # (a browser opening six sockets to one host), not check-ins.
 MIN_CONNECTION_INTERVAL_SECONDS = 1.0
 
+# A handful of evenly spaced check-ins spread over many hours is evidence
+# because of the window, not the count. Five daily samples (cv <= 0.15, span
+# >= 6h) scale as count/8 → 0.8125, and 0.8125 × the 0.8 web prior is 0.65,
+# above the 0.5 consumer gate. Short bursts keep the old count/20 scale so a
+# few packets in one minute do not look like a beacon.
+LONG_WINDOW_SECONDS = 6 * 3600
+LONG_WINDOW_MAX_CV = 0.15
+LONG_WINDOW_SAMPLE_DIVISOR = 8
+
 
 def periodicity_score(ts: list[float]) -> dict[str, object]:
     """Score timestamp periodicity for beaconing detection.
@@ -103,13 +112,8 @@ def periodicity_score(ts: list[float]) -> dict[str, object]:
     cv_term = min(cv, 1.0) if cv is not None else 1.0
     score = (1.0 - cv_term) * 0.6 + (1.0 - min(entropy / 4.0, 1.0)) * 0.4
 
-    # Softer volume scaling: small sample counts are penalised less so that
-    # infrequent but regular beacons (e.g. daily C2 check-ins) still surface.
-    # 3-5 packets  → 0.3-0.5 multiplier  (was 0.06-0.10 previously)
-    # 6-9 packets  → 0.5-0.7
-    # 10-20        → 0.7-0.9
-    # 20+          → ~1.0
-    score *= min(len(ts) / 20.0, 1.0) * 0.7 + 0.3
+    span = float(ts[-1] - ts[0]) if len(ts) >= 2 else 0.0
+    score *= _volume_scale(len(ts), span, cv)
 
     return {
         "count": len(ts),
@@ -182,8 +186,11 @@ def jitter_score(ts: list[float]) -> dict[str, object]:
 
     score = consistent_ratio * 0.7 + (1.0 - min(jitter_pct / 30, 1.0)) * 0.3
 
-    # Same volume scaling as periodicity_score
-    score *= min(len(ts) / 20.0, 1.0) * 0.7 + 0.3
+    # Same volume scaling as periodicity_score, including the long-window relief.
+    mean_gap = float(np.mean(gaps))
+    cv = float(np.std(gaps) / mean_gap) if mean_gap > 0 else None
+    span = float(ts[-1] - ts[0]) if len(ts) >= 2 else 0.0
+    score *= _volume_scale(len(ts), span, cv)
 
     return {
         "jitter_score": float(score),
@@ -193,10 +200,31 @@ def jitter_score(ts: list[float]) -> dict[str, object]:
     }
 
 
+def _volume_scale(count: int, span: float, cv: float | None) -> float:
+    """Scale a regularity score by how much evidence the series contains.
+
+    Args:
+        count: Number of timestamps in the series.
+        span: ``last - first`` in seconds. Zero when the series has no width.
+        cv: Coefficient of variation of the gaps. None when there is no interval.
+
+    Returns:
+        Multiplier in ``(0, 1]``.
+    """
+    if span >= LONG_WINDOW_SECONDS and cv is not None and cv <= LONG_WINDOW_MAX_CV:
+        return min(count / LONG_WINDOW_SAMPLE_DIVISOR, 1.0) * 0.5 + 0.5
+    return min(count / 20.0, 1.0) * 0.7 + 0.3
+
+
 def _apply_fp_penalties(
     score: float, src: str, dst: str, proto: str, dport: str, *, profile: DetectionProfile | None = None
 ) -> float:
     """Apply the multiplicative false-positive priors shared by both aggregation levels.
+
+    A fixed 20s–5min timer on port 80/443 is not penalised further. That series
+    is also a perfect C2 beacon, and the web-port tests require it to stay at
+    or above 0.7. The 0.8 web prior is the only discount. Corpus polling
+    false positives are that same shape.
 
     Args:
         score: Raw periodicity/jitter score.

@@ -91,9 +91,6 @@ async def _gc_loop() -> None:
     )
 
     while True:
-        if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1":
-            await asyncio.sleep(3600)
-            continue
         try:
             gc_sweep(
                 repo=get_repo(), settings=settings, uploads_dir=uploads, artifacts_dir=artifacts, reports_dir=reports

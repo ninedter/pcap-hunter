@@ -126,7 +126,7 @@ score, enrichment state, and WHOIS access.
 Flow, DNS, TLS, JA3/JA3S, Zeek, carved payload metadata, and YARA datasets remain
 available with exact timestamps, capture lineage, protocol details, packet counts,
 and byte counts. With saved-case preservation enabled, raw Zeek logs remain for JA3
-reconstruction while per-run carved files become eligible for pruning after 7 days.
+reconstruction while per-run carved files become eligible for pruning after 30 days.
 
 ![Raw data workspace in PCAP Hunter v3](docs/images/workbench-v3/08-raw-data.png)
 
@@ -357,7 +357,7 @@ prototype-friendly-ui/
 Stages 2–3 (TShark field parsing, Zeek) run in parallel; after that parse join, stages 4–7
 (DNS, TLS, beaconing, carving) run concurrently. Zeek and carve write into
 per-run output directories (`data/zeek|carved/<case>_<uuid8>/`) so concurrent
-runs never clobber each other. Carved directories older than 7 days are pruned
+runs never clobber each other. Carved directories older than 30 days are pruned
 when carving next runs. Zeek directories follow the same rule only when
 `PCAP_HUNTER_PRESERVE_SAVED_DATA` is not set to `1`.
 
@@ -390,10 +390,11 @@ Compose notes:
   mount. Allow space for both the upload and its saved copy during intake. The
   workbench accepts up to 2 GiB per file by default, 5 GiB per batch, and 50 files.
 - Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable the API's automatic
-  cleanup of saved captures and case data. It also preserves per-run Zeek logs
+  cleanup of saved cases. Raw captures and carved files retain their separate
+  expiry windows. This setting also preserves per-run Zeek logs
   because reopened analyses and refreshed reports still read `ssl.log` for JA3.
   Raw carved files can contain malware and accumulate in `./data/carved` until
-  the next carve run prunes directories older than 7 days, even with this flag
+  the next carve run prunes directories older than 30 days, even with this flag
   enabled. Without the flag, old Zeek run directories are pruned on the next
   Zeek run too. Legacy loose files are outside run-directory pruning. Saved
   analysis metadata remains in SQLite, but paths to removed carved files no
@@ -515,6 +516,16 @@ make docker-up   # v3 workbench in Docker (supported path) → http://localhost:
 Open `http://localhost:8501` in your browser. Docker is the supported way to run
 the v3 workbench described in this README.
 
+For a shared host or jump box, enable the optional UI launch token in the
+`pcap-hunter-ui` service: uncomment `PCAP_HUNTER_UI_AUTH: token` in
+`docker-compose.yml`, then restart that service. Its startup log prints a
+one-time `http://localhost:8501/?token=...` URL. Open that URL through a local
+port forward; the token is exchanged for an HttpOnly, SameSite=Strict browser
+cookie and removed from the address bar. The `/api/ui` routes then require
+the cookie. Alternatively set `PCAP_HUNTER_UI_TOKEN` to a chosen secret in the
+UI service environment and open `/?token=<your secret>` once. The default is
+off for the loopback Docker quick start. Keep the launch URL private.
+
 The two host-side alternatives are **not equivalent** to it:
 
 ```bash
@@ -540,6 +551,18 @@ Changed your LLM provider, model, or report language? Open **Reports** and click
 ### Data Management
 
 Use **Settings → Data & retention** to independently manage PCAP data, OSINT cache, and the Cases database.
+
+The API's hourly garbage collection uses separate retention windows. Saved
+cases default to forever (`PCAP_HUNTER_CASE_TTL_DAYS=0`); uploaded raw captures
+default to 7 days (`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`); carved files default to
+30 days (`PCAP_HUNTER_CARVED_TTL_DAYS=30`). Set any window to `0` to keep that
+category forever. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` keeps saved cases even if
+a case TTL is configured; capture and carved-file cleanup continues. Existing
+`PCAP_HUNTER_API_PCAP_TTL_DAYS` and `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` remain
+fallbacks when the corresponding new variable is unset. Cached PDFs and
+finished jobs retain their existing 30-day defaults. The same carved TTL also
+controls pruning when the next carve run starts, including the legacy fallback
+and `0` (no pruning).
 
 ---
 
@@ -617,7 +640,8 @@ Check each provider's terms before use:
 | C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly match list |
 | TShark field-parse limit | 200,000 packets | Deep-parse cap |
 | Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
-| Run-dir retention | 7 days | Expired `data/carved/` run dirs are pruned on the next carve run; `data/zeek/` run dirs are pruned on the next Zeek run only without saved-case preservation |
+| Carved run-dir retention | 30 days | Expired `data/carved/` run dirs are pruned on the next carve run; `PCAP_HUNTER_CARVED_TTL_DAYS` overrides legacy `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` (`0` keeps them) |
+| Zeek run-dir retention | 7 days | Expired `data/zeek/` run dirs are pruned on the next Zeek run only without saved-case preservation |
 | Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
 
 ---

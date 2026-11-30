@@ -129,7 +129,7 @@ jobs:
           cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
       - name: Python checks and offline PDF/security tests
         run: |
-          docker run --rm --network none --no-healthcheck \
+          docker run --rm --init --network none --no-healthcheck \
             -v "$GITHUB_WORKSPACE/.github/workflows/release.yml:/release.yml:ro" \
             -v "$GITHUB_WORKSPACE/scripts/release_tagging.py:/release-tagging.py:ro" \
             -e PCAP_HUNTER_RELEASE_WORKFLOW=/release.yml \
@@ -171,7 +171,7 @@ jobs:
           cat .ci-evidence/native-runtime.json
       - name: Actual offline parser, chart and PDF controls
         run: |
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 \
+          docker run --rm --init --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 \
             --cap-drop ALL --security-opt no-new-privileges:true \
             -v "$GITHUB_WORKSPACE/tests/fixtures:/fixtures:ro" \
             -v "$GITHUB_WORKSPACE/tests/acceptance/native_runtime.py:/native-runtime.py:ro" \

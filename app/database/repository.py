@@ -27,11 +27,26 @@ from app.database.models import (
     Note,
     Severity,
 )
+from app.pipeline.osint import redact_secrets
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 JSON_COMPRESSION_LEVEL = 6
+_OSINT_REDACTION_VERSION = 1
+_OSINT_REDACTION_BATCH_SIZE = 200
+
+
+def _redact_stored_osint(value: Any) -> Any:
+    """Apply the pipeline's secret filter to text anywhere in a stored OSINT value."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {key: _redact_stored_osint(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_stored_osint(item) for item in value]
+    return value
+
 
 # Flow counts live inside the compressed features blob. Listings need only the
 # count, so it is computed once per stored blob and remembered; the key changes
@@ -187,8 +202,107 @@ class CaseRepository:
             ):
                 self._ensure_column(conn, table, column, declaration)
             conn.commit()
+            self._migrate_stored_osint(conn)
         finally:
             conn.close()
+
+    def _migrate_stored_osint(self, conn: sqlite3.Connection) -> None:
+        """Redact legacy OSINT blobs in resumable batches across API/UI starts.
+
+        PRAGMA user_version=1 is reserved for this migration. The progress
+        table remains after completion so concurrent starts can read it safely;
+        later schema migrations can use subsequent user_version values.
+        """
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _OSINT_REDACTION_VERSION:
+            return
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= _OSINT_REDACTION_VERSION:
+                conn.commit()
+                return
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS osint_redaction_progress "
+                "(singleton INTEGER PRIMARY KEY CHECK (singleton=1), last_rowid INTEGER NOT NULL)"
+            )
+            conn.execute("INSERT OR IGNORE INTO osint_redaction_progress VALUES (1, 0)")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        changed = 0
+        while True:
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= _OSINT_REDACTION_VERSION:
+                return
+            last_rowid = conn.execute("SELECT last_rowid FROM osint_redaction_progress WHERE singleton=1").fetchone()[0]
+            rows = conn.execute(
+                "SELECT rowid AS migration_rowid, id, osint_json FROM analyses "
+                "WHERE rowid > ? AND osint_json IS NOT NULL ORDER BY rowid LIMIT ?",
+                (last_rowid, _OSINT_REDACTION_BATCH_SIZE),
+            ).fetchall()
+            # Parse and compress outside the write transaction. Read paths still
+            # redact until every batch has completed and version 1 is set.
+            processed = []
+            for row in rows:
+                osint = self._decompress_json(row["osint_json"])
+                if osint is None:
+                    raise ValueError(f"Stored OSINT data is unreadable for analysis {row['id']}")
+                redacted = _redact_stored_osint(osint)
+                redacted_blob = self._compress_json(redacted) if redacted != osint else None
+                processed.append((row["migration_rowid"], row["osint_json"], redacted_blob))
+
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA user_version").fetchone()[0] >= _OSINT_REDACTION_VERSION:
+                    conn.commit()
+                    return
+                current_rowid = conn.execute(
+                    "SELECT last_rowid FROM osint_redaction_progress WHERE singleton=1"
+                ).fetchone()[0]
+                if current_rowid != last_rowid:
+                    conn.rollback()
+                    continue  # Another startup completed this batch first.
+                retry = False
+                changed_in_batch = 0
+                for rowid, original_blob, redacted_blob in processed:
+                    if redacted_blob is None:
+                        current = conn.execute("SELECT osint_json FROM analyses WHERE rowid=?", (rowid,)).fetchone()
+                        if current is not None and current[0] != original_blob:
+                            retry = True
+                            break
+                    else:
+                        result = conn.execute(
+                            "UPDATE analyses SET osint_json=? WHERE rowid=? AND osint_json=?",
+                            (redacted_blob, rowid, original_blob),
+                        )
+                        if result.rowcount:
+                            changed_in_batch += 1
+                        elif conn.execute("SELECT 1 FROM analyses WHERE rowid=?", (rowid,)).fetchone():
+                            retry = True
+                            break
+                if retry:
+                    conn.rollback()
+                    continue
+                next_rowid = rows[-1]["migration_rowid"] if rows else last_rowid
+                if rows:
+                    conn.execute("UPDATE osint_redaction_progress SET last_rowid=? WHERE singleton=1", (next_rowid,))
+                finished = (
+                    len(rows) < _OSINT_REDACTION_BATCH_SIZE
+                    and not conn.execute(
+                        "SELECT 1 FROM analyses WHERE rowid > ? AND osint_json IS NOT NULL LIMIT 1", (next_rowid,)
+                    ).fetchone()
+                )
+                if finished:
+                    conn.execute(f"PRAGMA user_version={_OSINT_REDACTION_VERSION}")
+                conn.commit()
+                changed += changed_in_batch
+                if finished:
+                    if changed:
+                        logger.info("Redacted stored OSINT secrets in %d analyses", changed)
+                    return
+            except Exception:
+                conn.rollback()
+                raise
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str, declaration: str) -> None:
@@ -522,36 +636,39 @@ class CaseRepository:
         EvidenceService(self)  # Ensure the trusted deletion policy is current.
         conn = self._get_conn()
         try:
-            # FK pragma is off (INSERT OR REPLACE in save_analysis would
-            # cascade-wipe children if enabled) -> delete related rows explicitly,
-            # children first.
-            conn.execute(
-                "DELETE FROM iocs WHERE analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)",
-                (case_id,),
-            )
-            conn.execute(
-                "DELETE FROM notes WHERE case_id = ? OR analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)",
-                (case_id, case_id),
-            )
-            conn.execute("DELETE FROM analyses WHERE case_id = ?", (case_id,))
-            conn.execute("DELETE FROM case_tags WHERE case_id = ?", (case_id,))
-            conn.execute("DELETE FROM jobs WHERE case_id = ?", (case_id,))
-            cur = conn.execute("DELETE FROM cases WHERE id = ?", (case_id,))
-            conn.execute(
-                "DELETE FROM evidence_records WHERE (analysis_id,snapshot_id) IN "
-                "(SELECT analysis_id,snapshot_id FROM evidence_snapshots WHERE case_id=?)",
-                (case_id,),
-            )
-            conn.execute("DELETE FROM evidence_snapshots WHERE case_id=?", (case_id,))
-            conn.execute("DELETE FROM agent_retries WHERE json_extract(response,'$.case_id')=?", (case_id,))
+            deleted = self._delete_case_rows(conn, case_id)
             conn.commit()
             logger.info("Deleted case and related data: %s", case_id)
-            return cur.rowcount > 0
+            return deleted
         except Exception as e:
+            conn.rollback()
             logger.error("Failed to delete case %s: %s", case_id, e)
             return False
         finally:
             conn.close()
+
+    @staticmethod
+    def _delete_case_rows(conn: sqlite3.Connection, case_id: str) -> bool:
+        """Delete case children on a caller-owned connection and transaction."""
+        # FK pragma is off (INSERT OR REPLACE in save_analysis would
+        # cascade-wipe children if enabled) -> delete related rows explicitly.
+        conn.execute("DELETE FROM iocs WHERE analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)", (case_id,))
+        conn.execute(
+            "DELETE FROM notes WHERE case_id = ? OR analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)",
+            (case_id, case_id),
+        )
+        conn.execute("DELETE FROM analyses WHERE case_id = ?", (case_id,))
+        conn.execute("DELETE FROM case_tags WHERE case_id = ?", (case_id,))
+        conn.execute("DELETE FROM jobs WHERE case_id = ?", (case_id,))
+        cur = conn.execute("DELETE FROM cases WHERE id = ?", (case_id,))
+        conn.execute(
+            "DELETE FROM evidence_records WHERE (analysis_id,snapshot_id) IN "
+            "(SELECT analysis_id,snapshot_id FROM evidence_snapshots WHERE case_id=?)",
+            (case_id,),
+        )
+        conn.execute("DELETE FROM evidence_snapshots WHERE case_id=?", (case_id,))
+        conn.execute("DELETE FROM agent_retries WHERE json_extract(response,'$.case_id')=?", (case_id,))
+        return cur.rowcount > 0
 
     def clear_all(self) -> bool:
         """
@@ -607,7 +724,7 @@ class CaseRepository:
         try:
             # Compress JSON fields
             features_json = self._compress_json(analysis.features) if analysis.features else None
-            osint_json = self._compress_json(analysis.osint) if analysis.osint else None
+            osint_json = self._compress_json(_redact_stored_osint(analysis.osint)) if analysis.osint else None
             yara_json = self._compress_json(analysis.yara_results) if analysis.yara_results else None
             dns_json = self._compress_json(analysis.dns_analysis) if analysis.dns_analysis else None
             tls_json = self._compress_json(analysis.tls_analysis) if analysis.tls_analysis else None
@@ -977,7 +1094,7 @@ class CaseRepository:
 
         # Decompress JSON fields
         features = self._decompress_json(row.get("features_json")) or {}
-        osint = self._decompress_json(row.get("osint_json")) or {}
+        osint = _redact_stored_osint(self._decompress_json(row.get("osint_json")) or {})
         yara_results = self._decompress_json(row.get("yara_json"))
         dns_analysis = self._decompress_json(row.get("dns_json"))
         tls_analysis = self._decompress_json(row.get("tls_json"))

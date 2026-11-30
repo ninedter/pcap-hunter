@@ -164,7 +164,7 @@ subscription-bridge:
 
 docker-verify:
 	docker build --target test -t pcap-hunter:test .
-	docker run --rm pcap-hunter:test
+	docker run --rm --init pcap-hunter:test
 
 # -------------------------------------------------------------------------
 # API targets

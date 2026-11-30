@@ -56,6 +56,7 @@ from app.pipeline.zeek import (
     run_zeek,
 )
 from app.threat_intel.attack_mapping import ATTACKMapper
+from app.utils.retention import carved_ttl_days
 from app.utils.string_utils import uniq_sorted
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,11 @@ def _prune_stale_run_dirs(base_dir: pathlib.Path, max_age_seconds: float) -> Non
                 shutil.rmtree(entry, ignore_errors=True)
         except OSError:
             continue
+
+
+def _carved_run_retention_seconds() -> int:
+    """Resolve carved run-dir expiry with the same zero/invalid semantics as API GC."""
+    return carved_ttl_days() * 24 * 3600
 
 
 @dataclass
@@ -265,7 +271,9 @@ def run_pipeline(
     if options.do_zeek and os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") != "1":
         _prune_stale_run_dirs(C.ZEEK_DIR, C.RUN_DIR_RETENTION_SECONDS)
     if options.do_carve:
-        _prune_stale_run_dirs(C.CARVE_DIR, C.RUN_DIR_RETENTION_SECONDS)
+        carved_retention_seconds = _carved_run_retention_seconds()
+        if carved_retention_seconds:
+            _prune_stale_run_dirs(C.CARVE_DIR, carved_retention_seconds)
 
     # Working state accumulated across stages — declared up front so analyzer
     # returns always have safe defaults even when their stage is skipped or fails.

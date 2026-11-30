@@ -25,6 +25,7 @@ from app.ui.charts import (
     plot_top_n_charts,
     plot_world_map,
 )
+from tests.chart_process_assertions import assert_pid_dead, assert_process_group_dead
 
 # Skip the whole module if kaleido is missing — no charts = no PDF charts.
 pytest.importorskip("kaleido")
@@ -256,11 +257,9 @@ class TestChartRendering:
         assert chrome_pids, "expected at least one real Chrome descendant PID"
 
         try:
-            with pytest.raises(ProcessLookupError):
-                os.killpg(worker_pids[0], 0)
+            assert_process_group_dead(worker_pids[0])
             for cpid in chrome_pids:
-                with pytest.raises(ProcessLookupError):
-                    os.kill(cpid, 0)
+                assert_pid_dead(cpid)
         finally:
             for pid in [*chrome_pids, *worker_pids]:
                 try:

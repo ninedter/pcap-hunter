@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -1186,6 +1187,7 @@ def generate_report(
     context: dict[str, Any],
     language: str = "US English",
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
+    deadline_monotonic: float | None = None,
 ) -> str:
     """
     Generate a multi-section LLM threat report from PCAP analysis results.
@@ -1407,12 +1409,25 @@ def generate_report(
     if lang_instruction:
         msg_system += f"\n\n{lang_instruction}"
 
-    client = OpenAI(base_url=_normalize_base_url(base_url, local_compatible=True), api_key=api_key, timeout=120.0)
+    remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+    if remaining <= 0:
+        return ""
+    client_options: dict[str, Any] = {
+        "base_url": _normalize_base_url(base_url, local_compatible=True),
+        "api_key": api_key,
+        "timeout": min(120.0, remaining),
+    }
+    if deadline_monotonic is not None:
+        client_options["max_retries"] = 0
+    client = OpenAI(**client_options)
 
     # --- Generate each section ---
     full_report_parts = []
 
     for title, instruction, max_tokens in sections:
+        remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+        if remaining <= 0:
+            break
         # Translate title and instructions if available
         lang_data = t_map.get(title, {})
         display_title = lang_data.get("title", title)
@@ -1470,6 +1485,10 @@ def generate_report(
                     fitted.estimated_tokens,
                     fitted.max_input_tokens,
                 )
+            remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+            if remaining <= 0:
+                break
+            request_options = {"timeout": min(120.0, remaining)} if deadline_monotonic is not None else {}
             resp = client.chat.completions.create(
                 model=model,
                 messages=[
@@ -1478,12 +1497,15 @@ def generate_report(
                 ],
                 max_tokens=output_token_budget(context_window_tokens, max_tokens),
                 temperature=0.0,
+                **request_options,
             )
             content = resp.choices[0].message.content if resp and resp.choices else ""
             if content:
                 content = _strip_duplicate_heading(content, title_aliases)
                 full_report_parts.append(f"## {display_title}\n\n{content}")
         except Exception as e:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             logger.error("LLM section '%s' failed: %s", display_title, e)
             full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
 

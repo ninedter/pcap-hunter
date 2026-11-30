@@ -9,13 +9,15 @@ wall-clock time (``C.CARVE_TIMEOUT_SECONDS`` / ``C.TLS_EXTRACT_TIMEOUT_SECONDS``
 import hashlib
 import io
 import subprocess
+import threading
 import time
 from unittest.mock import patch
 
 import pytest
 
 from app.pipeline import tls_certs as tls_mod
-from app.pipeline.carve import CarveError, carve_http_payloads
+from app.pipeline.carve import WRAPPED_CARVE_HEADER, CarveError, carve_http_payloads, read_carved
+from app.pipeline.progress import JobDeadline
 
 # One valid tab-separated carve line: time, tcp.stream, content_type, content_length, body
 CARVE_LINE = "1700000000.0\t3\ttext/html\t5\thello\n"
@@ -114,6 +116,80 @@ def _make_der_cert(common_name="evil.example"):
 
 
 class TestCarveStreaming:
+    def test_carved_payload_is_wrapped_read_only_and_hashes_original(self, tmp_path):
+        payload = b"MZ" + b"malware bytes" * 20
+        line = f"1700000000.0\t3\tapplication/octet-stream\t{len(payload)}\t{payload.hex()}\n"
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen([line])),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        stored = tmp_path / f"{hashlib.sha256(payload).hexdigest()}.carved.gz"
+        assert results[0]["path"] == str(stored)
+        assert results[0]["sha256"] == hashlib.sha256(payload).hexdigest()
+        assert stored.read_bytes() != payload
+        assert stored.stat().st_mode & 0o777 == 0o400
+        assert read_carved(stored) == payload
+
+    def test_same_bytes_use_one_wrapped_file_and_keep_each_flow(self, tmp_path):
+        lines = [
+            "1700000000.0\t3\ttext/plain\t5\thello\t10.0.0.1\t8.8.8.8\n",
+            "1700000001.0\t4\ttext/plain\t5\thello\t10.0.0.2\t8.8.4.4\n",
+        ]
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen(lines)),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert len(results) == 2
+        assert results[0]["path"] == results[1]["path"]
+        assert [r["src_ip"] for r in results] == ["10.0.0.1", "10.0.0.2"]
+        assert len(list(tmp_path.iterdir())) == 1
+
+    def test_exclusive_create_failure_preserves_existing_file(self, tmp_path):
+        existing = tmp_path / f"{hashlib.sha256(b'hello').hexdigest()}.carved.gz"
+        existing.write_bytes(b"pre-existing contents")
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen([CARVE_LINE])),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path))
+
+        assert results == []
+        assert existing.read_bytes() == b"pre-existing contents"
+
+    def test_caps_truncate_with_warning(self, tmp_path, monkeypatch):
+        from app import config as C
+
+        monkeypatch.setattr(C, "CARVE_MAX_FILES", 2)
+        monkeypatch.setattr(C, "CARVE_MAX_FILE_BYTES", 5)
+        monkeypatch.setattr(C, "CARVE_MAX_TOTAL_BYTES", 8)
+        lines = [
+            "1\t1\ttext/plain\t6\t12345x\n",  # per-file cap
+            "2\t2\ttext/plain\t5\thello\n",
+            "3\t3\ttext/plain\t5\tworld\n",  # total-byte cap
+            "4\t4\ttext/plain\t1\tx\n",
+        ]
+        warnings = []
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen(lines)),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path), warnings=warnings)
+
+        assert [r["tcp_stream"] for r in results] == ["2", "4"]
+        assert warnings == ["carve_truncated"]
+        assert len(list(tmp_path.glob("*.carved.gz"))) == 2
+
+    def test_legacy_unwrapped_carve_is_readable(self, tmp_path):
+        legacy = tmp_path / "old.bin"
+        legacy.write_bytes(b"old payload")
+        assert read_carved(legacy) == b"old payload"
+        legacy.write_bytes(WRAPPED_CARVE_HEADER + b"not gzip")
+        assert read_carved(legacy) == WRAPPED_CARVE_HEADER + b"not gzip"
+
     def test_carve_uses_popen_streaming(self, tmp_path):
         fake = FakePopen([CARVE_LINE])
         with (
@@ -136,9 +212,9 @@ class TestCarveStreaming:
         assert r["content_type"] == "text/html"
         assert r["content_length"] == "5"
         assert r["sha256"] == expected_sha
-        carved = tmp_path / f"stream3_{expected_sha[:10]}.bin"
+        carved = tmp_path / f"{expected_sha}.carved.gz"
         assert r["path"] == str(carved)
-        assert carved.read_bytes() == b"hello"
+        assert read_carved(carved) == b"hello"
 
     def test_carve_empty_output(self, tmp_path):
         fake = FakePopen([])
@@ -170,9 +246,9 @@ class TestCarveStreaming:
             results = carve_http_payloads("dummy.pcap", str(tmp_path))
 
         expected_sha = hashlib.sha256(payload).hexdigest()
-        carved = tmp_path / f"stream3_{expected_sha[:10]}.bin"
+        carved = tmp_path / f"{expected_sha}.carved.gz"
         assert results[0]["sha256"] == expected_sha
-        assert carved.read_bytes() == payload
+        assert read_carved(carved) == payload
 
     def test_carve_decodes_colon_separated_hex_file_data(self, tmp_path):
         payload = b"hello"
@@ -185,9 +261,9 @@ class TestCarveStreaming:
             results = carve_http_payloads("dummy.pcap", str(tmp_path))
 
         expected_sha = hashlib.sha256(payload).hexdigest()
-        carved = tmp_path / f"stream3_{expected_sha[:10]}.bin"
+        carved = tmp_path / f"{expected_sha}.carved.gz"
         assert results[0]["sha256"] == expected_sha
-        assert carved.read_bytes() == payload
+        assert read_carved(carved) == payload
 
     def test_carve_timeout_raises_carve_error(self, tmp_path, monkeypatch):
         monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.05)
@@ -199,6 +275,42 @@ class TestCarveStreaming:
             with pytest.raises(CarveError, match="timed out"):
                 carve_http_payloads("dummy.pcap", str(tmp_path))
         assert fake.killed
+
+    def test_job_deadline_kills_silent_child_and_keeps_carved_evidence(self, tmp_path, monkeypatch):
+        from app import config as C
+
+        class SilentPopen(FakePopen):
+            def __init__(self):
+                super().__init__([])
+                self._stopped = threading.Event()
+
+                def lines():
+                    yield CARVE_LINE
+                    self._stopped.wait(1)
+
+                self.stdout = lines()
+
+            def kill(self):
+                super().kill()
+                self._stopped.set()
+
+        monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 0.5)
+        fake = SilentPopen()
+        warnings = []
+        started = time.monotonic()
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=fake),
+        ):
+            results = carve_http_payloads(
+                "dummy.pcap", str(tmp_path), deadline=JobDeadline.after(0.04), warnings=warnings
+            )
+
+        assert time.monotonic() - started < 0.3
+        assert fake.killed
+        assert len(results) == 1
+        assert read_carved(results[0]["path"]) == b"hello"
+        assert warnings == ["job_deadline"]
 
     def test_carve_exec_failure_raises_carve_error(self, tmp_path):
         with (

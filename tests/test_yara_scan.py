@@ -1,11 +1,13 @@
 """Tests for YARA scanning module."""
 
+import hashlib
 import tempfile
 from pathlib import Path
 
 import pytest
 
 import app.config as config_module
+from app.pipeline.carve import carve_http_payloads
 from app.pipeline.yara_scan import (
     YARA_AVAILABLE,
     YARAMatch,
@@ -189,6 +191,50 @@ class TestYARAScanner:
         scanner = YARAScanner(rules_dirs=[])
         result = scanner.scan_carved([{"content_type": "text/html"}])
         assert result["scanned"] == 0
+
+    @pytest.mark.skipif(not YARA_AVAILABLE, reason="yara-python not installed")
+    def test_scan_wrapped_carve_matches_original_bytes(self, tmp_path):
+        from unittest.mock import patch
+
+        from tests.test_carve_streaming import FakePopen
+
+        rules_dir = tmp_path / "rules"
+        rules_dir.mkdir()
+        (rules_dir / "malware.yar").write_text('rule original_payload { strings: $a = "MZ" condition: $a }')
+        line = "1\t3\tapplication/octet-stream\t4\t4d5a0001\n"
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen([line])),
+        ):
+            carved = carve_http_payloads("dummy.pcap", str(tmp_path / "carved"))
+
+        result = scan_carved_files(carved, rules_dirs=[str(rules_dir)])
+        assert result["matched"] == 1
+        assert result["results"][0]["file_hash"] == hashlib.sha256(b"MZ\x00\x01").hexdigest()
+        assert result["results"][0]["file_size"] == 4
+
+    def test_total_budget_skips_remaining_files_with_warning(self, monkeypatch, tmp_path):
+        from app import config as C
+
+        monkeypatch.setattr(C, "YARA_TOTAL_BUDGET_SECONDS", 0.01)
+        scanner = YARAScanner(rules_dirs=[])
+        scanner._rules = object()
+        files = []
+        for index in range(2):
+            path = tmp_path / f"{index}.bin"
+            path.write_bytes(b"MZ")
+            files.append({"path": str(path)})
+
+        def slow_scan(path, **kwargs):
+            import time
+
+            time.sleep(0.02)
+            return YARAScanResult(file_path=path, file_hash="x", file_size=2)
+
+        monkeypatch.setattr(scanner, "scan_file", slow_scan)
+        result = scanner.scan_carved(files)
+        assert result["scanned"] == 1
+        assert result["warnings"] == ["yara_budget_exceeded"]
 
     @pytest.mark.skipif(not YARA_AVAILABLE, reason="yara-python not installed")
     def test_scan_with_rules(self):

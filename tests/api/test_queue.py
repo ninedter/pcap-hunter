@@ -303,6 +303,72 @@ def test_worker_beacon_records_round_trip(tmp_path, monkeypatch):
     assert persisted.session_artifacts["zeek_tables"] == {"conn": [{"uid": "x"}]}
 
 
+def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path, monkeypatch):
+    import app.pipeline.runner as runner_mod
+    from app.pipeline.progress import JobDeadline
+    from app.pipeline.runner import PipelineResult
+
+    def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
+        assert isinstance(options.deadline, JobDeadline)
+        return PipelineResult(
+            case_id=case_id,
+            features={"flows": [], "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []}},
+            carved_items=[{"path": "must-not-scan.bin", "sha256": "ab" * 32}],
+        )
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("optional stage ran after deadline")
+
+    monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(queue_mod, "_run_osint_stage", unexpected)
+    monkeypatch.setattr(queue_mod, "_run_llm_stage", unexpected)
+    monkeypatch.setattr("app.pipeline.yara_scan.scan_carved_files", unexpected)
+    monkeypatch.setattr(queue_mod.C, "JOB_DEADLINE_SECONDS", 0)
+
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    repo.create_case(Case(id="cafe0050", title="deadline", status=CaseStatus.IN_PROGRESS, severity=Severity.LOW))
+    job_id = repo.create_job(Job(case_id="cafe0050", pcap_path=str(pcap), options_json="{}"))
+
+    _worker_run(job_id, db, str(pcap), {"osint_enabled": True, "llm_enabled": True})
+
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.DONE
+    result = json.loads(job.result_json)
+    assert result["warnings"] == ["job_deadline"]
+    assert result["analysis_id"]
+
+
+def test_osint_expiring_mid_stage_keeps_partial_data_and_skips_rdns(monkeypatch):
+    from app.pipeline.progress import JobDeadline
+    from app.pipeline.runner import PipelineResult
+
+    result = PipelineResult(
+        case_id="case0001",
+        features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": []}},
+        deadline=JobDeadline.after(0.01),
+    )
+    monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"GREYNOISE_KEY": "key"})
+    monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *args, **kwargs: None)
+
+    def fake_enrich(artifacts, keys, **kwargs):
+        assert kwargs["deadline"] is result.deadline
+        time.sleep(0.02)
+        return {"ips": {"8.8.8.8": {"greynoise": {"reputation": "known"}}}, "domains": {}, "ja3": {}}
+
+    def unexpected_rdns(*args, **kwargs):
+        raise AssertionError("rDNS ran after the job budget expired")
+
+    monkeypatch.setattr(queue_mod, "osint_enrich", fake_enrich)
+    monkeypatch.setattr(queue_mod, "bulk_resolve_ips", unexpected_rdns)
+    osint_data = queue_mod._run_osint_stage(result, {"osint_enabled": True}, "j_deadline", repo=None)
+
+    assert osint_data["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
+    assert "job_deadline" in result.warnings
+
+
 def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     """Streamlit background jobs keep the LLM result outside Session State."""
     import app.llm.providers as provider_mod
@@ -328,6 +394,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     captured_llm_context = {}
 
     def fake_synthesize_report(*args, **kwargs):
+        assert kwargs["deadline_monotonic"] > time.monotonic()
         captured_llm_context.update(kwargs["context"])
         return "# Durable report"
 
@@ -400,6 +467,30 @@ def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     assert repo.get_case(case_id).analysis_count == 1
 
 
+def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(queue_mod.C, "JOB_DEADLINE_SECONDS", 0)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("expired report job must not invoke the LLM")
+
+    monkeypatch.setattr(queue_mod, "_run_llm_stage", unexpected)
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="report-only", status=CaseStatus.IN_PROGRESS))
+    analysis_id = repo.save_analysis(Analysis(case_id=case_id, pcap_path=str(pcap), report="# Old report"))
+    options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True}
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options)))
+
+    _worker_run(job_id, db, str(pcap), options)
+
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.DONE
+    assert "job_deadline" in json.loads(job.result_json)["warnings"]
+    assert repo.get_analysis(analysis_id).report == "# Old report"
+
+
 # ---------------------------------------------------------------------------
 # Task 3: progress reconciliation on completion
 # ---------------------------------------------------------------------------
@@ -444,7 +535,7 @@ def test_worker_runs_yara_when_carved_items_exist(tmp_path, monkeypatch):
             carved_items=list(carved),
         )
 
-    def fake_scan(items, rules_dirs=None):
+    def fake_scan(items, rules_dirs=None, **kwargs):
         yara_call_args["items"] = items
         return {"matches": [], "scanned": 1}
 
@@ -503,7 +594,7 @@ def test_worker_yara_failure_degrades_to_warning(tmp_path, monkeypatch):
             carved_items=list(carved),
         )
 
-    def fake_scan_boom(items, rules_dirs=None):
+    def fake_scan_boom(items, rules_dirs=None, **kwargs):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)

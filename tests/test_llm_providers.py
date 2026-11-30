@@ -7,6 +7,7 @@ subclasses so the error-handling branches can be exercised.
 """
 
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -235,6 +236,42 @@ class TestSynthesizeDispatch(unittest.TestCase):
         self.assertEqual(call.kwargs["messages"][0]["role"], "system")
         # The legitimate first section heading must survive post-processing
         self.assertIn("Executive Summary", out)
+
+    def test_openai_timeout_respects_remaining_job_budget(self):
+        fake_openai = MagicMock()
+        completion = MagicMock()
+        completion.choices = [MagicMock(message=MagicMock(content="## Executive Summary\n\nbody"))]
+        fake_openai.return_value.chat.completions.create.return_value = completion
+        expires_at = time.monotonic() + 0.25
+
+        with patch.dict(sys.modules, {"openai": MagicMock(OpenAI=fake_openai)}):
+            P.synthesize_report(
+                P.PROVIDER_OPENAI,
+                base_url="",
+                api_key="sk-test",
+                model="gpt-test",
+                context=_min_context(),
+                deadline_monotonic=expires_at,
+            )
+
+        timeout = fake_openai.call_args.kwargs["timeout"]
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 0.25)
+
+    def test_subscription_receives_remaining_job_budget(self):
+        expires_at = time.monotonic() + 0.25
+        with patch.object(P.subscription, "generate", return_value="## report") as generate:
+            out = P.synthesize_report(
+                P.PROVIDER_OPENAI,
+                base_url="",
+                api_key="",
+                model="",
+                context=_min_context(),
+                auth_mode=P.AUTH_SUBSCRIPTION,
+                deadline_monotonic=expires_at,
+            )
+        assert out == "## report"
+        assert 0 < generate.call_args.kwargs["timeout_seconds"] <= 0.25
 
     def test_openai_prompt_and_output_respect_10k_window(self):
         fake_openai = MagicMock()

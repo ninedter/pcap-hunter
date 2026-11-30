@@ -19,15 +19,27 @@ unsupported incident conclusions.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from app import config as C
 from app.llm import client as _client
-from app.llm import subscription
+from app.llm import subscription, subscription_cli
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
 from app.llm.subscription_cli import CLI_FOR_PROVIDER, CLI_LABELS, SubscriptionCliError
 
 logger = logging.getLogger(__name__)
+
+
+def _remaining_timeout(deadline_monotonic: float | None, ceiling: float) -> float:
+    """Bound one model call by the remaining job wall-clock budget."""
+    if deadline_monotonic is None:
+        return ceiling
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Job deadline reached before the LLM call")
+    return min(ceiling, remaining)
+
 
 # ---------------------------------------------------------------------------
 # Provider identifiers
@@ -400,6 +412,7 @@ def _synthesize_openai(
     context_window_tokens: int,
     unlimited_context: bool = False,
     local_compatible: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> str:
     """One full-context OpenAI-compatible call producing the entire report."""
     from openai import OpenAI
@@ -427,7 +440,12 @@ def _synthesize_openai(
     # base_url blank → OpenAI cloud default. A provided base_url is normalized
     # the same way the LM Studio path normalizes it.
     normalized = _client._normalize_base_url(base_url, local_compatible=local_compatible) if base_url else None
-    kwargs: dict[str, Any] = {"api_key": api_key, "timeout": float(C.LM_TIMEOUT_SECONDS)}
+    kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "timeout": _remaining_timeout(deadline_monotonic, float(C.LM_TIMEOUT_SECONDS)),
+    }
+    if deadline_monotonic is not None:
+        kwargs["max_retries"] = 0
     if normalized:
         kwargs["base_url"] = normalized
     oai = OpenAI(**kwargs)
@@ -462,6 +480,7 @@ def _synthesize_anthropic(
     language: str,
     context_window_tokens: int,
     unlimited_context: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> str:
     """One full-context Anthropic call via the official anthropic SDK.
 
@@ -492,7 +511,10 @@ def _synthesize_anthropic(
         )
 
     try:
-        cli = anthropic.Anthropic(api_key=api_key, timeout=120.0)
+        client_options: dict[str, Any] = {"api_key": api_key, "timeout": _remaining_timeout(deadline_monotonic, 120.0)}
+        if deadline_monotonic is not None:
+            client_options["max_retries"] = 0
+        cli = anthropic.Anthropic(**client_options)
         with cli.messages.stream(
             model=model,
             max_tokens=output_token_budget(
@@ -535,6 +557,7 @@ def _synthesize_subscription(
     language: str,
     context_window_tokens: int,
     unlimited_context: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> str:
     """One full-context report through the analyst's signed-in CLI. Never raises."""
     cli = CLI_FOR_PROVIDER[provider]
@@ -559,7 +582,14 @@ def _synthesize_subscription(
                 fitted.estimated_tokens,
                 fitted.max_input_tokens,
             )
-        text = subscription.generate(cli, system_prompt=fitted.system, prompt=fitted.user, model=model)
+        timeout_options = (
+            {"timeout_seconds": _remaining_timeout(deadline_monotonic, subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS)}
+            if deadline_monotonic is not None
+            else {}
+        )
+        text = subscription.generate(
+            cli, system_prompt=fitted.system, prompt=fitted.user, model=model, **timeout_options
+        )
         return _postprocess_single_shot(text)
     except SubscriptionCliError as exc:
         logger.error("%s subscription report failed: %s", label, exc.kind)
@@ -585,6 +615,7 @@ def synthesize_report(
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
     unlimited_context: bool = False,
     auth_mode: str = AUTH_API_KEY,
+    deadline_monotonic: float | None = None,
 ) -> str:
     """Generate a threat report using the selected provider.
 
@@ -604,6 +635,7 @@ def synthesize_report(
         Markdown report text. Backend errors are returned as a graceful ``_…_``
         string rather than raised, so the pipeline never aborts on an LLM failure.
     """
+    deadline_options = {"deadline_monotonic": deadline_monotonic} if deadline_monotonic is not None else {}
     if provider in CLI_FOR_PROVIDER and auth_mode == AUTH_SUBSCRIPTION:
         return _synthesize_subscription(
             provider=provider,
@@ -612,6 +644,7 @@ def synthesize_report(
             language=language,
             context_window_tokens=context_window_tokens,
             unlimited_context=unlimited_context,
+            **deadline_options,
         )
     if provider == PROVIDER_OPENAI:
         return _synthesize_openai(
@@ -622,6 +655,7 @@ def synthesize_report(
             language=language,
             context_window_tokens=context_window_tokens,
             unlimited_context=unlimited_context,
+            **deadline_options,
         )
     if provider == PROVIDER_ANTHROPIC:
         return _synthesize_anthropic(
@@ -631,6 +665,7 @@ def synthesize_report(
             language=language,
             context_window_tokens=context_window_tokens,
             unlimited_context=unlimited_context,
+            **deadline_options,
         )
     if unlimited_context:
         # LM Studio is OpenAI-compatible. Unlimited mode deliberately switches
@@ -644,6 +679,7 @@ def synthesize_report(
             context_window_tokens=context_window_tokens,
             unlimited_context=True,
             local_compatible=True,
+            **deadline_options,
         )
     # Default / lmstudio: chunked per-section path (local models, small context).
     return _client.generate_report(
@@ -653,6 +689,7 @@ def synthesize_report(
         context,
         language=language,
         context_window_tokens=context_window_tokens,
+        **deadline_options,
     )
 
 

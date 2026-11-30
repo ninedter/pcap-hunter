@@ -22,7 +22,7 @@ from itertools import islice
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -40,7 +40,7 @@ from app.api.queue import (
     url_origin,
 )
 from app.api.routers.cases import build_case_report_response
-from app.api.validation import is_valid_pcap_magic
+from app.api.upload_stream import stream_capture_multipart
 from app.database.models import Case, CaseStatus, Severity
 from app.llm import subscription
 from app.llm.providers import AUTH_MODES
@@ -401,25 +401,6 @@ def _uploads_dir() -> pathlib.Path:
     return path
 
 
-async def _save_upload(upload: UploadFile, destination: pathlib.Path, max_bytes: int) -> None:
-    bytes_written = 0
-    head = b""
-    try:
-        with destination.open("wb") as output:
-            while chunk := await upload.read(1024 * 1024):
-                if not head:
-                    head = chunk[:8]
-                bytes_written += len(chunk)
-                if bytes_written > max_bytes:
-                    raise HTTPException(status_code=413, detail=f"{upload.filename}: file is too large")
-                output.write(chunk)
-        if not is_valid_pcap_magic(head):
-            raise HTTPException(status_code=415, detail=f"{upload.filename}: invalid PCAP or PCAPNG file")
-    except BaseException:
-        destination.unlink(missing_ok=True)
-        raise
-
-
 def _pipeline_options(include_llm: bool) -> dict[str, Any]:
     config = get_config_manager().load()
     return {
@@ -462,8 +443,8 @@ def _allowed_capture_path(value: str) -> pathlib.Path:
     raise HTTPException(status_code=403, detail=f"Capture path is outside the allowed data directories: {value}")
 
 
-def _create_batch_case(names: list[str], *, path_submission: bool = False) -> Case:
-    case_id = uuid.uuid4().hex[:8]
+def _create_batch_case(names: list[str], *, path_submission: bool = False, case_id: str | None = None) -> Case:
+    case_id = case_id or uuid.uuid4().hex[:8]
     title = names[0] if len(names) == 1 else f"Batch analysis · {len(names)} captures"
     return Case(
         id=case_id,
@@ -582,33 +563,38 @@ def create_app() -> FastAPI:
 
     @app.post("/api/ui/uploads", status_code=202)
     async def upload_pcaps(
-        files: list[UploadFile] = File(...),
+        request: Request,
         include_llm: bool = True,
     ) -> JSONResponse:
-        if not files:
-            raise HTTPException(status_code=422, detail="at_least_one_capture_required")
-        if len(files) > 50:
-            raise HTTPException(status_code=422, detail="maximum_50_captures")
+        case_id = uuid.uuid4().hex[:8]
+        settings = get_settings()
 
+        def destination(index: int, filename: str) -> pathlib.Path:
+            suffix = pathlib.Path(filename or "capture.pcap").suffix.lower()
+            suffix = suffix if suffix in {".pcap", ".pcapng"} else ".pcap"
+            return _uploads_dir() / f"{case_id}_{index + 1}{suffix}"
+
+        files, _ = await stream_capture_multipart(
+            request,
+            field_name="files",
+            destination=destination,
+            max_files=50,
+            max_file_bytes=settings.max_pcap_bytes,
+            max_total_bytes=min(C.UPLOAD_MAX_BATCH_BYTES, 50 * settings.max_pcap_bytes),
+        )
         capture_names = [file.filename or f"capture-{index + 1}.pcap" for index, file in enumerate(files)]
-        case = _create_batch_case(capture_names)
-        case_id = case.id
+        case = _create_batch_case(capture_names, case_id=case_id)
         repo = get_repo()
-        repo.create_case(case)
-        queue = get_queue()
         jobs: list[dict[str, str]] = []
-        saved_paths: list[pathlib.Path] = []
+        saved_paths = [file.path for file in files]
         try:
+            repo.create_case(case)
+            queue = get_queue()
             for index, upload in enumerate(files):
-                suffix = pathlib.Path(upload.filename or "capture.pcap").suffix.lower()
-                suffix = suffix if suffix in {".pcap", ".pcapng"} else ".pcap"
-                destination = _uploads_dir() / f"{case_id}_{index + 1}{suffix}"
-                await _save_upload(upload, destination, get_settings().max_pcap_bytes)
-                saved_paths.append(destination)
                 job_id = queue.enqueue(
                     JobSubmission(
                         case_id=case_id,
-                        pcap_path=str(destination),
+                        pcap_path=str(upload.path),
                         options={**_pipeline_options(include_llm), "display_name": capture_names[index]},
                     )
                 )

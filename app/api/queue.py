@@ -24,6 +24,7 @@ from app import config as C
 from app.database.models import Job, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
+from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
 from app.utils.network_utils import bulk_resolve_ips, is_public_ip, pick_top_public_ips
 
 if TYPE_CHECKING:
@@ -237,6 +238,20 @@ def _json_safe_records(value: Any) -> list[dict]:
     return []
 
 
+def _deadline_reached(result: PipelineResult) -> bool:
+    """Record one partial-result warning when a job's optional work expires."""
+    deadline = result.deadline
+    if deadline is None or not deadline.expired():
+        return False
+    if WARNING_JOB_DEADLINE not in result.warnings:
+        result.warnings.append(WARNING_JOB_DEADLINE)
+    return True
+
+
+def _skip_expired_stage(repo: CaseRepository, job_id: str, stage: str) -> None:
+    _update_manual_stage(repo, job_id, stage, completed=True, message="Skipped: job deadline reached")
+
+
 def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseRepository) -> dict | None:
     """Stage 8: YARA over carved files (mirrors app/main.py); returns results, or None when skipped or failed.
 
@@ -255,7 +270,13 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
                 rules_dir = (get_config_manager().load() or {}).get("cfg_yara_rules_dir") or ""
             except Exception:
                 logger.info("ConfigManager unavailable; using default YARA rules")
-            yara_results = scan_carved_files(result.carved_items, rules_dirs=[rules_dir] if rules_dir.strip() else None)
+            scan_options = {"deadline": result.deadline} if result.deadline is not None else {}
+            yara_results = scan_carved_files(
+                result.carved_items, rules_dirs=[rules_dir] if rules_dir.strip() else None, **scan_options
+            )
+            for warning in yara_results.get("warnings", []):
+                if warning not in result.warnings:
+                    result.warnings.append(warning)
             result.stages_run.append("yara_scan")
         except Exception:
             logger.exception("Job %s: yara stage failed", job_id)
@@ -289,13 +310,17 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
                     if top_n > 0
                     else [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
                 )
-                osint_data = osint_enrich(arts, keys, dns_analysis=result.dns_analysis or None)
+                enrich_options = {"deadline": result.deadline} if result.deadline is not None else {}
+                osint_data = osint_enrich(arts, keys, dns_analysis=result.dns_analysis or None, **enrich_options)
                 osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
                 result.stages_run.append("osint")
             except Exception:
                 logger.exception("Job %s: osint stage failed", job_id)
                 result.warnings.append(WARNING_OSINT_FAILED)
         _update_manual_stage(repo, job_id, "OSINT enrichment", completed=True, message="Provider enrichment complete")
+
+    if _deadline_reached(result):
+        return osint_data
 
     # PTR lookups are capture enrichment, not a paid reputation-provider feature.
     # Run them even when OSINT is disabled or no provider keys are configured, and
@@ -602,6 +627,7 @@ def _run_llm_stage(
         },
     }
     try:
+        report_options = {"deadline_monotonic": result.deadline.expires_at} if result.deadline is not None else {}
         result.summary_narrative = llm_providers.synthesize_report(
             provider,
             base_url=base_url,
@@ -612,12 +638,15 @@ def _run_llm_stage(
             context_window_tokens=context_window,
             unlimited_context=unlimited_context,
             auth_mode=auth_mode,
+            **report_options,
         )
+        _deadline_reached(result)
         if result.summary_narrative:
             result.stages_run.append("llm")
     except Exception:
-        logger.exception("Job %s: LLM stage failed", job_id)
-        result.warnings.append(WARNING_LLM_FAILED)
+        if not _deadline_reached(result):
+            logger.exception("Job %s: LLM stage failed", job_id)
+            result.warnings.append(WARNING_LLM_FAILED)
     _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Threat narrative saved")
 
 
@@ -702,7 +731,9 @@ def _persist_analysis(
         result.warnings.append(WARNING_PERSISTENCE_FAILED)
 
 
-def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> None:
+def _run_llm_report_job(
+    job: Job, options_dict: dict, repo: CaseRepository, deadline: JobDeadline | None = None
+) -> None:
     """Regenerate only a persisted analysis report without rerunning packet stages."""
     from app.pipeline.runner import PipelineResult
 
@@ -731,8 +762,12 @@ def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> N
         carved_items=list(artifacts.get("carved") or []),
         attack_mapping=analysis.attack_mapping,
         capture_metrics=analysis.capture_metrics,
+        deadline=deadline,
     )
-    _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results)
+    if _deadline_reached(result):
+        _skip_expired_stage(repo, job.id, "LLM report")
+    else:
+        _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results)
     if result.summary_narrative:
         analysis.report = result.summary_narrative
     artifacts["pipeline_stages"] = list(result.stages_run)
@@ -829,7 +864,10 @@ def _worker_run(
             repo.complete_job_stage(job_id, event.title, event.message)
 
     progress = CallbackProgress(callback=_on_event, total_phases=10)
-    options = PipelineOptions(**{k: v for k, v in options_dict.items() if k in PipelineOptions.__dataclass_fields__})
+    options = PipelineOptions(
+        **{k: v for k, v in options_dict.items() if k in PipelineOptions.__dataclass_fields__ and k != "deadline"}
+    )
+    options.deadline = JobDeadline.after(C.JOB_DEADLINE_SECONDS)
 
     # Terminal writes below are compare-and-set: if recovery (or a cancel)
     # already closed this job, the late outcome is dropped instead of
@@ -837,7 +875,7 @@ def _worker_run(
     with _JobHeartbeat(repo, job_id):
         try:
             if options_dict.get("_job_type") == "llm_report":
-                _run_llm_report_job(job, options_dict, repo)
+                _run_llm_report_job(job, options_dict, repo, options.deadline)
                 return
 
             result = run_pipeline(
@@ -847,11 +885,24 @@ def _worker_run(
                 progress=progress,
                 heartbeat=lambda: repo.touch_job_heartbeat(job_id),
             )
+            result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
-            yara_results = _run_yara_stage(result, opts, job_id, repo)
-            osint_data = _run_osint_stage(result, opts, job_id, repo)
-            _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results)
+            if _deadline_reached(result):
+                yara_results = None
+                result.stages_run.append("yara_scan_skipped")
+                _skip_expired_stage(repo, job_id, "YARA Scanning")
+            else:
+                yara_results = _run_yara_stage(result, opts, job_id, repo)
+            if _deadline_reached(result):
+                osint_data = {"ips": {}, "domains": {}, "ja3": {}}
+                _skip_expired_stage(repo, job_id, "OSINT enrichment")
+            else:
+                osint_data = _run_osint_stage(result, opts, job_id, repo)
+            if _deadline_reached(result):
+                _skip_expired_stage(repo, job_id, "LLM report")
+            else:
+                _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results)
 
             _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo)
             if result.analysis_id is None:

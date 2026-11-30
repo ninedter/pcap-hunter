@@ -13,7 +13,7 @@ from urllib.parse import quote
 from app import config as C
 from app.pipeline.geoip import GeoIP
 from app.pipeline.osint_cache import get_osint_cache
-from app.pipeline.progress import PhaseHandle
+from app.pipeline.progress import JobDeadline, PhaseHandle
 from app.security.opsec import hardened_session
 from app.utils.common import resolve_ip
 from app.utils.logger import streamlit_script_context_active, streamlit_session_state
@@ -130,6 +130,7 @@ class ProviderGuard:
         *,
         sleep_budget: float | None = None,
         should_skip: Callable[[], bool] | None = None,
+        deadline: JobDeadline | None = None,
     ) -> None:
         """Create the guard for one enrichment run.
 
@@ -143,6 +144,7 @@ class ProviderGuard:
         budget = C.OSINT_PROVIDER_SLEEP_BUDGET_SECONDS if sleep_budget is None else sleep_budget
         self.sleep_budget = max(0.0, float(budget))
         self.should_skip = should_skip
+        self.deadline = deadline
         self._slept: dict[str, float] = {}
         self._lock = threading.Lock()
         self._consecutive: dict[str, int] = {}
@@ -222,6 +224,8 @@ class ProviderGuard:
 
     def skip_requested(self) -> bool:
         """Whether the analyst asked to skip the phase (never raises)."""
+        if self.deadline is not None and self.deadline.expired():
+            return True
         if self.should_skip is None:
             return False
         try:
@@ -292,9 +296,15 @@ def _j_with_retry(url, headers=None, params=None, *, provider: str = "", guard: 
     max_wait = float(C.OSINT_RETRY_AFTER_MAX_SECONDS)
     attempt = 0
     while True:
+        if guard is not None and guard.skip_requested():
+            return {"_error": "job deadline or phase skip reached", "_skipped": True}
         if guard is not None:
             guard.note_call()
-        result = _j(url, headers=headers, params=params)
+        remaining = guard.deadline.remaining_seconds() if guard is not None and guard.deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            return {"_error": "job deadline reached", "_skipped": True}
+        request_options = {"timeout": min(12.0, remaining)} if remaining is not None else {}
+        result = _j(url, headers=headers, params=params, **request_options)
         status = result.get("_status") if isinstance(result, dict) else None
         throttled = status == 429
         server_error = isinstance(status, int) and 500 <= status < 600
@@ -338,7 +348,7 @@ def _backoff_sleep(delay: float, guard: ProviderGuard) -> bool:
     Returns:
         False when the phase was skipped before the full delay had passed.
     """
-    if guard.should_skip is None:
+    if guard.should_skip is None and guard.deadline is None:
         _sleep(delay)
         return True
     step = max(0.05, float(C.OSINT_SLEEP_SLICE_SECONDS))
@@ -346,16 +356,20 @@ def _backoff_sleep(delay: float, guard: ProviderGuard) -> bool:
     while remaining > 0:
         if guard.skip_requested():
             return False
-        chunk = min(step, remaining)
+        budget = guard.deadline.remaining_seconds() if guard.deadline is not None else remaining
+        if budget <= 0:
+            return False
+        chunk = min(step, remaining, budget)
         _sleep(chunk)
         remaining -= chunk
     return not guard.skip_requested()
 
 
-def _j(url, headers=None, params=None):
+def _j(url, headers=None, params=None, *, timeout: float | None = None):
     session = _get_session()
     try:
-        r = session.get(url, headers=headers or {}, params=params or {})
+        request_options = {"timeout": timeout} if timeout is not None else {}
+        r = session.get(url, headers=headers or {}, params=params or {}, **request_options)
         if r.status_code == 200:
             try:
                 return r.json()
@@ -802,6 +816,7 @@ def enrich(
     max_domains: int | None = None,
     priority_domains: Iterable[str] | None = None,
     dns_analysis: Mapping[str, Any] | None = None,
+    deadline: JobDeadline | None = None,
 ) -> dict[str, Any]:
     """Enrich artifacts with OSINT data from configured providers.
 
@@ -826,8 +841,9 @@ def enrich(
         'limits' (what the domain cap left out), 'provider_health' (providers that
         were throttled / disabled mid-run) and 'warnings' (human-readable notes).
     """
-    if phase and phase.should_skip():
-        phase.done("OSINT skipped.")
+    if (phase and phase.should_skip()) or (deadline is not None and deadline.expired()):
+        if phase:
+            phase.done("OSINT skipped.")
         return {"ips": {}, "domains": {}, "ja3": {}}
 
     # Resolve the cache setting once, on the calling thread — provider pool
@@ -883,7 +899,7 @@ def enrich(
     doms = new_doms
     total = len(ips) + len(doms)
     done = 0
-    guard = ProviderGuard(should_skip=phase.should_skip if phase else None)
+    guard = ProviderGuard(should_skip=phase.should_skip if phase else None, deadline=deadline)
 
     # Start with previous results so deduped indicators are preserved
     res: dict[str, Any] = {"ips": dict(prev_ips), "domains": dict(prev_doms), "ja3": {}}
@@ -898,14 +914,14 @@ def enrich(
         phase.set(5, f"Querying {len(ips)} IPs and {len(doms)} domains…")
 
     for ip in ips:
-        if phase and phase.should_skip():
+        if guard.skip_requested():
             break
 
         calls_before = guard.network_calls
         obj, cache_hits = _query_providers(ip, _IP_PROVIDERS, keys, guard=guard)
 
         # Reverse DNS (not cached - fast local operation)
-        ptr = resolve_ip(ip)
+        ptr = resolve_ip(ip) if not guard.skip_requested() else None
         if ptr:
             obj["ptr"] = ptr
 
@@ -921,10 +937,10 @@ def enrich(
 
         # Only throttle if we made actual API calls
         if cache_hits == 0 and guard.network_calls > calls_before:
-            time.sleep(throttle)
+            time.sleep(min(throttle, deadline.remaining_seconds()) if deadline is not None else throttle)
 
     for dom in doms:
-        if phase and phase.should_skip():
+        if guard.skip_requested():
             break
 
         calls_before = guard.network_calls
@@ -936,7 +952,7 @@ def enrich(
 
         # Only throttle if we made actual API calls
         if cache_hits == 0 and guard.network_calls > calls_before:
-            time.sleep(throttle)
+            time.sleep(min(throttle, deadline.remaining_seconds()) if deadline is not None else throttle)
 
     # MAC Manufacturer Lookup
     macs = artifacts.get("macs", [])

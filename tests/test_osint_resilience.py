@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -26,6 +28,7 @@ from app.pipeline.osint import (
     resolve_cache_enabled,
 )
 from app.pipeline.osint_cache import OSINTCache
+from app.pipeline.progress import JobDeadline
 
 KEYS = {"VT_KEY": "vt-key-12345", "OTX_KEY": "otx-key-12345", "SHODAN_KEY": "sh-key-12345"}
 
@@ -63,6 +66,44 @@ class Router:
 
     def count(self, needle: str) -> int:
         return sum(1 for u in self.calls if needle in u)
+
+
+def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result(monkeypatch):
+    calls = []
+
+    class Session:
+        def get(self, url, *, timeout=None, **kwargs):
+            calls.append((url, timeout))
+            if "8.8.8.8" in url:
+                return FakeResponse(200, {"reputation": "known"})
+            time.sleep(timeout + 0.01)
+            raise TimeoutError("request timed out")
+
+    cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
+    monkeypatch.setattr(osint, "_get_cache", lambda: cache)
+    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn: query_fn())
+    monkeypatch.setattr(osint, "_get_session", Session)
+    monkeypatch.setattr(osint, "_IP_PROVIDERS", [osint._IP_PROVIDERS[0]])
+    monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
+    monkeypatch.setattr(osint, "resolve_ip", lambda ip: None)
+    monkeypatch.setattr(osint.GeoIP, "lookup", classmethod(lambda cls, ip: None))
+    deadline = JobDeadline.after(0.05)
+
+    result = enrich(
+        {"ips": ["8.8.8.8", "1.1.1.1"], "domains": []},
+        {"GREYNOISE_KEY": "example-key"},
+        throttle=0,
+        deadline=deadline,
+    )
+
+    assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
+    assert calls[1][1] is not None and 0 < calls[1][1] <= 0.05
+    assert deadline.expired()
+
+
+def test_expired_osint_budget_without_phase_returns_empty_evidence():
+    result = enrich({"ips": ["8.8.8.8"], "domains": []}, KEYS, deadline=JobDeadline.after(0))
+    assert result == {"ips": {}, "domains": {}, "ja3": {}}
 
 
 @pytest.fixture

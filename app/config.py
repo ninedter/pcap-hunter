@@ -15,6 +15,15 @@ ZEEK_DIR = DATA_DIR / "zeek"
 # Run dirs older than this window are pruned at the start of the next run.
 RUN_DIR_RETENTION_SECONDS = 7 * 24 * 3600  # 7 days
 
+# Upload and optional-stage resource budgets. The API's per-file cap remains
+# configurable via PCAP_HUNTER_API_MAX_PCAP_BYTES; this caps a workbench batch.
+UPLOAD_MAX_BATCH_BYTES = 5 * 1024**3
+JOB_DEADLINE_SECONDS = float(os.getenv("JOB_DEADLINE_SECONDS", "1800"))
+CARVE_MAX_FILES = 1000
+CARVE_MAX_FILE_BYTES = 100 * 1024**2
+CARVE_MAX_TOTAL_BYTES = 1024**3
+YARA_TOTAL_BUDGET_SECONDS = 600.0
+
 # LM Studio defaults
 LM_BASE_URL = os.getenv("LM_BASE_URL", "http://localhost:1234/v1")
 LM_API_KEY = os.getenv("LM_API_KEY", "lm-studio")

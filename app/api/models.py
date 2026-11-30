@@ -6,6 +6,8 @@ import json
 
 from pydantic import BaseModel, Field
 
+from app.security.egress import EgressPolicy
+
 
 class ProblemDetail(BaseModel):
     """RFC 7807 problem details."""
@@ -79,7 +81,8 @@ class PcapSubmissionForm(BaseModel):
     name: str | None = None
     tags: str | None = None  # JSON-encoded array
     severity_hint: str | None = None
-    osint_enabled: bool = True
+    osint_enabled: bool = False
+    egress_policy: EgressPolicy = EgressPolicy.OFFLINE
     pyshark_packet_limit: int | None = None
 
     def parsed_tags(self) -> list[str]:

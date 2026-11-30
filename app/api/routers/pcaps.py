@@ -15,6 +15,7 @@ from app.api.models import JobLinks, PcapSubmissionForm, PcapSubmissionResponse
 from app.api.queue import JobSubmission, QueueFullError
 from app.api.upload_stream import stream_capture_multipart
 from app.database.models import Case, CaseStatus, Severity
+from app.security.egress import EgressKind, EgressPolicy, allows
 
 router = APIRouter(prefix="/api/v1/pcaps", tags=["ingress"])
 _UPLOAD_REQUEST_BODY = {
@@ -29,7 +30,8 @@ _UPLOAD_REQUEST_BODY = {
                     "name": {"type": "string"},
                     "tags": {"type": "string"},
                     "severity_hint": {"type": "string"},
-                    "osint_enabled": {"type": "boolean", "default": True},
+                    "osint_enabled": {"type": "boolean", "default": False},
+                    "egress_policy": {"type": "string", "enum": [policy.value for policy in EgressPolicy]},
                     "pyshark_packet_limit": {"type": "integer"},
                 },
             }
@@ -95,12 +97,23 @@ async def submit_pcap(
             ) from exc
         raise
 
-    # Create case
     try:
         form = PcapSubmissionForm.model_validate(fields)
     except ValidationError as exc:
         out_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
+    # Legacy osint_enabled=true opts into intelligence egress when no policy is
+    # supplied. An explicit policy is always the upper bound.
+    policy = (
+        form.egress_policy
+        if "egress_policy" in form.model_fields_set
+        else EgressPolicy.INTEL_ONLY
+        if form.osint_enabled
+        else EgressPolicy.OFFLINE
+    )
+    effective_osint = ("osint_enabled" not in form.model_fields_set or form.osint_enabled) and allows(
+        policy, EgressKind.OSINT
+    )
     case = Case(
         id=case_id,
         title=form.name or captures[0].filename or f"api-{case_id}",
@@ -109,7 +122,8 @@ async def submit_pcap(
         tags=form.parsed_tags(),
     )
     options = {
-        "osint_enabled": form.osint_enabled,
+        "osint_enabled": effective_osint,
+        "egress_policy": policy.value,
         "do_yara": True,
         "do_carve": True,
         "do_pyshark": True,

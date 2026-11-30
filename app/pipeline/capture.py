@@ -104,7 +104,7 @@ def list_interfaces() -> list[str]:
         return []
 
     try:
-        argv, env = parser_command([tshark_path, "-D"])
+        argv, env = parser_command([tshark_path, "-n", "-D"])
         result = subprocess.run(argv, env=env, capture_output=True, text=True, check=True)
         interfaces = []
         for line in result.stdout.splitlines():

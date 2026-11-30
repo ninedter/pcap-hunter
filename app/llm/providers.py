@@ -28,6 +28,7 @@ from app.llm import subscription, subscription_cli
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
 from app.llm.deadline import ReportFailure, call_until_deadline
 from app.llm.subscription_cli import CLI_FOR_PROVIDER, CLI_LABELS, SubscriptionCliError
+from app.security.egress import EgressPolicy, egress_denial, policy_http_client, require_llm_egress
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +415,7 @@ def _synthesize_openai(
     unlimited_context: bool = False,
     local_compatible: bool = False,
     deadline_monotonic: float | None = None,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """One full-context OpenAI-compatible call producing the entire report."""
     from openai import OpenAI
@@ -453,28 +455,35 @@ def _synthesize_openai(
         kwargs["max_retries"] = 0
     if normalized:
         kwargs["base_url"] = normalized
-    oai = OpenAI(**kwargs)
-
-    try:
-        resp = call_until_deadline(
-            lambda: oai.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": fitted.system},
-                    {"role": "user", "content": fitted.user},
-                ],
-                max_tokens=output_token_budget(
-                    context_window_tokens,
-                    _SINGLE_SHOT_MAX_TOKENS,
-                    unlimited_context=unlimited_context,
+    if EgressPolicy(egress_policy) is not EgressPolicy.FULL:
+        kwargs["max_retries"] = 0
+    with policy_http_client(egress_policy) as http_client:
+        oai = OpenAI(**kwargs, http_client=http_client)
+        try:
+            resp = call_until_deadline(
+                lambda: oai.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": fitted.system},
+                        {"role": "user", "content": fitted.user},
+                    ],
+                    max_tokens=output_token_budget(
+                        context_window_tokens,
+                        _SINGLE_SHOT_MAX_TOKENS,
+                        unlimited_context=unlimited_context,
+                    ),
+                    temperature=0.0,
                 ),
-                temperature=0.0,
-            ),
-            deadline_monotonic,
-            close=oai.close,
-        )
-    except TimeoutError:
-        return ""
+                deadline_monotonic,
+                close=getattr(oai, "close", http_client.close),
+            )
+        except TimeoutError:
+            return ""
+        except Exception as exc:
+            denied = egress_denial(exc)
+            if denied is not None:
+                raise denied from exc
+            raise
     content = resp.choices[0].message.content if resp and resp.choices else ""
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         return ""
@@ -495,6 +504,7 @@ def _synthesize_anthropic(
     context_window_tokens: int,
     unlimited_context: bool = False,
     deadline_monotonic: float | None = None,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """One full-context Anthropic call via the official anthropic SDK.
 
@@ -526,26 +536,29 @@ def _synthesize_anthropic(
 
     try:
         client_options: dict[str, Any] = {"api_key": api_key, "timeout": _remaining_timeout(deadline_monotonic, 120.0)}
-        if deadline_monotonic is not None:
+        if deadline_monotonic is not None or EgressPolicy(egress_policy) is not EgressPolicy.FULL:
             client_options["max_retries"] = 0
-        cli = anthropic.Anthropic(**client_options)
+        with policy_http_client(egress_policy) as http_client:
+            cli = anthropic.Anthropic(**client_options, http_client=http_client)
 
-        def consume_stream():
-            with cli.messages.stream(
-                model=model,
-                max_tokens=output_token_budget(
-                    context_window_tokens,
-                    _SINGLE_SHOT_MAX_TOKENS,
-                    unlimited_context=unlimited_context,
-                ),
-                system=fitted.system,
-                messages=[{"role": "user", "content": fitted.user}],
-                output_config={"effort": "high"},
-                thinking={"type": "adaptive"},
-            ) as stream:
-                return stream.get_final_message()
+            def consume_stream():
+                with cli.messages.stream(
+                    model=model,
+                    max_tokens=output_token_budget(
+                        context_window_tokens,
+                        _SINGLE_SHOT_MAX_TOKENS,
+                        unlimited_context=unlimited_context,
+                    ),
+                    system=fitted.system,
+                    messages=[{"role": "user", "content": fitted.user}],
+                    output_config={"effort": "high"},
+                    thinking={"type": "adaptive"},
+                ) as stream:
+                    return stream.get_final_message()
 
-        msg = call_until_deadline(consume_stream, deadline_monotonic, close=cli.close)
+            msg = call_until_deadline(
+                consume_stream, deadline_monotonic, close=getattr(cli, "close", http_client.close)
+            )
         text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return ""
@@ -559,9 +572,15 @@ def _synthesize_anthropic(
         logger.error("Anthropic rate limited: %s", e)
         return ReportFailure(f"_Anthropic rate limit hit — retry shortly. ({e})_")
     except (anthropic.APIStatusError, anthropic.APIError) as e:
+        denied = egress_denial(e)
+        if denied is not None:
+            raise denied from e
         logger.error("Anthropic API error: %s", e)
         return ReportFailure(f"_Anthropic API error: {e}_")
     except Exception as e:  # never crash the pipeline on an unexpected SDK error
+        denied = egress_denial(e)
+        if denied is not None:
+            raise denied from e
         logger.error("Anthropic call failed: %s", e)
         return ReportFailure(f"_Anthropic report generation failed: {e}_")
 
@@ -638,6 +657,7 @@ def synthesize_report(
     unlimited_context: bool = False,
     auth_mode: str = AUTH_API_KEY,
     deadline_monotonic: float | None = None,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """Generate a threat report using the selected provider.
 
@@ -652,12 +672,15 @@ def synthesize_report(
         unlimited_context: Send all available evidence in one request without applying window caps.
         auth_mode: ``"api_key"`` (default) or ``"subscription"`` (OpenAI/Anthropic only: the
             signed-in Codex / Claude Code CLI writes the report; ``api_key`` and ``base_url`` are unused).
+        egress_policy: Per-run network policy. Callers with capture data must pass
+            their effective policy; blocked cloud requests raise EgressDenied.
 
     Returns:
         Markdown report text. Backend errors are returned as a graceful ``_…_``
         string rather than raised, so the pipeline never aborts on an LLM failure.
     """
     deadline_options = {"deadline_monotonic": deadline_monotonic} if deadline_monotonic is not None else {}
+    require_llm_egress(egress_policy, provider, base_url, auth_mode)
     if provider in CLI_FOR_PROVIDER and auth_mode == AUTH_SUBSCRIPTION:
         return _synthesize_subscription(
             provider=provider,
@@ -677,6 +700,7 @@ def synthesize_report(
             language=language,
             context_window_tokens=context_window_tokens,
             unlimited_context=unlimited_context,
+            egress_policy=egress_policy,
             **deadline_options,
         )
     if provider == PROVIDER_ANTHROPIC:
@@ -687,6 +711,7 @@ def synthesize_report(
             language=language,
             context_window_tokens=context_window_tokens,
             unlimited_context=unlimited_context,
+            egress_policy=egress_policy,
             **deadline_options,
         )
     if unlimited_context:
@@ -701,6 +726,7 @@ def synthesize_report(
             context_window_tokens=context_window_tokens,
             unlimited_context=True,
             local_compatible=True,
+            egress_policy=egress_policy,
             **deadline_options,
         )
     # Default / lmstudio: chunked per-section path (local models, small context).
@@ -711,6 +737,7 @@ def synthesize_report(
         context,
         language=language,
         context_window_tokens=context_window_tokens,
+        egress_policy=egress_policy,
         **deadline_options,
     )
 

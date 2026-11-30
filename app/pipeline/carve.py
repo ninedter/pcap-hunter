@@ -118,6 +118,7 @@ def carve_http_payloads(
         phase.set(5, "Running tshark…")
     cmd = [
         tshark_bin,
+        "-n",
         "-r",
         pcap_path,
         "-Y",

@@ -52,6 +52,7 @@ from app.llm.subscription_cli import (
     SubscriptionCliError,
     validate_model,
 )
+from app.security.egress import EgressKind, EgressPolicy, allows
 from app.utils.config_manager import (
     MIN_PROVIDER_KEY_LENGTH,
     SENSITIVE_KEYS,
@@ -71,6 +72,7 @@ UPLOADS_DIR_DEFAULT = pathlib.Path("data/api_uploads")
 MAX_CAPTURE_FILES = 50
 MAX_CAPTURE_TOTAL_BYTES = C.UPLOAD_MAX_BATCH_BYTES
 CONFIG_KEYS = {
+    "cfg_egress_policy",
     "cfg_llm_endpoint",
     "cfg_llm_model",
     "cfg_llm_language",
@@ -257,6 +259,8 @@ def _coerce_setting(key: str, value: Any) -> Any:
         raise _SettingError("must not contain control characters")
     if key == "cfg_llm_provider" and value not in _LLM_PROVIDERS:
         raise _SettingError("must be one of: " + ", ".join(sorted(_LLM_PROVIDERS)))
+    if key == "cfg_egress_policy" and value not in {policy.value for policy in EgressPolicy}:
+        raise _SettingError("must be one of: offline, intel-only, full")
     if key in _AUTH_MODE_SETTINGS and value not in AUTH_MODES:
         raise _SettingError("must be one of: " + ", ".join(AUTH_MODES))
     if key in _SUBSCRIPTION_MODEL_SETTINGS:
@@ -417,10 +421,19 @@ def _uploads_dir() -> pathlib.Path:
     return path
 
 
-def _pipeline_options(include_llm: bool) -> dict[str, Any]:
+def _pipeline_options(include_llm: bool, egress_policy: EgressPolicy | str | None = None) -> dict[str, Any]:
     config = get_config_manager().load()
+    if egress_policy is not None:
+        policy = EgressPolicy(egress_policy)
+    else:
+        try:
+            policy = EgressPolicy(config.get("cfg_egress_policy") or EgressPolicy.OFFLINE)
+        except ValueError:
+            logger.warning("Invalid saved egress policy; using offline")
+            policy = EgressPolicy.OFFLINE
     return {
-        "osint_enabled": True,
+        "egress_policy": policy.value,
+        "osint_enabled": allows(policy, EgressKind.OSINT),
         "llm_enabled": include_llm,
         "do_yara": True,
         "do_carve": True,
@@ -593,6 +606,7 @@ def create_app() -> FastAPI:
     async def upload_pcaps(
         request: Request,
         include_llm: bool = True,
+        egress_policy: EgressPolicy | None = None,
     ) -> JSONResponse:
         case_id = uuid.uuid4().hex[:8]
         settings = get_settings()
@@ -623,7 +637,7 @@ def create_app() -> FastAPI:
                     JobSubmission(
                         case_id=case_id,
                         pcap_path=str(upload.path),
-                        options={**_pipeline_options(include_llm), "display_name": capture_names[index]},
+                        options={**_pipeline_options(include_llm, egress_policy), "display_name": capture_names[index]},
                     )
                 )
                 jobs.append({"job_id": job_id, "name": capture_names[index]})
@@ -651,6 +665,10 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail="capture_paths_must_be_strings")
         paths = [_allowed_capture_path(value.strip()) for value in raw_paths]
         include_llm = bool(payload.get("include_llm", True))
+        try:
+            policy_override = EgressPolicy(payload["egress_policy"]) if "egress_policy" in payload else None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_egress_policy") from exc
         case = _create_batch_case([path.name for path in paths], path_submission=True)
         repo = get_repo()
         repo.create_case(case)
@@ -662,7 +680,7 @@ def create_app() -> FastAPI:
                     JobSubmission(
                         case_id=case.id,
                         pcap_path=str(path),
-                        options={**_pipeline_options(include_llm), "display_name": path.name},
+                        options={**_pipeline_options(include_llm, policy_override), "display_name": path.name},
                     )
                 )
                 jobs.append({"job_id": job_id, "name": path.name})

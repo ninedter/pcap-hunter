@@ -38,7 +38,7 @@ def count_packets_fast(pcap_path: str) -> int | None:
         try:
             # tshark -r file -T fields -e frame.number | wc -l
             # We'll just count lines in python to avoid shell pipe issues
-            argv, env = parser_command([tshark, "-r", pcap_path, "-T", "fields", "-e", "frame.number"])
+            argv, env = parser_command([tshark, "-n", "-r", pcap_path, "-T", "fields", "-e", "frame.number"])
             proc = subprocess.run(
                 argv,
                 env=env,

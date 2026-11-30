@@ -228,6 +228,7 @@ class ProviderGuard:
         sleep_budget: float | None = None,
         should_skip: Callable[[], bool] | None = None,
         deadline: JobDeadline | None = None,
+        on_request: Callable[[str], None] | None = None,
     ) -> None:
         """Create the guard for one enrichment run.
 
@@ -236,12 +237,15 @@ class ProviderGuard:
             sleep_budget: Total backoff seconds one provider may cost this run
                 (default ``C.OSINT_PROVIDER_SLEEP_BUDGET_SECONDS``).
             should_skip: The phase's skip check; lets a backoff sleep be interrupted.
+            deadline: Absolute job deadline for this enrichment run.
+            on_request: Called for each provider request attempt, including retries.
         """
         self.threshold = max(1, int(threshold if threshold is not None else C.OSINT_BREAKER_THRESHOLD))
         budget = C.OSINT_PROVIDER_SLEEP_BUDGET_SECONDS if sleep_budget is None else sleep_budget
         self.sleep_budget = max(0.0, float(budget))
         self.should_skip = should_skip
         self.deadline = deadline
+        self.on_request = on_request
         self._slept: dict[str, float] = {}
         self._lock = threading.Lock()
         self._consecutive: dict[str, int] = {}
@@ -249,6 +253,7 @@ class ProviderGuard:
         self._open_kind: dict[str, str] = {}
         self._stats: dict[str, dict[str, int]] = {}
         self.network_calls = 0
+        self._request_counts: dict[str, int] = {}
 
     def _stat(self, provider: str) -> dict[str, int]:
         return self._stats.setdefault(provider, {"rate_limited": 0, "server_errors": 0, "retries": 0, "skipped": 0})
@@ -258,9 +263,17 @@ class ProviderGuard:
         with self._lock:
             return self._open.get(provider)
 
-    def note_call(self) -> None:
+    def note_call(self, provider: str) -> None:
         with self._lock:
             self.network_calls += 1
+            self._request_counts[provider] = self._request_counts.get(provider, 0) + 1
+            if self.on_request is not None:
+                self.on_request(provider)
+
+    def request_counts(self) -> dict[str, int]:
+        """Per-provider outbound request attempts, including retries."""
+        with self._lock:
+            return dict(self._request_counts)
 
     def note_retry(self, provider: str) -> None:
         with self._lock:
@@ -395,11 +408,11 @@ def _j_with_retry(url, headers=None, params=None, *, provider: str = "", guard: 
     while True:
         if guard is not None and guard.skip_requested():
             return {"_error": "job deadline or phase skip reached", "_skipped": True}
-        if guard is not None:
-            guard.note_call()
         remaining = guard.deadline.remaining_seconds() if guard is not None and guard.deadline is not None else None
         if remaining is not None and remaining <= 0:
             return {"_error": "job deadline reached", "_skipped": True}
+        if guard is not None:
+            guard.note_call(provider)
         request_options = {"timeout": min(12.0, remaining), "deadline": guard.deadline} if remaining is not None else {}
         result = _j(url, headers=headers, params=params, **request_options)
         if guard is not None and guard.skip_requested():
@@ -975,6 +988,8 @@ def enrich(
     priority_domains: Iterable[str] | None = None,
     dns_analysis: Mapping[str, Any] | None = None,
     deadline: JobDeadline | None = None,
+    resolve_ptr: bool = True,
+    on_request: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Enrich artifacts with OSINT data from configured providers.
 
@@ -993,6 +1008,9 @@ def enrich(
         priority_domains: Domains to enrich first (before the cap applies).
         dns_analysis: ``analyze_dns`` result; its flagged domains are added to
             ``priority_domains``.
+        resolve_ptr: Whether to run this helper's unbounded PTR pass. Workers
+            use their separate policy-gated, bounded pass instead.
+        on_request: Optional request accounting callback for durable receipts.
 
     Returns:
         OSINT enrichment dict with 'ips', 'domains', 'ja3', 'macs'. Also carries
@@ -1057,7 +1075,7 @@ def enrich(
     doms = new_doms
     total = len(ips) + len(doms)
     done = 0
-    guard = ProviderGuard(should_skip=phase.should_skip if phase else None, deadline=deadline)
+    guard = ProviderGuard(should_skip=phase.should_skip if phase else None, deadline=deadline, on_request=on_request)
 
     # Start with previous results so deduped indicators are preserved
     res: dict[str, Any] = {"ips": dict(prev_ips), "domains": dict(prev_doms), "ja3": {}}
@@ -1079,7 +1097,7 @@ def enrich(
         obj, cache_hits = _query_providers(ip, _IP_PROVIDERS, keys, guard=guard)
 
         # Reverse DNS (not cached - fast local operation)
-        ptr = resolve_ip(ip) if not guard.skip_requested() else None
+        ptr = resolve_ip(ip) if resolve_ptr and not guard.skip_requested() else None
         if ptr:
             obj["ptr"] = ptr
 
@@ -1143,6 +1161,7 @@ def enrich(
                 f"{display}: {info['rate_limited']} rate-limited and {info['server_errors']} server-error lookup(s)."
             )
     res["warnings"] = run_warnings
+    res["request_counts"] = guard.request_counts()
 
     if phase:
         phase.done("OSINT enrichment complete." if not phase.should_skip() else "OSINT skipped.")

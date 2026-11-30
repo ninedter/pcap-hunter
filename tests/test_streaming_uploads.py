@@ -182,7 +182,7 @@ def test_normal_multifile_workbench_upload_enqueues_each_capture(monkeypatch, tm
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(uploads))
     monkeypatch.setattr(web_app, "get_repo", lambda: repo)
-    monkeypatch.setattr(web_app, "_pipeline_options", lambda include_llm: {})
+    monkeypatch.setattr(web_app, "_pipeline_options", lambda include_llm, egress_policy=None: {})
 
     class Queue:
         def __init__(self):

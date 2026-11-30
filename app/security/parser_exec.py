@@ -64,6 +64,9 @@ def parser_environment() -> dict[str, str]:
     env["XDG_DATA_HOME"] = str(Path(home) / "data")
     env["XDG_CACHE_HOME"] = str(Path(home) / "cache")
     env["WIRESHARK_CONFIG_DIR"] = str(Path(home) / "wireshark")
+    # Zeek's DNS_FAKE mode returns dummy answers instead of resolver lookups
+    # (zeek(8), DNS_Mgr.h). Container networking is the hard parser boundary.
+    env["ZEEK_DNS_FAKE"] = "1"
     return env
 
 

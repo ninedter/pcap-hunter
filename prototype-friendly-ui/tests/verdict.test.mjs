@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeMappedDestinations, describeRunSetup, summarizeIndicatorCount } from "../src/verdict.js";
+import { buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "../src/verdict.js";
 
 const clean = { risk: "LOW", packets: 1200, flows: 40, alerts: 0, beacons: 0, yara_issues: 0, cert_issues: 0, warnings: [] };
 const verdict = (dashboard, extra = {}) => deriveFindingsVerdict({ loading: false, loaded: true, error: "", hasAnalysis: true, dashboard, ...extra });
@@ -105,23 +105,47 @@ test("evidence coverage reflects the specific stages that ran", () => {
 
 test("run setup is bound to saved configuration and omits unknown values", () => {
   const unknown = describeRunSetup({}, { includeLlm: true });
-  assert.deepEqual(unknown.rows.map((row) => row.label), ["Pipeline", "Output"]);
+  assert.deepEqual(unknown.rows.map((row) => row.label), ["Network policy", "Pipeline", "OSINT", "rDNS", "AI report", "Output"]);
   assert.equal(unknown.llmHint, "Uses the provider saved in Settings");
 
-  const saved = describeRunSetup({ cfg_pyshark_limit: 50000, cfg_osint_top_ips: 0, cfg_llm_provider: "anthropic", cfg_anthropic_model: "model-x", cfg_llm_language: "Japanese" }, { includeLlm: false });
-  assert.deepEqual(saved.rows, [
-    { label: "Profile", value: "Fast triage · first 50,000 packets" },
-    { label: "Pipeline", value: "9 stages · AI report off" },
-    { label: "OSINT", value: "All public IPs" },
-    { label: "Output", value: "Autosave to case" },
-  ]);
+  const saved = describeRunSetup({ cfg_egress_policy: "full", cfg_pyshark_limit: 50000, cfg_osint_top_ips: 0, cfg_llm_provider: "anthropic", cfg_anthropic_model: "model-x", cfg_llm_language: "Japanese" }, { includeLlm: false });
+  assert.deepEqual(saved.rows.find((row) => row.label === "Profile"), { label: "Profile", value: "Fast triage · first 50,000 packets" });
+  assert.equal(saved.rows.find((row) => row.label === "Pipeline").value, "9 stages · AI report off");
+  assert.equal(saved.rows.find((row) => row.label === "OSINT").value, "All public IPs");
   assert.equal(saved.llmHint, "Anthropic · model-x · Japanese");
-  const subscription = describeRunSetup({ cfg_llm_provider: "anthropic", cfg_anthropic_auth_mode: "subscription", cfg_anthropic_model: "api-model", cfg_llm_language: "Japanese" });
+  const subscription = describeRunSetup({ cfg_egress_policy: "full", cfg_llm_provider: "anthropic", cfg_anthropic_auth_mode: "subscription", cfg_anthropic_model: "api-model", cfg_llm_language: "Japanese" });
   assert.equal(subscription.llmHint, "Anthropic · subscription · CLI default · Japanese");
-  const subscriptionModel = describeRunSetup({ cfg_llm_provider: "openai", cfg_openai_auth_mode: "subscription", cfg_openai_subscription_model: "gpt-x", cfg_llm_language: "US English" });
+  const subscriptionModel = describeRunSetup({ cfg_egress_policy: "full", cfg_llm_provider: "openai", cfg_openai_auth_mode: "subscription", cfg_openai_subscription_model: "gpt-x", cfg_llm_language: "US English" });
   assert.equal(subscriptionModel.llmHint, "OpenAI · subscription · gpt-x · US English");
-  assert.equal(describeRunSetup({ cfg_pyshark_limit: 0, cfg_osint_top_ips: 25 }).rows[0].value, "Deep inspection · no packet limit");
-  assert.equal(describeRunSetup({ cfg_osint_top_ips: 25 }).rows[1].value, "Top 25 public IPs");
+  assert.equal(describeRunSetup({ cfg_egress_policy: "full", cfg_pyshark_limit: 0, cfg_osint_top_ips: 25 }).rows[0].value, "Deep inspection · no packet limit");
+  assert.equal(describeRunSetup({ cfg_egress_policy: "full", cfg_osint_top_ips: 25 }).rows.find((row) => row.label === "OSINT").value, "Top 25 public IPs");
+});
+
+test("offline OpenAI setup shows the effective policy and every skipped stage", () => {
+  const setup = describeRunSetup({ cfg_egress_policy: "offline", cfg_osint_top_ips: 50, cfg_llm_provider: "openai", cfg_openai_model: "gpt-4o" }, { includeLlm: true, egressPolicy: "offline" });
+  assert.equal(setup.rows.find((row) => row.label === "Network policy").value, "Offline");
+  assert.match(setup.rows.find((row) => row.label === "Pipeline").value, /8 stages/);
+  assert.match(setup.rows.find((row) => row.label === "OSINT").value, /skipped/i);
+  assert.match(setup.rows.find((row) => row.label === "rDNS").value, /skipped/i);
+  assert.match(setup.rows.find((row) => row.label === "AI report").value, /skipped/i);
+  assert.match(setup.llmHint, /cloud.*skipped.*offline/i);
+  assert.equal(setup.llmAllowed, false);
+  assert.equal(setup.osintAllowed, false);
+});
+
+test("post-run coverage names policy-skipped stages and the upgrade notice is conditional", () => {
+  const skipped = describeEgressSkippedStages({
+    egress: { policy: "offline", llm: { provider: "openai", endpoint_class: "cloud", blocked: true } },
+    warnings: ["cloud_llm_blocked_by_egress_policy"],
+  });
+  assert.deepEqual(skipped, [
+    "OSINT skipped by Offline policy.",
+    "rDNS skipped by Offline policy.",
+    "Cloud AI report skipped by Offline policy.",
+  ]);
+  assert.equal(shouldShowEgressPolicyNotice({ egress_policy_upgrade_notice: true }, false), true);
+  assert.equal(shouldShowEgressPolicyNotice({ egress_policy_upgrade_notice: true }, true), false);
+  assert.equal(shouldShowEgressPolicyNotice({ egress_policy_upgrade_notice: false }, false), false);
 });
 
 test("the header never claims readiness before the bootstrap has loaded", () => {

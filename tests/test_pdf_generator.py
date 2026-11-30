@@ -65,6 +65,28 @@ def test_report_markdown_image_cannot_trigger_network_request():
         thread.join(timeout=2)
 
 
+def test_pdf_narrative_defangs_links_and_indicators():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    html = generator._render_executive_summary(
+        'See [advisory](https://example.com/x "title") and [reference][r] from 8.8.8.8.\n\n'
+        "[r]: https://other.example/path"
+    )
+    assert "href=" not in html
+    assert "https://" not in html
+    assert "example[.]com" in html
+    assert "8[.]8[.]8[.]8" in html
+
+
+def test_pdf_narrative_renders_all_generated_anchors_as_text():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    html = generator._render_executive_summary(
+        "<ftp://evil.example/x> [network](//evil.example/x) <https://example.org/x>"
+    )
+    assert "<a " not in html
+    assert "href=" not in html
+    assert "evil[.]example" in html
+
+
 # Keep MODULE_WEASYPRINT as an alias for any legacy test code that uses it.
 MODULE_WEASYPRINT = WEASYPRINT_AVAILABLE
 

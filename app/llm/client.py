@@ -12,6 +12,7 @@ from openai import OpenAI
 from app import config as C
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
 from app.llm.deadline import ReportFailure, call_until_deadline
+from app.security.egress import EgressPolicy, egress_denial, policy_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -1189,6 +1190,7 @@ def generate_report(
     language: str = "US English",
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
     deadline_monotonic: float | None = None,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """
     Generate a multi-section LLM threat report from PCAP analysis results.
@@ -1413,14 +1415,20 @@ def generate_report(
     remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
     if remaining <= 0:
         return ""
+    http_client = policy_http_client(egress_policy)
     client_options: dict[str, Any] = {
         "base_url": _normalize_base_url(base_url, local_compatible=True),
         "api_key": api_key,
         "timeout": min(120.0, remaining),
+        "http_client": http_client,
     }
-    if deadline_monotonic is not None:
+    if deadline_monotonic is not None or EgressPolicy(egress_policy) is not EgressPolicy.FULL:
         client_options["max_retries"] = 0
-    client = OpenAI(**client_options)
+    try:
+        client = OpenAI(**client_options)
+    except Exception:
+        http_client.close()
+        raise
 
     # --- Generate each section ---
     full_report_parts = []
@@ -1503,7 +1511,7 @@ def generate_report(
                     **request_options,
                 ),
                 deadline_monotonic,
-                close=client.close,
+                close=getattr(client, "close", http_client.close),
             )
             content = resp.choices[0].message.content if resp and resp.choices else ""
             if content:
@@ -1513,11 +1521,16 @@ def generate_report(
         except TimeoutError:
             break
         except Exception as e:
+            denied = egress_denial(e)
+            if denied is not None:
+                http_client.close()
+                raise denied from e
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
             logger.error("LLM section '%s' failed: %s", display_title, e)
             full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
 
+    http_client.close()
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic and not generated_sections:
         return ""
     if not generated_sections:

@@ -603,3 +603,14 @@ class TestSleepBudget:
         harness.install([("example", lambda u: next(answers))])
         result = _j_with_retry("https://api.example.test/x", provider="vt", guard=ProviderGuard(should_skip=broken))
         assert result == {"ok": 1}
+
+
+def test_provider_request_counts_exclude_cache_hits_and_internal_ptr(harness):
+    router = harness.install([("virustotal.com", lambda url: FakeResponse(200, {"ok": 1}))])
+    artifacts = {"ips": ["8.8.8.8"], "domains": []}
+    keys = {"VT_KEY": "vt-key-12345"}
+    first = enrich(artifacts, keys, cache_enabled=True, throttle=0, resolve_ptr=False)
+    second = enrich(artifacts, keys, cache_enabled=True, throttle=0, resolve_ptr=False)
+    assert first["request_counts"] == {"vt": 1}
+    assert second["request_counts"] == {}
+    assert router.count("virustotal.com") == 1

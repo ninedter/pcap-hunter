@@ -1409,16 +1409,30 @@ def test_export_rejects_a_stored_hash_mismatch_before_reading_frames(tmp_path, m
     assert calls == []
 
 
-def test_capture_snapshot_respects_the_capture_input_budget(tmp_path, monkeypatch):
-    pcap = _use_capture_roots(monkeypatch, tmp_path)["uploads"] / "source.pcap"
-    pcap.write_bytes(b"capture")
-    calls, _procs = _install_export_fake(monkeypatch)
-    monkeypatch.setenv("PCAP_HUNTER_API_MAX_PCAP_BYTES", "4")
-    with pytest.raises(LineageError) as too_large:
-        export_supporting_zip(Analysis(pcap_path=str(pcap)), LineageQuery(frames=[1]))
-    assert too_large.value.status_code == 413
-    assert too_large.value.detail == "supporting_capture_source_too_large"
-    assert calls == []
+def test_export_of_an_accepted_local_capture_uses_its_own_output_limits(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    from app.web.app import _allowed_capture_path
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["root"] / "local.pcap"
+    _write_indexed_pcap(pcap, 3)
+    monkeypatch.setenv("PCAP_HUNTER_API_MAX_PCAP_BYTES", "64")
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
+    assert pcap.stat().st_size > 64
+    accepted = _allowed_capture_path(str(pcap))
+    digest = _sha256(accepted.read_bytes())
+    analysis = Analysis(pcap_path=str(accepted), pcap_hash=digest)
+
+    zip_path = export_supporting_zip(analysis, LineageQuery(src=CLIENT, dst=SERVER))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert manifest["byte_count"] == bundle.getinfo("supporting.pcapng").file_size
+        assert manifest["capture_sha256"] == digest
+        assert manifest["packet_count"] == 1
+        assert manifest["truncated"] is True
+    finally:
+        shutil.rmtree(zip_path.parent)
 
 
 def test_export_checks_parser_exit_codes_and_does_not_trust_a_partial_file(tmp_path, monkeypatch):

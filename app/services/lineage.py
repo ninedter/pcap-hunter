@@ -868,15 +868,12 @@ def _capture_version(fd: int) -> tuple[int, int, int]:
 
 @contextmanager
 def _open_capture_snapshot(raw: str, workspace: Path) -> Iterator[int]:
-    """Give hashing and TShark a private read-only copy of the contained capture."""
+    """Copy at most the opened capture's initial size for hashing and TShark."""
     path = workspace / "source.capture"
-    limit = int(os.getenv("PCAP_HUNTER_API_MAX_PCAP_BYTES", str(2 * 1024**3)))
     try:
         with os.fdopen(_open_contained_capture(raw), "rb") as source:
             version = _capture_version(source.fileno())
             remaining = version[0]
-            if remaining > limit:
-                raise LineageError(413, "supporting_capture_source_too_large")
             with path.open("xb") as target:
                 while remaining:
                     chunk = source.read(min(remaining, 1024 * 1024))

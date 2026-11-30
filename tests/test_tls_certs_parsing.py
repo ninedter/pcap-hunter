@@ -590,6 +590,58 @@ class TestCertificateAlerts:
         }
         assert frames == {1, 2}
 
+    def test_two_expired_findings_survive_two_hundred_services_on_one_server(self, tmp_path):
+        from app.detectors.registry import DetectionContext, run_detectors
+
+        expired_at = CAPTURE_TIME - timedelta(days=1)
+        first = make_der_cert("first.example.net", issuer_name="CA", not_after=expired_at)
+        second = make_der_cert("second.example.net", issuer_name="CA", not_after=expired_at)
+        other_server = "203.0.113.11"
+        lines = [tshark_line([first], frame=frame, srcport=8000 + frame) for frame in range(1, 201)]
+        lines.append(tshark_line([second], frame=201, src=other_server))
+
+        tls = run_analysis(lines, tmp_path)
+        findings, _ = run_detectors(DetectionContext(features={}, tls=tls))
+        by_server = {
+            finding.entities["ips"][0]: {frame for ref in finding.evidence_refs for frame in ref.frames}
+            for finding in findings
+            if finding.detector == "tls_cert_alerts"
+        }
+        assert tls["alerts"]["expired_count"] == 2
+        assert by_server == {SERVER_IP: set(range(1, 201)), other_server: {201}}
+        assert tls["certificate_alerts_truncated"] is False
+
+    @pytest.mark.parametrize("overflow_source", ["tshark", "zeek"])
+    def test_certificate_finding_limit_discloses_omissions_and_keeps_admitted_services(self, tmp_path, overflow_source):
+        leaf = make_der_cert("old.example.net", issuer_name="CA", not_after=CAPTURE_TIME - timedelta(days=1))
+        servers = [f"203.0.113.{index}" for index in range(1, 201)]
+        lines = [tshark_line([leaf], frame=frame, src=server) for frame, server in enumerate(servers, 1)]
+        overflow = "203.0.113.201"
+        zeek_tables = None
+        if overflow_source == "tshark":
+            lines.append(tshark_line([leaf], frame=201, src=overflow))
+        else:
+            zeek_tables = {
+                "ssl.log": pd.DataFrame(
+                    [
+                        {
+                            "id.orig_h": CLIENT_IP,
+                            "id.resp_h": overflow,
+                            "id.resp_p": 443,
+                            "subject": "CN=old.example.net",
+                            "validation_status": "certificate has expired",
+                        }
+                    ]
+                )
+            }
+        lines.append(tshark_line([leaf], frame=202, src=servers[0], srcport=8443))
+
+        tls = run_analysis(lines, tmp_path, zeek_tables=zeek_tables)
+        alerts = tls["certificate_alerts"]
+        assert {alert["dst_ip"] for alert in alerts} == set(servers)
+        assert [alert["evidence"][0]["frames"] for alert in alerts if alert["dst_ip"] == servers[0]] == [[1], [202]]
+        assert tls["certificate_alerts_truncated"] is True
+
     def test_helper_handles_every_saved_shape(self):
         assert certificate_alerts_from_analysis(None) == []
         assert certificate_alerts_from_analysis({}) == []

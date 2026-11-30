@@ -1,5 +1,5 @@
 schema: 1
-description: C2 endpoint with a self-signed expired certificate and known malware
+description: C2 endpoint with a self-signed expired certificate and unambiguous Trickbot
   JA3
 expected:
   beacon: []
@@ -14,7 +14,7 @@ expected:
   ja3_malware:
   - src: 10.17.0.5
     dst: 93.184.216.34
-    ja3: 72a589da586844d7f0818ce684948eea
+    ja3: 6734f37431670b3ab4292b8f60f29984
   exfil: []
 limitations:
 - Zeek validation_status substitutes for certificate DER and does not test TShark

@@ -503,8 +503,8 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
     ssl_log = zeek_dir / "ssl.log"
     ssl_log.write_text(
         '{"id.orig_h":"192.168.1.1","id.resp_h":"8.8.8.8",'
-        '"id.orig_p":54321,"id.resp_p":443,"ja3":"72a589da586844d7f0818ce684948eea",'
-        '"ja3s":"efgh5678efgh5678efgh5678efgh5678","server_name":"example.com"}\n'
+        '"id.orig_p":54321,"id.resp_p":443,"ja3":"6734f37431670b3ab4292b8f60f29984",'
+        '"ja3s":"3f4e5d6c7b8a9012a3b4c5d6e7f8091a","server_name":"example.com"}\n'
     )
     payload = carved_dir / "payload.bin"
     payload.write_bytes(b"MZ")
@@ -528,7 +528,7 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
             },
         )
     )
-    stale_ts = time.time() - 8 * 24 * 3600
+    stale_ts = time.time() - 31 * 24 * 3600
     for directory in (zeek_dir, carved_dir):
         os.utime(directory, (stale_ts, stale_ts))
 
@@ -545,7 +545,8 @@ def test_saved_ja3_log_survives_later_run_while_stale_carved_payload_is_pruned(m
     assert saved_ssl_log.exists()
     assert not carved_dir.exists()
     ja3_rows, ja3_summary = extract_ja3_from_zeek_tables(saved.session_artifacts["zeek_log_paths"])
-    assert ja3_rows["ja3"].tolist() == ["72a589da586844d7f0818ce684948eea"]
+    assert ja3_rows["ja3"].tolist() == ["6734f37431670b3ab4292b8f60f29984"]
+    assert ja3_rows["ja3s"].tolist() == ["3f4e5d6c7b8a9012a3b4c5d6e7f8091a"]
     assert ja3_summary["malware_detected"] is True
 
 

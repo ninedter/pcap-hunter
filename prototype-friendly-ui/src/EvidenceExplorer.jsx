@@ -52,12 +52,14 @@ export default function EvidenceExplorer({ workbench, kind = "evidence" }) {
   if (!analysisId) return <section className="panel"><p>Select a completed analysis to inspect saved evidence.</p></section>;
   const visible = privateView && page ? sanitizeWorkbenchPayload(page) : page;
   const rows = visible?.items || [];
-  const lineage = lineageQueryFromRecord(detail);
+  const lineage = !privateView && detail && "analysis_id" in detail && detail.analysis_id === analysisId
+    ? lineageQueryFromRecord(detail)
+    : null;
   return <div className="evidence-explorer">
     <section className="panel"><header className="panel-title"><div><h2>{kind === "flows" ? "Complete saved flow inventory" : "Complete saved evidence inventory"}</h2><p>{page?.total_matching?.toLocaleString() || 0} matching records · {rows.length} on this page</p></div></header>
       <form className="evidence-query" onSubmit={(e) => { e.preventDefault(); setCursor(null); setPrevious([]); setQuery({ value: value.trim(), type: type.trim() }); }}>
         <label>{kind === "flows" ? "Source IP (exact)" : "Indicator value (exact)"}<input value={value} onChange={(e) => setValue(e.target.value)} maxLength={512} /></label>
-        <label>{kind === "flows" ? "Protocol" : "Evidence type"}{kind === "flows" ? <input value={type} onChange={(e) => setType(e.target.value)} maxLength={32} placeholder="TCP, DNS, TLS…" /> : <select value={type} onChange={(e) => setType(e.target.value)}>{["", "ip", "domain", "url", "hash", "ja3", "mac", "dns", "tls", "yara", "beacon", "attack_mapping"].map((item) => <option key={item} value={item}>{item || "All types"}</option>)}</select>}</label>
+        <label>{kind === "flows" ? "Protocol" : "Evidence type"}{kind === "flows" ? <input value={type} onChange={(e) => setType(e.target.value)} maxLength={32} placeholder="TCP, DNS, TLS…" /> : <select value={type} onChange={(e) => setType(e.target.value)}>{["", "ip", "domain", "url", "hash", "ja3", "mac", "dns", "tls", "yara", "beacon", "http", "notice", "files", "attack_mapping"].map((item) => <option key={item} value={item}>{item || "All types"}</option>)}</select>}</label>
         <button className="button secondary" disabled={busy}>Search saved data</button><button type="button" className="button secondary" onClick={() => { setValue(""); setType(""); setQuery({ value: "", type: "" }); setCursor(null); setPrevious([]); }}>Clear</button>
       </form>
       <p className="evidence-coverage">Saved inventory: complete · Packet parse: {page?.coverage?.packet_parse || "unknown"}. No match does not establish that a threat is absent.</p>

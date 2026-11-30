@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
-from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pandas as pd
@@ -15,17 +21,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import config as C
+from app.analysis.correlation import CorrelationResult, CorrelationSignal
 from app.contracts.findings import EvidenceRef
 from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
 from app.pipeline.beacon import rank_beaconing
-from app.pipeline.dns_analysis import analyze_dns
+from app.pipeline.dns_analysis import DNSRecord, analyze_dns, analyze_nxdomain, analyze_query_velocity
+from app.pipeline.http_analysis import analyze_http
 from app.pipeline.ja3 import analyze_ja3_results, extract_ja3_from_zeek
 from app.pipeline.runner import PipelineResult
 from app.pipeline.tls_certs import TSHARK_CERT_FIELDS, Certificate, _parse_tshark_cert_line, analyze_certificates
+from app.pipeline.zeek_files import extract_file_hashes
+from app.pipeline.zeek_notice import analyze_notices
 from app.services.lineage import (
     LineageError,
     LineageQuery,
+    _copy_bounded_pcapng,
     attach_conn_uids,
     build_lineage_filters,
     evidence_from_zeek_row,
@@ -80,6 +91,7 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
             {
                 "ts": CAPTURE_TS + 1000,
                 "uid": "Ctooearly",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 50000,
                 "id.resp_h": SERVER,
@@ -88,6 +100,7 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
             {
                 "ts": CAPTURE_TS + 1,
                 "uid": "Cforward",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 50000,
                 "id.resp_h": SERVER,
@@ -96,6 +109,7 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
             {
                 "ts": CAPTURE_TS + 1,
                 "uid": "Creverse",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 40000,
                 "id.resp_h": SERVER,
@@ -119,6 +133,96 @@ def test_conn_uids_match_both_directions_and_reject_non_overlapping_times(tmp_pa
     assert framed["evidence"][0]["source"] == "tshark.flow"
     assert framed["evidence"][0]["frames"] == [4, 5]
     assert "uid" not in framed
+
+
+def test_conn_join_omits_an_ambiguous_uid_and_uses_transport_and_duration(tmp_path):
+    """Two overlapping conns must not share one uid. A long reverse conn still matches."""
+    conn = _write_conn(
+        tmp_path / "conn.log",
+        [
+            {
+                "ts": CAPTURE_TS,
+                "duration": 30,
+                "uid": "Ctcp1",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS + 1,
+                "duration": 4,
+                "uid": "Ctcp2",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS,
+                "duration": 2,
+                "uid": "Cudp",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "udp",
+            },
+            {
+                "ts": CAPTURE_TS,
+                "duration": 10,
+                "uid": "Chttp",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50001,
+                "id.resp_h": SERVER,
+                "id.resp_p": 80,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS,
+                "duration": 30,
+                "uid": "Csameport",
+                "id.orig_h": "2001:db8:0:0:0:0:0:1",
+                "id.orig_p": 4444,
+                "id.resp_h": "2001:db8::2",
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+        ],
+    )
+    reused = _flow(transport="tcp", frames=[7], frame_min=7, frame_max=12)
+    udp = _flow(transport="udp", proto="udp")
+    tcp_only = _flow(proto="tcp", start=CAPTURE_TS + 20)
+    http = _flow(proto="http", transport="tcp", sport="50001", dport="80")
+    highest_layer = _flow(proto="http", sport="50001", dport="80")
+    reverse = _flow(
+        src="2001:db8::2",
+        dst="2001:db8::1",
+        sport="4444",
+        dport="4444",
+        proto="tcp",
+        transport="tcp",
+        start=CAPTURE_TS + 5,
+    )
+    bare = _flow(transport="tcp", frames=[7])
+    attach_conn_uids([reused, udp, tcp_only, http, highest_layer, reverse], conn)
+    attach_conn_uids([bare], None)
+
+    assert "uid" not in reused
+    assert reused["evidence"][0]["source"] == "tshark.flow"
+    assert reused["evidence"][0]["uid"] is None
+    assert reused["evidence"][0]["frames"] == [7]
+    assert udp["uid"] == "Cudp"
+    assert tcp_only["uid"] == "Ctcp1"
+    assert http["uid"] == "Chttp"
+    assert "uid" not in highest_layer
+    assert reverse["uid"] == "Csameport"
+    assert reverse["evidence"][0]["source"] == "zeek.conn"
+    assert bare["evidence"][0]["source"] == "tshark.flow"
+    assert bare["evidence"][0]["frames"] == [7]
+    assert "uid" not in bare
 
 
 def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
@@ -252,7 +356,7 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
     tsv_rows = extract_ja3_from_zeek(ssl_tsv)
     assert tsv_rows.iloc[0]["uid"] == "Cja3tsv"
     malware = analyze_ja3_results(tsv_rows)["malware_ja3"]
-    assert malware and set(malware[0]) == {"ja3", "ja3_client", "src", "dst"}
+    assert malware[0]["evidence"][0]["uid"] == "Cja3tsv"
 
     values = {name: "" for name in TSHARK_CERT_FIELDS}
     values.update(
@@ -287,8 +391,10 @@ def test_beacon_dns_ja3_and_log_rows_carry_evidence(tmp_path):
     )
     tls = analyze_certificates(zeek_tables={"ssl.log": zeek_ssl})
     assert tls["zeek_ssl_summary"]["entries"][0]["uid"] == "Cssluid"
+    assert tls["zeek_ssl_summary"]["entries"][0]["ts"] == CAPTURE_TS
     assert tls["certificate_alerts"][0]["evidence"][0]["source"] == "zeek.ssl"
     assert tls["certificate_alerts"][0]["evidence"][0]["uid"] == "Cssluid"
+    assert tls["certificate_alerts"][0]["evidence"][0]["t0"] == CAPTURE_TS
 
     observed = datetime.fromtimestamp(CAPTURE_TS, tz=timezone.utc)
     cert = Certificate(
@@ -359,6 +465,7 @@ def test_runner_attaches_conn_uids_without_raising_the_display_loader_cap(tmp_pa
             {
                 "ts": CAPTURE_TS + 1,
                 "uid": "Cwired",
+                "proto": "tcp",
                 "id.orig_h": CLIENT,
                 "id.orig_p": 50000,
                 "id.resp_h": SERVER,
@@ -436,6 +543,175 @@ def test_runner_attaches_conn_uids_without_raising_the_display_loader_cap(tmp_pa
     assert beacon["evidence"][0]["uid"] == "Cwired"
     plain = next(row for row in result.beacon_df_records if row.get("sport") == "50002")
     assert "evidence" not in plain
+
+
+def test_malformed_conn_rows_do_not_drop_later_matches_or_frames(tmp_path):
+    """A Unicode digit port must not abort the log, and a bad file keeps frames."""
+    conn = _write_conn(
+        tmp_path / "conn.log",
+        [
+            {
+                "ts": CAPTURE_TS,
+                "uid": "Cbadport",
+                "id.orig_h": CLIENT,
+                "id.orig_p": "٤٤٣",
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+            {
+                "ts": CAPTURE_TS + 1,
+                "duration": 5,
+                "uid": "Cgood",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+                "proto": "tcp",
+            },
+        ],
+    )
+    good = _flow(transport="tcp")
+    framed = _flow(src="192.0.2.8", dst="192.0.2.9", sport="9", dport="9", frames=[4], frame_min=4, frame_max=4)
+    attach_conn_uids([good, framed], conn)
+    assert good["uid"] == "Cgood"
+    assert framed["evidence"][0]["source"] == "tshark.flow"
+    assert framed["evidence"][0]["frames"] == [4]
+
+    broken = tmp_path / "not-a-log"
+    broken.mkdir()
+    survivor = _flow(frames=[11, 12], frame_min=11, frame_max=40)
+    attach_conn_uids([survivor], str(broken))
+    assert "uid" not in survivor
+    assert survivor["evidence"][0]["source"] == "tshark.flow"
+    assert survivor["evidence"][0]["frames"] == [11, 12]
+    assert survivor["evidence"][0]["uid"] is None
+
+
+@pytest.mark.parametrize("fields", [{"proto": "icmp"}, {"ts": "invalid"}, {"ts": None}, {"duration": "invalid"}])
+def test_ineligible_conn_rows_neither_claim_nor_conflict_with_a_flow_uid(tmp_path, fields):
+    row = {
+        "ts": CAPTURE_TS,
+        "duration": 3,
+        "proto": "tcp",
+        "id.orig_h": CLIENT,
+        "id.orig_p": 50000,
+        "id.resp_h": SERVER,
+        "id.resp_p": 4444,
+    }
+    bad = row | {"uid": "Cbad"} | fields
+    flow = _flow(transport="tcp", frames=[7])
+    log = tmp_path / "conn.log"
+    attach_conn_uids([flow], _write_conn(log, [bad]))
+    assert flow["evidence"][0]["frames"] == [7]
+    assert flow["evidence"][0]["uid"] is None
+    attach_conn_uids([flow], _write_conn(log, [bad, row | {"uid": "Cgood"}]))
+    assert flow["uid"] == "Cgood"
+
+
+def test_conn_matching_needs_a_valid_flow_interval(tmp_path):
+    conn = _write_conn(
+        tmp_path / "conn.log",
+        [
+            {
+                "ts": CAPTURE_TS,
+                "duration": 3,
+                "uid": "Cgood",
+                "proto": "tcp",
+                "id.orig_h": CLIENT,
+                "id.orig_p": 50000,
+                "id.resp_h": SERVER,
+                "id.resp_p": 4444,
+            }
+        ],
+    )
+    flow = _flow(transport="tcp", first_ts=None, last_ts=None, frames=[7])
+    attach_conn_uids([flow], conn)
+    assert flow["evidence"][0]["uid"] is None
+    assert flow["evidence"][0]["frames"] == [7]
+
+
+def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
+    """files.log ids live in conn_uids. A scalar uid filter misses that row."""
+    analysis = Analysis(pcap_path="capture.pcap", pcap_hash="ab" * 32)
+    files = build_lineage_filters(analysis, LineageQuery(uid="Cfile1", log="files.log"))
+    conn = build_lineage_filters(analysis, LineageQuery(uid="Ckeep", log="conn.log"))
+    assert "conn_uids" in files.jq
+    assert "conn_uids" in files.zeek_cut
+
+    tsv = tmp_path / "tsv"
+    tsv.mkdir()
+    (tsv / "conn.log").write_text(
+        "#separator \\x09\n"
+        "#set_separator\t,\n"
+        "#empty_field\t(empty)\n"
+        "#unset_field\t-\n"
+        "#path\tconn\n"
+        "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tduration\n"
+        "#types\ttime\tstring\taddr\tport\taddr\tport\tenum\tinterval\n"
+        "1700000000.000000\tCkeep\t10.0.0.5\t50000\t203.0.113.9\t4444\ttcp\t1.0\n"
+        "1700000000.000000\tCdrop\t10.0.0.6\t50000\t203.0.113.9\t4444\ttcp\t1.0\n",
+        encoding="utf-8",
+    )
+    (tsv / "files.log").write_text(
+        "#separator \\x09\n"
+        "#set_separator\t,\n"
+        "#empty_field\t(empty)\n"
+        "#unset_field\t-\n"
+        "#path\tfiles\n"
+        "#fields\tts\tfuid\tconn_uids\ttx_hosts\trx_hosts\tmime_type\tfilename\n"
+        "#types\ttime\tstring\tset[string]\tset[addr]\tset[addr]\tstring\tstring\n"
+        "1700000000.000000\tF1\tCfile1,Cother\t10.0.0.5\t203.0.113.9\tapplication/x-dosexec\tevil.exe\n"
+        "1700000000.000000\tF2\tCnope\t10.0.0.5\t203.0.113.9\ttext/plain\tok.txt\n"
+        "1700000000.000000\tF3\tCfile10\t10.0.0.5\t203.0.113.9\ttext/plain\tprefix.txt\n",
+        encoding="utf-8",
+    )
+    conn_rows = _run_copy_command(conn.zeek_cut, tsv)
+    assert "Ckeep" in conn_rows
+    assert "Cdrop" not in conn_rows
+    file_rows = _run_copy_command(files.zeek_cut, tsv)
+    assert "F1" in file_rows
+    assert "Cfile1" in file_rows
+    assert "F2" not in file_rows
+    assert "Cfile10" not in file_rows
+
+    js = tmp_path / "json"
+    js.mkdir()
+    (js / "conn.log").write_text(
+        '{"uid":"Ckeep","id.orig_h":"10.0.0.5"}\n{"uid":"Cdrop","id.orig_h":"10.0.0.6"}\n',
+        encoding="utf-8",
+    )
+    (js / "files.log").write_text(
+        '{"fuid":"F1","conn_uids":["Cfile1","Cother"]}\n'
+        '{"fuid":"F2","uid":"Cfile1"}\n'
+        '{"fuid":"F3","conn_uids":["Cfile10"]}\n',
+        encoding="utf-8",
+    )
+    conn_json = _run_copy_command(conn.jq, js)
+    assert "Ckeep" in conn_json
+    assert "Cdrop" not in conn_json
+    file_json = _run_copy_command(files.jq, js)
+    assert '"fuid":"F1"' in file_json.replace(" ", "")
+    assert '"fuid":"F2"' in file_json.replace(" ", "")
+    assert "F3" not in file_json
+    scalar = _run_copy_command("jq -c 'select(.uid == \"Cfile1\")' files.log", js)
+    assert "F1" not in scalar
+    assert "F2" in scalar
+    (tsv / "files.log").write_text(
+        "#separator \\x09\n#fields\tfuid\tuid\tid.orig_h\tid.resp_h\n#types\tstring\tstring\taddr\taddr\n"
+        "Fscalar\tCfile1\t10.0.0.5\t203.0.113.9\nFother\tCfile10\t10.0.0.5\t203.0.113.9\n",
+        encoding="utf-8",
+    )
+    assert "Fscalar" in _run_copy_command(files.zeek_cut, tsv)
+    assert "Fother" not in _run_copy_command(files.zeek_cut, tsv)
+
+
+def _run_copy_command(command: str, cwd: Path) -> str:
+    completed = subprocess.run(
+        f"set -o pipefail; {command}", shell=True, cwd=cwd, capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
 
 
 def test_broken_conn_log_does_not_fail_the_pipeline(tmp_path, monkeypatch):
@@ -555,6 +831,260 @@ def test_detection_digest_ignores_lineage_metadata():
     assert detection_digest(marked) != detection_digest(plain)
 
 
+def test_detection_digest_ignores_lineage_from_serialized_correlations_and_saved_ja3(tmp_path):
+    log = tmp_path / "ssl.log"
+    log.write_text(
+        json.dumps(
+            {
+                "uid": "Cja3",
+                "ts": CAPTURE_TS,
+                "id.orig_h": CLIENT,
+                "id.resp_h": SERVER,
+                "ja3": "72a589da586844d7f0818ce684948eea",
+            }
+        )
+        + "\n"
+    )
+    ja3 = extract_ja3_from_zeek(log).to_dict("records")
+    ref = EvidenceRef(source="zeek.ssl", uid="Cja3", t0=CAPTURE_TS, t1=CAPTURE_TS).to_dict()
+    correlations = [
+        CorrelationResult(
+            SERVER, "ip", [CorrelationSignal("tls", {"count": 1, "evidence": [ref]}, 0.5, "tls")], 0.5, "medium"
+        )
+    ]
+    plain_ja3 = [{key: value for key, value in row.items() if key not in {"uid", "ts"}} for row in ja3]
+    plain = [CorrelationResult(SERVER, "ip", [CorrelationSignal("tls", {"count": 1}, 0.5, "tls")], 0.5, "medium")]
+    expected = detection_digest(PipelineResult(), ja3_matches=plain_ja3, correlations=plain)
+    assert detection_digest(PipelineResult(), ja3_matches=ja3, correlations=correlations) == expected
+
+    db = str(tmp_path / "cases.db")
+    repo = CaseRepository(db)
+    analysis = _analysis(repo, log)
+    analysis.session_artifacts = {"ja3_records": ja3}
+    analysis.correlations = [item.to_dict() for item in correlations]
+    repo.save_analysis(analysis)
+    saved = CaseRepository(db).get_analysis(analysis.id)
+    assert saved.session_artifacts["ja3_records"][0]["uid"] == "Cja3"
+    assert saved.correlations[0]["signals"][0]["value"]["evidence"] == [ref]
+    assert (
+        detection_digest(
+            PipelineResult(), ja3_matches=saved.session_artifacts["ja3_records"], correlations=saved.correlations
+        )
+        == expected
+    )
+
+
+def test_saved_detector_context_includes_the_contributing_zeek_observations(web_client, tmp_path):
+    client, repo, _ = web_client
+    dns_records = [
+        DNSRecord(CAPTURE_TS + i / 100, CLIENT, SERVER, "missing.example", "A", "NXDOMAIN", uid=f"D{i}")
+        for i in range(2000)
+    ]
+    dns_records.append(DNSRecord(CAPTURE_TS, "192.0.2.17", SERVER, "other.example", "A", "NOERROR", uid="Dother"))
+    log = tmp_path / "ssl.log"
+    log.write_text(
+        json.dumps(
+            {
+                "uid": "Cja3",
+                "ts": CAPTURE_TS,
+                "id.orig_h": CLIENT,
+                "id.resp_h": SERVER,
+                "ja3": "6734f37431670b3ab4292b8f60f29984",
+            }
+        )
+        + "\n"
+    )
+    http = analyze_http(
+        pd.DataFrame(
+            [
+                {
+                    "ts": CAPTURE_TS,
+                    "uid": "Hrequest",
+                    "id.orig_h": CLIENT,
+                    "id.resp_h": SERVER,
+                    "host": SERVER,
+                    "method": "GET",
+                    "uri": "/",
+                }
+            ]
+        )
+    )
+    notice = analyze_notices(
+        pd.DataFrame([{"ts": CAPTURE_TS, "uid": "Nnotice", "src": CLIENT, "dst": SERVER, "note": "Scan::Port_Scan"}])
+    )
+    files = extract_file_hashes(
+        pd.DataFrame(
+            [
+                {
+                    "ts": CAPTURE_TS,
+                    "fuid": "Ffile",
+                    "conn_uids": ["Fconn1", "Fconn2"],
+                    "sha256": "a" * 64,
+                    "tx_hosts": [CLIENT],
+                    "rx_hosts": [SERVER],
+                }
+            ]
+        )
+    )
+    analysis = repo.get_analysis("analysis1")
+    analysis.features.update(http_analysis=http, notice_analysis=notice, zeek_file_hashes=files["files"])
+    analysis.dns_analysis = {
+        "nxdomain_analysis": analyze_nxdomain(dns_records),
+        "query_velocity": analyze_query_velocity(dns_records),
+    }
+    summary = analyze_ja3_results(extract_ja3_from_zeek(log))
+    assert summary["malware_ja3"], "fixture must produce a JA3 malware observation"
+    analysis.session_artifacts = {"ja3_analysis": summary}
+    repo.save_analysis(analysis)
+
+    response = client.get("/api/ui/analyses/analysis1/evidence")
+    assert response.status_code == 200
+    rows = {(row["type"], row["value"]): row["context"] for row in response.json()["items"]}
+    assert rows["http", "ip_literal_hosts"][0]["evidence"][0]["uid"] == "Hrequest"
+    assert rows["notice", "findings"][0]["evidence"][0]["uid"] == "Nnotice"
+    assert [ref["uid"] for ref in rows["files", "records"][0]["evidence"]] == ["Fconn1", "Fconn2"]
+    ja3_ref = rows["ja3", "malware_ja3"][0]["evidence"][0]
+    assert (ja3_ref["uid"], ja3_ref["t0"]) == ("Cja3", CAPTURE_TS)
+    nx = rows["dns", "nxdomain_analysis"]["sources"][0]
+    velocity = rows["dns", "query_velocity"][0]
+    assert [ref["uid"] for ref in nx["evidence"]] == [f"D{i}" for i in range(20)]
+    assert [ref["uid"] for ref in velocity["evidence"]] == [f"D{i}" for i in range(20)]
+    assert nx["evidence_sampled"] is velocity["evidence_sampled"] is True
+
+
+def test_saved_raw_flow_has_versioned_lineage_on_page_and_detail(web_client):
+    client, repo, _ = web_client
+    analysis = repo.get_analysis("analysis1")
+    flow = _flow(proto="tls", transport="tcp", uid="Craw", count=4, frames=[2, 5], frame_min=2, frame_max=8)
+    base_fields = ("src", "dst", "proto", "sport", "dport", "count", "bytes", "first_ts", "last_ts")
+    analysis.features["flows"] = [{key: flow[key] for key in base_fields}]
+    repo.save_analysis(analysis)
+    endpoint = "/api/ui/analyses/analysis1/evidence"
+    old = client.get(endpoint, params={"kind": "flows"}).json()
+    assert "lineage" not in old["items"][0]
+    # The lineage-only update should generate a new snapshot, leaving old citations readable.
+    analysis.features["flows"][0] = flow
+    repo.save_analysis(analysis)
+    response = client.get(endpoint, params={"kind": "flows"})
+    assert response.status_code == 200
+    page = response.json()
+    item = page["items"][0]
+    assert item["proto"] == "tls"
+    assert item["lineage"] == {
+        "schema_version": 1,
+        "transport": "tcp",
+        "uid": "Craw",
+        "frames": [2, 5],
+        "frame_min": 2,
+        "frame_max": 8,
+        "frames_sampled": True,
+        "frames_cap": C.MAX_FLOW_SAMPLES,
+    }
+    detail = client.get(f"{endpoint}/{item['id']}", params={"snapshot_id": page["snapshot_id"]})
+    assert detail.json() == item
+    assert client.get(endpoint, params={"kind": "flows", "snapshot_id": old["snapshot_id"]}).json() == old
+
+
+def test_saved_file_inventory_preserves_every_file_uid_across_reopen(web_client):
+    client, repo, _ = web_client
+    file_hash = "a" * 64
+    other_uids = [f"Cadditional{index}" for index in range(25)]
+    rows = pd.DataFrame(
+        [
+            {
+                "ts": CAPTURE_TS,
+                "fuid": "F1",
+                "conn_uids": ["Cfirst", "Csecond"],
+                "sha256": file_hash,
+                "tx_hosts": [CLIENT],
+                "rx_hosts": [SERVER],
+            },
+            {
+                "ts": CAPTURE_TS + 5,
+                "fuid": "F2",
+                "conn_uids": ["Cthird"],
+                "sha256": file_hash,
+                "tx_hosts": ["192.0.2.1"],
+                "rx_hosts": [SERVER],
+            },
+            {
+                "ts": CAPTURE_TS + 10,
+                "fuid": "F3",
+                "conn_uids": other_uids,
+                "sha256": file_hash,
+                "tx_hosts": [CLIENT],
+                "rx_hosts": [SERVER],
+            },
+        ]
+    )
+    analysis = repo.get_analysis("analysis1")
+    analysis.features["zeek_file_hashes"] = extract_file_hashes(rows)["files"]
+    repo.save_analysis(analysis)
+
+    response = client.get("/api/ui/analyses/analysis1/evidence", params={"type": "files"})
+    assert response.status_code == 200
+    stored = response.json()["items"][0]["context"][0]
+    assert stored["conn_uids"] == ["Cfirst", "Csecond", "Cthird", *other_uids]
+    assert stored["evidence_sampled"] is True
+    assert [(ref["uid"], ref["t0"], ref["src"]) for ref in stored["evidence"][:3]] == [
+        ("Cfirst", CAPTURE_TS, CLIENT),
+        ("Csecond", CAPTURE_TS, CLIENT),
+        ("Cthird", CAPTURE_TS + 5, "192.0.2.1"),
+    ]
+
+
+def test_sample_marker_survives_in_the_saved_finding_response(web_client, monkeypatch):
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    client, repo, _ = web_client
+    monkeypatch.setattr("app.web.app.get_repo", lambda: repo)
+    analysis = repo.get_analysis("analysis1")
+    notices = pd.DataFrame(
+        [
+            {
+                "ts": CAPTURE_TS + index,
+                "uid": f"Cnotice{index}",
+                "src": CLIENT,
+                "dst": SERVER,
+                "note": "Scan::Port_Scan",
+            }
+            for index in range(25)
+        ]
+    )
+    analysis.features["notice_analysis"] = analyze_notices(notices)
+    analysis.findings, analysis.detector_versions = run_detectors(DetectionContext(features=analysis.features))
+    repo.save_analysis(analysis)
+
+    response = client.get("/api/ui/analyses/analysis1/findings")
+    assert response.status_code == 200
+    finding = next(item for item in response.json()["findings"] if item["detector"] == "notice")
+    assert len(finding["evidence_refs"]) == 20
+    assert finding["evidence_sampled"] is True
+
+
+def test_periodic_post_lineage_tracks_the_retained_timestamp_sample(monkeypatch):
+    monkeypatch.setattr("app.pipeline.http_analysis.MAX_POST_TIMESTAMPS", 6)
+    rows = pd.DataFrame(
+        [
+            {
+                "ts": CAPTURE_TS + index * 10,
+                "uid": f"Cpost{index}",
+                "id.orig_h": CLIENT,
+                "id.resp_h": SERVER,
+                "host": "sample.example",
+                "method": "POST",
+                "uri": "/event",
+            }
+            for index in (0, 8, 2, 4, 7, 3, 6, 5, 1)
+        ]
+    )
+    result = analyze_http(rows)
+    (finding,) = result["periodic_posts"]
+    assert (finding["count"], finding["sample_count"]) == (9, 6)
+    assert [ref["uid"] for ref in finding["evidence"]] == [f"Cpost{index}" for index in range(3, 9)]
+    assert finding["evidence_sampled"] is True
+
+
 def _analysis(repo: CaseRepository, pcap: Path, *, pcap_hash: str = "ab" * 32) -> Analysis:
     repo.create_case(Case(id="case1", title="lineage"))
     analysis = Analysis(
@@ -576,7 +1106,10 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
     assert frames.filter == "frame.number in {1 2 3}"
     assert frames.tshark == "tshark -r demo.pcap -n -Y 'frame.number in {1 2 3}'"
     assert frames.jq == "jq -c --arg uid Cabc123 'select(.uid == $uid)' conn.log"
-    assert frames.zeek_cut == "zeek-cut uid id.orig_h id.orig_p id.resp_h id.resp_p ts < conn.log"
+    assert frames.zeek_cut == (
+        "zeek-cut uid id.orig_h id.orig_p id.resp_h id.resp_p proto ts duration < conn.log | "
+        "awk -F '\\t' -v uid=Cabc123 '$1 == uid'"
+    )
 
     window = build_lineage_filters(
         analysis,
@@ -584,7 +1117,7 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
     )
     assert window.filter == (
         "ip.src == 10.0.0.5 && ipv6.dst == 2001:db8::1 && tcp.dstport == 4444 "
-        "&& frame.time_epoch >= 1700000000.500000 && frame.time_epoch <= 1700000001.000000"
+        "&& frame.time_epoch >= 1700000000.499999 && frame.time_epoch <= 1700000001.000001"
     )
     with pytest.raises(LineageError):
         build_lineage_filters(analysis, LineageQuery(src="1.2.3.4 && frame"))
@@ -592,27 +1125,102 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
         build_lineage_filters(analysis, LineageQuery(dport=443))
     with pytest.raises(LineageError):
         build_lineage_filters(analysis, LineageQuery(uid="bad uid", log="conn.log"))
+    with pytest.raises(LineageError):
+        build_lineage_filters(analysis, LineageQuery(src="fe80::1%en0"))
+    with pytest.raises(LineageError) as inverted:
+        build_lineage_filters(analysis, LineageQuery(src=CLIENT, proto="tcp", sport=1, t0=2, t1=1))
+    assert inverted.value.detail == "inverted_time"
+    outward = build_lineage_filters(
+        analysis,
+        LineageQuery(src=CLIENT, proto="tcp", sport=1, t0=1700000000.0000004, t1=1700000000.0000004),
+    )
+    assert "frame.time_epoch >= 1700000000.000000" in outward.filter
+    assert "frame.time_epoch <= 1700000000.000001" in outward.filter
 
 
-def _completed(argv, stdout: bytes = b"") -> CompletedProcess:
-    return CompletedProcess(argv, 0, stdout, b"")
+def _pcapng_block(block_type: int, body: bytes) -> bytes:
+    pad = (4 - len(body) % 4) % 4
+    padded = body + (b"\x00" * pad)
+    length = 12 + len(padded)
+    return struct.pack("<II", block_type, length) + padded + struct.pack("<I", length)
 
 
-def _fake_tshark(calls, *, payload: bytes = b"pcapng-data", count_stdout: bytes = b"1\n2\n"):
-    def _run(argv, env=None, **kwargs):
-        calls.append((list(argv), env, kwargs))
+def _pcapng(packets: int) -> bytes:
+    section = _pcapng_block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    interface = _pcapng_block(1, struct.pack("<HHI", 1, 0, 65535))
+    packet = b"\x00" * 60
+    blocks = [section, interface]
+    for _ in range(packets):
+        body = struct.pack("<IIIII", 0, 0, 0, len(packet), len(packet)) + packet
+        blocks.append(_pcapng_block(6, body))
+    return b"".join(blocks)
+
+
+class _FakeProcess:
+    def __init__(self, stdout: bytes, code: int = 0) -> None:
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(b"")
+        self.code = code
+        self.exited = False
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.exited = True
+        return self.code
+
+    def kill(self) -> None:
+        self.killed = True
+        self.code = -9
+
+    def poll(self) -> int | None:
+        return self.code if self.exited else None
+
+
+def _install_export_fake(
+    monkeypatch,
+    *,
+    pcapng: bytes | None = None,
+    verify: bytes | None = None,
+    write_code: int = 0,
+    verify_code: int = 0,
+):
+    written = pcapng if pcapng is not None else _pcapng(1)
+    counted = verify if verify is not None else b"1\n"
+    calls = []
+    procs = []
+
+    def _spawn(argv, env, *, pass_fds=()):
+        calls.append((list(argv), env, pass_fds))
         if "-w" in argv:
-            Path(argv[argv.index("-w") + 1]).write_bytes(payload)
-            return _completed(argv)
-        return _completed(argv, count_stdout)
+            proc = _FakeProcess(written, write_code)
+        else:
+            proc = _FakeProcess(counted, verify_code)
+        procs.append(proc)
+        return proc
 
-    return _run
+    monkeypatch.setattr("app.services.lineage._spawn_parser", _spawn)
+    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    return calls, procs
+
+
+def _use_capture_roots(monkeypatch, tmp_path: Path) -> dict[str, Path]:
+    root = tmp_path / "data"
+    uploads = root / "api_uploads"
+    inbox = root / "inbox"
+    uploads.mkdir(parents=True)
+    inbox.mkdir()
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(uploads))
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_INPUT", str(inbox))
+    return {"root": root, "uploads": uploads, "inbox": inbox}
+
+
+def _sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
 
 
 def test_export_rejects_injection_and_non_capture_paths_before_tshark(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     _analysis(repo, Path("/etc/passwd"))
     analysis = repo.get_analysis("analysis1")
@@ -621,9 +1229,10 @@ def test_export_rejects_injection_and_non_capture_paths_before_tshark(tmp_path, 
     assert rejected.value.status_code == 422
     assert calls == []
 
+    roots = _use_capture_roots(monkeypatch, tmp_path)
     real = tmp_path / "notes.txt"
     real.write_text("nope", encoding="utf-8")
-    link = tmp_path / "escape.pcap"
+    link = roots["uploads"] / "escape.pcap"
     link.symlink_to(real)
     analysis.pcap_path = str(link)
     with pytest.raises(LineageError):
@@ -636,68 +1245,417 @@ def test_export_rejects_injection_and_non_capture_paths_before_tshark(tmp_path, 
     assert calls == []
 
 
-def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
-    pcap = tmp_path / "demo.pcap"
-    pcap.write_bytes(b"pcap-bytes")
+def test_export_containment_rejects_an_outside_capture_with_a_valid_suffix(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    digest = _sha256(payload)
+    inside = roots["uploads"] / "demo.pcap"
+    inside.write_bytes(payload)
+    inbox = roots["inbox"] / "capture.pcap"
+    inbox.write_bytes(payload)
+    outside = tmp_path / "outside.pcap"
+    outside.write_bytes(payload)
+    linked = roots["uploads"] / "linked.pcap"
+    linked.symlink_to(outside)
     repo = CaseRepository(str(tmp_path / "cases.db"))
-    analysis = _analysis(repo, pcap)
-    calls = []
+    analysis = _analysis(repo, inside, pcap_hash=digest)
+    calls, _procs = _install_export_fake(monkeypatch)
+
+    def export_manifest(path: Path) -> dict:
+        calls.clear()
+        analysis.pcap_path = str(path)
+        zip_path = export_supporting_zip(analysis, LineageQuery(frames=[1]))
+        try:
+            with zipfile.ZipFile(zip_path) as bundle:
+                return json.loads(bundle.read("manifest.json"))
+        finally:
+            shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+    absolute = export_manifest(inside)
+    assert absolute["capture_sha256"] == digest
+    source = calls[0][0][calls[0][0].index("-r") + 1]
+    assert source.startswith("/dev/fd/")
+    assert calls[0][2] == (int(source.removeprefix("/dev/fd/")),)
+
+    assert export_manifest(inbox)["capture_sha256"] == digest
+
+    alias = tmp_path / "platform-alias"
+    alias.symlink_to(roots["uploads"], target_is_directory=True)
+    assert export_manifest(alias / "demo.pcap")["capture_sha256"] == digest
+    private = str(inside)
+    if private.startswith("/private/var/"):
+        assert export_manifest(Path("/var" + private.removeprefix("/private/var")))["capture_sha256"] == digest
+
+    monkeypatch.chdir(roots["uploads"])
+    analysis.pcap_path = "demo.pcap"
+    calls.clear()
+    relative = export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    shutil.rmtree(relative.parent, ignore_errors=True)
+    assert calls[0][0][calls[0][0].index("-r") + 1].startswith("/dev/fd/")
+
+    calls.clear()
+    analysis.pcap_path = str(outside)
+    with pytest.raises(LineageError) as rejected:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert rejected.value.status_code == 422
+    assert calls == []
+
+    calls.clear()
+    analysis.pcap_path = str(linked)
+    with pytest.raises(LineageError):
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert calls == []
+
+
+def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(payload))
     monkeypatch.setenv("PCAP_HUNTER_API_KEY", "supersecret")
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch, pcapng=_pcapng(2), verify=b"1\n2\n")
 
     zip_path = export_supporting_zip(analysis, LineageQuery(frames=[4, 5]))
-    argv, env, kwargs = calls[0]
-    assert any(str(part).endswith("rlimit_exec.py") for part in argv)
-    assert "-n" in argv
-    assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
-    assert "-c" in argv
-    assert "PCAP_HUNTER_API_KEY" not in env
-    assert kwargs.get("shell") in (None, False)
-    with zipfile.ZipFile(zip_path) as bundle:
-        manifest = json.loads(bundle.read("manifest.json"))
-        assert "supporting.pcapng" in bundle.namelist()
-    assert manifest["filter"] == "frame.number in {4 5}"
-    assert manifest["capture_sha256"] == "ab" * 32
-    assert manifest["packet_count"] == 2
-    assert manifest["byte_count"] == len(b"pcapng-data")
-    assert manifest["truncated"] is False
-    assert "tshark -r demo.pcap -n -Y" in manifest["tshark"]
-    zip_path.parent and zip_path.unlink()
+    try:
+        argv, env, pass_fds = calls[0]
+        assert any(str(part).endswith("rlimit_exec.py") for part in argv)
+        assert "-n" in argv
+        assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
+        assert argv[argv.index("-w") + 1] == "-"
+        assert "-c" not in argv
+        assert pass_fds
+        assert "PCAP_HUNTER_API_KEY" not in env
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert "supporting.pcapng" in bundle.namelist()
+        assert manifest["filter"] == "frame.number in {4 5}"
+        assert manifest["capture_sha256"] == _sha256(payload)
+        assert manifest["packet_count"] == 2
+        assert manifest["byte_count"] == len(_pcapng(2))
+        assert manifest["truncated"] is False
+        assert manifest["incomplete_search"] is False
+        assert "tshark -r demo.pcap -n -Y" in manifest["tshark"]
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
 
 
-def test_export_hashes_the_capture_when_no_stored_digest_and_refuses_oversize_output(tmp_path, monkeypatch):
-    pcap = tmp_path / "demo.pcap"
-    pcap.write_bytes(b"pcap-bytes")
+def test_export_hashes_the_open_capture_and_stops_before_the_byte_ceiling(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     analysis = _analysis(repo, pcap, pcap_hash="")
-    calls = []
-    monkeypatch.setattr(
-        "app.services.lineage.subprocess.run",
-        _fake_tshark(calls, payload=b"x" * 40, count_stdout=b"1\n"),
-    )
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, procs = _install_export_fake(monkeypatch, pcapng=b"x" * 40, verify=b"1\n")
     monkeypatch.setattr("app.services.lineage.MAX_EXPORT_BYTES", 8)
-    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
 
     with pytest.raises(LineageError) as rejected:
         export_supporting_zip(analysis, LineageQuery(frames=[1]))
     assert rejected.value.status_code == 413
-    written = Path(calls[0][0][calls[0][0].index("-w") + 1])
-    assert not written.exists()
+    assert procs[0].killed is True
 
     monkeypatch.setattr("app.services.lineage.MAX_EXPORT_BYTES", 32 * 1024 * 1024)
     calls.clear()
-    monkeypatch.setattr(
-        "app.services.lineage.subprocess.run",
-        _fake_tshark(calls, payload=b"ok", count_stdout=b"1\n"),
-    )
+    _install_export_fake(monkeypatch, pcapng=_pcapng(1), verify=b"1\n")
     zip_path = export_supporting_zip(analysis, LineageQuery(frames=[1]))
-    with zipfile.ZipFile(zip_path) as bundle:
-        manifest = json.loads(bundle.read("manifest.json"))
-    digest = __import__("hashlib").sha256(b"pcap-bytes").hexdigest()
-    assert manifest["capture_sha256"] == digest
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+        assert manifest["capture_sha256"] == _sha256(payload)
+        assert manifest["truncated"] is False
+        assert manifest["byte_count"] <= 32 * 1024 * 1024
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
+def test_bounded_writer_never_exceeds_the_byte_ceiling():
+    ceiling = 8
+    dest = io.BytesIO()
+    with pytest.raises(LineageError) as rejected:
+        _copy_bounded_pcapng(io.BytesIO(_pcapng(1)), dest, ceiling, 10)
+    assert rejected.value.status_code == 413
+    assert dest.tell() == 0
+
+    limit = len(_pcapng(1))
+
+    class _Spy(io.BytesIO):
+        def write(self, data):
+            if self.tell() + len(data) > limit:
+                raise AssertionError("writer passed the byte ceiling")
+            return super().write(data)
+
+    kept = _Spy()
+    stats = _copy_bounded_pcapng(io.BytesIO(_pcapng(3)), kept, limit, 10)
+    assert kept.tell() == limit
+    assert stats.byte_count == limit
+    assert stats.packet_blocks == 1
+    assert stats.truncated is True
+
+
+def test_export_rejects_a_stored_hash_mismatch_before_reading_frames(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"original-capture-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    calls, _procs = _install_export_fake(monkeypatch)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash="ab" * 32)
+    with pytest.raises(LineageError) as mismatch:
+        export_supporting_zip(analysis, LineageQuery(frames=[4]))
+    assert mismatch.value.status_code == 422
+    assert mismatch.value.detail == "capture_hash_mismatch"
+    assert calls == []
+
+
+def test_export_of_an_accepted_local_capture_uses_its_own_output_limits(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    from app.web.app import _allowed_capture_path
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["root"] / "local.pcap"
+    _write_indexed_pcap(pcap, 3)
+    monkeypatch.setenv("PCAP_HUNTER_API_MAX_PCAP_BYTES", "64")
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
+    assert pcap.stat().st_size > 64
+    accepted = _allowed_capture_path(str(pcap))
+    digest = _sha256(accepted.read_bytes())
+    analysis = Analysis(pcap_path=str(accepted), pcap_hash=digest)
+
+    zip_path = export_supporting_zip(analysis, LineageQuery(src=CLIENT, dst=SERVER))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert manifest["byte_count"] == bundle.getinfo("supporting.pcapng").file_size
+        assert manifest["capture_sha256"] == digest
+        assert manifest["packet_count"] == 1
+        assert manifest["truncated"] is True
+    finally:
+        shutil.rmtree(zip_path.parent)
+
+
+def test_export_checks_parser_exit_codes_and_does_not_trust_a_partial_file(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(payload))
+    _install_export_fake(monkeypatch, pcapng=_pcapng(1), write_code=1)
+    with pytest.raises(LineageError) as failed:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert failed.value.detail == "supporting_export_failed"
+
+    _install_export_fake(monkeypatch, pcapng=_pcapng(1), verify_code=1)
+    with pytest.raises(LineageError) as recounted:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert recounted.value.detail == "supporting_export_failed"
+
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 1)
+    _calls, procs = _install_export_fake(monkeypatch, pcapng=_pcapng(2), verify=b"1\n")
+    zip_path = export_supporting_zip(analysis, LineageQuery(src=CLIENT, dst=SERVER, proto="tcp", dport=80))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert len(bundle.read("supporting.pcapng")) == len(_pcapng(1))
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+    assert procs[0].killed is True
     assert manifest["truncated"] is True
+    assert manifest["incomplete_search"] is True
+    assert manifest["packet_count"] == 1
+
+
+def test_export_timeout_applies_while_waiting_for_the_first_packet(tmp_path, monkeypatch):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(b"pcap-bytes")
+    analysis = Analysis(pcap_path=str(pcap))
+    processes = []
+
+    def idle_parser(*_args, **_kwargs):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.services.lineage._spawn_parser", idle_parser)
+    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    monkeypatch.setattr("app.services.lineage._EXPORT_PARSER_TIMEOUT", 0.1)
+    with pytest.raises(LineageError, match="supporting_export_failed"):
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert len(processes) == 1
+    assert processes[0].returncode == -9
+
+
+def _write_indexed_pcap(path: Path, count: int) -> None:
+    from scapy.all import IP, UDP, Ether, wrpcap
+
+    packets = [
+        Ether() / IP(src="10.0.0.5", dst="203.0.113.9") / UDP(sport=50000, dport=80) / struct.pack("!H", number)
+        for number in range(1, count + 1)
+    ]
+    wrpcap(str(path), packets)
+
+
+def test_export_keeps_the_verified_snapshot_when_the_source_changes(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    from app.services import lineage
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["uploads"] / "source.pcap"
+    _write_indexed_pcap(pcap, 1)
+    original = pcap.read_bytes()
+    analysis = Analysis(pcap_path=str(pcap), pcap_hash=_sha256(original))
+    export_capture = lineage._write_supporting_capture
+
+    def edit_source_then_export(*args, **kwargs):
+        assert os.fstat(args[0]).st_ino != pcap.stat().st_ino
+        pcap.write_bytes(original[:-1] + b"\x02")
+        return export_capture(*args, **kwargs)
+
+    monkeypatch.setattr(lineage, "_write_supporting_capture", edit_source_then_export)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            extracted = Path(bundle.extract("supporting.pcapng", path=zip_path.parent))
+        packet = subprocess.run(
+            ["tshark", "-n", "-r", str(extracted), "-T", "fields", "-e", "udp.payload"],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+        assert manifest["capture_sha256"] == _sha256(original)
+        assert manifest["packet_count"] == 1
+        assert packet.stdout.strip() == "0001"
+    finally:
+        shutil.rmtree(zip_path.parent)
+
+
+def test_time_filter_keeps_a_nanosecond_packet_at_a_float_boundary(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    from scapy.all import IP, UDP, Ether, wrpcap
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["uploads"] / "nano.pcap"
+    stamp = Decimal("1700000000.000001050")
+    packet = Ether() / IP(src=CLIENT, dst=SERVER) / UDP(sport=50000, dport=443) / b"fixture"
+    packet.time = stamp
+    wrpcap(str(pcap), [packet], nano=True)
+    analysis = Analysis(pcap_path=str(pcap), pcap_hash=_sha256(pcap.read_bytes()))
+    zip_path = export_supporting_zip(analysis, LineageQuery(t0=float(stamp), t1=float(stamp)))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+        assert manifest["packet_count"] == 1
+        assert manifest["incomplete_search"] is False
+    finally:
+        shutil.rmtree(zip_path.parent)
+
+
+def test_export_output_cap_keeps_a_match_past_the_old_input_cap(tmp_path, monkeypatch):
+    tshark = shutil.which("tshark")
+    if tshark is None:
+        pytest.skip("tshark is required")
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    pcap = roots["uploads"] / "many.pcap"
+    _write_indexed_pcap(pcap, 25)
+    digest = _sha256(pcap.read_bytes())
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=digest)
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_PACKETS", 10)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[20]))
+    extracted = zip_path.parent / "supporting.pcapng"
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            extracted.write_bytes(bundle.read("supporting.pcapng"))
+    finally:
+        pass
+    try:
+        assert manifest["truncated"] is False
+        assert manifest["incomplete_search"] is False
+        assert manifest["packet_count"] == 1
+        shown = subprocess.run(
+            [tshark, "-n", "-r", str(extracted), "-T", "fields", "-e", "udp.payload"],
+            capture_output=True,
+            check=False,
+        )
+        assert shown.returncode == 0, shown.stderr
+        assert shown.stdout.strip().lower() == b"0014"
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
+def test_export_scan_limit_reports_an_incomplete_search(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    pcap = roots["uploads"] / "many.pcap"
+    _write_indexed_pcap(pcap, 25)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(pcap.read_bytes()))
+    monkeypatch.setattr("app.services.lineage.MAX_EXPORT_SCAN_PACKETS", 10)
+    zip_path = export_supporting_zip(analysis, LineageQuery(frames=[20]))
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+    finally:
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+    assert manifest["packet_count"] == 0
+    assert manifest["truncated"] is False
+    assert manifest["incomplete_search"] is True
+
+
+def test_export_failed_real_parser_is_not_a_successful_zip(tmp_path, monkeypatch):
+    if shutil.which("tshark") is None:
+        pytest.skip("tshark is required")
+    roots = _use_capture_roots(monkeypatch, tmp_path)
+    payload = b"this is not a capture"
+    pcap = roots["uploads"] / "broken.pcap"
+    pcap.write_bytes(payload)
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    analysis = _analysis(repo, pcap, pcap_hash=_sha256(payload))
+    with pytest.raises(LineageError) as failed:
+        export_supporting_zip(analysis, LineageQuery(frames=[1]))
+    assert failed.value.status_code == 422
+    assert failed.value.detail == "supporting_export_failed"
+
+
+def test_display_filter_grammar_matches_tshark_and_bounds_the_serialized_text(tmp_path, monkeypatch):
+    tshark = shutil.which("tshark")
+    if tshark is None:
+        pytest.skip("tshark is required")
+    pcap = tmp_path / "one.pcap"
+    _write_indexed_pcap(pcap, 1)
+    analysis = Analysis(pcap_path="one.pcap", pcap_hash="ab" * 32)
+    built = build_lineage_filters(
+        analysis,
+        LineageQuery(src="10.0.0.5", dst="203.0.113.9", proto="udp", sport=50000, dport=80, t0=1, t1=2),
+    )
+    accepted = subprocess.run([tshark, "-n", "-r", str(pcap), "-Y", built.filter, "-c", "1"], capture_output=True)
+    assert accepted.returncode == 0, accepted.stderr
+    largest = build_lineage_filters(analysis, LineageQuery(frames=[2**32 - 1]))
+    bounded = subprocess.run([tshark, "-n", "-r", str(pcap), "-Y", largest.filter, "-c", "1"], capture_output=True)
+    assert bounded.returncode == 0, bounded.stderr
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        LineageQuery(frames=[2**32])
+    with pytest.raises(LineageError):
+        build_lineage_filters(analysis, LineageQuery(dst="fe80::1%en0"))
+    rejected = subprocess.run(
+        [tshark, "-n", "-r", str(pcap), "-Y", "ipv6.dst == fe80::1%en0", "-c", "1"],
+        capture_output=True,
+    )
+    assert rejected.returncode != 0
+    monkeypatch.setattr("app.services.lineage.MAX_FILTER_CHARS", 16)
+    with pytest.raises(LineageError) as oversized:
+        build_lineage_filters(analysis, LineageQuery(frames=[2**32 - 1]))
+    assert oversized.value.detail == "filter_too_large"
 
 
 def _save(repo: CaseRepository, pcap: Path) -> None:
@@ -706,10 +1664,12 @@ def _save(repo: CaseRepository, pcap: Path) -> None:
 
 @pytest.fixture
 def web_client(monkeypatch, tmp_path):
+    roots = _use_capture_roots(monkeypatch, tmp_path)
     repo = CaseRepository(str(tmp_path / "cases.db"))
-    pcap = tmp_path / "demo.pcap"
-    pcap.write_bytes(b"pcap-bytes")
-    _save(repo, pcap)
+    payload = b"pcap-bytes"
+    pcap = roots["uploads"] / "demo.pcap"
+    pcap.write_bytes(payload)
+    _analysis(repo, pcap, pcap_hash=_sha256(payload))
     from app.api.deps import get_repo
     from app.web.app import create_app
 
@@ -755,14 +1715,12 @@ def test_workbench_rejects_free_text_filters_and_extra_fields(web_client, route)
 
 def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_client, monkeypatch):
     client, repo, _pcap = web_client
-    calls = []
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch)
     monkeypatch.setenv("PCAP_HUNTER_API_KEY", "supersecret")
     response = client.post("/api/ui/analyses/analysis1/supporting.zip", json={"frames": [4, 5]})
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/zip")
-    argv, env, _kwargs = calls[0]
+    argv, env, _pass_fds = calls[0]
     assert any(str(part).endswith("rlimit_exec.py") for part in argv)
     assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
     assert "PCAP_HUNTER_API_KEY" not in env
@@ -781,9 +1739,7 @@ def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_c
 
 def test_integrations_api_requires_full_scope_and_rejects_filter_injection(api_client, monkeypatch):
     client, repo, _pcap = api_client
-    calls = []
-    monkeypatch.setattr("app.services.lineage.subprocess.run", _fake_tshark(calls))
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    calls, _procs = _install_export_fake(monkeypatch)
     route = "/api/v1/analyses/analysis1/lineage-filters"
     assert client.post(route, json={"frames": [1]}).status_code == 401
     headers = {"Authorization": "Bearer MAIN"}

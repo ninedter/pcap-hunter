@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from app.contracts.findings import EvidenceRef, Finding
 from app.detectors.profiles import DetectionProfile, load_detection_profile
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
+from app.services.lineage import zeek_observation
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,8 @@ def _finding(
     title: str,
     summary: str,
     entities: dict[str, list[str]],
-    ref: EvidenceRef,
+    ref: EvidenceRef | list[EvidenceRef],
+    evidence_sampled: bool = False,
     techniques: list[str] | None = None,
 ) -> Finding:
     return Finding.create(
@@ -100,9 +102,23 @@ def _finding(
         title=title,
         summary=summary,
         entities=entities,
-        evidence_refs=[ref],
+        evidence_refs=ref if isinstance(ref, list) else [ref],
+        evidence_sampled=evidence_sampled,
         mitre_techniques=techniques or [],
     )
+
+
+def _evidence_refs(row: dict[str, Any], fallback: EvidenceRef | None = None) -> list[EvidenceRef]:
+    """Use detector observations when present, with a fallback for older analyses."""
+    refs = []
+    items = row.get("evidence")
+    if isinstance(items, list):
+        for item in items:
+            try:
+                refs.append(EvidenceRef.from_dict(item))
+            except ValueError:
+                continue
+    return refs or ([fallback] if fallback else [])
 
 
 def _dns_rows(ctx: DetectionContext, source: str, flag: str, detector: str, title: str) -> list[Finding]:
@@ -123,7 +139,8 @@ def _dns_rows(ctx: DetectionContext, source: str, flag: str, detector: str, titl
                 title=title,
                 summary=str(row.get("reason") or title),
                 entities={"domains": [domain]},
-                ref=EvidenceRef(source="zeek:dns.log"),
+                ref=_evidence_refs(row, EvidenceRef(source="zeek:dns.log")),
+                evidence_sampled=row.get("evidence_sampled") is True,
             )
         )
     return result
@@ -148,33 +165,44 @@ def _beacon(ctx: DetectionContext) -> list[Finding]:
                 title="Periodic network traffic",
                 summary=f"Beacon score {score:.2f} to {dst}:{port}",
                 entities={"ips": [src, dst]},
-                ref=EvidenceRef(source="flow", t0=row.get("first_ts"), t1=row.get("last_ts"), src=src, dst=dst),
+                ref=_evidence_refs(
+                    row, EvidenceRef(source="flow", t0=row.get("first_ts"), t1=row.get("last_ts"), src=src, dst=dst)
+                ),
+                evidence_sampled=row.get("evidence_sampled") is True,
             )
         )
     return result
 
 
 def _tls(ctx: DetectionContext) -> list[Finding]:
-    result = []
+    result: dict[str, Finding] = {}
     for row in certificate_alerts_from_analysis(ctx.tls or {}):
         dst = str(row.get("dst_ip") or "")
         kind = str(row.get("type") or "")
         if not kind:
             continue
-        result.append(
-            _finding(
-                "tls_cert_alerts",
-                {"dst": dst, "type": kind, "subject": row.get("subject")},
-                category="tls",
-                severity="high" if kind in {"expired", "self_signed"} else "medium",
-                confidence=0.8,
-                title=f"TLS certificate: {kind.replace('_', ' ')}",
-                summary=str(row.get("reason") or kind),
-                entities={"ips": [dst] if dst else []},
-                ref=EvidenceRef(source="zeek:ssl.log", uid=row.get("uid"), src=row.get("src_ip"), dst=dst),
-            )
+        finding = _finding(
+            "tls_cert_alerts",
+            {"dst": dst, "type": kind, "subject": row.get("subject")},
+            category="tls",
+            severity="high" if kind in {"expired", "self_signed"} else "medium",
+            confidence=0.8,
+            title=f"TLS certificate: {kind.replace('_', ' ')}",
+            summary=str(row.get("reason") or kind),
+            entities={"ips": [dst] if dst else []},
+            ref=_evidence_refs(
+                row, EvidenceRef(source="zeek:ssl.log", uid=row.get("uid"), src=row.get("src_ip"), dst=dst)
+            ),
+            evidence_sampled=row.get("evidence_sampled") is True,
         )
-    return result
+        if previous := result.get(finding.id):
+            # Retain stable IDs for existing suppressions and combine the service evidence.
+            refs = previous.evidence_refs + [ref for ref in finding.evidence_refs if ref not in previous.evidence_refs]
+            finding = replace(
+                finding, evidence_refs=refs, evidence_sampled=previous.evidence_sampled or finding.evidence_sampled
+            )
+        result[finding.id] = finding
+    return list(result.values())
 
 
 def _ja3(ctx: DetectionContext) -> list[Finding]:
@@ -187,6 +215,7 @@ def _ja3(ctx: DetectionContext) -> list[Finding]:
             continue
         src, dst = str(row.get("src") or ""), str(row.get("dst") or "")
         label = family or str(standalone["client"])
+        observation = zeek_observation("zeek.ssl", uid=row.get("uid"), ts=row.get("ts"), src=src, dst=dst)
         result.append(
             _finding(
                 "ja3",
@@ -197,7 +226,9 @@ def _ja3(ctx: DetectionContext) -> list[Finding]:
                 title=f"JA3 fingerprint: {label}",
                 summary=f"{label} TLS fingerprint corroboration" if family else label,
                 entities={"ips": [item for item in (src, dst) if item], "ja3": [client]},
-                ref=EvidenceRef(source="zeek:ssl.log", uid=row.get("uid"), src=src, dst=dst),
+                ref=EvidenceRef.from_dict(observation)
+                if observation
+                else EvidenceRef(source="zeek:ssl.log", src=src, dst=dst),
                 techniques=["T1071.001"] if family else [],
             )
         )
@@ -231,7 +262,8 @@ def _exfil(ctx: DetectionContext) -> list[Finding]:
                     title="Outbound traffic asymmetry",
                     summary=row.reason,
                     entities={"ips": [src, dst]},
-                    ref=EvidenceRef(source="flow", uid=uid, src=src, dst=dst),
+                    ref=_evidence_refs(flow, EvidenceRef(source="flow", uid=uid, src=src, dst=dst)),
+                    evidence_sampled=flow.get("evidence_sampled") is True,
                 )
             )
     return result
@@ -329,7 +361,13 @@ def _notice(ctx: DetectionContext) -> list[Finding]:
                 title=f"Zeek notice: {note}",
                 summary=row["msg"] or note,
                 entities={"ips": [ip for ip in (src, dst) if ip]},
-                ref=EvidenceRef(source="zeek:notice.log", uid=row["uid"] or None, t0=row["ts"], src=src, dst=dst),
+                ref=_evidence_refs(
+                    row,
+                    EvidenceRef(
+                        source="zeek:notice.log", uid=row["uid"] or None, t0=row["ts"], t1=row["ts"], src=src, dst=dst
+                    ),
+                ),
+                evidence_sampled=row.get("evidence_sampled") is True,
             )
         )
     return result
@@ -359,6 +397,10 @@ def _http(ctx: DetectionContext) -> list[Finding]:
                 key.update({field: row[field] if field == "uri" else row[field].lower() for field in identity_fields})
             identity = tuple(sorted(key.items()))
             details = signals.setdefault(identity, {"titles": [], "severity": severity, "score": 0, "row": row})
+            refs = details.setdefault("refs", [])
+            refs.extend(ref for ref in _evidence_refs(row) if ref not in refs)
+            if row.get("evidence_sampled") is True:
+                details["evidence_sampled"] = True
             details["titles"].append(title)
             if severity == "high":
                 details["severity"] = severity
@@ -381,7 +423,9 @@ def _http(ctx: DetectionContext) -> list[Finding]:
                 title=details["titles"][-1],
                 summary=", ".join(details["titles"]),
                 entities=entities,
-                ref=EvidenceRef(source="zeek:http.log", uid=row.get("uid") or None, src=src, dst=dst),
+                ref=details["refs"]
+                or [EvidenceRef(source="zeek:http.log", uid=row.get("uid") or None, src=src, dst=dst)],
+                evidence_sampled=details.get("evidence_sampled") is True,
             )
         )
     return result

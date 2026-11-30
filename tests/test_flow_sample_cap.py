@@ -468,6 +468,25 @@ class TestFlowFrameExtents:
         assert "frame_min" not in flow
         assert "frames" not in flow
 
+    def test_mixed_transport_legacy_group_does_not_claim_one_protocol(self):
+        from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+        tcp = _make_tshark_line_with_frame(0, frame=1).rstrip("\n").split("\t")
+        tcp[9] = "eth:ethertype:ip:tcp:dns"
+        udp = _make_tshark_line_with_frame(1, frame=2).rstrip("\n").split("\t")
+        udp[7:9], udp[5:7] = udp[5:7], ["", ""]
+        udp[9] = "eth:ethertype:ip:udp:dns"
+        fake = FakePopen(["\t".join(packet) + "\n" for packet in (tcp, udp)])
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=fake),
+        ):
+            result = parse_pcap_pyshark("/dev/null", limit_packets=None, phase=None, total_packets=None)
+        (flow,) = result["flows"]
+        assert flow["transport"] is None
+        assert flow["proto"] == "dns"
+        assert flow["frames"] == [1, 2]
+
     def test_frame_extents_cover_every_packet_while_the_sample_is_capped(self, monkeypatch):
         monkeypatch.setattr(C, "MAX_FLOW_SAMPLES", 50)
         lines = [_make_tshark_line_with_frame(i, frame=1000 + i) for i in range(200)]

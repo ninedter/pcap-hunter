@@ -12,6 +12,8 @@ from typing import Any
 
 import pandas as pd
 
+from app.services.lineage import cap_observation_evidence, zeek_observation
+
 _HASH_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64}
 
 
@@ -129,6 +131,15 @@ def _blank_record(row: dict[str, Any], hashes: dict[str, str]) -> dict[str, Any]
         "source": _text(row.get("source")),
     }
     record["hash"] = preferred_hash(record)
+    # Multiple senders/receivers in a single log row cannot be paired to a UID.
+    src = tx_hosts[0] if len(tx_hosts) == 1 else None
+    dst = rx_hosts[0] if len(rx_hosts) == 1 else None
+    refs = (
+        ref
+        for uid in conn_uids or [None]
+        if (ref := zeek_observation("zeek.files", uid=uid, ts=row.get("ts"), src=src, dst=dst))
+    )
+    record.update(cap_observation_evidence(refs))
     return record
 
 
@@ -143,6 +154,11 @@ def _merge_file(record: dict[str, Any], extra: dict[str, Any]) -> None:
     _union(record["conn_uids"], extra.get("conn_uids") or [])
     _union(record["tx_hosts"], extra.get("tx_hosts") or [])
     _union(record["rx_hosts"], extra.get("rx_hosts") or [])
+    refs = list(record.get("evidence") or [])
+    _union(refs, extra.get("evidence") or [])
+    record.update(cap_observation_evidence(refs))
+    if extra.get("evidence_sampled"):
+        record["evidence_sampled"] = True
     record["hash"] = preferred_hash(record)
 
 

@@ -12,6 +12,8 @@ const LOG_BY_SOURCE = {
   "zeek.notice": "notice.log",
 };
 
+/** @typedef {{ query: LineageQuery, canExport: boolean, framesSampled: boolean, evidenceSampled: boolean }} LineageSelection */
+
 /**
  * @param {unknown} value
  * @returns {value is Record<string, unknown>}
@@ -32,7 +34,7 @@ function ipAddress(value) {
     return null;
   }
   const colons = value.match(/:/g);
-  if (!colons || colons.length < 2 || !/^[0-9a-fA-F:]+$/.test(value)) return null;
+  if (!colons || colons.length < 2 || !/^[0-9a-fA-F:.]+$/.test(value)) return null;
   return value;
 }
 
@@ -58,7 +60,7 @@ function frameNumbers(value) {
   const frames = [];
   const seen = new Set();
   for (const item of value) {
-    if (typeof item !== "number" || !Number.isInteger(item) || item < 1) continue;
+    if (typeof item !== "number" || !Number.isInteger(item) || item < 1 || item > 0xffffffff) continue;
     if (seen.has(item)) continue;
     seen.add(item);
     frames.push(item);
@@ -120,24 +122,29 @@ function contextPayload(record) {
  * Only validated fields are returned. Free text, including a display filter, is never copied through.
  *
  * @param {unknown} record
- * @returns {{ query: LineageQuery, canExport: boolean } | null}
+ * @param {Record<string, unknown> | null} evidence
+ * @returns {LineageSelection | null}
  */
-function queryFromFields(record) {
+function queryFromFields(record, evidence) {
   const row = isRecord(record) ? record : null;
   if (!row) return null;
-  const evidence = Array.isArray(row.evidence) ? row.evidence.find(isRecord) : null;
-  const source = evidence && typeof evidence.source === "string" ? evidence.source : "";
-  const src = ipAddress(row.src) || (evidence ? ipAddress(evidence.src) : null);
-  const dst = ipAddress(row.dst) || (evidence ? ipAddress(evidence.dst) : null);
-  const protoText = typeof row.proto === "string" ? row.proto.toLowerCase() : "";
+  const sidecar = isRecord(row.lineage) ? row.lineage : null;
+  const source = evidence?.source ?? row.source;
+  const sourceLog = typeof source === "string"
+    ? source.startsWith("zeek:") ? source.slice(5) : LOG_BY_SOURCE[source] ?? (source === "flow" ? "conn.log" : null)
+    : null;
+  const src = ipAddress(evidence?.src) || ipAddress(row.src);
+  const dst = ipAddress(evidence?.dst) || ipAddress(row.dst);
+  const protoValue = sidecar?.transport ?? row.transport ?? row.proto;
+  const protoText = typeof protoValue === "string" ? protoValue.toLowerCase() : "";
   const proto = protoText === "tcp" || protoText === "udp" ? protoText : null;
   const sport = portNumber(row.sport);
   const dport = portNumber(row.dport);
-  const frames = frameNumbers(row.frames) || (evidence ? frameNumbers(evidence.frames) : null);
-  const uid = cleanUid(row.uid) || (evidence ? cleanUid(evidence.uid) : null);
-  const log = zeekLog(row.log) || zeekLog(LOG_BY_SOURCE[source] || null);
-  const t0 = epoch(row.first_ts) ?? epoch(row.t0) ?? (evidence ? epoch(evidence.t0) : null);
-  const t1 = epoch(row.last_ts) ?? epoch(row.t1) ?? (evidence ? epoch(evidence.t1) : null);
+  const frames = frameNumbers(evidence?.frames) || frameNumbers(sidecar?.frames ?? row.frames);
+  const uid = cleanUid(evidence?.uid ?? sidecar?.uid ?? row.uid);
+  const log = zeekLog(sourceLog) ?? zeekLog(row.log) ?? (sidecar?.uid ? "conn.log" : null);
+  const t0 = epoch(evidence?.t0) ?? epoch(row.first_ts) ?? epoch(row.t0);
+  const t1 = epoch(evidence?.t1) ?? epoch(row.last_ts) ?? epoch(row.t1);
 
   /** @type {LineageQuery} */
   const query = {};
@@ -159,29 +166,47 @@ function queryFromFields(record) {
     query.frames || query.src || query.dst || query.sport != null || query.dport != null || query.t0 != null || query.t1 != null,
   );
   if (!canExport && !query.uid) return null;
-  return { query, canExport };
+  return {
+    query,
+    canExport,
+    framesSampled: Boolean(frames && sidecar?.frames_sampled === true),
+    evidenceSampled: row.evidence_sampled === true,
+  };
 }
 
 /**
- * Build a lineage request from a saved flow or evidence row.
- *
- * Detector evidence is stored as the row `context` (a detection, a list of them, or a
- * chunk `{locator, data}`). A list uses the first entry that yields a validated query.
- * Indicator strings are not turned into filters.
+ * Build selectable lineage requests from one saved flow or evidence row.
  *
  * @param {unknown} record
- * @returns {{ query: LineageQuery, canExport: boolean } | null}
+ * @returns {LineageSelection[]}
  */
-export function lineageQueryFromRecord(record) {
-  const direct = queryFromFields(record);
-  if (direct) return direct;
-  const payload = contextPayload(record);
-  if (Array.isArray(payload)) {
-    for (const item of payload) {
-      const built = queryFromFields(item);
-      if (built) return built;
-    }
-    return null;
+export function lineageQueriesFromRecord(record) {
+  if (Array.isArray(record)) return record.flatMap(lineageQueriesFromRecord);
+  if (!isRecord(record)) return [];
+  const refs = record.evidence ?? record.evidence_refs;
+  const selections = Array.isArray(refs) ? refs.filter(isRecord).flatMap((ref) => queryFromFields(record, ref) ?? []) : [];
+  const context = isRecord(record.context) ? record.context : null;
+  const fileUids = record.type === "files" && typeof context?.locator === "string" && /\/conn_uids(?:\/\d+)?$/.test(context.locator)
+    ? context.data : record.conn_uids;
+  const observed = new Set(selections.filter(({ query }) => query.log === "files.log").map(({ query }) => query.uid));
+  for (const raw of Array.isArray(fileUids) ? fileUids : [fileUids]) {
+    const uid = cleanUid(raw);
+    if (!uid || observed.has(uid)) continue;
+    observed.add(uid);
+    selections.push({
+      query: { uid, log: "files.log" }, canExport: false, framesSampled: false, evidenceSampled: record.evidence_sampled === true,
+    });
   }
-  return queryFromFields(payload);
+  if (selections.length) {
+    const unique = new Map(selections.map((selection) => [JSON.stringify(selection.query), selection]));
+    return [...unique.values()];
+  }
+  const direct = queryFromFields(record, null);
+  if (direct) return [direct];
+  return lineageQueriesFromRecord(contextPayload(record) ?? record.sources);
+}
+
+/** @param {unknown} record */
+export function lineageQueryFromRecord(record) {
+  return lineageQueriesFromRecord(record)[0] ?? null;
 }

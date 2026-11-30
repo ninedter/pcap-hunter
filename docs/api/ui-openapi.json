@@ -292,6 +292,91 @@
         "title": "EvidenceRecord",
         "type": "object"
       },
+      "FlowLineage": {
+        "additionalProperties": false,
+        "description": "Packet lineage that is available on newer saved flows.\n\n``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the\nmaximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``\nstays the highest layer.",
+        "properties": {
+          "frame_max": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Frame Max"
+          },
+          "frame_min": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Frame Min"
+          },
+          "frames": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Frames",
+            "type": "array"
+          },
+          "frames_cap": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Frames Cap"
+          },
+          "frames_sampled": {
+            "default": false,
+            "title": "Frames Sampled",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "transport": {
+            "anyOf": [
+              {
+                "enum": [
+                  "tcp",
+                  "udp"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transport"
+          },
+          "uid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uid"
+          }
+        },
+        "title": "FlowLineage",
+        "type": "object"
+      },
       "FlowRecord": {
         "additionalProperties": false,
         "properties": {
@@ -375,6 +460,16 @@
               }
             ],
             "title": "Last Ts"
+          },
+          "lineage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FlowLineage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "proto": {
             "anyOf": [
@@ -2174,6 +2269,11 @@
             },
             "title": "Evidence Refs",
             "type": "array"
+          },
+          "evidence_sampled": {
+            "default": false,
+            "title": "Evidence Sampled",
+            "type": "boolean"
           },
           "id": {
             "title": "Id",

@@ -462,6 +462,7 @@ class UiFinding(UiModel):
     summary: str
     entities: dict[str, list[str]]
     evidence_refs: list[UiEvidenceRef]
+    evidence_sampled: bool = False
     mitre_techniques: list[str]
     suppressed: bool
     suppression_reason: str | None
@@ -624,6 +625,31 @@ class EvidenceRecord(UiModel):
     severity: str
 
 
+class FlowLineage(UiModel):
+    """Packet lineage that is available on newer saved flows.
+
+    ``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the
+    maximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``
+    stays the highest layer.
+    """
+
+    schema_version: Literal[1] = 1
+    transport: Literal["tcp", "udp"] | None = None
+    uid: str | None = None
+    frames: list[int] = Field(default_factory=list)
+    frame_min: int | None = None
+    frame_max: int | None = None
+    frames_sampled: bool = False
+    frames_cap: int | None = None
+
+    @field_validator("frames", mode="before")
+    @classmethod
+    def _frames(cls, value: list[int]) -> list[int]:
+        if not isinstance(value, list) or any(type(frame) is not int or not 1 <= frame <= 2**32 - 1 for frame in value):
+            raise ValueError("invalid frame list")
+        return value
+
+
 class FlowRecord(UiModel):
     schema_version: Literal[1] = 1
     id: str
@@ -640,6 +666,7 @@ class FlowRecord(UiModel):
     bytes: int | None
     first_ts: float | None
     last_ts: float | None
+    lineage: FlowLineage | None = None
 
 
 class UiEvidencePage(UiModel):

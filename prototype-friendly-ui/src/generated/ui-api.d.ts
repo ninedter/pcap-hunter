@@ -598,6 +598,39 @@ export interface components {
             /** Value */
             value: string;
         };
+        /**
+         * FlowLineage
+         * @description Packet lineage that is available on newer saved flows.
+         *
+         *     ``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the
+         *     maximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``
+         *     stays the highest layer.
+         */
+        FlowLineage: {
+            /** Frame Max */
+            frame_max?: number | null;
+            /** Frame Min */
+            frame_min?: number | null;
+            /** Frames */
+            frames?: number[];
+            /** Frames Cap */
+            frames_cap?: number | null;
+            /**
+             * Frames Sampled
+             * @default false
+             */
+            frames_sampled: boolean;
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+            /** Transport */
+            transport?: ("tcp" | "udp") | null;
+            /** Uid */
+            uid?: string | null;
+        };
         /** FlowRecord */
         FlowRecord: {
             /** Analysis Id */
@@ -618,6 +651,7 @@ export interface components {
             investigate_url: string;
             /** Last Ts */
             last_ts: number | null;
+            lineage?: components["schemas"]["FlowLineage"] | null;
             /** Proto */
             proto: string | null;
             /**
@@ -1144,6 +1178,11 @@ export interface components {
             };
             /** Evidence Refs */
             evidence_refs: components["schemas"]["UiEvidenceRef"][];
+            /**
+             * Evidence Sampled
+             * @default false
+             */
+            evidence_sampled: boolean;
             /** Id */
             id: string;
             /** Mitre Techniques */

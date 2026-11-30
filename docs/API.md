@@ -923,6 +923,7 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 | `detector_version` | string | yes | — | — |
 | `entities` | object | yes | — | — |
 | `evidence_refs` | array[`UiEvidenceRef`] | yes | — | — |
+| `evidence_sampled` | boolean | no | `false` | — |
 | `id` | string | yes | — | — |
 | `mitre_techniques` | array[string] | yes | — | — |
 | `schema_version` | integer | yes | — | — |

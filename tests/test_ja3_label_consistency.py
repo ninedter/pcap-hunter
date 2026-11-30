@@ -118,3 +118,22 @@ def test_known_benign_clients_do_not_create_c2_techniques():
 
 def test_cobalt_strike_server_ja3s_is_not_a_client_malware_hash():
     assert _techniques([COBALT_STRIKE_JA3S]) == []
+
+
+# Windows Schannel ClientHello shared by Wden, curl --ssl-no-revoke, and
+# Invoke-WebRequest. NETRESEC also saw it on legitimate Windows applications.
+# https://www.lkoskela.fi/blog/2023-09-02-wden-windows-503/
+# https://www.netresec.com/?page=Blog&month=2021-04&post=Analysing-a-malware-PCAP-with-IcedID-and-Cobalt-Strike-traff
+SCHANNEL_SHARED_WITH_CURL = "3b5074b1b5d032e5620f69f9f700ff0e"
+
+
+def test_schannel_hash_shared_with_legitimate_clients_is_not_standalone_malware():
+    """The bare hash must not become an ATT&CK technique. It is not unique to Emotet."""
+    info = lookup_ja3(SCHANNEL_SHARED_WITH_CURL)
+    assert info is not None
+    assert info["malware"] is False
+    assert info.get("ambiguous") is True
+    assert "emotet" not in info["client"].lower()
+    assert _techniques([SCHANNEL_SHARED_WITH_CURL]) == []
+    assert _techniques([{"hash": SCHANNEL_SHARED_WITH_CURL}]) == []
+    assert _techniques([{"hash": SCHANNEL_SHARED_WITH_CURL, "ja3s": "ab" * 16}]) == []

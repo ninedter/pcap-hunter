@@ -668,8 +668,9 @@ class ATTACKMapper:
         if not ja3_list:
             return techniques
 
-        # Family labels come only from app.pipeline.ja3. Ambiguous Windows-socket
-        # hashes are not malware on their own; they need the matching JA3S.
+        # Family labels come only from app.pipeline.ja3. A hash marked ambiguous
+        # is shared with legitimate clients, so it is never standalone malware.
+        # It maps to a technique only when corroborated_ja3_family knows the JA3S.
         for ja3 in ja3_list:
             ja3s = ""
             if isinstance(ja3, str):

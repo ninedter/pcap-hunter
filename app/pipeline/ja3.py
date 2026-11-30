@@ -66,11 +66,25 @@ KNOWN_JA3_FINGERPRINTS = {
         "severity": "critical",
         "notes": "Trickbot banking trojan",
     },
+    # Windows Schannel ClientHello shared with legitimate clients. Wden, curl
+    # with --ssl-no-revoke, and Invoke-WebRequest all produce it
+    # (https://www.lkoskela.fi/blog/2023-09-02-wden-windows-503/). NETRESEC
+    # saw the same hash on ordinary Windows applications and on IcedID, and
+    # says it cannot uniquely identify the malware
+    # (https://www.netresec.com/?page=Blog&month=2021-04&post=Analysing-a-malware-PCAP-with-IcedID-and-Cobalt-Strike-traff).
+    # Not Salesforce's Emotet hash (4d7a28d6f2263ed61de88ca66eb011e3). No JA3S
+    # in those sources separates the legitimate clients from the malware, so
+    # the hash alone must not become a technique.
     "3b5074b1b5d032e5620f69f9f700ff0e": {
-        "client": "Emotet",
-        "malware": True,
-        "severity": "critical",
-        "notes": "Emotet malware/loader",
+        "client": "shared by legitimate Windows clients",
+        "malware": False,
+        "ambiguous": True,
+        "severity": "low",
+        "notes": (
+            "Windows Schannel ClientHello also produced by Wden, curl, and "
+            "Invoke-WebRequest (L. Koskela; NETRESEC). Not a unique malware "
+            "fingerprint. Map a technique only when a corroborating JA3S is known."
+        ),
     },
     "51c64c77e60f3980eea90869b68c58a8": {
         "client": "Dridex",

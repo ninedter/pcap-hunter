@@ -266,29 +266,36 @@ def test_offline_headless_pipeline_and_worker_stages_make_no_dns_or_http(monkeyp
 
 @pytest.mark.skipif(not shutil.which("tshark") or not shutil.which("zeek"), reason="tshark and zeek required")
 def test_offline_real_parser_pipeline_and_worker_stages_make_no_python_network_calls(monkeypatch, tmp_path):
-    """Exercise parser children and assert every TShark call disables DNS."""
+    """Exercise real parser children and assert their DNS controls."""
 
-    from app.pipeline import pcap_count, pyshark_pass, tls_certs
+    from app.pipeline import pcap_count, pyshark_pass, tls_certs, zeek
     from app.utils import common
 
-    real_tshark = shutil.which("tshark")
-    argv_log = tmp_path / "tshark-argv.jsonl"
-    wrapper = tmp_path / "tshark-record"
-    wrapper.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as output:\n"
-        "    output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        f"os.execv({real_tshark!r}, [{real_tshark!r}, *sys.argv[1:]])\n",
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    for module in (common, pcap_count, pyshark_pass, tls_certs):
+    monkeypatch.delenv("ZEEK_DNS_FAKE", raising=False)
+    wrappers = {}
+    logs = {}
+    for tool in ("tshark", "zeek"):
+        binary = shutil.which(tool)
+        log = tmp_path / f"{tool}-children.jsonl"
+        wrapper = tmp_path / f"{tool}-record"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(log)!r}, 'a', encoding='utf-8') as output:\n"
+            "    output.write(json.dumps({'argv': sys.argv[1:], "
+            "'env': {'ZEEK_DNS_FAKE': os.getenv('ZEEK_DNS_FAKE')}}) + '\\n')\n"
+            f"os.execv({binary!r}, [{binary!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        wrappers[tool] = str(wrapper)
+        logs[tool] = log
+    for module in (common, pcap_count, pyshark_pass, tls_certs, zeek):
         original = module.find_bin
 
         def recording_find_bin(name, env_key="", cfg_key="", *, original=original):
-            if name == "tshark":
-                return str(wrapper)
+            if name in wrappers:
+                return wrappers[name]
             if name == "capinfos":
                 return None  # exercise the TShark packet-count fallback too
             return original(name, env_key=env_key, cfg_key=cfg_key)
@@ -317,9 +324,14 @@ def test_offline_real_parser_pipeline_and_worker_stages_make_no_python_network_c
     assert "pyshark_pass" in result.stages_run
     assert "zeek" in result.stages_run
     assert "carve" in result.stages_run
-    argv_rows = [json.loads(row) for row in argv_log.read_text(encoding="utf-8").splitlines()]
-    assert len(argv_rows) >= 4  # count fallback, flow pass, TLS certificates, carve
-    assert all("-n" in argv for argv in argv_rows), argv_rows
+    children = {
+        tool: [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()] for tool, log in logs.items()
+    }
+    assert len(children["tshark"]) >= 4  # count fallback, flow pass, TLS certificates, carve
+    assert children["zeek"]  # the JSON path ran with the real parser
+    assert all("-n" in row["argv"] for row in children["tshark"]), children["tshark"]
+    assert all("-r" in row["argv"] for row in children["zeek"]), children["zeek"]
+    assert all(row["env"]["ZEEK_DNS_FAKE"] == "1" for rows in children.values() for row in rows), children
     queue_mod._run_osint_stage(result, vars(opts), "j1", _StageRepo())
     queue_mod._run_llm_stage(result, vars(opts), "j1", _StageRepo(), {}, None)
     assert result.capture_metrics["egress"]["rdns"]["lookups"] == 0

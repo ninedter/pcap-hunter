@@ -52,6 +52,20 @@ def test_existing_saved_provider_keys_trigger_one_time_egress_policy_notice(clie
     assert client.get("/api/ui/bootstrap").json()["config"]["egress_policy_upgrade_notice"] is False
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_existing_cloud_subscription_without_api_key_triggers_egress_notice(client, manager, provider):
+    manager.set("cfg_llm_provider", provider)
+    manager.set(f"cfg_{provider}_auth_mode", "subscription")
+    config = client.get("/api/ui/bootstrap").json()["config"]
+    assert config["cfg_egress_policy"] == "offline"
+    assert not config["configured_providers"][
+        f"cfg_{provider}_key" if provider == "anthropic" else "cfg_openai_cloud_key"
+    ]
+    assert config["egress_policy_upgrade_notice"] is True
+    manager.set("cfg_egress_policy", "offline")
+    assert client.get("/api/ui/bootstrap").json()["config"]["egress_policy_upgrade_notice"] is False
+
+
 # ── types and ranges ─────────────────────────────────────────────────────────
 
 

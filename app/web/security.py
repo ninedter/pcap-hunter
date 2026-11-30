@@ -26,7 +26,7 @@ _SESSION_COOKIE = "pcap_hunter_ui_session"
 # run injected script, load or post to another origin, or be framed.
 #
 # Every source is same-origin. What the built client was checked to need
-# (prototype-friendly-ui: index.html, vite.config.mjs, src/, and the dist
+# (web: index.html, vite.config.mjs, src/, and the dist
 # bundle loaded in headless Chrome with violations logged):
 #   - scripts: one module entry plus same-origin chunks; no inline script,
 #     no eval/new Function, no workers.

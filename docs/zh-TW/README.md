@@ -290,7 +290,7 @@ app/
 ├── config.py        # 應用程式預設值
 └── main.py          # 選用舊版 Streamlit 進入點（`make run`）
 
-prototype-friendly-ui/
+web/
 ├── src/             # React 19 工作台、連動篩選、地圖、隱私模式、自動產生的 .d.ts 型別檔
 ├── worker/          # 前端 worker 進入點
 └── vite.config.mjs  # 正式前端建置設定
@@ -561,7 +561,7 @@ CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原
 | `make install-system` / `make install-python` | 僅系統執行檔 / 僅 Python 套件 |
 | `make check-deps` / `make doctor` | 驗證所有相依套件已就緒 |
 | `make run` | 啟動**舊版 Streamlit** 介面（先檢查相依套件） |
-| `make web-build` | 執行 `npm ci` + `npm run build:web`，再將 `prototype-friendly-ui/dist/client/` 複製到 `app/web/static/`（與 Dockerfile 的做法相同） |
+| `make web-build` | 執行 `npm ci` + `npm run build:web`，再將 `web/dist/client/` 複製到 `app/web/static/`（與 Dockerfile 的做法相同） |
 | `make run-web` | 先執行 `web-build`，再以 `uvicorn app.web.app:create_app --factory` 在 `127.0.0.1:8501` 提供 v3 工作台（開發用） |
 | `make test` | 執行測試套件並產生覆蓋率報告 |
 | `make test-pdf` | 聚焦 PDF + 圖表的測試套件 |

@@ -20,12 +20,12 @@ __pycache__/
 *.db
 *.pcap
 *.pcapng
-prototype-friendly-ui/node_modules/
-prototype-friendly-ui/dist/
-prototype-friendly-ui/qa/
-prototype-friendly-ui/reference/
-prototype-friendly-ui/tests/
-prototype-friendly-ui/worker/
-prototype-friendly-ui/scripts/
+web/node_modules/
+web/dist/
+web/qa/
+web/reference/
+web/tests/
+web/worker/
+web/scripts/
 
 .codex/

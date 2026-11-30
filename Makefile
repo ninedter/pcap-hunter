@@ -93,7 +93,7 @@ fix-permissions:
 # boundary in front of it.
 # -------------------------------------------------------------------------
 
-WEB_UI_DIR := prototype-friendly-ui
+WEB_UI_DIR := web
 WEB_STATIC_DIR := app/web/static
 
 web-build:

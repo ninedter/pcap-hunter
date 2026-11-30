@@ -38,7 +38,7 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: prototype-friendly-ui/package-lock.json
+          cache-dependency-path: web/package-lock.json
       - name: Install the lock-pinned Ruff
         run: |
           # Take the exact version and hashes from the reviewed test lock, so this
@@ -77,7 +77,7 @@ jobs:
           python3 scripts/check_doc_links.py
           python3 scripts/export_api_openapi.py --check-rendered
       - name: Frontend build, unit tests, and contract typecheck
-        working-directory: prototype-friendly-ui
+        working-directory: web
         run: |
           node --version
           npm ci
@@ -407,9 +407,9 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: prototype-friendly-ui/package-lock.json
+          cache-dependency-path: web/package-lock.json
       - name: Build the workbench bundle
-        working-directory: prototype-friendly-ui
+        working-directory: web
         run: |
           node --version
           npm ci
@@ -433,10 +433,10 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
       - name: Install Playwright Chromium
-        working-directory: prototype-friendly-ui
+        working-directory: web
         run: npx playwright install --with-deps chromium
       - name: Run workbench smokes
-        working-directory: prototype-friendly-ui
+        working-directory: web
         env:
           PCAP_HUNTER_PYTHON: ${{ runner.temp }}/e2e-venv/bin/python
         run: npm run test:e2e
@@ -445,7 +445,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: web-e2e-report
-          path: prototype-friendly-ui/e2e/.output/
+          path: web/e2e/.output/
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14

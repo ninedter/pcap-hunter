@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CI_WORKFLOW = REPO_ROOT / ".github/workflows/ci.yml"
 DEFAULT_RELEASE_WORKFLOW = REPO_ROOT / ".github/workflows/release.yml"
 DEFAULT_ACCEPTANCE_SCRIPT = REPO_ROOT / "scripts/ci_native_acceptance.sh"
-PACKAGE_JSON = REPO_ROOT / "prototype-friendly-ui/package.json"
+PACKAGE_JSON = REPO_ROOT / "web/package.json"
 
 CI_WORKFLOW = Path(os.environ.get("PCAP_HUNTER_CI_WORKFLOW", DEFAULT_CI_WORKFLOW))
 RELEASE_WORKFLOW = Path(os.environ.get("PCAP_HUNTER_RELEASE_WORKFLOW", DEFAULT_RELEASE_WORKFLOW))
@@ -132,21 +132,21 @@ def test_quick_job_covers_lint_locks_workflows_docs_and_frontend() -> None:
     assert "tests/test_ci_workflow.py" in run_text
     assert "scripts/check_doc_links.py" in run_text
     assert "scripts/export_api_openapi.py --check-rendered" in run_text
-    frontend = next(step for step in quick["steps"] if step.get("working-directory") == "prototype-friendly-ui")
+    frontend = next(step for step in quick["steps"] if step.get("working-directory") == "web")
     _assert_normal_step(frontend)
     assert {"npm ci", "npm run build", "npm run test:ui", "npm run test:unit", "npm run typecheck:ui"} <= set(
         _executable_lines(frontend["run"])
     )
     assert "--require-hashes" in run_text
 
-    # Node setup caches npm packages keyed to prototype-friendly-ui/package-lock.json.
+    # Node setup caches npm packages keyed to web/package-lock.json.
     node_step = next(
         (step for step in quick["steps"] if step.get("uses", "").startswith("actions/setup-node@")),
         None,
     )
     assert node_step is not None, "quick job should configure Node with npm cache"
     assert node_step["with"]["cache"] == "npm"
-    assert node_step["with"]["cache-dependency-path"] == "prototype-friendly-ui/package-lock.json"
+    assert node_step["with"]["cache-dependency-path"] == "web/package-lock.json"
 
     # Every `npm run <script>` referenced anywhere in ci.yml must exist in package.json.
     if PACKAGE_JSON.is_file():
@@ -166,7 +166,7 @@ def test_web_e2e_uses_the_ci_python_environment_and_runs_playwright() -> None:
     smoke = next(step for step in steps if step.get("run") == "npm run test:e2e")
     for step in (build, python, chromium, smoke):
         _assert_normal_step(step)
-    assert all(step.get("working-directory") == "prototype-friendly-ui" for step in (build, chromium, smoke))
+    assert all(step.get("working-directory") == "web" for step in (build, chromium, smoke))
     assert {"npm ci", "npm run build:web"} <= set(_executable_lines(build["run"]))
     assert '"$uv" venv --python 3.13 "$RUNNER_TEMP/e2e-venv"' in _executable_lines(python["run"])
     assert "--require-hashes -r requirements-test.lock" in python["run"]
@@ -384,7 +384,7 @@ def test_native_web_builder_supplies_the_playwright_runner_inputs() -> None:
             },
         )
     args = completed.stdout.splitlines()
-    frontend = REPO_ROOT / "prototype-friendly-ui"
+    frontend = REPO_ROOT / "web"
     assert f"{frontend}/e2e:/tmp/workbench-e2e:ro" in args
     assert f"{frontend}/playwright.config.mjs:/web/playwright.config.mjs:ro" in args
     assert "cp -R /tmp/workbench-e2e/. e2e/" in args[-1].split(" && ")

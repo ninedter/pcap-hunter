@@ -80,7 +80,7 @@ def test_project_metadata_sources_dependencies_and_version_from_app():
     assert metadata["tool"]["pytest"]["ini_options"]["pythonpath"] == ["."]
     assert metadata["tool"]["ruff"]["target-version"] == "py313"
 
-    assert json.loads((ROOT / "prototype-friendly-ui/package.json").read_text())["version"] == __version__
+    assert json.loads((ROOT / "web/package.json").read_text())["version"] == __version__
 
 
 @pytest.mark.parametrize("path", ["README.md", "docs/zh-TW/README.md"])
@@ -101,7 +101,7 @@ def test_newest_released_changelog_version_matches_app():
 
 
 def test_frontend_lock_versions_match_app():
-    lock = json.loads((ROOT / "prototype-friendly-ui/package-lock.json").read_text())
+    lock = json.loads((ROOT / "web/package-lock.json").read_text())
     assert lock["version"] == lock["packages"][""]["version"] == __version__
 
 

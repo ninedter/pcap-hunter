@@ -68,11 +68,11 @@ RUN python3.13 -m venv --without-pip /opt/venv \
 
 FROM node:22-trixie-slim@sha256:2117f713a417f3aff682ac8f5bc2ebbdf1beed51f36e67ab1e0fd3866b6d2d8f AS web-builder
 WORKDIR /web
-COPY prototype-friendly-ui/package.json prototype-friendly-ui/package-lock.json ./
+COPY web/package.json web/package-lock.json ./
 RUN npm ci
-COPY prototype-friendly-ui/index.html prototype-friendly-ui/vite.config.mjs ./
-COPY prototype-friendly-ui/src/ ./src/
-COPY prototype-friendly-ui/public/ ./public/
+COPY web/index.html web/vite.config.mjs ./
+COPY web/src/ ./src/
+COPY web/public/ ./public/
 RUN npm run build:web
 
 FROM os-base AS runtime-base
@@ -135,8 +135,8 @@ COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject
 COPY --chown=runner:runner README.md CHANGELOG.md LICENSE ./
 COPY --chown=runner:runner docs/ ./docs/
 COPY --chown=runner:runner requirements*.txt requirements*.lock ./
-COPY --chown=runner:runner prototype-friendly-ui/package.json ./prototype-friendly-ui/package.json
-COPY --chown=runner:runner prototype-friendly-ui/package-lock.json ./prototype-friendly-ui/package-lock.json
+COPY --chown=runner:runner web/package.json ./web/package.json
+COPY --chown=runner:runner web/package-lock.json ./web/package-lock.json
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 # Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.

@@ -28,7 +28,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 3. 透過本機連接埠轉送開啟該網址。伺服器會將權杖交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie，並從網址列移除權杖；之後所有 `/api/ui/*` 請求都需要該 Cookie。
 4. **重複使用與輪替：** 交換 Cookie 並**不會**消耗該權杖——只要該密鑰仍有效，啟動網址即可**重複使用**，因此請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重新啟動或重建 `pcap-hunter-ui` 都會產生新的隨機啟動權杖；使用 `PCAP_HUNTER_UI_TOKEN` 時，啟動密鑰會維持不變，直到修改環境變數並執行 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，內部工作階段 Cookie 密鑰都會在每次 UI 重啟時輪替）。
 
-若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台。`make run` 啟動的是舊版 Streamlit 介面（已非正式產品介面）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
+若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台。`make run` 啟動的是舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
 
 ## 使用內附擷取檔完成第一次分析
 
@@ -45,7 +45,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 
 將 `.pcap` 或 `.pcapng` 檔案拖曳到 **Analyze**，或使用檔案選擇器。
 
-- **串流上傳與上限：** 工作台會向伺服器取得目前的容量上限——預設為**單檔 2 GiB**（`PCAP_HUNTER_API_MAX_PCAP_BYTES`）、**最多 50 個非空白檔案**、**每批總計 5 GiB**（`UPLOAD_MAX_BATCH_BYTES`）。超過上限的請求會先透過 `Content-Length` 提早拒絕，並在串流過程中再次檢查。共用的串流 multipart 解析器會將請求區塊**直接**寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp` 中另外暫存第二份副本（`TMPDIR=/app/upload-tmp` 僅供工具暫存檔使用，而非重複的上傳緩衝區）。請確保實際資料目的地（`./data` 或 `PCAP_HUNTER_DATA_BIND`）有足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決資料綁定掛載空間已滿的問題。
+- **串流上傳與上限：** 工作台會向伺服器取得目前的容量上限——預設為**單檔 2 GiB**（`PCAP_HUNTER_API_MAX_PCAP_BYTES`）、**最多 50 個非空白檔案**、**每批總計 5 GiB**（`UPLOAD_MAX_BATCH_BYTES`）。超過上限的請求會先透過 `Content-Length` 提早拒絕，並在串流過程中再次檢查。工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）皆會將請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp`（`TMPDIR=/app/upload-tmp`）中另外暫存第二份副本。請確保實際資料目的地（`./data` 或 `PCAP_HUNTER_DATA_BIND`）有足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決工作台或 `POST /api/v1/pcaps` 的資料綁定掛載已滿問題。（相對地，限案件範圍的代理程式擷取提交端點 `POST /api/v1/agent/captures` 使用 FastAPI `UploadFile`／`request.form()`，會先透過 Starlette 暫存至 `TMPDIR=/app/upload-tmp` 再複製至 `./data/uploads`，上限為 **100 MiB**。）
 - **格式驗證與失敗回滾：** 系統會檢查每個檔案的 `.pcap`／`.pcapng` magic bytes；若串流寫入、大小或數量驗證、magic bytes 檢查或排入佇列失敗，該批次已建立的檔案會一併刪除，暫時建立的案件也會移除。加入多個檔案時，系統會建立一個批次案件，並為每個檔案建立工作；如果部分工作失敗，只有已完成的工作會提供結果。
 - **容器內路徑：** 也可以輸入**容器內路徑**並選取 **Add path**。在標準 Docker 設定中，請把擷取檔放在主機掛載的 `./data` 目錄下，然後使用其 `/app/data/...` 路徑；伺服器只接受允許的擷取目錄內、可讀取的 PCAP/PCAPNG 檔案。上傳檔案與容器路徑必須分批提交。未掛載到容器的主機路徑無法直接使用。
 
@@ -63,7 +63,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 | **Intel only** | 允許（有上限） | 允許 | 封鎖 | 允許 |
 | **Full** | 允許（有上限） | 允許 | 允許 | 允許 |
 
-- **升級提醒：** 只有在尚未明確保存 `cfg_egress_policy`，**且**已保存設定中包含至少一組 OSINT 金鑰（`cfg_otx_key`、`cfg_vt_key`、`cfg_abuseipdb_key`、`cfg_greynoise_key`、`cfg_shodan_key`）、`cfg_anthropic_key` 或雲端訂閱模式（`openai`／`anthropic` 設為 `subscription`）時，工作台才會顯示升級提醒；一旦明確保存任何 `cfg_egress_policy`，提醒即不再顯示。請留意：單獨存在 `cfg_openai_key` 刻意不會觸發此提醒（因舊版安裝可能曾以該欄位儲存本機 LM Studio 金鑰），因此只設定 OpenAI API 金鑰的升級安裝可能會在新的 **Offline** 預設政策下靜默停用雲端報告——需要雲端 OpenAI 報告時請手動改選 **Full**。
+- **升級提醒：** 只有在尚未明確保存 `cfg_egress_policy`，**且**已保存設定中包含至少一組既有對外連線憑證——任一 OSINT 金鑰（`cfg_otx_key`、`cfg_vt_key`、`cfg_abuseipdb_key`、`cfg_greynoise_key`、`cfg_shodan_key`）、`cfg_openai_cloud_key`（OpenAI 雲端）、`cfg_anthropic_key`（Anthropic），或雲端訂閱模式（`openai`／`anthropic` 設為 `subscription`）——時，工作台才會顯示升級提醒；一旦明確保存任何 `cfg_egress_policy`，提醒即不再顯示。唯一排除在觸發條件外的是 `cfg_openai_key`（舊版欄位名稱，對應本機 **LM Studio** 金鑰，在 **Offline** 下仍可使用）；另請留意，僅由環境變數提供而未保存於設定檔中的金鑰不會觸發這項設定檔升級提醒。
 - **略過項目與稽核記錄：** 在 **Offline** 政策下，OSINT 與 PTR 查詢會被略過；在 **Offline** 或 **Intel only** 下，雲端 LLM 報告（包含 OpenAI／Anthropic 訂閱模式 CLI）會被封鎖並記錄 `cloud_llm_blocked_by_egress_policy` 警告。**Run setup**、**Findings** 與 **Coverage & gaps** 會明確列出被政策略過的階段，而非留下無聲空白。每筆已保存的分析皆會記錄對外連線收據（實際套用的政策、PTR 查詢次數、各 OSINT 供應商請求數，以及 LLM 端點類別與呼叫狀態）。
 - **解析器邊界：** 每次呼叫 TShark 皆加上 `-n`，每個 Zeek 子程序皆帶入 `ZEEK_DNS_FAKE=1`，並以清理後的環境變數與資源上限（`RLIMIT_AS`、`RLIMIT_FSIZE`、`RLIMIT_NOFILE`）執行。
 
@@ -83,7 +83,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 | --- | --- |
 | Packet counting | 擷取檔的封包總數，以及進度與涵蓋範圍的基準。 |
 | Packet parsing | 流、端點、通訊協定、封包時間與有上限的重播樣本。 |
-| Zeek processing | 核心記錄（`conn.log`、`dns.log`、`http.log`、`ssl.log`）以及產生時一併收集的選用記錄（`files.log`、`notice.log`、`weird.log`、`x509.log`），並持久化保存 JA3／JA3S 證據。 |
+| Zeek processing | 核心記錄（`conn.log`、`dns.log`、`http.log`、`ssl.log`）與選用記錄（`files.log`、`notice.log`、`weird.log`、`x509.log`）；會呈現 Zeek `notice.log` 警示、偵測 `http.log` 異常（IP 字面值 `Host`、罕見 User-Agent、週期性 POST URI、明文 Basic 驗證）、擷取 `files.log` 檔案雜湊（與提取檔雜湊一併匯出為 IOC），並持久化保存 JA3／JA3S 證據。 |
 | DNS analysis | 查詢網域，以及 DGA、通道與 fast flux 等訊號。 |
 | TLS certificates | 擷取檔有 TLS 握手時的憑證中繼資料與驗證警示。 |
 | Beaconing | 依週期性排序的候選流量（涵蓋單一流量與跨連線聚合）；時間規律本身無法證明是命令與控制。 |
@@ -102,7 +102,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 
 ### 證據、流量與威脅情資
 
-在 **Investigate** 使用 **Saved analysis** 選取較早完成的分析；預設顯示最新分析。**Evidence** 可依指標值與類型完全比對查詢*已保存的完整清單*（包含 IP、網域、URL、JA3 指紋，以及酬載提取的 SHA256 檔案雜湊），每頁顯示 100 筆，並提供符合筆數、前後翻頁及紀錄詳細內容。**Raw data** 提供已保存的流量清單、Zeek 記錄樣本（包含出現時的 `notice.log`、`http.log` 與 `files.log`）與持久化保存的 JA3／JA3S 紀錄，並可依來源 IP 與通訊協定完全比對篩選。由於 JA3 證據已存入分析紀錄中，即使過期的 Zeek 執行目錄已被清除，重新開啟既有分析仍保有完整的 JA3 資訊。即使已保存清單完整，原始封包也可能只經過部分解析；查無資料不能證明原始擷取檔沒有該項活動。
+在 **Investigate** 使用 **Saved analysis** 選取較早完成的分析；預設顯示最新分析。**Evidence** 可依指標值與類型完全比對查詢*已保存的完整清單*（包含 IP、網域、URL、JA3 指紋，以及酬載提取與 Zeek `files.log` 的檔案雜湊），每頁顯示 100 筆，並提供符合筆數、前後翻頁及紀錄詳細內容。**Raw data** 提供已保存的流量清單、Zeek 記錄樣本（包含出現時的 `notice.log`、`http.log` 與 `files.log`）與持久化保存的 JA3／JA3S 紀錄，並可依來源 IP 與通訊協定完全比對篩選。由於 JA3 證據已存入分析紀錄中，即使過期的 Zeek 執行目錄已被清除，重新開啟既有分析仍保有完整的 JA3 資訊。即使已保存清單完整，原始封包也可能只經過部分解析；查無資料不能證明原始擷取檔沒有該項活動。
 
 **Traffic** 將整份擷取檔已解析的通訊協定位元組數，與有上限的封包樣本重播並列。可以依 IP、通訊協定、時間範圍或排除私有位址來篩選重播，並播放、暫停、逐筆查看事件。樣本數與截斷標示可解釋重播總量為何不同於整份擷取檔。**Threat intel** 將供應商設定狀態與僅觀測到、或已取得情資的指標分開顯示。選取 IP 或網域可查詢 WHOIS/RDAP；這項互動查詢本身可能使用網路。
 
@@ -121,7 +121,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 - **整合 API 每小時清理（僅限 `pcap-hunter-api`）：** 每小時保留期限掃描**僅**由整合 API 的生命週期排程。若為**純 UI 部署**（例如 `make run-web` 或僅啟動 `pcap-hunter-ui` 而未啟動 `pcap-hunter-api`），舊的上傳擷取檔、快取 PDF、已完成工作與過期案件**不會**有每小時自動清理，只會執行分析管道的單次執行目錄清理。
 - **分析管道單次執行目錄清理（每次 Zeek／酬載提取執行時）：** 獨立於 API 清理之外，每次啟用 Zeek 的分析都會清除超過 7 天的原始單次執行 Zeek log 目錄，每次啟用酬載提取的分析都會清除超過 `PCAP_HUNTER_CARVED_TTL_DAYS` 的提取目錄。
 
-將下列任一 TTL 環境變數設為 `0`，即可永久保留該類別：
+將下列任一可設定的 TTL 環境變數設為 `0`，即可永久保留該類別（Zeek 單次執行目錄則固定為 7 天）：
 
 | 類別 | 環境變數 | 預設值 | 執行位置 | 說明 |
 | --- | --- | --- | --- | --- |
@@ -138,7 +138,7 @@ Docker Compose 將工作台（`http://localhost:8501`）及獨立的整合 API�
 **Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。
 
 - **Download PDF：** 會以**該案件最新的一筆分析**產生或取得快取的 PDF；若先前在 Investigate 選了較舊的分析，下載前請核對案件。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。圖表繪製在獨立工作程序中執行，總時間預算為 60 秒（單張圖表上限 30 秒）；若任何圖表繪製失敗、逾時，或獨立安裝環境缺少無頭瀏覽器，PDF 仍會正常產生，並在文件中加入明確的**圖表省略說明**，標示省略數量與原因。
-- **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。
+- **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。
 - **MITRE 與整合 API 匯出：** **Investigate → MITRE ATT&CK → Exports** 提供 ATT&CK Navigator 圖層與技術證據 JSON。獨立的[整合 API](../API.md#ioc-feed) 另提供 JSON、CSV 與 STIX 格式的 IOC feed（包含檔案雜湊）。
 
 ## 設定選用服務

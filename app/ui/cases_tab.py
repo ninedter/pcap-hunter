@@ -12,6 +12,7 @@ import streamlit as st
 
 from app.analysis.flow_aggregates import compute_flow_aggregates
 from app.analysis.visibility import build_capture_metrics
+from app.contracts.ja3 import ja3_artifact_servers, with_ja3_artifacts
 from app.database import Analysis, Case, CaseRepository, CaseStatus, IOCType, Severity
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.batch import BatchProcessor, PCAPResult
@@ -351,17 +352,21 @@ def restore_analyses_to_session(analyses: list[Analysis]) -> None:
     batch_result = processor.merge_all()
 
     artifact_values: dict[str, set] = {}
+    servers_by_client: dict[str, set[str]] = {}
     all_flows: list[dict] = []
     for result in batch_result.pcap_results:
         all_flows.extend((result.features or {}).get("flows") or [])
-        for key, values in ((result.features or {}).get("artifacts") or {}).items():
+        artifacts = (result.features or {}).get("artifacts") or {}
+        for key, values in artifacts.items():
             if isinstance(values, list):
                 artifact_values.setdefault(key, set()).update(values)
+        for client, servers in ja3_artifact_servers(artifacts).items():
+            servers_by_client.setdefault(client, set()).update(servers)
 
-    st.session_state["features"] = {
-        "flows": all_flows,
-        "artifacts": {key: uniq_sorted(values) for key, values in artifact_values.items()},
-    }
+    merged_artifacts = {key: uniq_sorted(values) for key, values in artifact_values.items()}
+    if any(servers_by_client.values()):
+        merged_artifacts = with_ja3_artifacts(merged_artifacts, dict(sorted(servers_by_client.items())))
+    st.session_state["features"] = {"flows": all_flows, "artifacts": merged_artifacts}
     st.session_state["dash_aggregates"] = compute_flow_aggregates(all_flows, top_n=10, weight="flows")
     st.session_state["zeek_tables"] = batch_result.merged_zeek
     st.session_state["osint"] = batch_result.merged_osint

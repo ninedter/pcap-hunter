@@ -10,7 +10,7 @@ from app.contracts.findings import EvidenceRef, Finding
 from app.detectors.profiles import DetectionProfile, load_detection_profile
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
-from app.services.lineage import clean_uid, zeek_observation
+from app.services.lineage import zeek_observation
 
 
 @dataclass(frozen=True)
@@ -373,36 +373,6 @@ def _notice(ctx: DetectionContext) -> list[Finding]:
     return result
 
 
-def _files(ctx: DetectionContext) -> list[Finding]:
-    result = []
-    for row in ctx.features.get("zeek_file_hashes") or []:
-        digest = row["hash"]
-        hashes = [row[key] for key in ("sha256", "sha1", "md5") if row[key]]
-        ips = list(dict.fromkeys(row["tx_hosts"] + row["rx_hosts"]))
-        refs = _evidence_refs(row)
-        observed = {ref.uid for ref in refs}
-        refs.extend(
-            EvidenceRef(source="zeek.files", uid=uid)
-            for uid in dict.fromkeys(clean_uid(value) for value in row["conn_uids"])
-            if uid and uid not in observed
-        )
-        result.append(
-            _finding(
-                "files",
-                {"hash": digest},
-                category="file",
-                severity="low",
-                confidence=1.0,
-                title="Observed file hash",
-                summary=digest,
-                entities={"hashes": hashes, "ips": ips},
-                ref=refs or [EvidenceRef(source="zeek.files")],
-                evidence_sampled=row.get("evidence_sampled") is True,
-            )
-        )
-    return result
-
-
 _HTTP_FINDINGS = (
     ("ip_literal_hosts", ("host",), "IP literal HTTP Host", "medium"),
     ("suspicious_user_agents", ("user_agent",), "Suspicious HTTP User-Agent", "medium"),
@@ -481,12 +451,9 @@ for _name, _inputs, _function in (
     ("osint_reputation", ("osint",), _osint),
     ("correlation", ("correlations",), _correlation),
     ("notice", ("features.notice_analysis",), _notice),
-    ("files", ("features.zeek_file_hashes",), _files),
     ("http", ("features.http_analysis",), _http),
 ):
     _version = (
-        "2.0.0"
-        if _name in {"beacon", "dns_fast_flux", "flow_exfil", "notice", "files", "http", "correlation"}
-        else "1.0.0"
+        "2.0.0" if _name in {"beacon", "dns_fast_flux", "flow_exfil", "notice", "http", "correlation"} else "1.0.0"
     )
     register(_Adapter(_name, _version, _inputs, _function))

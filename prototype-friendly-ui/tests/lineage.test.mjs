@@ -144,4 +144,18 @@ test("each file UID remains selectable and keeps its own time and endpoints", ()
     ["files.log", "C1", "192.0.2.1", 1], ["files.log", "C2", "192.0.2.2", 2],
   ]);
   assert.ok(selections.every(({ evidenceSampled }) => evidenceSampled));
+  const chunked = lineageQueryFromRecord({ type: "files", context: { locator: "/0/conn_uids/2", data: "C3" } });
+  assert.deepEqual(chunked.query, { log: "files.log", uid: "C3" });
+  assert.equal(chunked.canExport, false);
+});
+
+test("saved file inventory exposes UID-only links outside the detailed sample", () => {
+  const selections = lineageQueriesFromRecord({ type: "files", context: [{
+    conn_uids: ["C1", "C2", "C2", "invalid uid"], evidence_sampled: true,
+    evidence: [{ source: "zeek.files", uid: "C1", t0: 1, t1: 1 }],
+  }] });
+  assert.deepEqual(selections.map(({ query, canExport }) => [query.log, query.uid, canExport]), [
+    ["files.log", "C1", true], ["files.log", "C2", false],
+  ]);
+  assert.ok(selections.every(({ evidenceSampled }) => evidenceSampled));
 });

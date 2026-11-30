@@ -513,7 +513,7 @@ def test_runner_attaches_conn_uids_without_raising_the_display_loader_cap(tmp_pa
 
     monkeypatch.setattr(R, "load_zeek_any", recording_load)
     monkeypatch.setattr(zeek, "load_zeek_any", spy_load)
-    monkeypatch.setattr(R, "count_packets_fast", lambda _path: 8)
+    monkeypatch.setattr(R, "count_packets_fast", lambda _path, **_kwargs: 8)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda _path, **_kwargs: features)
     monkeypatch.setattr(
         R,
@@ -730,7 +730,7 @@ def test_broken_conn_log_does_not_fail_the_pipeline(tmp_path, monkeypatch):
         "artifacts": {key: [] for key in ("ips", "domains", "urls", "hashes", "ja3", "macs")},
         "parse_stats": {"error": None},
     }
-    monkeypatch.setattr(R, "count_packets_fast", lambda _path: 4)
+    monkeypatch.setattr(R, "count_packets_fast", lambda _path, **_kwargs: 4)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda _path, **_kwargs: features)
     monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"conn.log": str(conn_dir)})
     monkeypatch.setattr(R, "analyze_certificates", lambda **_kwargs: {})
@@ -985,12 +985,10 @@ def test_saved_raw_flow_has_versioned_lineage_on_page_and_detail(web_client):
     assert client.get(endpoint, params={"kind": "flows", "snapshot_id": old["snapshot_id"]}).json() == old
 
 
-def test_registry_finding_preserves_every_file_uid_across_save_and_reopen(web_client, monkeypatch):
-    from app.detectors.registry import DetectionContext, run_detectors
-
+def test_saved_file_inventory_preserves_every_file_uid_across_reopen(web_client):
     client, repo, _ = web_client
-    monkeypatch.setattr("app.web.app.get_repo", lambda: repo)
     file_hash = "a" * 64
+    other_uids = [f"Cadditional{index}" for index in range(25)]
     rows = pd.DataFrame(
         [
             {
@@ -1009,17 +1007,26 @@ def test_registry_finding_preserves_every_file_uid_across_save_and_reopen(web_cl
                 "tx_hosts": ["192.0.2.1"],
                 "rx_hosts": [SERVER],
             },
+            {
+                "ts": CAPTURE_TS + 10,
+                "fuid": "F3",
+                "conn_uids": other_uids,
+                "sha256": file_hash,
+                "tx_hosts": [CLIENT],
+                "rx_hosts": [SERVER],
+            },
         ]
     )
     analysis = repo.get_analysis("analysis1")
     analysis.features["zeek_file_hashes"] = extract_file_hashes(rows)["files"]
-    analysis.findings, analysis.detector_versions = run_detectors(DetectionContext(features=analysis.features))
     repo.save_analysis(analysis)
 
-    response = client.get("/api/ui/analyses/analysis1/findings")
+    response = client.get("/api/ui/analyses/analysis1/evidence", params={"type": "files"})
     assert response.status_code == 200
-    finding = next(item for item in response.json()["findings"] if item["detector"] == "files")
-    assert [(ref["uid"], ref["t0"], ref["src"]) for ref in finding["evidence_refs"]] == [
+    stored = response.json()["items"][0]["context"][0]
+    assert stored["conn_uids"] == ["Cfirst", "Csecond", "Cthird", *other_uids]
+    assert stored["evidence_sampled"] is True
+    assert [(ref["uid"], ref["t0"], ref["src"]) for ref in stored["evidence"][:3]] == [
         ("Cfirst", CAPTURE_TS, CLIENT),
         ("Csecond", CAPTURE_TS, CLIENT),
         ("Cthird", CAPTURE_TS + 5, "192.0.2.1"),

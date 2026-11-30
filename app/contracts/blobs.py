@@ -157,7 +157,7 @@ def _decoded_limit(kind: BlobKind) -> int:
 
 def encode_blob(kind: BlobKind, payload: JsonValue, *, gzip_bytes: bool = False) -> bytes:
     """Encode a current-version payload, preserving its historical wire layout."""
-    data = _check_shape(kind, _clean(payload))
+    data = _check_shape(kind, _clean(_upgrade_nested(kind, payload)))
     if kind in _FLAT:
         envelope = dict(data)
         envelope["schema_version"] = "1" if kind == "evidence_manifest" else _VERSION
@@ -250,13 +250,25 @@ def _upgrade_flow_lineage(version: int, payload: JsonValue) -> JsonValue:
     }
 
 
+def _upgrade_nested(kind: BlobKind, payload: JsonValue) -> JsonValue:
+    """Upgrade nested blocks whose version is independent of the outer envelope."""
+    if kind != "capture_metrics" or not isinstance(payload, dict) or "perf" not in payload:
+        return payload
+    # Imported lazily: this module is the contract root and must not cycle on import.
+    from app.contracts.perf import attach_perf
+
+    upgraded = dict(payload)
+    attach_perf(upgraded, upgraded.pop("perf"))
+    return upgraded
+
+
 def upgrade_blob(kind: BlobKind, version: int, payload: JsonValue) -> JsonValue:
     """Validate a version-zero or current payload without modifying saved bytes."""
     if version not in (0, _VERSION):
         raise UnsupportedBlobVersion(f"Unsupported {kind} blob version {version}")
     if kind == "flow_lineage":
         return _upgrade_flow_lineage(version, payload)
-    cleaned = _clean(payload)
+    cleaned = _clean(_upgrade_nested(kind, payload))
     return _check_shape(kind, cleaned)
 
 
@@ -270,8 +282,6 @@ def decode_blob(kind: BlobKind, raw: bytes | str | None, *, compressed: bool = F
         data = json.loads(content)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Invalid JSON blob") from exc
-    # _clean validates depth and normalizes historical non-finite JSON numbers.
-    data = _clean(data)
     is_envelope = isinstance(data, dict) and (kind in _FLAT or ("kind" in data and "data" in data))
     if is_envelope and "schema_version" in data:
         marker = data["schema_version"]

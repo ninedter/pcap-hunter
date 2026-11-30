@@ -184,12 +184,22 @@ export function lineageQueriesFromRecord(record) {
   if (Array.isArray(record)) return record.flatMap(lineageQueriesFromRecord);
   if (!isRecord(record)) return [];
   const refs = record.evidence ?? record.evidence_refs;
-  if (Array.isArray(refs)) {
-    const selections = refs.filter(isRecord).flatMap((ref) => queryFromFields(record, ref) ?? []);
-    if (selections.length) {
-      const unique = new Map(selections.map((selection) => [JSON.stringify(selection.query), selection]));
-      return [...unique.values()];
-    }
+  const selections = Array.isArray(refs) ? refs.filter(isRecord).flatMap((ref) => queryFromFields(record, ref) ?? []) : [];
+  const context = isRecord(record.context) ? record.context : null;
+  const fileUids = record.type === "files" && typeof context?.locator === "string" && /\/conn_uids(?:\/\d+)?$/.test(context.locator)
+    ? context.data : record.conn_uids;
+  const observed = new Set(selections.filter(({ query }) => query.log === "files.log").map(({ query }) => query.uid));
+  for (const raw of Array.isArray(fileUids) ? fileUids : [fileUids]) {
+    const uid = cleanUid(raw);
+    if (!uid || observed.has(uid)) continue;
+    observed.add(uid);
+    selections.push({
+      query: { uid, log: "files.log" }, canExport: false, framesSampled: false, evidenceSampled: record.evidence_sampled === true,
+    });
+  }
+  if (selections.length) {
+    const unique = new Map(selections.map((selection) => [JSON.stringify(selection.query), selection]));
+    return [...unique.values()];
   }
   const direct = queryFromFields(record, null);
   if (direct) return [direct];

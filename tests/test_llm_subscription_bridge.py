@@ -97,12 +97,15 @@ def test_generate_charges_queue_wait_to_job_budget(server, queued_seconds):
 
     lock = MagicMock()
     lock.acquire.side_effect = acquire
+    released = threading.Event()
+    lock.release.side_effect = released.set
     with (
         patch.object(subscription_bridge, "time", SimpleNamespace(monotonic=lambda: clock.now)),
         patch.object(subscription_bridge, "_GENERATE_LOCK", lock),
         patch.object(subscription_cli, "run_subscription_cli", return_value="report") as run,
     ):
         status, body = _call(server, "/v1/generate", method="POST", body=payload)
+        assert released.wait(10), "the server must release the test lock before the mock is removed"
 
     lock.release.assert_called_once()
     if queued_seconds == 10:

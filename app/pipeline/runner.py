@@ -29,9 +29,12 @@ import math
 import pathlib
 import re
 import shutil
+import subprocess
 import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -40,12 +43,14 @@ import pandas as pd
 from app import config as C
 from app.analysis.flow_analysis import project_http_exfil_rows
 from app.analysis.visibility import build_capture_metrics
+from app.contracts.perf import attach_perf
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
-from app.pipeline.carve import CarveError, carve_http_payloads
+from app.pipeline.carve import WARNING_CARVE_TRUNCATED, CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
 from app.pipeline.http_analysis import analyze_http
 from app.pipeline.pcap_count import count_packets_fast
+from app.pipeline.perf import PerfCollector, file_size, sum_file_sizes
 from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
 from app.pipeline.tls_certs import analyze_certificates
@@ -180,6 +185,31 @@ class PipelineResult:
     zeek_log_paths: dict[str, str] = field(default_factory=dict)
     carved_items: list[dict] = field(default_factory=list)
     deadline: JobDeadline | None = None
+    timing: PerfCollector = field(default_factory=PerfCollector, repr=False, compare=False)
+
+    @contextmanager
+    def time_optional_stage(self, name: str, *, enabled: bool = True) -> Iterator[Callable[[], None] | None]:
+        """Time configured follow-up work and let the caller report truncation."""
+        if not enabled:
+            yield None
+            return
+        with self.timing.stage(name) as sample:
+            yield sample.mark_partial
+
+    def refresh_perf(self) -> None:
+        """Add completed stage samples to capture metrics before saving."""
+        block = self.timing.to_block()
+        if not block["stages"]:
+            return
+        if self.capture_metrics is None:
+            self.capture_metrics = {}
+        previous = self.capture_metrics.get("perf")
+        if isinstance(previous, dict):
+            for key in ("stages", "parallel_groups"):
+                original = previous.get(key)
+                if isinstance(original, dict):
+                    block[key] = {**original, **block[key]}
+        attach_perf(self.capture_metrics, block)
 
     def to_dict(self) -> dict:
         return {
@@ -349,21 +379,36 @@ def run_pipeline(
         if heartbeat is not None:
             heartbeat()
 
+    # Samples are best-effort. A timer failure is logged inside the collector
+    # and must not change stage results or the detection digest.
+    perf = PerfCollector()
+    pcap_bytes = file_size(pcap_path)
+
+    def _time_detector(stage_name: str, frame: pd.DataFrame | None, fn: Callable, *, partial: bool = False):
+        if frame is None:
+            return None, None
+        with perf.stage(stage_name) as sample:
+            if partial:
+                sample.mark_partial()
+            return _run_detector(frame, fn)
+
     # --- Stage 1: Packet counting (tshark) ---
     if options.pre_count:
-        h = progress.start_phase("Packet counting (tshark)")
-        h.set(5, "Counting packets…")
-        try:
-            total_pkts = count_packets_fast(pcap_path)
-        except Exception as exc:
-            logger.warning("pcap_count failed for %s: %s", filename, exc)
-            total_pkts = None
-        if total_pkts is None:
-            warnings.append(WARNING_PCAP_COUNT_UNAVAILABLE)
-            h.done("Count unavailable.")
-        else:
-            stages_run.append("pcap_count")
-            h.done(f"Found ~{total_pkts:,} packets.")
+        with perf.stage("pcap_count") as sample:
+            h = progress.start_phase("Packet counting (tshark)")
+            h.set(5, "Counting packets…")
+            try:
+                total_pkts = count_packets_fast(pcap_path, on_incomplete_timeout=sample.mark_partial)
+            except Exception as exc:
+                logger.warning("pcap_count failed for %s: %s", filename, exc)
+                total_pkts = None
+            if total_pkts is None:
+                warnings.append(WARNING_PCAP_COUNT_UNAVAILABLE)
+                h.done("Count unavailable.")
+            else:
+                sample.set_bytes(read=pcap_bytes)
+                stages_run.append("pcap_count")
+                h.done(f"Found ~{total_pkts:,} packets.")
         _emit_heartbeat()
 
     # --- Stages 2 & 3: PyShark + Zeek (parallel when both enabled) ---
@@ -373,6 +418,10 @@ def run_pipeline(
     # the ScriptRunContext which is only available on the main thread.
     # Worker threads receive pre-created handles and only call set()/done().
     def _run_pyshark(h) -> None:
+        with perf.stage("pyshark_pass") as sample:
+            _run_pyshark_body(h, sample)
+
+    def _run_pyshark_body(h, sample) -> None:
         nonlocal features
         try:
             features = parse_pcap_pyshark(
@@ -385,6 +434,10 @@ def run_pipeline(
             if not features.get("flows") and not any(features.get("artifacts", {}).values()):
                 warnings.append(WARNING_PYSHARK_NO_DATA)
             parse_stats = features.get("parse_stats") if isinstance(features.get("parse_stats"), dict) else {}
+            if parse_stats.get("scan_complete") is True:
+                sample.set_bytes(read=pcap_bytes)
+            elif parse_stats.get("timed_out") or parse_stats.get("limit_reached"):
+                sample.mark_partial()
             if parse_stats.get("timed_out"):
                 logger.warning("Packet parse for %s timed out; flows are partial", filename)
                 warnings.append(WARNING_PYSHARK_TIMEOUT)
@@ -401,14 +454,21 @@ def run_pipeline(
             h.done("Parsing failed.")
 
     def _run_zeek(h) -> None:
+        with perf.stage("zeek") as sample:
+            _run_zeek_body(h, sample)
+
+    def _run_zeek_body(h, sample) -> None:
         nonlocal zeek_tables
         try:
             logs = run_zeek(pcap_path, str(zeek_run_dir), phase=h)
         except Exception as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                sample.mark_partial()
             logger.error("Zeek failed for %s: %s", filename, exc)
             logs = {}
             warnings.append(WARNING_ZEEK_FAILED)
         if logs:
+            sample.set_bytes(read=pcap_bytes, written=sum_file_sizes(logs.values()))
             zeek_log_paths.update(logs)
             row_cap = C.ZEEK_ANALYSIS_MAX_ROWS if C.ZEEK_ANALYSIS_MAX_ROWS > 0 else None
             display_rows = max(0, C.ZEEK_DISPLAY_ROWS)
@@ -434,6 +494,7 @@ def run_pipeline(
                 del df
             scrub_password_logs(zeek_log_paths)
             if any(entry["analysis_truncated"] for entry in zeek_coverage.values()):
+                sample.mark_partial()
                 warnings.append(WARNING_ZEEK_ROWS_CAPPED)
             if any(entry["bad_lines"] for entry in zeek_coverage.values()):
                 warnings.append(WARNING_ZEEK_BAD_LINES)
@@ -449,7 +510,7 @@ def run_pipeline(
         # then pass them to worker threads which only update existing widgets.
         h_pyshark = progress.start_phase("Parsing Packets")
         h_zeek = progress.start_phase("Zeek processing")
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline") as pool:
+        with perf.parallel("parse"), ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline") as pool:
             futures = [pool.submit(_run_pyshark, h_pyshark), pool.submit(_run_zeek, h_zeek)]
             for fut in as_completed(futures):
                 fut.result()  # re-raises if the callable raised past our try/except
@@ -494,29 +555,42 @@ def run_pipeline(
     outcomes: dict[str, dict] = {}
 
     def _run_dns(h) -> None:
-        try:
-            outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h, profile=profile) or {}}
-            h.done("DNS analysis complete.")
-        except Exception as exc:
-            logger.error("DNS analysis failed: %s", exc)
-            outcomes.setdefault("dns_analysis", {"warning": WARNING_DNS_ANALYSIS_FAILED})
-            h.done("DNS analysis failed.")
+        with perf.stage("dns_analysis") as sample:
+            if (zeek_coverage.get("dns.log") or {}).get("analysis_truncated"):
+                sample.mark_partial()
+            try:
+                outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h, profile=profile) or {}}
+                h.done("DNS analysis complete.")
+            except Exception as exc:
+                logger.error("DNS analysis failed: %s", exc)
+                outcomes.setdefault("dns_analysis", {"warning": WARNING_DNS_ANALYSIS_FAILED})
+                h.done("DNS analysis failed.")
 
     def _run_tls(h) -> None:
-        try:
-            tls_out = analyze_certificates(pcap_path=pcap_path, zeek_tables=zeek_full, phase=h) or {}
-            entry: dict = {"result": tls_out}
-            if isinstance(tls_out, dict) and tls_out.get("timed_out"):
-                logger.warning("TLS certificate extraction for %s timed out; results are partial", filename)
-                entry["partial_warning"] = WARNING_TLS_CERTS_TIMEOUT
-            outcomes["tls_certs"] = entry
-            h.done("TLS analysis complete.")
-        except Exception as exc:
-            logger.error("TLS analysis failed: %s", exc)
-            outcomes.setdefault("tls_certs", {"warning": WARNING_TLS_CERTS_FAILED})
-            h.done("TLS analysis failed.")
+        with perf.stage("tls_certs") as sample:
+            if (zeek_coverage.get("ssl.log") or {}).get("analysis_truncated"):
+                sample.mark_partial()
+            try:
+                tls_out = analyze_certificates(pcap_path=pcap_path, zeek_tables=zeek_full, phase=h) or {}
+                entry: dict = {"result": tls_out}
+                if isinstance(tls_out, dict) and tls_out.get("timed_out"):
+                    logger.warning("TLS certificate extraction for %s timed out; results are partial", filename)
+                    entry["partial_warning"] = WARNING_TLS_CERTS_TIMEOUT
+                    sample.mark_partial()
+                elif isinstance(tls_out, dict) and tls_out.get("tshark_scan_complete") is True:
+                    sample.set_bytes(read=pcap_bytes)
+                outcomes["tls_certs"] = entry
+                h.done("TLS analysis complete.")
+            except Exception as exc:
+                logger.error("TLS analysis failed: %s", exc)
+                outcomes.setdefault("tls_certs", {"warning": WARNING_TLS_CERTS_FAILED})
+                h.done("TLS analysis failed.")
 
     def _run_beacon(h) -> None:
+        with perf.stage("beacon"):
+            _run_beacon_body(h)
+
+    def _run_beacon_body(h) -> None:
         try:
             h.set(30, "Scoring flows…")
             beacon_df = rank_beaconing(features["flows"], top_n=20, profile=profile)
@@ -545,10 +619,16 @@ def run_pipeline(
             h.done("Beaconing failed.")
 
     def _run_carve(h) -> None:
-        if options.deadline is not None and options.deadline.expired():
-            outcomes["carve"] = {"warning": WARNING_JOB_DEADLINE}
-            h.done("HTTP carving skipped: job deadline reached.")
-            return
+        with perf.stage("carve") as sample:
+            if options.deadline is not None and options.deadline.expired():
+                sample.mark_partial()
+                sample.set_bytes(read=0, written=0)
+                outcomes["carve"] = {"warning": WARNING_JOB_DEADLINE}
+                h.done("HTTP carving skipped: job deadline reached.")
+                return
+            _run_carve_body(h, sample)
+
+    def _run_carve_body(h, sample) -> None:
         try:
             carve_warnings: list[str] = []
             carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
@@ -557,15 +637,29 @@ def run_pipeline(
                 pcap_path, str(carve_run_dir), phase=carve_phase, warnings=carve_warnings, **carve_options
             )
             entry: dict = {"result": list(carved_out), "warnings": carve_warnings}
-            if getattr(carved_out, "timed_out", False) and not getattr(carved_out, "deadline_hit", False):
-                if options.deadline is None or not options.deadline.expired():
-                    logger.warning("HTTP carving for %s timed out; results are partial", filename)
-                    entry["partial_warning"] = WARNING_CARVE_TIMEOUT
+            timed_out = getattr(carved_out, "timed_out", False)
+            deadline_hit = getattr(carved_out, "deadline_hit", False)
+            scan_complete = getattr(carved_out, "scan_complete", False)
+            deadline_expired = options.deadline is not None and options.deadline.expired()
+            # Report the size of unique retained wrapped files. HTTP Content-Length
+            # describes the response, and discards and duplicates leave no stored bytes.
+            paths = {item.get("path") for item in carved_out}
+            written = sum_file_sizes(paths)
+            if scan_complete:
+                sample.set_bytes(read=pcap_bytes)
+            sample.set_bytes(written=written)
             if (
-                options.deadline is not None
-                and options.deadline.expired()
-                and WARNING_JOB_DEADLINE not in carve_warnings
+                timed_out
+                or deadline_hit
+                or (deadline_expired and not scan_complete)
+                or WARNING_CARVE_TRUNCATED in carve_warnings
+                or WARNING_JOB_DEADLINE in carve_warnings
             ):
+                sample.mark_partial()
+            if timed_out and not deadline_hit and not deadline_expired:
+                logger.warning("HTTP carving for %s timed out; results are partial", filename)
+                entry["partial_warning"] = WARNING_CARVE_TIMEOUT
+            if deadline_expired and WARNING_JOB_DEADLINE not in carve_warnings:
                 carve_warnings.append(WARNING_JOB_DEADLINE)
             outcomes["carve"] = entry
             h.done("HTTP carving complete.")
@@ -598,25 +692,37 @@ def run_pipeline(
     files_err: Exception | None = None
     http_exfil_rows: list = []
     if jobs:
-        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
-            futures = [pool.submit(fn, h) for fn, h in jobs]
-            try:
+        parallel = perf.parallel("post_parse") if len(jobs) > 1 else nullcontext()
+        try:
+            with parallel, ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
+                futures = [pool.submit(fn, h) for fn, h in jobs]
                 for fut in as_completed(futures):
                     fut.result()
-            finally:
-                # Copy what the detectors need, then drop the full tables before
-                # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
-                http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
-                http_out, http_err = _run_detector(
-                    zeek_full.get("http.log") if zeek_full else None, lambda frame: analyze_http(frame, profile=profile)
-                )
-                notice_out, notice_err = _run_detector(
-                    zeek_full.get("notice.log") if zeek_full else None, analyze_notices
-                )
-                files_out, files_err = _run_detector(
-                    zeek_full.get("files.log") if zeek_full else None, extract_file_hashes
-                )
-                zeek_full = {}
+        finally:
+            # Copy what the detectors need, then drop the full tables before
+            # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
+            # Do not name the frames here. The coverage test weakrefs the full
+            # tables and expects them gone once this block releases zeek_full.
+            http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
+            http_out, http_err = _time_detector(
+                "http_analysis",
+                zeek_full.get("http.log") if zeek_full else None,
+                lambda frame: analyze_http(frame, profile=profile),
+                partial=bool((zeek_coverage.get("http.log") or {}).get("analysis_truncated")),
+            )
+            notice_out, notice_err = _time_detector(
+                "zeek_notice",
+                zeek_full.get("notice.log") if zeek_full else None,
+                analyze_notices,
+                partial=bool((zeek_coverage.get("notice.log") or {}).get("analysis_truncated")),
+            )
+            files_out, files_err = _time_detector(
+                "zeek_files",
+                zeek_full.get("files.log") if zeek_full else None,
+                extract_file_hashes,
+                partial=bool((zeek_coverage.get("files.log") or {}).get("analysis_truncated")),
+            )
+            zeek_full = {}
         _emit_heartbeat()
     zeek_full = {}
 
@@ -696,12 +802,13 @@ def run_pipeline(
     except Exception:
         logger.warning("display-log lineage failed", exc_info=True)
 
-    partial_mapping = ATTACKMapper().map_analysis(
-        features=features,
-        dns_analysis=dns_result,
-        tls_analysis=tls_result,
-        beacon_results=beacon_records,
-    )
+    with perf.stage("attack_mapping"):
+        partial_mapping = ATTACKMapper().map_analysis(
+            features=features,
+            dns_analysis=dns_result,
+            tls_analysis=tls_result,
+            beacon_results=beacon_records,
+        )
     capture_metrics = build_capture_metrics(
         {
             "features": features,
@@ -713,6 +820,7 @@ def run_pipeline(
             "pipeline_warnings": warnings,
         }
     )
+    capture_metrics["perf"] = perf.to_block()
 
     return PipelineResult(
         case_id=case_id,
@@ -735,4 +843,5 @@ def run_pipeline(
         mitre_techniques=[technique.technique_id for technique in partial_mapping.techniques],
         attack_mapping=partial_mapping.to_dict(),
         capture_metrics=capture_metrics,
+        timing=perf,
     )

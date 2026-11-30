@@ -11,7 +11,7 @@ from typing import Any
 
 from app import config as C
 from app.pipeline.carve import WRAPPED_CARVE_HEADER, read_carved
-from app.pipeline.progress import JobDeadline
+from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
 from app.services.paths import DataPaths
 from app.utils.logger import get_logger
 
@@ -546,6 +546,19 @@ class YARAScanner:
         # Create carved-style list for scan_carved
         carved = [{"path": str(f)} for f in files]
         return self.scan_carved(carved, phase)
+
+
+def scan_was_truncated(results: dict) -> bool:
+    """Read deadline, timeout and size-cap indicators from a completed scan."""
+    if any(
+        warning in (WARNING_JOB_DEADLINE, WARNING_YARA_BUDGET_EXCEEDED) for warning in results.get("warnings") or ()
+    ):
+        return True
+    for entry in results.get("results") or ():
+        error = entry.get("error") if isinstance(entry, dict) else None
+        if isinstance(error, str) and (error == "YARA scan timeout" or error.startswith("File too large:")):
+            return True
+    return False
 
 
 def scan_carved_files(

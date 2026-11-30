@@ -118,7 +118,7 @@ def pipeline(tmp_path, monkeypatch):
         seen["tls_tables"] = zeek_tables
         return {"total_certificates": 0, "certificates": []}
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 3)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 3)
     monkeypatch.setattr(R, "analyze_certificates", fake_tls)
 
     def run(logs: dict[str, str], features: dict | None = None, **option_overrides):

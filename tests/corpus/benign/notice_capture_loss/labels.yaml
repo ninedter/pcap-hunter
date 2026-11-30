@@ -1,0 +1,18 @@
+schema: 1
+description: A capture-loss notice is operational, not a finding
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- Info and low notices stay on the analyzer result and are not corpus findings.

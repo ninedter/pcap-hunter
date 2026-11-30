@@ -8,5 +8,13 @@ expected:
   tls_cert_alerts: []
   ja3_malware: []
   exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
 limitations:
-- Authorization context is absent from flow asymmetry analysis.
+- Suppressed because it is one successful POST to a hostname at 48MB, under the 100MB
+  large-volume tier. The hostname is not authorization. A one-shot upload above that
+  tier stays suspicious. No password is stored in the fixture.

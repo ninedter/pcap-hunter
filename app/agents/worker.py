@@ -60,10 +60,14 @@ def process(job_id):
     data = result.to_dict() | {"features": result.features}
     ja3 = derive_ja3_evidence(result.zeek_log_paths)
     data["ja3"] = {"records": ja3.records, "summary": ja3.summary, "coverage": ja3.coverage}
-    data["zeek_tables"] = {
-        name: json.loads(table.to_json(orient="records", date_format="iso"))
-        for name, table in result.zeek_tables.items()
-    }
+    from app.pipeline.zeek import redact_zeek_tables
+
+    data["zeek_tables"] = redact_zeek_tables(
+        {
+            name: json.loads(table.to_json(orient="records", date_format="iso"))
+            for name, table in result.zeek_tables.items()
+        }
+    )
     data["carved_items"] = list(result.carved_items)
     if result.carved_items:
         data["yara_results"] = scan_carved_files(result.carved_items)

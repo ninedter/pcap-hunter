@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.contracts.tls import certificate_alerts_from_analysis
+from app.pipeline.http_analysis import host_is_ip_literal
+from app.pipeline.zeek_notice import notice_role
 from app.utils.network_utils import is_public_ip
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,16 @@ SIGNAL_WEIGHTS = {
     "flow_asymmetry": 0.04,
     "shodan_vulns": 0.10,
     "shodan_exposure": 0.04,
+    # Fast flux is a DNS behaviour on par with DGA. Zeek notices are the same
+    # class of evidence as the stage that produced them. The four HTTP weights
+    # still describe distinct observations, but _compute_composite treats them
+    # as one request-stream and will not let that stream alone reach "high".
+    "fast_flux": 0.12,
+    "zeek_notice": 0.12,
+    "http_periodic_post": 0.14,
+    "http_basic_auth": 0.10,
+    "http_ip_host": 0.08,
+    "http_suspicious_ua": 0.06,
 }
 
 VERDICT_THRESHOLDS = {
@@ -254,8 +266,36 @@ def _yara_matched_ips(yara_results: dict | None) -> set[str]:
 # Tier definitions — a strong OSINT hit alone can push to "high"; behavioural
 # signals need corroboration; contextual signals alone cap at "medium".
 _TIER1_DEFINITIVE = {"vt_detections", "greynoise_malicious"}
-_TIER2_BEHAVIOURAL = {"beacon_score", "flow_asymmetry", "dns_tunneling", "dga_domain"}
-_TIER3_CONTEXTUAL = {"abuseipdb", "self_signed_cert", "expired_cert", "yara_match", "shodan_vulns", "shodan_exposure"}
+_TIER2_BEHAVIOURAL = {
+    "beacon_score",
+    "flow_asymmetry",
+    "dns_tunneling",
+    "dga_domain",
+    "fast_flux",
+    "zeek_notice",
+    "http_periodic_post",
+    "http_basic_auth",
+}
+_TIER3_CONTEXTUAL = {
+    "abuseipdb",
+    "self_signed_cert",
+    "expired_cert",
+    "yara_match",
+    "shodan_vulns",
+    "shodan_exposure",
+    "http_ip_host",
+    "http_suspicious_ua",
+}
+
+_NOTICE_SCORES = {"critical": 1.0, "high": 0.75, "medium": 0.5}
+
+# One cleartext HTTP stream produces several of these. They are dependent
+# observations, so the composite uses the strongest of them once.
+_HTTP_SIGNALS = frozenset({"http_periodic_post", "http_basic_auth", "http_ip_host", "http_suspicious_ua"})
+# Just under the "high" verdict (0.55). HTTP heuristics need an independent
+# signal — OSINT, beacon, notice, DNS, YARA, or asymmetry — before they can
+# reach high.
+HTTP_ONLY_SCORE_CAP = 0.549
 
 # Strong-signal floors — a single definitive signal sets a minimum score
 # regardless of the rest of the formula.
@@ -278,12 +318,25 @@ def _compute_composite(signals: list[CorrelationSignal]) -> float:
     if not signals:
         return 0.0
 
-    # Independence-complement: P(at least one real) = 1 - product(1 - p_i)
+    # Independence-complement: P(at least one real) = 1 - product(1 - p_i).
+    # HTTP signals share a request stream, so only their strongest p enters
+    # the product. A result made only of those signals is capped below high.
     product = 1.0
+    http_p = 0.0
+    saw_http = False
+    saw_other = False
     for sig in signals:
         weight = SIGNAL_WEIGHTS.get(sig.name, 0.05)
         p = min(sig.score * weight * 2.5, 0.95)  # scale so max single ≈ 0.95
-        product *= 1.0 - p
+        if sig.name in _HTTP_SIGNALS:
+            saw_http = True
+            if p > http_p:
+                http_p = p
+        else:
+            saw_other = True
+            product *= 1.0 - p
+    if saw_http:
+        product *= 1.0 - http_p
     composite = 1.0 - product
 
     # Apply strong-signal floors
@@ -297,8 +350,160 @@ def _compute_composite(signals: list[CorrelationSignal]) -> float:
     has_t2 = any(s.name in _TIER2_BEHAVIOURAL for s in signals)
     if not has_t1 and not has_t2:
         composite = min(composite, 0.45)  # cap below "high" threshold
+    if saw_http and not saw_other:
+        composite = min(composite, HTTP_ONLY_SCORE_CAP)
 
     return min(composite, 1.0)
+
+
+def _clamp_score(value: Any, default: float = 0.0) -> float:
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return default
+    if score < 0:
+        return 0.0
+    return min(score, 1.0)
+
+
+def _fast_flux_signal(domain_norm: str, dns_analysis: dict) -> CorrelationSignal | None:
+    """Confirmed fast-flux row for this domain, in the analyze_dns dict shape."""
+    for row in dns_analysis.get("fast_flux_detections", []):
+        if not isinstance(row, dict) or not row.get("is_fast_flux"):
+            continue
+        if _normalise_domain(row.get("domain")) == domain_norm:
+            return CorrelationSignal("fast_flux", row.get("score", 0), _clamp_score(row.get("score")), "dns")
+    return None
+
+
+def _http_analysis_of(features: dict, explicit: dict | None) -> dict:
+    if explicit is not None:
+        return explicit
+    stored = features.get("http_analysis")
+    return stored if isinstance(stored, dict) else {}
+
+
+def _notice_analysis_of(features: dict, explicit: dict | None) -> dict:
+    if explicit is not None:
+        return explicit
+    stored = features.get("notice_analysis")
+    return stored if isinstance(stored, dict) else {}
+
+
+def _append_unique_ip(ips: list[str], seen: set[str], candidate: Any) -> None:
+    text = str(candidate or "")
+    if text and text not in seen and is_public_ip(text):
+        ips.append(text)
+        seen.add(text)
+
+
+def _http_indexes(http_analysis: dict) -> dict[str, dict]:
+    """Index HTTP findings by indicator once.
+
+    Correlation used to rescan every finding list for every candidate IP.
+    The lists are already cardinality-capped by ``analyze_http``; this map
+    makes the per-indicator lookup constant time.
+    """
+    ip_host: dict[str, dict] = {}
+    ua: dict[str, dict] = {}
+    post: dict[str, float] = {}
+    basic_ip: dict[str, dict] = {}
+    basic_domain: dict[str, dict] = {}
+    for row in http_analysis.get("ip_literal_hosts") or []:
+        if not isinstance(row, dict):
+            continue
+        for key in (str(row.get("dst") or ""), str(row.get("host") or "")):
+            if key and key not in ip_host:
+                ip_host[key] = row
+    for row in http_analysis.get("suspicious_user_agents") or []:
+        if not isinstance(row, dict):
+            continue
+        dst = str(row.get("dst") or "")
+        if dst and dst not in ua:
+            ua[dst] = row
+    for row in http_analysis.get("periodic_posts") or []:
+        if not isinstance(row, dict):
+            continue
+        dst = str(row.get("dst") or "")
+        score = _clamp_score(row.get("score"))
+        if dst and score > post.get(dst, 0.0):
+            post[dst] = score
+    for row in http_analysis.get("basic_auth") or []:
+        if not isinstance(row, dict):
+            continue
+        dst = str(row.get("dst") or "")
+        if dst and dst not in basic_ip:
+            basic_ip[dst] = row
+        host = _normalise_domain(row.get("host"))
+        if host and host not in basic_domain and not host_is_ip_literal(host):
+            basic_domain[host] = row
+    return {
+        "ip_host": ip_host,
+        "ua": ua,
+        "post": post,
+        "basic_ip": basic_ip,
+        "basic_domain": basic_domain,
+    }
+
+
+def _http_ip_signals(ip: str, indexes: dict[str, dict]) -> list[CorrelationSignal]:
+    signals: list[CorrelationSignal] = []
+    row = indexes["ip_host"].get(ip)
+    if row is not None:
+        signals.append(CorrelationSignal("http_ip_host", row.get("host", ""), 0.7, "http"))
+    agent = indexes["ua"].get(ip)
+    if agent is not None:
+        reason = str(agent.get("reason") or "")
+        score = 0.8 if reason in {"empty", "tooling"} else 0.55
+        signals.append(CorrelationSignal("http_suspicious_ua", reason or agent.get("user_agent", ""), score, "http"))
+    best_post = indexes["post"].get(ip, 0.0)
+    if best_post > 0:
+        signals.append(CorrelationSignal("http_periodic_post", round(best_post, 3), best_post, "http"))
+    basic = indexes["basic_ip"].get(ip)
+    if basic is not None:
+        signals.append(CorrelationSignal("http_basic_auth", basic.get("host", ""), 0.9, "http"))
+    return signals
+
+
+def _http_domain_signals(domain_norm: str, indexes: dict[str, dict]) -> list[CorrelationSignal]:
+    """Cleartext Basic auth is attributed to the Host name when it is a domain."""
+    row = indexes["basic_domain"].get(domain_norm)
+    if row is None:
+        return []
+    return [CorrelationSignal("http_basic_auth", True, 0.9, "http")]
+
+
+def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
+    """Map each attributed public endpoint to its scored notices.
+
+    Actor notices score ``src`` only. Victim notices score ``dst`` only.
+    Contextual notices stay on the finding and add no threat score.
+    """
+    by_ip: dict[str, list[tuple[str, float]]] = {}
+    seen: dict[str, set[str]] = {}
+    for row in notice_analysis.get("findings") or []:
+        if not isinstance(row, dict):
+            continue
+        note = str(row.get("note") or "")
+        score = _NOTICE_SCORES.get(str(row.get("severity") or ""), 0.0)
+        if not note or score <= 0:
+            continue
+        role = str(row.get("role") or "") or notice_role(note)
+        if role == "actor":
+            ip = str(row.get("src") or "")
+        elif role == "victim":
+            ip = str(row.get("dst") or "")
+        else:
+            continue
+        if not ip or note in seen.setdefault(ip, set()):
+            continue
+        seen[ip].add(note)
+        by_ip.setdefault(ip, []).append((note, score))
+    return by_ip
+
+
+def _notice_ip_signals(ip: str, indexed: dict[str, list[tuple[str, float]]]) -> list[CorrelationSignal]:
+    return [CorrelationSignal("zeek_notice", note, score, "zeek_notice") for note, score in indexed.get(ip, ())]
 
 
 def correlate_indicators(
@@ -309,6 +514,8 @@ def correlate_indicators(
     tls_analysis: dict | None = None,
     yara_results: dict | None = None,
     asymmetry_results: list | None = None,
+    http_analysis: dict | None = None,
+    notice_analysis: dict | None = None,
 ) -> list[CorrelationResult]:
     """
     Correlate indicators across all analysis modules.
@@ -321,6 +528,10 @@ def correlate_indicators(
         tls_analysis: TLS certificate analysis
         yara_results: YARA scan results
         asymmetry_results: Flow asymmetry results
+        http_analysis: ``analyze_http`` result. When omitted, ``features["http_analysis"]``
+            is used so existing callers that pass the runner's feature dict pick the
+            new HTTP signals up without a signature change.
+        notice_analysis: ``analyze_notices`` result. Same fallback as ``http_analysis``.
 
     Returns:
         List of CorrelationResult sorted by composite score (highest first)
@@ -329,6 +540,10 @@ def correlate_indicators(
     osint = osint or {}
     dns_analysis = dns_analysis or {}
     tls_analysis = tls_analysis or {}
+    http_analysis = _http_analysis_of(features, http_analysis)
+    notice_analysis = _notice_analysis_of(features, notice_analysis)
+    http_index = _http_indexes(http_analysis)
+    notice_by_ip = _notice_index(notice_analysis)
 
     # Build lookup tables
     beacon_lookup: dict[str, float] = {}
@@ -366,10 +581,19 @@ def correlate_indicators(
 
     results: list[CorrelationResult] = []
 
-    # Correlate IPs
+    # Correlate IPs. HTTP and notice findings can name a public host that never
+    # appeared in the flow artifacts (Zeek saw the log, the packet sample did not).
     ips = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
+    seen_ips = set(ips)
+    for bucket in ("ip_host", "ua", "post", "basic_ip"):
+        for candidate in http_index[bucket]:
+            _append_unique_ip(ips, seen_ips, candidate)
+    for candidate in notice_by_ip:
+        _append_unique_ip(ips, seen_ips, candidate)
     for ip in ips:
         signals = _collect_ip_signals(ip, osint, beacon_lookup, tls_lookup, yara_ips, asymmetry_lookup)
+        signals.extend(_http_ip_signals(ip, http_index))
+        signals.extend(_notice_ip_signals(ip, notice_by_ip))
         if not signals:
             continue
         composite = _compute_composite(signals)
@@ -392,8 +616,22 @@ def correlate_indicators(
         if base and tunnel.get("is_tunneling") and base not in known:
             domains.append(base)
             known.add(base)
+    for row in dns_analysis.get("fast_flux_detections", []):
+        if isinstance(row, dict) and row.get("is_fast_flux"):
+            name = _normalise_domain(row.get("domain"))
+            if name and name not in known:
+                domains.append(name)
+                known.add(name)
+    for host in http_index["basic_domain"]:
+        if host and host not in known:
+            domains.append(host)
+            known.add(host)
     for domain in domains:
         signals = _collect_domain_signals(domain, osint, dns_analysis)
+        flux = _fast_flux_signal(_normalise_domain(domain), dns_analysis)
+        if flux is not None:
+            signals.append(flux)
+        signals.extend(_http_domain_signals(_normalise_domain(domain), http_index))
         if not signals:
             continue
         composite = _compute_composite(signals)

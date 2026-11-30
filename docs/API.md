@@ -1068,7 +1068,7 @@ Submit a PCAP file for background analysis. The upload is streamed to disk in 1 
 | `severity_hint` | string | No | `medium` | `low`, `medium`, `high`, or `critical`; unrecognized values fall back to `medium` |
 | `egress_policy` | string | No | `offline` | `offline`, `intel-only`, or `full`. Controls PTR and OSINT within the worker's trusted egress policy |
 | `osint_enabled` | boolean | No | policy-derived | Legacy OSINT switch; `false` disables both PTR and OSINT even when policy permits them (see below) |
-| `pyshark_packet_limit` | integer | No | server default (200,000) | Cap on packets to deep-parse. Omit the field to use the default (`DEFAULT_PYSHARK_LIMIT`, 200,000); a positive value is a hard cap; `0` (or a negative value) means **unlimited** — every packet is parsed |
+| `pyshark_packet_limit` | integer | No | server default (200,000) | Cap on packets to deep-parse. Omit the field to use the default (`DEFAULT_PYSHARK_LIMIT`, 200,000). A positive value caps the packet scan. A zero or negative value scans without a packet-count limit. Deadline and worker memory limits still apply. |
 
 Under `offline`, the job skips PTR and OSINT. Both `intel-only` and `full` permit them. At execution, the worker applies the stricter of the submitted policy and the current saved `cfg_egress_policy` (falling back to `PCAP_HUNTER_EGRESS_POLICY` when no policy is saved). A saved `offline` policy therefore caps a `full` request. Submitting `osint_enabled=false` disables PTR and OSINT under any policy. For older callers, submitting `osint_enabled=true` without `egress_policy` selects `intel-only`. Omitting both fields selects `offline`.
 

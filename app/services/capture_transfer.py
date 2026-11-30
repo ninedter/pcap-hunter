@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import threading
 import time
@@ -14,23 +13,69 @@ from app import config as C
 from app.contracts.analysis import Ja3Evidence
 from app.contracts.perf import attach_perf
 from app.pipeline.progress import Progress, ProgressEvent
+from app.services.capture_schema import MAX_EVIDENCE_REFS, MAX_STRING, EvidenceValidator, _number, _uint
 from app.services.job_container import read_job_result
 
-# Budget for every packet becoming a distinct flow, two endpoint artifacts per
-# packet, and Zeek display/analysis rows. The extra 25% covers wire overhead
-# and allows modestly larger custom runs without trusting the job's limit.
-_FLOW_ROWS = C.DEFAULT_PYSHARK_LIMIT * 5 // 4
-_ZEEK_TABLES = 32
-_DISPLAY_ROWS = _ZEEK_TABLES * C.ZEEK_DISPLAY_ROWS
-_ANALYSIS_ROWS = max(C.ZEEK_ANALYSIS_MAX_ROWS, C.DEFAULT_PYSHARK_LIMIT) * 5 // 4
-_ARTIFACT_ROWS = 2 * _FLOW_ROWS + _ANALYSIS_ROWS
-MAX_CAPTURE_RESULT = _FLOW_ROWS * 448 + _ARTIFACT_ROWS * 64 + _DISPLAY_ROWS * 512 + _ANALYSIS_ROWS * 256
-MAX_CAPTURE_RESULT += C.CARVE_MAX_FILES * 4096
-MAX_RECORDS = _FLOW_ROWS + _DISPLAY_ROWS + 3 * _ANALYSIS_ROWS + 64 * C.CARVE_MAX_FILES
-MAX_TOKENS = 100 * _FLOW_ROWS + 8 * _ARTIFACT_ROWS + 80 * _DISPLAY_ROWS + 112 * _ANALYSIS_ROWS
-MAX_STRING = 64 * 1024
+# Every supported capture format has a per-packet record header of at least
+# twelve bytes. The trusted snapshot size bounds an unlimited packet setting.
+_MIN_PACKET_RECORD_BYTES = 12
 MAX_DEPTH = 64
 MAX_PROGRESS_BYTES = 12 * 1024
+
+
+@dataclass(frozen=True)
+class TransferLimits:
+    """Trusted limits for the capture snapshot and its decoded evidence."""
+
+    flow_rows: int
+    analysis_rows: int
+    samples_per_flow: int
+
+    @classmethod
+    def for_capture(cls, packet_limit: int | None, snapshot_bytes: int) -> TransferLimits:
+        physical_limit = max(1, snapshot_bytes // _MIN_PACKET_RECORD_BYTES)
+        requested = C.DEFAULT_PYSHARK_LIMIT if packet_limit is None else packet_limit
+        flow_rows = min(requested, physical_limit) if requested > 0 else physical_limit
+        return cls(flow_rows, C.ZEEK_ANALYSIS_MAX_ROWS or physical_limit, C.MAX_FLOW_SAMPLES)
+
+    @property
+    def max_bytes(self) -> int:
+        # Raw input, its decoded text, and Python objects coexist during JSON
+        # decoding. Leave most of the per-worker limit for these allocations.
+        envelope = (
+            self.flow_rows * (512 + 48 * min(3, self.samples_per_flow))
+            + self.analysis_rows * 4096
+            + C.CARVE_MAX_FILES * 8192
+        )
+        return min(envelope, C.WORKER_MEMORY_BUDGET_BYTES // 4)
+
+    @property
+    def max_records(self) -> int:
+        # Per-row evidence lists, full analysis outputs, and Zeek previews.
+        return (
+            self.flow_rows * 3
+            + self.analysis_rows * (len(C.ZEEK_LOG_NAMES) + 4 * (MAX_EVIDENCE_REFS + 1))
+            + C.CARVE_MAX_FILES * 64
+        )
+
+    @property
+    def max_tokens(self) -> int:
+        return (
+            (100 + 6 * min(3, self.samples_per_flow)) * self.flow_rows
+            + (256 + 128 * MAX_EVIDENCE_REFS) * self.analysis_rows
+            + 1024 * C.CARVE_MAX_FILES
+        )
+
+    @property
+    def max_decode_bytes(self) -> int:
+        # Reserve 40% of the worker budget for the interpreter, scoring, and
+        # persistence after decoding. The same cap covers split checkpoints.
+        return C.WORKER_MEMORY_BUDGET_BYTES * 3 // 5
+
+
+DEFAULT_LIMITS = TransferLimits(
+    C.DEFAULT_PYSHARK_LIMIT, C.ZEEK_ANALYSIS_MAX_ROWS or C.DEFAULT_PYSHARK_LIMIT, C.MAX_FLOW_SAMPLES
+)
 
 RESULT_OBJECTS = {
     "dns_analysis",
@@ -62,12 +107,8 @@ _TOKEN = re.compile(
     rb"(?P<literal>true|false|null)|(?P<space>[ \r\n\t]+)|(?P<syntax>[{}\[\],:])"
 )
 _ARRAY_LIMITS = {
-    "flows": _FLOW_ROWS,
     "carved_items": C.CARVE_MAX_FILES,
     "matches": 10_000,
-    "pkt_times": C.MAX_FLOW_SAMPLES,
-    "pkt_lens": C.MAX_FLOW_SAMPLES,
-    "frames": C.MAX_FLOW_SAMPLES,
     **{key: 256 for key in RESULT_STRINGS},
 }
 
@@ -76,16 +117,33 @@ _ARRAY_LIMITS = {
 class _Collection:
     opener: int
     name: str | None
-    limit: int = MAX_RECORDS
+    limit: int
     entries: int = 0
     pending_key: str | None = None
 
 
-def preflight_result(raw: bytes) -> None:
+def preflight_result(raw: bytes, limits: TransferLimits = DEFAULT_LIMITS, *, retained_bytes: int = 0) -> int:
     """Bound the object count and literal sizes before allocating any JSON objects."""
-    if not raw.startswith(b"{") or len(raw) > MAX_CAPTURE_RESULT:
+    if not raw.startswith(b"{") or len(raw) > limits.max_bytes:
         raise ValueError("Invalid parser result encoding or size")
     records = tokens = offset = previous = 0
+    # Account for the raw bytes, the decoder's temporary Unicode text, and
+    # estimated container/slot/scalar allocation before materializing objects.
+    # The conservative four-byte Unicode case also covers UTF-8 astral text.
+    memory = len(raw) * (2 if raw.isascii() else 5)
+    max_records = limits.max_records
+    max_tokens = limits.max_tokens
+    max_memory = limits.max_decode_bytes - retained_bytes
+    section_limits = _ARRAY_LIMITS | {
+        "flows": limits.flow_rows,
+        "pkt_times": limits.samples_per_flow,
+        "pkt_lens": limits.samples_per_flow,
+        "frames": limits.samples_per_flow,
+        "zeek_file_hashes": limits.analysis_rows,
+        "notices": limits.analysis_rows,
+        "findings": limits.analysis_rows,
+        "malware_ja3": limits.analysis_rows,
+    }
     stack: list[_Collection] = []
     while offset < len(raw):
         # Bound a string match itself, including the regex engine's scratch.
@@ -101,8 +159,21 @@ def preflight_result(raw: bytes) -> None:
         if kind == "space":
             continue
         tokens += 1
-        if tokens > MAX_TOKENS:
+        if tokens > max_tokens:
             raise ValueError("Parser result exceeds the token limit")
+        if kind == "string":
+            # The decoder interns/reuses mapping keys. Include key text size
+            # and a slot charge, but reserve the full scalar cost for values.
+            is_key = stack and stack[-1].opener == ord("{") and previous in (ord("{"), ord(","))
+            memory += 40 + size if is_key else 64 + size * (1 if token[0].isascii() else 4)
+        elif kind == "number":
+            memory += 40
+        elif kind == "syntax" and first in (ord("{"), ord("[")):
+            memory += 72
+        else:
+            memory += 8
+        if memory > max_memory:
+            raise ValueError("Parser result exceeds the decoded memory budget")
         if kind == "number" and size > 128:
             raise ValueError("Oversized parser JSON number")
         parent = stack[-1] if stack else None
@@ -116,14 +187,14 @@ def preflight_result(raw: bytes) -> None:
             parent.pending_key = json.decoder.scanstring(raw[begin:offset].decode(), 1)[0] if size <= 128 else None
         if kind == "syntax" and first in (ord("{"), ord("[")):
             name = parent.pending_key if parent is not None and parent.opener == ord("{") else None
-            limit = _ARRAY_LIMITS.get(name, MAX_RECORDS)
-            if parent is not None and parent.name == "zeek_tables":
-                limit = C.ZEEK_DISPLAY_ROWS
+            limit = section_limits.get(name, max_records)
+            if parent is not None and (parent.name == "zeek_tables" or (parent.name == "ja3" and name == "records")):
+                limit = limits.analysis_rows
             elif parent is not None and parent.name == "yara" and name == "results":
                 limit = C.CARVE_MAX_FILES
             stack.append(_Collection(first, name, limit))
             records += first == ord("{")
-            if len(stack) > MAX_DEPTH or records > MAX_RECORDS:
+            if len(stack) > MAX_DEPTH or records > max_records:
                 raise ValueError("Parser result exceeds the nesting or record limit")
         elif kind == "syntax" and first in (ord("}"), ord("]")):
             matching = ord("{") if first == ord("}") else ord("[")
@@ -132,138 +203,25 @@ def preflight_result(raw: bytes) -> None:
         previous = first
     if stack:
         raise ValueError("Incomplete parser JSON nesting")
+    return memory
 
 
-def _records(value: object, limit: int = MAX_RECORDS) -> bool:
+def _records(value: object, limit: int) -> bool:
     return isinstance(value, list) and len(value) <= limit and all(isinstance(item, dict) for item in value)
 
 
-def _flow_record(flow: dict) -> bool:
-    if not all(_text(flow.get(key), 256) for key in ("src", "dst", "sport", "dport", "proto")) or not all(
-        _unsigned(flow.get(key)) for key in ("count", "bytes")
-    ):
-        return False
-    times, lengths, frames = (flow.get(key, []) for key in ("pkt_times", "pkt_lens", "frames"))
-    limit = min(flow["count"], C.MAX_FLOW_SAMPLES)
-    return (
-        isinstance(times, list)
-        and isinstance(lengths, list)
-        and isinstance(frames, list)
-        and len(times) == len(lengths) <= limit
-        and len(frames) <= limit
-        and all(_number(value) for value in times)
-        and all(_unsigned(value) for value in lengths)
-        and all(_unsigned(value) and value > 0 for value in frames)
-        and all(flow.get(key) is None or _number(flow[key]) for key in ("first_ts", "last_ts"))
-        and all(flow.get(key) is None or _unsigned(flow[key]) for key in ("frame_min", "frame_max"))
-        and all(flow.get(key) is None or _text(flow[key], 256) for key in ("mac_src", "mac_dst", "conn_uid"))
-        and flow.get("transport") in (None, "", "tcp", "udp")
-    )
+def decode_result(raw: bytes, *, limits: TransferLimits = DEFAULT_LIMITS) -> tuple[dict, Ja3Evidence, dict | None]:
+    """Check the budget before JSON decode, then recover the valid detector rows."""
+    result, _ = decode_checkpoint(raw, limits=limits)
+    return result
 
 
-def _unsigned(value: object) -> bool:
-    return type(value) is int and 0 <= value < 2**64
-
-
-def _number(value: object) -> bool:
-    return type(value) in (float, int) and math.isfinite(value)
-
-
-def _text(value: object, limit: int = MAX_STRING) -> bool:
-    return isinstance(value, str) and len(value) <= limit
-
-
-def _strings(value: object, limit: int, width: int = MAX_STRING) -> bool:
-    return isinstance(value, list) and len(value) <= limit and all(_text(item, width) for item in value)
-
-
-def _features(features: dict) -> bool:
-    flows = features.get("flows", [])
-    artifacts = features.get("artifacts", {})
-    stats = features.get("parse_stats", {})
-    coverage = features.get("coverage", {})
-    if (
-        not _records(flows, _FLOW_ROWS)
-        or not all(_flow_record(flow) for flow in flows)
-        or sum(max(len(flow.get("pkt_times", [])), len(flow.get("frames", []))) for flow in flows) > _FLOW_ROWS
-        or not isinstance(artifacts, dict)
-        or artifacts.keys() - {"ips", "domains", "urls", "hashes", "ja3", "macs"}
-        or any(not _strings(rows, _ARTIFACT_ROWS) for rows in artifacts.values())
-        or not isinstance(stats, dict)
-        or any(key in stats and not _unsigned(stats[key]) for key in ("lines_read", "skipped_lines"))
-        or (stats.get("packet_limit") is not None and not _unsigned(stats["packet_limit"]))
-        or (stats.get("error") is not None and not _text(stats["error"]))
-        or any(type(stats.get(key, False)) is not bool for key in ("limit_reached", "timed_out", "scan_complete"))
-        or not isinstance(coverage, dict)
-        or not isinstance(coverage.get("zeek", {}), dict)
-    ):
-        return False
-    zeek_coverage = coverage.get("zeek", {})
-    return len(zeek_coverage) <= _ZEEK_TABLES and all(
-        isinstance(row, dict)
-        and all(
-            _unsigned(row.get(key, 0))
-            for key in ("total_rows", "loaded_rows", "analyzed_rows", "displayed_rows", "bad_lines")
-        )
-        and all(type(row.get(key, False)) is bool for key in ("analysis_truncated", "display_truncated"))
-        for row in zeek_coverage.values()
-    )
-
-
-def _section(fields: dict, lists: dict[str, int], objects: tuple[str, ...] = ()) -> bool:
-    return all(_records(fields.get(key, []), cap) for key, cap in lists.items()) and all(
-        isinstance(fields.get(key, {}), dict) for key in objects
-    )
-
-
-def _analysis_sections(fields: dict) -> bool:
-    dns = fields["dns_analysis"]
-    tls = fields["tls_analysis"]
-    return (
-        _section(
-            dns,
-            dict.fromkeys(("dga_detections", "tunneling_detections", "fast_flux_detections", "top_queried"), 256)
-            | {"query_velocity": _ANALYSIS_ROWS},
-            ("alerts", "nxdomain_analysis", "query_types", "response_codes"),
-        )
-        and _strings(dns.get("high_risk_domains", []), 2 * _ANALYSIS_ROWS)
-        and _section(tls, {"certificates": 256, "certificate_alerts": _DISPLAY_ROWS}, ("alerts", "zeek_ssl_summary"))
-        and _section(tls.get("zeek_ssl_summary", {}), {"entries": C.ZEEK_DISPLAY_ROWS})
-        and _section(
-            fields["http_analysis"],
-            dict.fromkeys(("ip_literal_hosts", "suspicious_user_agents", "periodic_posts", "basic_auth", "caps"), 256),
-            ("alerts",),
-        )
-        and _section(fields["notice_analysis"], {"notices": C.ZEEK_DISPLAY_ROWS, "findings": C.ZEEK_DISPLAY_ROWS})
-    )
-
-
-def _yara_match(match: dict) -> bool:
-    return (
-        _text(match.get("rule_name"), 256)
-        and _strings(match.get("rule_tags", []), 256, 256)
-        and _text(match.get("file_hash", ""), 64)
-        and isinstance(match.get("meta", {}), dict)
-        and all(type(value) in (bool, int, str) for value in match.get("meta", {}).values())
-        and _records(match.get("strings", []), 10)
-        and all(
-            _unsigned(item.get("offset")) and _text(item.get("identifier"), 256) and _text(item.get("data"))
-            for item in match.get("strings", [])
-        )
-    )
-
-
-def _finite_float(value: str) -> float:
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        raise ValueError("Invalid parser JSON number")
-    return parsed
-
-
-def decode_result(raw: bytes) -> tuple[dict, Ja3Evidence, dict | None]:
-    """Validate the isolated result envelope and record collections."""
-    preflight_result(raw)
-    data = json.loads(raw, parse_float=_finite_float)
+def decode_checkpoint(
+    raw: bytes, *, limits: TransferLimits, retained_bytes: int = 0
+) -> tuple[tuple[dict, Ja3Evidence, dict | None], int]:
+    """Decode one candidate with a budget shared by split parse checkpoints."""
+    size = preflight_result(raw, limits, retained_bytes=retained_bytes)
+    data = json.loads(raw)
     if (
         not isinstance(data, dict)
         or data.keys() != {"schema_version", "kind", "result", "ja3", "yara", "perf"}
@@ -276,53 +234,56 @@ def decode_result(raw: bytes) -> tuple[dict, Ja3Evidence, dict | None]:
     if (
         not isinstance(fields, dict)
         or fields.keys() != RESULT_FIELDS
-        or not _unsigned(fields["packet_count"])
+        or not _uint(fields["packet_count"])
         or not _number(fields["duration_seconds"])
         or fields["duration_seconds"] < 0
-        or (fields["attack_mapping"] is not None and not isinstance(fields["attack_mapping"], dict))
-        or any(not isinstance(fields[key], dict) for key in RESULT_OBJECTS)
-        or not _records(fields["beacon_df_records"], 256)
-        or not _records(fields["zeek_file_hashes"], C.ZEEK_DISPLAY_ROWS)
-        or not _records(fields["carved_items"], C.CARVE_MAX_FILES)
-        or any(not _strings(fields[key], 256, 256) for key in RESULT_STRINGS)
+        or any(
+            not isinstance(fields[key], list)
+            or len(fields[key]) > 256
+            or any(not isinstance(item, str) or len(item) > 256 for item in fields[key])
+            for key in RESULT_STRINGS
+        )
     ):
         raise ValueError("Invalid parser result fields")
-    if (
-        not _features(fields["features"])
-        or len(fields["zeek_tables"]) > _ZEEK_TABLES
-        or any(not _records(rows, C.ZEEK_DISPLAY_ROWS) for rows in fields["zeek_tables"].values())
-    ):
-        raise ValueError("Invalid parser feature records")
-    if not _analysis_sections(fields) or any(
-        not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
-        for item in fields["carved_items"]
-    ):
-        raise ValueError("Invalid parser analysis evidence")
+
+    validator = EvidenceValidator(limits.flow_rows, limits.analysis_rows)
+    validator.result(fields)
     if (
         not isinstance(ja3, dict)
         or ja3.keys() != {"records", "summary", "coverage"}
-        or not _records(ja3["records"], _ANALYSIS_ROWS)
-        or any(not _text(row.get("ja3", ""), 256) or not _text(row.get("ja3s", ""), 256) for row in ja3["records"])
-        or not isinstance(ja3["summary"], dict)
-        or not _section(ja3["summary"], {"malware_ja3": _ANALYSIS_ROWS}, ("top_clients",))
         or ja3["coverage"] not in ("complete", "not_run", "unavailable")
     ):
-        raise ValueError("Invalid parser JA3 evidence")
-    if yara is not None and (
-        not isinstance(yara, dict)
-        or not _records(yara.get("results"), C.CARVE_MAX_FILES)
-        or any(
-            not _text(row.get("file_hash", ""), 64)
-            or not _records(row.get("matches"), 10_000)
-            or not all(_yara_match(match) for match in row["matches"])
-            for row in yara["results"]
-        )
-    ):
-        raise ValueError("Invalid parser YARA evidence")
+        ja3 = {"records": [], "summary": {}, "coverage": "unavailable"}
+        validator.dropped += 1
+    else:
+        before = validator.dropped
+        validator.ja3(ja3)
+        if validator.dropped > before:
+            ja3["coverage"] = "unavailable"
+
+    if isinstance(yara, dict):
+        validator.yara(yara)
+    elif yara is not None:
+        yara = None
+        validator.dropped += 1
+
+    warnings = fields["warnings"]
+    warnings[:] = [warning for warning in warnings if not warning.startswith("parser_invalid_rows_dropped:")]
+    warn_dropped_rows(warnings, validator.dropped)
     metrics = {}
     attach_perf(metrics, data["perf"])
     fields["capture_metrics"] = metrics or None
-    return fields, Ja3Evidence(**ja3), yara
+    return (fields, Ja3Evidence(**ja3), yara), size
+
+
+def warn_dropped_rows(warnings: list[str], count: int) -> None:
+    if count:
+        for index, warning in enumerate(warnings):
+            if warning.startswith("parser_invalid_rows_dropped:"):
+                count += int(warning.split(":", 1)[1])
+                warnings[index] = f"parser_invalid_rows_dropped:{count}"
+                return
+        warnings.append(f"parser_invalid_rows_dropped:{count}")
 
 
 def publish(output: Path, name: str, raw: bytes) -> None:

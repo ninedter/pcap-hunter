@@ -18,6 +18,64 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 WARNING_YARA_BUDGET_EXCEEDED = "yara_budget_exceeded"
+_YARA_COMMENT = r"//[^\r\n]*|/\*[\s\S]*?\*/"
+_YARA_LITERAL = r'"(?:[^"\\\r\n]|\\.)*"|/(?:[^/\\\r\n]|\\.)+/[is]*'
+_YARA_INCLUDE = re.compile(
+    rf'(?:{_YARA_COMMENT}|{_YARA_LITERAL})|\binclude\b(?:\s|{_YARA_COMMENT})*"(?P<name>[^"\r\n]+)"'
+)
+_RULE_FILE_BYTES = 4 * 1024**2
+_RULE_TREE_BYTES = 32 * 1024**2
+_INCLUDE_DEPTH = 16
+
+
+def _compile_contained_rules(files: dict[str, str], roots: list[Path]):
+    """Give libyara stable canonical aliases instead of relative include spellings."""
+    aliases: dict[tuple[Path, Path], str] = {}
+    sources: dict[str, str] = {}
+    total = 0
+
+    def load(path: Path, root: Path, ancestors: tuple[Path, ...]) -> str:
+        nonlocal total
+        if path in ancestors or len(ancestors) >= _INCLUDE_DEPTH:
+            raise ValueError("Circular or overly nested staged YARA include")
+        key = (root, path)
+        if key in aliases:
+            return aliases[key]
+        with path.open("rb") as handle:
+            data = handle.read(_RULE_FILE_BYTES + 1)
+        total += len(data)
+        if len(data) > _RULE_FILE_BYTES or total > _RULE_TREE_BYTES:
+            raise ValueError("Staged YARA rules exceed the compilation budget")
+
+        def replace(match: re.Match[str]) -> str:
+            name = match.group("name")
+            if name is None:
+                return match.group()
+            target = path.parent / name
+            resolved = target.resolve(strict=True)
+            if Path(name).is_absolute() or target.is_symlink() or not resolved.is_relative_to(root):
+                raise ValueError("YARA include is outside its staged rule tree")
+            alias = load(resolved, root, (*ancestors, path))
+            return match[0][: match.start("name") - match.start()] + alias + '"'
+
+        rewritten = _YARA_INCLUDE.sub(replace, data.decode())
+        alias = f"staged_rule_{len(sources)}"
+        sources[alias] = rewritten
+        aliases[key] = alias
+        return alias
+
+    namespaces = {}
+    try:
+        for namespace, filename in files.items():
+            path = Path(filename).resolve(strict=True)
+            root = next((root for root in roots if path.is_relative_to(root)), None)
+            if root is None:
+                raise ValueError("YARA rule is outside its staged rule tree")
+            namespaces[namespace] = sources[load(path, root, ())]
+    except (OSError, ValueError, RuntimeError) as error:
+        raise yara.Error("Could not read a contained YARA rule or include") from error
+
+    return yara.compile(sources=namespaces, include_callback=lambda name, _source, _namespace: sources.get(name))
 
 
 def _is_safe_path(base_path: str | Path, target_path: str | Path) -> bool:
@@ -286,55 +344,23 @@ class YARAScanner:
         """Keep valid namespaces and limit includes to each staged rule tree."""
         roots = [root.resolve() for root in self._rules_dirs]
 
-        def compile_files(files: dict[str, str]):
-            ancestry = {namespace: [(path, Path(path))] for namespace, path in files.items()}
-
-            def include(name, including, namespace):
-                active = ancestry.get(namespace, [])
-                # libyara supplies the original include spelling, which can
-                # repeat in sibling trees. Resolve it on the active branch.
-                parents = [index for index, (alias, path) in enumerate(active) if including in (alias, str(path))]
-                if len(parents) != 1 or Path(name).is_absolute():
-                    return None
-                index = parents[0]
-                source = active[index][1]
-                del active[index + 1 :]
-                root = next((root for root in roots if source.is_relative_to(root)), None)
-                target = source.parent / name
-                try:
-                    resolved = target.resolve(strict=True)
-                    if root is None or not resolved.is_relative_to(root) or target.is_symlink():
-                        return None
-                    with resolved.open("rb") as handle:
-                        data = handle.read(4 * 1024**2 + 1)
-                    if len(data) > 4 * 1024**2:
-                        return None
-                    if any(path == resolved for _, path in active):
-                        return None
-                    active.append((name, resolved))
-                    return data.decode()
-                except (OSError, ValueError):
-                    return None
-
-            return yara.compile(filepaths=files, include_callback=include)
-
         if len(rule_files) > 256:
             self._rule_errors.append("rule file limit reached")
             rule_files = dict(sorted(rule_files.items())[:256])
         try:
-            self._rules = compile_files(rule_files)
+            self._rules = _compile_contained_rules(rule_files, roots)
         except yara.Error:
             valid = {}
             for namespace, path in rule_files.items():
                 try:
-                    compile_files({namespace: path})
+                    _compile_contained_rules({namespace: path}, roots)
                     valid[namespace] = path
                 except yara.Error:
                     self._rule_errors.append(re.sub(r"[^a-zA-Z0-9_.-]", "_", namespace)[:120])
             if not valid:
                 return
             try:
-                self._rules = compile_files(valid)
+                self._rules = _compile_contained_rules(valid, roots)
             except yara.Error:
                 self._rule_errors.append("combined rule compilation failed")
                 return

@@ -2,6 +2,7 @@
 
 import json
 
+import pandas as pd
 import pytest
 
 from app import config as C
@@ -18,27 +19,30 @@ from app.services.capture_transfer import ParserProgressReader, ParserProgressWr
 @pytest.mark.parametrize(
     ("setting", "limit", "raw", "message"),
     [
-        ("MAX_RECORDS", 2, b'{"records":[{},{},{}]}', "record limit"),
-        ("MAX_CAPTURE_RESULT", 10, b'{"metadata": "sample"}', "encoding or size"),
+        ("max_records", 2, b'{"records":[{},{},{}]}', "record limit"),
+        ("max_bytes", 10, b'{"metadata": "sample"}', "encoding or size"),
+        ("max_decode_bytes", 200, b'{"records":[{},{},{}]}', "memory budget"),
         ("MAX_STRING", 7, b'{"body":"too long"}', "JSON token"),
     ],
 )
 def test_result_limits_reject_before_json_decode(monkeypatch, setting, limit, raw, message):
-    monkeypatch.setattr(capture_transfer, setting, limit)
+    owner = capture_transfer if setting == "MAX_STRING" else capture_transfer.TransferLimits
+    monkeypatch.setattr(owner, setting, limit)
     monkeypatch.setattr(capture_transfer.json, "loads", lambda *_: pytest.fail("JSON decoder must not run"))
     with pytest.raises(ValueError, match=message):
         capture_transfer.decode_result(raw)
 
 
-def test_result_rejects_malformed_flow_record(tmp_path):
+def test_result_drops_malformed_flow_record(tmp_path):
     _publish_result(
         tmp_path,
         PipelineResult(features={"flows": [17]}),
         Ja3Evidence([], {}, "not_run"),
         None,
     )
-    with pytest.raises(ValueError, match="feature records"):
-        capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["features"]["flows"] == []
+    assert fields["warnings"] == ["parser_invalid_rows_dropped:1"]
 
 
 def _flow(index: int) -> dict:
@@ -82,12 +86,181 @@ def test_default_limit_transfers_200k_distinct_packet_flows(tmp_path):
     assert flows[0] == _flow(0) and flows[-1] == _flow(packet_limit - 1)
 
 
+def test_transfer_accepts_more_than_250k_flows_when_requested(tmp_path):
+    packet_count = 250_001
+    constrained = capture_transfer.TransferLimits.for_capture(packet_count, packet_count * 64)
+    unlimited = capture_transfer.TransferLimits.for_capture(0, packet_count * 64)
+    assert constrained.flow_rows == packet_count <= unlimited.flow_rows
+
+    def ipv6_flow(index):
+        return _flow(index) | {
+            "src": f"2001:db8:abcd:1234:5678:9abc:{index // 65536:x}:{index % 65536:x}",
+            "dst": "2001:db8:fedc:4321:ca98:7654:3210:1234",
+        }
+
+    _publish_result(
+        tmp_path,
+        PipelineResult(
+            packet_count=packet_count, features={"flows": [ipv6_flow(index) for index in range(packet_count)]}
+        ),
+        Ja3Evidence([], {}, "not_run"),
+        None,
+        limits=constrained,
+    )
+    raw = (tmp_path / "result.json").read_bytes()
+    fields, _, _ = capture_transfer.decode_result(raw, limits=constrained)
+    assert len(fields["features"]["flows"]) == packet_count
+    assert fields["features"]["flows"][-1] == ipv6_flow(packet_count - 1)
+    assert not fields["warnings"]
+
+
 @pytest.mark.parametrize("field,invalid", [("pkt_times", {}), ("pkt_lens", ["104"]), ("frames", [False])])
 def test_result_rejects_invalid_nested_flow_samples(tmp_path, field, invalid):
-    result = PipelineResult(features={"flows": [_flow(0) | {field: invalid}]})
+    result = PipelineResult(features={"flows": [_flow(0) | {field: invalid}, _flow(1)]})
     _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
-    with pytest.raises(ValueError, match="feature records"):
-        capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["features"]["flows"] == [_flow(1)]
+    assert fields["warnings"] == ["parser_invalid_rows_dropped:1"]
+
+
+def test_transfer_keeps_more_than_2000_extracted_file_hashes(tmp_path):
+    from app.pipeline.zeek_files import extract_file_hashes
+    from app.services.capture_job import _collect_parser_result
+
+    files = extract_file_hashes(
+        pd.DataFrame([{"fuid": f"F{i}", "sha256": f"{i:064x}", "source": "HTTP"} for i in range(1, 2002)])
+    )["files"]
+    result = PipelineResult(packet_count=20_000, zeek_file_hashes=files, stages_run=["zeek_files"])
+    _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
+    with (tmp_path / "result.json").open("rb") as payload:
+        (fields, _, _), selected = _collect_parser_result({"result.json": payload})
+    assert selected == "result.json"
+    assert fields["zeek_file_hashes"] == files
+    assert not fields["warnings"]
+
+
+def test_missing_carve_file_keeps_other_artifacts(tmp_path):
+    from app.pipeline.carve import CarveAccumulator
+    from app.services.capture_job import _restore_carves
+    from app.services.paths import DataPaths
+
+    output = tmp_path / "parser-output"
+    output.mkdir()
+    accumulator = CarveAccumulator(str(output))
+    accumulator.consume_line("1.25\t0\tapplication/octet-stream\t3\t616263\n")
+    kept = accumulator.results[0]
+    lost = {**kept, "sha256": "0" * 64}
+    paths = DataPaths.resolve(root=tmp_path / "data")
+    restored = _restore_carves([lost, kept], output, paths)
+    assert [item["sha256"] for item in restored] == [kept["sha256"]]
+    assert paths.carved.is_dir()
+
+
+def test_bad_dns_score_preserves_other_findings_and_stages(tmp_path):
+    from app.pipeline.dns_analysis import analyze_dns
+
+    queries = pd.DataFrame(
+        [{"ts": 1, "query": "kx9qwv8z3jy2x7v5qw4k.com", "id.orig_h": "192.0.2.1", "id.resp_h": "192.0.2.2"}]
+    )
+    dns = analyze_dns({"dns.log": queries})
+    original = dns["dga_detections"][0]
+    dns["dga_detections"].append({**original, "score": "invalid"})
+    result = PipelineResult(
+        dns_analysis=dns, features={"flows": [_flow(0)]}, stages_run=["dns_analysis", "pyshark_pass"]
+    )
+    _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["dns_analysis"]["dga_detections"] == [original]
+    assert fields["stages_run"] == result.stages_run
+    assert fields["features"]["flows"] == [_flow(0)]
+    assert fields["warnings"] == ["parser_invalid_rows_dropped:1"]
+
+
+def test_ja3_at_analysis_cap_keeps_the_valid_prefix_and_marks_coverage(tmp_path):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = tmp_path / "ssl.log"
+    capture = {"ssl.log": str(log)}
+    first = json.dumps({"ja3": "a" * 32}) + "\n"
+    log.write_text(first)
+    complete = derive_ja3_evidence(capture, max_rows=1)
+    assert complete.coverage == "complete"
+    log.write_text(first + json.dumps({"ja3": "b" * 32}) + "\n")
+    bounded = derive_ja3_evidence(capture, max_rows=1)
+    assert bounded.records == complete.records
+    assert bounded.coverage == "unavailable"
+
+
+def test_invalid_detector_rows_do_not_discard_valid_evidence(tmp_path):
+    from dataclasses import replace
+
+    from app.pipeline.beacon import rank_beaconing
+    from app.pipeline.carve import CarveAccumulator
+    from app.pipeline.http_analysis import analyze_http
+    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.pipeline.tls_certs import Certificate, analyze_certificates
+    from app.pipeline.zeek_files import extract_file_hashes
+    from app.pipeline.zeek_notice import analyze_notices
+
+    src = "192.0.2.1"
+    dst = "198.51.100.2"
+    host_fields = {"ts": 1, "uid": "C123", "id.orig_h": src, "id.resp_h": dst}
+    flow = _flow(0) | {"count": 20, "pkt_times": list(range(0, 1200, 60)), "pkt_lens": [104] * 20}
+    beacon = json.loads(rank_beaconing([flow]).to_json(orient="records"))[0]
+    ssl = tmp_path / "ssl.log"
+    ssl.write_text(json.dumps(host_fields | {"ja3": "a" * 32, "id.orig_p": 12345, "id.resp_p": 443}) + "\n")
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl)})
+    ja3 = replace(ja3, records=[ja3.records[0], ja3.records[0] | {"src": {"unexpected": True}}])
+    tls = analyze_certificates(
+        extracted=[
+            Certificate(
+                serial="1",
+                subject_cn="Test",
+                subject_o="",
+                issuer_cn="Fixture CA",
+                issuer_o="",
+                not_before=None,
+                not_after=None,
+                fingerprint_sha256="a" * 64,
+                fingerprint_sha1="b" * 40,
+                src_ip=src,
+                dst_ip=dst,
+            )
+        ]
+    )
+    cert = tls["certificates"][0]
+    tls["certificates"].append(cert | {"server_observations": [{"server_ip": dst, "port": []}]})
+    http = analyze_http(pd.DataFrame([host_fields | {"host": dst, "method": "GET", "uri": "/"}]))
+    host = http["ip_literal_hosts"][0]
+    http["ip_literal_hosts"].append(host | {"uri": {"unexpected": True}})
+    notice = analyze_notices(pd.DataFrame([host_fields | {"note": "Scan::Port_Scan", "msg": "fixture"}]))
+    noticed = notice["notices"][0]
+    notice["notices"].append(noticed | {"count": False})
+    file = extract_file_hashes(pd.DataFrame([host_fields | {"fuid": "F1", "sha256": "a" * 64}]))["files"][0]
+    accumulator = CarveAccumulator(str(tmp_path))
+    accumulator.consume_line(f"1.25\t0\tapplication/octet-stream\t3\t616263\t{src}\t{dst}\n")
+    carved = accumulator.results[0]
+    result = PipelineResult(
+        tls_analysis=tls,
+        beacon_df_records=[beacon, beacon | {"score": "0.8"}],
+        http_analysis=http,
+        notice_analysis=notice,
+        zeek_file_hashes=[file, file | {"conn_uids": "C123"}],
+        carved_items=[carved, carved | {"tcp_stream": False}],
+    )
+    _publish_result(tmp_path, result, ja3, None)
+    fields, cleaned_ja3, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["warnings"] == ["parser_invalid_rows_dropped:7"]
+    assert cleaned_ja3.records == ja3.records[:1]
+    assert cleaned_ja3.coverage == "unavailable"
+    assert fields["tls_analysis"]["certificates"] == [cert]
+    assert fields["beacon_df_records"] == [beacon]
+    assert fields["http_analysis"]["ip_literal_hosts"] == [host]
+    assert fields["notice_analysis"]["notices"] == [noticed]
+    assert fields["zeek_file_hashes"] == [file]
+    assert fields["carved_items"] == [{key: value for key, value in carved.items() if key != "path"}]
+    assert fields["features"]["http_analysis"] == fields["http_analysis"]
+    assert fields["features"]["zeek_file_hashes"] == [file]
 
 
 def test_parser_timing_round_trips_through_validated_transfer(tmp_path):
@@ -98,6 +271,28 @@ def test_parser_timing_round_trips_through_validated_transfer(tmp_path):
     _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
     decoded, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
     assert decoded["capture_metrics"]["perf"] == result.capture_metrics["perf"]
+
+
+def test_recovered_split_checkpoints_merge_both_stage_timings(tmp_path):
+    from contextlib import ExitStack
+
+    from app.services.capture_job import PARSE_CHECKPOINTS, _collect_parser_result
+
+    not_run = Ja3Evidence([], {}, "not_run")
+    with ExitStack() as stack:
+        files = {}
+        for index, (stage, name) in enumerate(PARSE_CHECKPOINTS.items(), start=1):
+            timing = PerfCollector()
+            with timing.stage(stage) as sample:
+                sample.set_bytes(read=index)
+            result = PipelineResult(stages_run=[stage], capture_metrics={"perf": timing.to_block()})
+            _publish_result(tmp_path, result, not_run, None, name=name)
+            files[name] = stack.enter_context((tmp_path / name).open("rb"))
+        (fields, _, _), _ = _collect_parser_result(files)
+    assert fields["stages_run"] == ["pyshark_pass", "zeek"]
+    stages = fields["capture_metrics"]["perf"]["stages"]
+    assert stages["pyshark_pass"]["bytes_read"] == 1
+    assert stages["zeek"]["bytes_read"] == 2
 
 
 def test_result_checks_escaped_section_keys_before_decode(monkeypatch):
@@ -179,3 +374,38 @@ def test_isolated_yara_preserves_same_include_name_in_different_directories(tmp_
     result = scan_carved_files([{"path": str(artifact)}], [str(staged)], isolated_rules=True)
     assert result["rule_errors"] == ["bad"]
     assert {match["rule_name"] for row in result["results"] for match in row["matches"]} == {"left", "right"}
+
+
+@pytest.mark.skipif(not YARA_AVAILABLE, reason="YARA runtime required for rule compilation")
+def test_isolated_yara_resolves_repeated_include_spelling_at_three_levels(tmp_path):
+    source = tmp_path / "original"
+    (source / "sub" / "sub").mkdir(parents=True)
+    (source / "test.yar").write_text('include "sub/rules.inc"')
+    (source / "sub" / "rules.inc").write_text('include "sub/rules.inc"')
+    (source / "sub" / "sub" / "rules.inc").write_text('include "leaf.inc"')
+    (source / "sub" / "sub" / "leaf.inc").write_text("rule Nested { condition: filesize > 0 }")
+    staged = tmp_path / "staged"
+    assert _stage_rules(source, staged)[0]
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b"fixture")
+    original = scan_carved_files([{"path": str(artifact)}], [str(source)])
+    isolated = scan_carved_files([{"path": str(artifact)}], [str(staged)], isolated_rules=True)
+    assert isolated["warnings"] == []
+    assert isolated["matched"] == original["matched"] == 1
+    assert isolated["results"][0]["matches"][0]["rule_name"] == "Nested"
+
+
+@pytest.mark.skipif(not YARA_AVAILABLE, reason="YARA runtime required for rule compilation")
+def test_isolated_yara_rejects_canonical_cycle_without_rewriting_literals(tmp_path):
+    rules = tmp_path / "rules"
+    (rules / "sub").mkdir(parents=True)
+    (rules / "loop.yar").write_text('include "sub/loop.inc"')
+    (rules / "sub" / "loop.inc").write_text('include "../sub/loop.inc"')
+    (rules / "good.yar").write_text(
+        '/* include "absent.inc" */\nrule Good {\n strings: $a = /include "absent\\.inc"/\n condition: $a\n}\n'
+    )
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b'include "absent.inc"')
+    result = scan_carved_files([{"path": str(artifact)}], [str(rules)], isolated_rules=True)
+    assert result["rule_errors"] == ["loop"]
+    assert result["results"][0]["matches"][0]["rule_name"] == "Good"

@@ -643,9 +643,11 @@ The saved egress receipt records `capture_execution` as `container` or `in-proce
 Isolated jobs record the SHA-256 and byte count of the capture snapshot they
 parsed. The worker relays progress, preserves completed parsing evidence at a
 hard deadline, and periodically reconciles abandoned containers using deployment labels.
-The result transfer bounds bytes and record counts using the default 200,000-packet
-limit, per-flow sample limits, and Zeek row limits. An oversized result can fall
-back to an earlier valid checkpoint.
+The result transfer sizes its row budgets from the requested packet limit,
+the capture size, per-flow sample limits, and the Zeek analysis row limit.
+Detector rows that fail validation are omitted and counted in the analysis
+warnings. A result that exceeds the worker's memory budget can fall back to an
+earlier valid checkpoint.
 Raw Zeek logs are ephemeral. Saved analyses retain bounded previews and derived
 JA3 evidence.
 

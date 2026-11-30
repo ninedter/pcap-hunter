@@ -490,6 +490,8 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         assert baseline.correlations and baseline.attack_timeline
         assert baseline.session_artifacts["ja3_coverage"] == ja3_coverage
         assert baseline.session_artifacts["ja3_records"] == production_capture.ja3.records
+        if populated_osint:
+            assert baseline.capture_metrics["perf"]["stages"]["osint"]["partial"] is False
         for analysis in analyses[1:]:
             assert analysis.features["beacon_records"] == baseline.features["beacon_records"]
             assert analysis.osint == baseline.osint
@@ -499,8 +501,9 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
             assert analysis.session_artifacts["ja3_records"] == baseline.session_artifacts["ja3_records"]
             assert analysis.session_artifacts["ja3_analysis"] == baseline.session_artifacts["ja3_analysis"]
             assert analysis.session_artifacts["ja3_coverage"] == baseline.session_artifacts["ja3_coverage"]
-            assert {k: v for k, v in analysis.capture_metrics.items() if k != "egress"} == {
-                k: v for k, v in baseline.capture_metrics.items() if k != "egress"
+            # Runtime telemetry varies by worker and enabled stages.
+            assert {k: v for k, v in analysis.capture_metrics.items() if k not in {"egress", "perf"}} == {
+                k: v for k, v in baseline.capture_metrics.items() if k not in {"egress", "perf"}
             }
 
         rendered_html = []

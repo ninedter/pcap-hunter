@@ -9,7 +9,7 @@
 
 **PCAP Hunter** is an AI-enhanced threat hunting workbench that bridges manual packet analysis and automated security monitoring. It gives SOC analysts and threat hunters one place to ingest captures, follow the durable analysis pipeline, review findings, explore linked traffic visualizations, validate ATT&CK hypotheses, enrich indicators, and preserve case evidence.
 
-The latest workbench keeps the full packet-analysis depth of **Zeek**, **Tshark**, and **PyShark**, then adds an analyst-first interface for geographic flow aggregation, cross-filtered traffic views, evidence inventory, OSINT, reports, and optional **Large Language Model (LLM)** assistance. Deterministic evidence remains available even when an LLM or enrichment provider is unavailable.
+The latest workbench uses **Zeek** and **TShark** for packet analysis, then adds an analyst-first interface for geographic flow aggregation, cross-filtered traffic views, evidence inventory, OSINT, reports, and optional **Large Language Model (LLM)** assistance. Deterministic evidence remains available even when an LLM or enrichment provider is unavailable.
 
 ![PCAP Hunter v3 dashboard with privacy-safe destination labels](docs/images/workbench-v3/02-dashboard.png)
 
@@ -123,9 +123,10 @@ score, enrichment state, and WHOIS access.
 
 ### 8. Raw data — inspect the underlying evidence
 
-Flow, DNS, TLS, JA3/JA3S, Zeek, carved payload, and YARA datasets remain available
-with exact timestamps, capture lineage, protocol details, packet counts, and byte
-counts.
+Flow, DNS, TLS, JA3/JA3S, Zeek, carved payload metadata, and YARA datasets remain
+available with exact timestamps, capture lineage, protocol details, packet counts,
+and byte counts. With saved-case preservation enabled, raw Zeek logs remain for JA3
+reconstruction while per-run carved files become eligible for pruning after 7 days.
 
 ![Raw data workspace in PCAP Hunter v3](docs/images/workbench-v3/08-raw-data.png)
 
@@ -192,20 +193,20 @@ secrets stay write-only and are encrypted at rest.
 
 ### Multi-PCAP Batch Processing
 - **Multi-File Upload** — Upload and analyze multiple PCAP files simultaneously.
-- **Validated Streaming Intake** — `.pcap` and `.pcapng` uploads are written in bounded chunks, checked for file and batch limits, validated by magic bytes, and rolled back as a set after any failure.
+- **Validated Upload Intake** — Starlette buffers multipart uploads and spills large files to disk; the workbench then writes `.pcap` and `.pcapng` files in bounded chunks, checks file and batch limits, validates magic bytes, and removes saved files if the batch fails.
 - **Cross-File Correlation** — Detects shared IPs, domains, and JA3 fingerprints across files.
 - **Merged Dashboard** — Aggregated results with per-file detail cards and batch summary.
-- **Resource Limits** — Configurable limits: 1 GB per file, 50 files max, 5 GB total.
+- **Resource Limits** — 2 GiB per file by default (`PCAP_HUNTER_API_MAX_PCAP_BYTES`), 50 files, and 5 GiB per workbench batch. The browser reads these limits from the server.
 
 ### Concurrent Pipeline Execution
-- **PyShark + Zeek in parallel** — the two heaviest stages run concurrently via ThreadPoolExecutor.
+- **TShark field parsing + Zeek in parallel** — the two heaviest stages run concurrently via ThreadPoolExecutor.
 - **Four-way analysis fan-out** — after the parse join, DNS, TLS, beaconing, and HTTP carving all run concurrently.
-- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other; stale run dirs are pruned automatically after 7 days.
+- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other. Expired carved run dirs are pruned on the next carve run; Zeek run dirs are pruned on the next Zeek run only when saved-case preservation is off.
 - **Bounded subprocesses** — every external tool call (zeek, tshark counting/carving/TLS extraction) runs under an explicit timeout.
 - **Tshark `-c` optimization** — packet limit enforced at the tshark level for zero-waste I/O.
 
 ### Deep Packet Inspection & Flow Analysis
-- **Multi-Engine Pipeline**: PyShark for granular inspection, Tshark for high-speed statistics.
+- **Multi-Engine Pipeline**: TShark fields for granular packet inspection and Zeek for protocol logs.
 - **Protocol Parsing**: Automatically extracts metadata for HTTP, DNS, TLS/SSL, and SMB protocols.
 
 ### Zeek Integration
@@ -353,10 +354,12 @@ prototype-friendly-ui/
 9. **OSINT Enrichment** — Multi-provider reputation lookup
 10. **LLM Report Generation** — AI-powered threat synthesis
 
-Stages 2–3 (PyShark, Zeek) run in parallel; after that parse join, stages 4–7
+Stages 2–3 (TShark field parsing, Zeek) run in parallel; after that parse join, stages 4–7
 (DNS, TLS, beaconing, carving) run concurrently. Zeek and carve write into
 per-run output directories (`data/zeek|carved/<case>_<uuid8>/`) so concurrent
-runs never clobber each other; stale run dirs are pruned after 7 days.
+runs never clobber each other. Carved directories older than 7 days are pruned
+when carving next runs. Zeek directories follow the same rule only when
+`PCAP_HUNTER_PRESERVE_SAVED_DATA` is not set to `1`.
 
 ---
 
@@ -381,6 +384,20 @@ Compose notes:
 - `./data` is mounted into the container, so PCAPs, carved files, Zeek logs, and
   the case database live on the host. Put YARA rules under `./data/yara_rules`.
   Set `PCAP_HUNTER_DATA_BIND` to use a different host data directory.
+- The UI and API spool large multipart uploads in the disk-backed named volume
+  `pcap-hunter-upload-tmp`, mounted at `/app/upload-tmp`. The image creates this
+  private directory for uid 1000; the volume is independent of the `./data` bind
+  mount. Allow space for both the upload and its saved copy during intake. The
+  workbench accepts up to 2 GiB per file by default, 5 GiB per batch, and 50 files.
+- Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable the API's automatic
+  cleanup of saved captures and case data. It also preserves per-run Zeek logs
+  because reopened analyses and refreshed reports still read `ssl.log` for JA3.
+  Raw carved files can contain malware and accumulate in `./data/carved` until
+  the next carve run prunes directories older than 7 days, even with this flag
+  enabled. Without the flag, old Zeek run directories are pruned on the next
+  Zeek run too. Legacy loose files are outside run-directory pruning. Saved
+  analysis metadata remains in SQLite, but paths to removed carved files no
+  longer resolve. Zeek pruning will return once Phase 2 persists derived JA3.
 - API keys saved in the UI persist in the `pcap-hunter-home` volume, encrypted
   with a random key in the separate `pcap-hunter-config-keys` volume. On first
   start after upgrading, the application copies an existing key from the home
@@ -443,7 +460,7 @@ image ships a checksum-pinned Chrome Headless Shell, so this only concerns
 standalone installs.)
 
 Required Python packages are verified by name (streamlit,
-pandas, numpy, pyshark, scapy, openai, anthropic, requests, cryptography,
+pandas, numpy, openai, anthropic, requests, cryptography,
 plotly, kaleido, markdown, jinja2, fastapi, uvicorn); `weasyprint` and
 `yara-python` are checked as optional — the app degrades gracefully without
 them.
@@ -598,9 +615,9 @@ Check each provider's terms before use:
 | Fast flux | 10+ IPs | Minimum distinct IPs per domain |
 | Flow asymmetry | 10:1 + ≥1 MB | Exfil candidate threshold |
 | C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly match list |
-| PyShark limit | 200,000 packets | Deep-parse cap |
+| TShark field-parse limit | 200,000 packets | Deep-parse cap |
 | Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
-| Run-dir retention | 7 days | Per-run `data/zeek\|carved/` dirs pruned on the next run |
+| Run-dir retention | 7 days | Expired `data/carved/` run dirs are pruned on the next carve run; `data/zeek/` run dirs are pruned on the next Zeek run only without saved-case preservation |
 | Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
 
 ---
@@ -630,10 +647,9 @@ checksum-pinned upstream sources. Offline chart export uses a checksum-pinned
 Chrome Headless Shell bundle. Native versions, source URLs and hashes are in
 [`docker/native-components.json`](docker/native-components.json).
 
-`lxml` is compiled against the patched system XML library. Its upstream binary
-wheel would embed a separate older XML library. The image build checks both
-Python and TShark linkage, component minimum versions and removed package
-families with `docker/verify_runtime.py`. Runtime Python/test/build dependencies
+The image build checks TShark's linkage to the patched system XML library,
+component minimum versions and removed package families with
+`docker/verify_runtime.py`. Runtime Python/test/build dependencies
 have separate hash locks. Compilers and test dependencies stay outside runtime.
 
 CI scans the resolved runtime and retains a full scan, SBOM and native component
@@ -680,7 +696,7 @@ Container builds install only from three hash-pinned locks compiled by
 |------|---------------|---------|
 | `requirements.lock` | `requirements-runtime.txt` | runtime image |
 | `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` | test image, CI quick checks (Ruff) |
-| `requirements-build.lock` | `requirements-build.txt` | build stage only (compiling `lxml`) |
+| `requirements-build.lock` | `requirements-build.txt` | build tools and hash-pinned uv for CI lock checks |
 
 ```bash
 make lock         # after editing a requirements-*.txt range: recompile all three

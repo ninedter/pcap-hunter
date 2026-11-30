@@ -78,7 +78,7 @@ import worldGeography from "world-atlas/countries-110m.json";
 const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
 import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, jobOutcomeMessage, normalizeJobProgress, summarizeRunQueue, summarizeStageCoverage } from "./progress.js";
-import { MAX_CAPTURE_FILES, formatFileSize, validateCaptureFiles } from "./uploads.js";
+import { formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "./uploads.js";
 import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeMappedDestinations, describeRunSetup, summarizeIndicatorCount } from "./verdict.js";
 import { aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLabel, getMapAggregationLevel, getNextMapZoom } from "./mapAggregation.js";
 import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, formatTimelineTick, formatTrafficBytes, isCurrentRoute, isMultiDayTimeline } from "./dashboardFilters.js";
@@ -207,6 +207,7 @@ function Analyze({ onNavigate, workbench }) {
   const [files, setFiles] = useState([]);
   const [paths, setPaths] = useState([]);
   const [dragActive, setDragActive] = useState(false);
+  const uploadLimits = resolveCaptureLimits(workbench.upload_limits);
   const queueCount = files.length + paths.length;
   const runSetup = describeRunSetup(workbench.config, { includeLlm, totalStages: pipelineStages.length });
 
@@ -219,10 +220,10 @@ function Analyze({ onNavigate, workbench }) {
   };
 
   const addFiles = (selected) => {
-    const { accepted, message } = validateCaptureFiles(selected, files.map((row) => row.file));
+    const { accepted, message } = validateCaptureFiles(selected, files.map((row) => row.file), uploadLimits);
     setSubmitError(message);
     const rows = accepted.map((file) => ({ file, name: file.name, size: formatFileSize(file.size), state: "Ready" }));
-    if (rows.length) setFiles((current) => [...current, ...rows].slice(0, MAX_CAPTURE_FILES));
+    if (rows.length) setFiles((current) => [...current, ...rows].slice(0, uploadLimits.maxFiles));
   };
 
   // Without these handlers the browser navigates to a dropped file and the workbench is lost.
@@ -271,7 +272,7 @@ function Analyze({ onNavigate, workbench }) {
               <span className="upload-icon"><UploadSimple size={31} weight="duotone" /></span>
               <strong>{dragActive ? "Release to add these captures" : "Drop PCAP or PCAPNG files here"}</strong>
               <span>or choose multiple files from your computer</span>
-              <small>Up to 50 files · 1 GB each · 5 GB total</small>
+              <small>Up to {uploadLimits.maxFiles} files · {formatFileSize(uploadLimits.maxFileBytes)} each · {formatFileSize(uploadLimits.maxTotalBytes)} total</small>
             </button>
             <input className="visually-hidden" ref={inputRef} type="file" multiple accept=".pcap,.pcapng" onChange={(event) => { addFiles(event.target.files); event.target.value = ""; }} />
             <div className="path-input"><File size={19} /><input value={path} onChange={(event) => setPath(event.target.value)} placeholder="Or enter an allowed container path, e.g. /data/capture.pcap" /><button className="button secondary" disabled={!path.trim()} onClick={() => { const next = path.trim(); if (next && !paths.includes(next)) setPaths((current) => [...current, next].slice(0, 50)); setPath(""); }}>Add path</button></div>

@@ -1,0 +1,410 @@
+name: Release image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild (for example, v3.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# A manual retry must not race a tag push and replace its manifest.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      source-sha: ${{ steps.source.outputs.sha }}
+      image: ${{ steps.source.outputs.image }}
+    steps:
+      - name: Validate release tag
+        id: validate
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # SemVer release and prerelease tags are valid Docker tags; build metadata (+) is not.
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "Expected a vMAJOR.MINOR.PATCH release tag, optionally with a prerelease suffix" >&2
+            exit 1
+          fi
+          # A dispatch must run on that tag, so GitHub's provenance source matches the built source.
+          if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            echo "Run the workflow on the tag ref (gh workflow run release.yml --ref $RELEASE_TAG -f tag=$RELEASE_TAG)" >&2
+            exit 1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ steps.validate.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve immutable source and image
+        id: source
+        env:
+          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+          source_sha=$(git rev-parse HEAD)
+          test "$source_sha" = "$(git rev-parse "$EVENT_SHA^{commit}")"
+          # Docker image names must be lowercase, including an organization owner.
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pcap-hunter"
+          {
+            echo "sha=$source_sha"
+            echo "image=$image"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Native ${{ matrix.arch }} release
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
+          persist-credentials: false
+      - name: Reclaim unused hosted-runner SDK space for native builds
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          df -h /
+      - name: Record native runner identity
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.source-sha }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-evidence
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          uname -a > .ci-evidence/runner.txt
+          docker version >> .ci-evidence/runner.txt
+          git rev-parse HEAD > .ci-evidence/tested-commit.txt
+      - name: Set up native Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Size the Zeek source build to the runner
+        id: build-jobs
+        run: echo "zeek=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Build canonical test image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: test
+          tags: pcap-hunter:test
+          load: true
+          build-args: |
+            ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+          cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
+          cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
+      - name: Python checks and offline PDF/security tests
+        run: |
+          docker run --rm --network none --no-healthcheck \
+            -v "$GITHUB_WORKSPACE/.github/workflows/release.yml:/release.yml:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/release_tagging.py:/release-tagging.py:ro" \
+            -e PCAP_HUNTER_RELEASE_WORKFLOW=/release.yml \
+            -e PCAP_HUNTER_RELEASE_TAGGING=/release-tagging.py \
+            pcap-hunter:test
+      - name: Build frontend and test browser logic
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker buildx build --load --platform "$PLATFORM" --target web-builder -t pcap-hunter:web-test .
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/tests:/web/tests:ro" \
+            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/scripts:/web/scripts:ro" \
+            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/worker:/web/worker:ro" \
+            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/.openai:/web/.openai:ro" \
+            --entrypoint sh pcap-hunter:web-test -c 'npm run build && npm run test:ui && npm audit --omit=dev'
+      - name: Build runtime candidate
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+        run: |
+          # Match the test build arg so native layers are reused.
+          docker buildx build --load --platform "$PLATFORM" --target runtime \
+            --build-arg "ZEEK_BUILD_JOBS=$ZEEK_BUILD_JOBS" -t pcap-hunter:candidate .
+      - name: Real per-job filesystem, process and network isolation controls
+        run: |
+          socket_gid=$(stat -c '%g' /var/run/docker.sock)
+          docker run --rm --network none --group-add "$socket_gid" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -e PCAP_HUNTER_TEST_IMAGE=pcap-hunter:candidate \
+            --entrypoint python pcap-hunter:test tests/acceptance/worker_isolation.py
+      - name: Verify patched native and bundled components
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          test "$(docker image inspect pcap-hunter:candidate --format '{{.Os}}/{{.Architecture}}')" = "$PLATFORM"
+          docker image inspect pcap-hunter:candidate --format '{{.Id}}' > .ci-evidence/runtime-image.txt
+          docker run --rm --network none pcap-hunter:candidate python /usr/share/pcap-hunter/verify_runtime.py > .ci-evidence/native-runtime.json
+          cat .ci-evidence/native-runtime.json
+      - name: Actual offline parser, chart and PDF controls
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$GITHUB_WORKSPACE/tests/fixtures:/fixtures:ro" \
+            -v "$GITHUB_WORKSPACE/tests/acceptance/native_runtime.py:/native-runtime.py:ro" \
+            --entrypoint python pcap-hunter:candidate /native-runtime.py > .ci-evidence/native-controls.json
+          cat .ci-evidence/native-controls.json
+      - name: Scan resolved runtime and generate SBOM
+        run: |
+          set -euo pipefail
+          cp docker/native-components.json .ci-evidence/
+          TRIVY_IMAGE=aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" -v "$PWD/.ci-evidence:/results" "$TRIVY_IMAGE" image --scanners vuln,secret,misconfig --image-config-scanners misconfig,secret --format json --output /results/runtime-scan.json pcap-hunter:candidate
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" -v "$PWD/.ci-evidence:/results" "$TRIVY_IMAGE" image --format cyclonedx --output /results/sbom.json pcap-hunter:candidate
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 pcap-hunter:candidate
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners secret --exit-code 1 pcap-hunter:candidate
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners misconfig --image-config-scanners misconfig --severity HIGH,CRITICAL --exit-code 1 pcap-hunter:candidate
+      - name: Require complete release evidence
+        run: |
+          for file in runner.txt tested-commit.txt runtime-image.txt native-runtime.json native-controls.json runtime-scan.json sbom.json native-components.json; do
+            test -s ".ci-evidence/$file"
+          done
+          python3 -c 'import json; assert json.load(open(".ci-evidence/sbom.json"))["bomFormat"] == "CycloneDX"'
+          # actions/attest accepts a JSON SBOM up to 16 MiB; fail before publishing.
+          test "$(wc -c < .ci-evidence/sbom.json)" -le 16777216
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push tested image by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: runtime
+          build-args: |
+            ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+          cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+      - name: Confirm published bytes match tested candidate
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull "$IMAGE@$DIGEST"
+          test "$(docker image inspect "$IMAGE@$DIGEST" --format '{{.Id}}')" = "$(cat .ci-evidence/runtime-image.txt)"
+          echo "$DIGEST" > ".ci-evidence/digest-$ARCH.txt"
+      - name: Attest native image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Attest native CycloneDX SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: .ci-evidence/sbom.json
+          push-to-registry: true
+      - name: Upload platform digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-digest-${{ matrix.arch }}
+          path: .ci-evidence/digest-${{ matrix.arch }}.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain complete scan results including unfixed advisories
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-security-evidence-${{ matrix.arch }}
+          path: .ci-evidence/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Buildx for manifest creation
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Download platform digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - name: Create and verify staged multi-arch manifest
+        id: manifest
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+        run: |
+          set -euo pipefail
+          amd64=$(cat "$RUNNER_TEMP/digests/digest-amd64.txt")
+          arm64=$(cat "$RUNNER_TEMP/digests/digest-arm64.txt")
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$amd64" != "$arm64"
+          stage="staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx imagetools create --tag "$IMAGE:$stage" \
+            --metadata-file "$RUNNER_TEMP/index-metadata.json" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          index=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/index-metadata.json")
+          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]
+          staged=$(docker buildx imagetools inspect "$IMAGE:$stage" | awk '$1 == "Digest:" {print $2; exit}')
+          test "$staged" = "$index"
+          docker buildx imagetools inspect --raw "$IMAGE@$index" | jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+            [.manifests[] | select(.platform.os == "linux") | {arch: .platform.architecture, digest}] |
+            length == 2 and
+            any(.[]; .arch == "amd64" and .digest == $amd64) and
+            any(.[]; .arch == "arm64" and .digest == $arm64)
+          '
+          echo "digest=$index" >> "$GITHUB_OUTPUT"
+      - name: Attest multi-arch release provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  promote:
+    needs: [prepare, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    # One promotion lock for every release tag. Keep all queued releases so each
+    # version gets its own tag even when multiple native builds finish together.
+    concurrency:
+      group: pcap-hunter-ghcr-promotion
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Buildx for promotion
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Promote attested version tag
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DIGEST: ${{ needs.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # A single index source is copied byte-for-byte to the version tag.
+          docker buildx imagetools create --tag "$IMAGE:$TAG" \
+            --metadata-file "$RUNNER_TEMP/version-metadata.json" "$IMAGE@$DIGEST"
+          test "$(jq -r '."containerimage.descriptor".digest' "$RUNNER_TEMP/version-metadata.json")" = "$DIGEST"
+          actual=$(docker buildx imagetools inspect "$IMAGE:$TAG" | awk '$1 == "Digest:" {print $2; exit}')
+          test "$actual" = "$DIGEST"
+      - name: Read published version tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          owner_type=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.owner.type')
+          case "$owner_type" in
+            User) package_owner=users ;;
+            Organization) package_owner=orgs ;;
+            *) echo "Unexpected repository owner type: $owner_type" >&2; exit 1 ;;
+          esac
+          package_path="$package_owner/$GITHUB_REPOSITORY_OWNER/packages/container/pcap-hunter/versions?per_page=100"
+          # GHCR's package API may lag the just-promoted version tag briefly.
+          # Missing tag data must fail closed rather than move an alias backwards.
+          for attempt in 1 2 3 4 5 6; do
+            if gh api --paginate "$package_path" --jq '.[].metadata.container.tags[]?' > "$RUNNER_TEMP/published-tags.txt" \
+              && grep -Fxq "$TAG" "$RUNNER_TEMP/published-tags.txt"; then
+              exit 0
+            fi
+            if [[ "$attempt" == 6 ]]; then
+              echo "GHCR did not list the published version tag; aliases were not changed" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+      - name: Decide current stable aliases
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/release_tagging.py --candidate "$TAG" \
+            --published-tags-file "$RUNNER_TEMP/published-tags.txt" > "$RUNNER_TEMP/aliases.txt"
+      - name: Promote eligible aliases
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ needs.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mapfile -t aliases < "$RUNNER_TEMP/aliases.txt"
+          if ((${#aliases[@]} == 0)); then
+            echo "No moving alias is eligible for this release"
+            exit 0
+          fi
+          tags=()
+          for alias in "${aliases[@]}"; do
+            [[ "$alias" =~ ^([0-9]+\.[0-9]+|latest)$ ]]
+            tags+=(--tag "$IMAGE:$alias")
+          done
+          docker buildx imagetools create "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/aliases-metadata.json" "$IMAGE@$DIGEST"
+          test "$(jq -r '."containerimage.descriptor".digest' "$RUNNER_TEMP/aliases-metadata.json")" = "$DIGEST"
+          for alias in "${aliases[@]}"; do
+            actual=$(docker buildx imagetools inspect "$IMAGE:$alias" | awk '$1 == "Digest:" {print $2; exit}')
+            test "$actual" = "$DIGEST"
+          done

@@ -1,0 +1,50 @@
+# 安裝預先建置的 PCAP Hunter 映像檔
+
+以 `v` 開頭的發行標籤會發布一個同時支援 Linux amd64 與 arm64 的 GHCR 映像檔。發行流程會在原生架構的執行環境建置，執行與 CI 相同的容器驗收檢查，並在 Trivy 檢查通過後才發布。每個架構的映像檔都有 CycloneDX SBOM 簽章證明；多架構清單與各架構映像檔也都有 SLSA 來源證明。
+
+## 下載並啟動
+
+Compose 檔案與映像檔請使用相同的發行標籤。將 `vX.Y.Z` 換成已發布的標籤（可在 GitHub Releases 頁面查詢）。GHCR 套件必須設為公開，才能免登入下載；若首次發布後下載遭拒，請聯絡維護者將套件可見度設為公開。
+
+```bash
+git clone https://github.com/ninedter/pcap-hunter.git
+cd pcap-hunter
+git fetch --tags
+VERSION=vX.Y.Z
+git checkout "$VERSION"
+export PCAP_HUNTER_IMAGE="ghcr.io/ninedter/pcap-hunter:$VERSION"
+docker pull "$PCAP_HUNTER_IMAGE"
+docker compose pull
+docker compose up -d --no-build
+curl -fsS http://127.0.0.1:8501/healthz
+```
+
+開啟 <http://127.0.0.1:8501>。Compose 的 UI、API 與代理工作程序都使用 `PCAP_HUNTER_IMAGE`；之後執行 `docker compose` 時也要保留此環境變數。`--no-build` 可避免在本機編譯 Zeek 與 TShark。案件資料存放於 `./data`，已保存的設定存放於 `pcap-hunter-home` volume，加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume。備份或還原前請先停止 UI 與 API，並一併保存兩個 volume。
+
+在 Linux 上，代理工作程序需要 Docker socket 的群組 ID。若 socket 的群組不是 `0`，請在執行 `docker compose up` 前設定 `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)`。不使用代理工作程序時，仍可使用 UI。
+
+## 驗證已發布的映像檔
+
+安裝 Docker Buildx、`jq` 與 GitHub CLI（`gh`），並執行 `gh auth login`。如果 CLI 要求登入容器登錄服務，請參考 GitHub 的[簽章證明驗證說明](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)。
+
+```bash
+docker buildx imagetools inspect "$PCAP_HUNTER_IMAGE"
+gh attestation verify "oci://$PCAP_HUNTER_IMAGE" \
+  -R ninedter/pcap-hunter \
+  --signer-workflow ninedter/pcap-hunter/.github/workflows/release.yml
+
+for arch in amd64 arm64; do
+  digest=$(docker buildx imagetools inspect --raw "$PCAP_HUNTER_IMAGE" |
+    jq -r --arg arch "$arch" \
+      '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+  test "$digest" != null && test -n "$digest"
+  gh attestation verify "oci://ghcr.io/ninedter/pcap-hunter@$digest" \
+    -R ninedter/pcap-hunter \
+    --signer-workflow ninedter/pcap-hunter/.github/workflows/release.yml \
+    --predicate-type https://cyclonedx.org/bom
+done
+```
+
+第一個驗證指令檢查多架構清單的 SLSA 來源證明；迴圈則依各架構的 digest 驗證 CycloneDX SBOM 簽章證明。發行流程也會將每個架構的完整 SBOM 與 Trivy 結果保留為 Actions 成品 14 天。若要固定使用已檢查的清單，請將 `PCAP_HUNTER_IMAGE` 設為 `ghcr.io/ninedter/pcap-hunter@sha256:<清單 digest>`，再執行 `docker compose up -d --no-build`。
+
+穩定版若為最新的適用版本，會更新 `MAJOR.MINOR` 與 `latest` 別名；預覽版只會有完整的 `vMAJOR.MINOR.PATCH-後綴` 標籤。

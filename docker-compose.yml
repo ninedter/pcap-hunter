@@ -12,10 +12,12 @@ services:
       PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
       PCAP_HUNTER_PRESERVE_SAVED_DATA: "1"
       PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
+      TMPDIR: /app/upload-tmp
       PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL: "${PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL:-http://host.docker.internal:28765}"
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
+      - pcap-hunter-upload-tmp:/app/upload-tmp
       - pcap-hunter-home:/home/runner
       - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
     read_only: true
@@ -45,9 +47,11 @@ services:
       PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
       PCAP_HUNTER_PRESERVE_SAVED_DATA: "1"
       PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
+      TMPDIR: /app/upload-tmp
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
+      - pcap-hunter-upload-tmp:/app/upload-tmp
       - pcap-hunter-home:/home/runner
       - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
       - pcap-hunter-agent-input:/agent-inbox
@@ -100,6 +104,8 @@ services:
     restart: unless-stopped
 
 volumes:
+  # Initialized from the runtime image's uid-1000, mode-0700 directory.
+  pcap-hunter-upload-tmp:
   pcap-hunter-home:
   pcap-hunter-config-keys:
   pcap-hunter-agent-input:

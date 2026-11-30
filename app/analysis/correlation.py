@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
-from app.utils.common import is_public_ipv4
+from app.utils.network_utils import is_public_ip
 
 logger = logging.getLogger(__name__)
 
@@ -367,7 +367,7 @@ def correlate_indicators(
     results: list[CorrelationResult] = []
 
     # Correlate IPs
-    ips = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ipv4(ip)]
+    ips = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
     for ip in ips:
         signals = _collect_ip_signals(ip, osint, beacon_lookup, tls_lookup, yara_ips, asymmetry_lookup)
         if not signals:

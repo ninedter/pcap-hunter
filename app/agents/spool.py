@@ -18,6 +18,7 @@ from pathlib import Path
 
 from app.agents.provenance import selected_options
 from app.agents.registry import canonical, ensure_once
+from app.analysis.narrator import build_saved_findings
 from app.database.models import Analysis, JobStatus
 
 logger = logging.getLogger(__name__)
@@ -478,6 +479,16 @@ def collect(repo, now=None):
                 raise ValueError("invalid provenance")
             analysis_id = job.id + "_analysis"
             completed_at = completion_time(repo, analysis_id, job.case_id)
+            beacon_records = data.get("beacon_df_records") or []
+            if beacon_records:
+                data["features"]["beacon_records"] = beacon_records
+            correlations, attack_timeline = build_saved_findings(
+                features=data["features"],
+                beacon_records=beacon_records,
+                dns_analysis=data.get("dns_analysis"),
+                tls_analysis=data.get("tls_analysis"),
+                yara_results=data.get("yara_results"),
+            )
             analysis = Analysis(
                 id=analysis_id,
                 case_id=job.case_id,
@@ -493,10 +504,12 @@ def collect(repo, now=None):
                 yara_results=data.get("yara_results"),
                 attack_mapping=data.get("attack_mapping"),
                 capture_metrics=data.get("capture_metrics"),
+                correlations=correlations,
+                attack_timeline=attack_timeline,
                 session_artifacts={
                     "pipeline_stages": data.get("stages_run", []),
                     "pipeline_warnings": data.get("warnings", []),
-                    "beacon_records": data.get("beacon_df_records", []),
+                    "beacon_records": beacon_records,
                     "evidence_provenance": broker_provenance(job, opts, isolation, reported, completed_at),
                 },
             )

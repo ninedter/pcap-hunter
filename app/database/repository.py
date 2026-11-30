@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import sqlite3
 import threading
 import uuid
@@ -11,6 +12,8 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from app.database.models import (
     IOC,
@@ -99,6 +102,8 @@ class CaseRepository:
                     tls_json TEXT,
                     attack_mapping_json TEXT,
                     capture_metrics_json TEXT,
+                    correlations_json BLOB,
+                    attack_timeline_json BLOB,
                     session_artifacts_json TEXT,
                     report_updated_at TIMESTAMP
                 );
@@ -172,6 +177,8 @@ class CaseRepository:
                 ("analyses", "attack_mapping_json", "TEXT"),
                 ("analyses", "capture_metrics_json", "TEXT"),
                 ("analyses", "session_artifacts_json", "TEXT"),
+                ("analyses", "correlations_json", "BLOB"),
+                ("analyses", "attack_timeline_json", "BLOB"),
                 ("analyses", "report_updated_at", "TIMESTAMP"),
                 ("cases", "source", "TEXT DEFAULT 'ui'"),
                 ("jobs", "progress_percent", "INTEGER DEFAULT 0"),
@@ -606,6 +613,8 @@ class CaseRepository:
             tls_json = self._compress_json(analysis.tls_analysis) if analysis.tls_analysis else None
             attack_mapping_json = self._compress_json(analysis.attack_mapping) if analysis.attack_mapping else None
             capture_metrics_json = self._compress_json(analysis.capture_metrics) if analysis.capture_metrics else None
+            correlations_json = self._compress_json(analysis.correlations) if analysis.correlations else None
+            attack_timeline_json = self._compress_json(analysis.attack_timeline) if analysis.attack_timeline else None
             session_artifacts_json = (
                 self._compress_json(analysis.session_artifacts) if analysis.session_artifacts else None
             )
@@ -625,6 +634,8 @@ class CaseRepository:
                 tls_json,
                 attack_mapping_json,
                 capture_metrics_json,
+                correlations_json,
+                attack_timeline_json,
                 session_artifacts_json,
                 # Bound to the DO UPDATE branch only: a first insert leaves
                 # report_updated_at NULL ("no rewrite since analysis").
@@ -635,8 +646,9 @@ class CaseRepository:
                 INSERT INTO analyses
                 (id, case_id, pcap_path, pcap_hash, packet_count, analyzed_at,
                  features_json, osint_json, report_md, yara_json, dns_json, tls_json,
-                 attack_mapping_json, capture_metrics_json, session_artifacts_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 attack_mapping_json, capture_metrics_json, correlations_json,
+                 attack_timeline_json, session_artifacts_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     -- Evaluated against the pre-update row: the stamp moves only
                     -- when the narrative text actually changed.
@@ -658,6 +670,8 @@ class CaseRepository:
                     tls_json = excluded.tls_json,
                     attack_mapping_json = excluded.attack_mapping_json,
                     capture_metrics_json = excluded.capture_metrics_json,
+                    correlations_json = excluded.correlations_json,
+                    attack_timeline_json = excluded.attack_timeline_json,
                     session_artifacts_json = excluded.session_artifacts_json
                 """,
                 params,
@@ -969,6 +983,8 @@ class CaseRepository:
         tls_analysis = self._decompress_json(row.get("tls_json"))
         attack_mapping = self._decompress_json(row.get("attack_mapping_json"))
         capture_metrics = self._decompress_json(row.get("capture_metrics_json"))
+        correlations = self._decompress_json(row.get("correlations_json")) or []
+        attack_timeline = self._decompress_json(row.get("attack_timeline_json")) or []
         session_artifacts = self._decompress_json(row.get("session_artifacts_json"))
 
         if iocs is None:
@@ -990,6 +1006,8 @@ class CaseRepository:
             tls_analysis=tls_analysis,
             attack_mapping=attack_mapping,
             capture_metrics=capture_metrics,
+            correlations=correlations,
+            attack_timeline=attack_timeline,
             session_artifacts=session_artifacts,
             iocs=iocs,
             report_updated_at=report_updated_at if isinstance(report_updated_at, datetime) else None,
@@ -1023,11 +1041,28 @@ class CaseRepository:
             updated_at=updated_at,
         )
 
+    @staticmethod
+    def _strict_json_value(value: Any) -> Any:
+        """Convert non-finite and NumPy scalar values before strict JSON encoding."""
+        if isinstance(value, dict):
+            return {key: CaseRepository._strict_json_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [CaseRepository._strict_json_value(item) for item in value]
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.floating):
+            value = float(value)
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+
     def _compress_json(self, data: dict | list | None) -> bytes | None:
-        """Compress JSON data."""
+        """Compress JSON data using strict JSON numbers."""
         if data is None:
             return None
-        payload = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        payload = json.dumps(self._strict_json_value(data), separators=(",", ":"), allow_nan=False).encode("utf-8")
         return gzip.compress(payload, compresslevel=JSON_COMPRESSION_LEVEL, mtime=0)
 
     def _decompress_json(self, data: bytes | None) -> dict | list | None:

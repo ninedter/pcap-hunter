@@ -56,9 +56,9 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
 
     Mirrors the session keys the pipeline populates after a live run. Keys that
     are not persisted on Analysis (beacon_df, zeek_tables, carved files, JA3,
-    correlation/anomaly results) are reset instead of leaving stale data from a
-    previously analyzed capture. ATT&CK mapping and capture-quality metrics are
-    persisted when the analysis was saved. Dashboard filters are cleared because
+    anomaly results) are reset instead of leaving stale data from a previously
+    analyzed capture. Correlations, timeline, ATT&CK mapping and capture-quality
+    metrics are restored when they were saved. Dashboard filters are cleared because
     they reference IPs/time ranges from the prior capture and would otherwise
     filter the restored flows down to nothing.
 
@@ -100,7 +100,8 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
     st.session_state["carved"] = list(session_artifacts.get("carved") or [])
     # None (not []) so empty-state rendering says "not available — re-run", rather
     # than a false "ran clean" for results that simply weren't persisted.
-    st.session_state["correlations"] = None
+    st.session_state["correlations"] = analysis.correlations or None
+    st.session_state["attack_timeline"] = analysis.attack_timeline or []
     st.session_state["flow_asymmetry"] = None
     st.session_state["port_anomalies"] = None
     st.session_state["rdns_map"] = dict(session_artifacts.get("rdns_map") or {})
@@ -160,6 +161,25 @@ def _merge_yara_results(analyses: list[Analysis]) -> dict | None:
     return {"matches": matches, "per_file": per_file}
 
 
+def _batch_saved_timeline(analyses: list[Analysis]) -> list[dict]:
+    """Combine saved events chronologically, with untimed events last."""
+    from app.analysis.narrator import MAX_TIMELINE_EVENTS, parse_observed_time
+
+    severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    events = [event for analysis in analyses for event in analysis.attack_timeline or [] if isinstance(event, dict)]
+
+    def order(event: dict) -> tuple[bool, float, int]:
+        observed = parse_observed_time(event.get("timestamp")) if event.get("time_observed") is not False else None
+        return (
+            observed is None,
+            observed.timestamp() if observed is not None else 0,
+            severity_order.get(str(event.get("severity") or "").lower(), 5),
+        )
+
+    events.sort(key=order)
+    return events[:MAX_TIMELINE_EVENTS]
+
+
 def _current_session_artifacts() -> dict:
     """Capture the bounded evidence needed to reopen the current UI result."""
     zeek_tables = {}
@@ -183,26 +203,70 @@ def _current_session_artifacts() -> dict:
     }
 
 
+def _current_saved_findings() -> dict:
+    """Capture the live correlation verdicts and a durable attack timeline."""
+    from app.analysis.narrator import build_saved_findings
+
+    beacon_df = st.session_state.get("beacon_df")
+    beacon_records = (
+        json.loads(beacon_df.to_json(orient="records", date_format="iso"))
+        if isinstance(beacon_df, pd.DataFrame)
+        else []
+    )
+    correlations, attack_timeline = build_saved_findings(
+        features=st.session_state.get("features") or {},
+        osint=st.session_state.get("osint") or {},
+        beacon_records=beacon_records,
+        dns_analysis=st.session_state.get("dns_analysis"),
+        tls_analysis=st.session_state.get("tls_analysis"),
+        yara_results=st.session_state.get("yara_results"),
+    )
+    live = st.session_state.get("correlations")
+    if isinstance(live, list):
+        correlations = [item.to_dict() if hasattr(item, "to_dict") else item for item in live]
+    return {"correlations": correlations, "attack_timeline": attack_timeline}
+
+
 def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
     """Rebuild inexpensive cross-links after durable evidence is restored."""
     features = st.session_state.get("features") or {}
-    beacon_df = st.session_state.get("beacon_df")
+    saved_correlations = [item for analysis in analyses for item in analysis.correlations or []]
+    st.session_state["correlations"] = saved_correlations or None
+    st.session_state["flow_asymmetry"] = None
+    st.session_state["port_anomalies"] = None
     try:
         from app.analysis.correlation import correlate_indicators
         from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
 
-        st.session_state["correlations"] = correlate_indicators(
-            features=features,
-            osint=st.session_state.get("osint") or {},
-            beacon_df=beacon_df if isinstance(beacon_df, pd.DataFrame) else pd.DataFrame(),
-            dns_analysis=st.session_state.get("dns_analysis"),
-            tls_analysis=st.session_state.get("tls_analysis"),
-            yara_results=st.session_state.get("yara_results"),
-        )
         flows = features.get("flows") or []
         if flows:
             st.session_state["flow_asymmetry"] = detect_flow_asymmetry(flows)
             st.session_state["port_anomalies"] = detect_port_anomalies(flows)
+        rebuilt = []
+        for analysis in analyses:
+            if analysis.correlations:
+                continue
+            analysis_features = analysis.features or {}
+            analysis_flows = analysis_features.get("flows") or []
+            if len(analyses) == 1:
+                asymmetry = st.session_state["flow_asymmetry"] or []
+            else:
+                asymmetry = detect_flow_asymmetry(analysis_flows) if analysis_flows else []
+            artifacts = analysis.session_artifacts or {}
+            beacons = artifacts.get("beacon_records") or analysis_features.get("beacon_records") or []
+            rebuilt.extend(
+                correlate_indicators(
+                    features=analysis_features,
+                    osint=analysis.osint or {},
+                    beacon_df=pd.DataFrame.from_records(beacons),
+                    dns_analysis=analysis.dns_analysis,
+                    tls_analysis=analysis.tls_analysis,
+                    yara_results=analysis.yara_results,
+                    asymmetry_results=asymmetry,
+                )
+            )
+        if any(not analysis.correlations for analysis in analyses):
+            st.session_state["correlations"] = saved_correlations + rebuilt
     except Exception as exc:
         logger.warning("Could not rebuild restored correlations: %s", exc)
 
@@ -261,6 +325,7 @@ def restore_analyses_to_session(analyses: list[Analysis]) -> None:
     st.session_state["dns_analysis"] = batch_result.aggregated_dns
     st.session_state["tls_analysis"] = batch_result.aggregated_tls
     st.session_state["yara_results"] = _merge_yara_results(analyses)
+    st.session_state["attack_timeline"] = _batch_saved_timeline(analyses)
     st.session_state["carved"] = [item for result in batch_result.pcap_results for item in result.carved_items]
     st.session_state["__total_pkts"] = batch_result.correlation.total_packets
     st.session_state["pipeline_warnings"] = sorted(
@@ -818,6 +883,7 @@ def _quick_save_analysis():
         attack_mapping=attack_mapping,
         capture_metrics=st.session_state.get("capture_metrics"),
         session_artifacts=_current_session_artifacts(),
+        **_current_saved_findings(),
     )
 
     # Extract IOCs
@@ -857,6 +923,7 @@ def _add_current_analysis_to_case(case: Case):
         attack_mapping=attack_mapping,
         capture_metrics=st.session_state.get("capture_metrics"),
         session_artifacts=_current_session_artifacts(),
+        **_current_saved_findings(),
     )
 
     analysis.iocs = repo.extract_iocs(analysis)

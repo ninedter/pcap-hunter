@@ -17,24 +17,47 @@ logger = logging.getLogger(__name__)
 # Sources: abuse.ch, Salesforce JA3, MISP threat intel
 KNOWN_JA3_FINGERPRINTS = {
     # ==================== MALWARE ====================
-    # Cobalt Strike variants (C2 Framework)
+    # Windows 10 Schannel/socket ClientHello, not a malware family by itself.
+    # Salesforce JA3/JA3S (John Althouse): 72a589da… is this stack connecting to
+    # an IP, and a0e9f5d6… is the same stack connecting to a domain. Cobalt
+    # Strike Beacon, Metasploit Meterpreter, and ordinary Windows applications
+    # (including update-style clients) all use it. JA3 alone must not become an
+    # ATT&CK technique. The distinguishing Server Hellos are JA3S
+    # b742b407517bac9536a77a7b0fee28e9 (Cobalt Strike) and
+    # 70999de61602be74d4b25185843bd18e (Metasploit). Not Emotet
+    # (4d7a28d6f2263ed61de88ca66eb011e3) or Trickbot (6734f37431670b3ab4292b8f60f29984).
+    # https://engineering.salesforce.com/tls-fingerprinting-with-ja3-and-ja3s-247362855967/
     "72a589da586844d7f0818ce684948eea": {
-        "client": "Cobalt Strike",
-        "malware": True,
-        "severity": "critical",
-        "notes": "Cobalt Strike Beacon default profile",
+        "client": "shared by Cobalt Strike and Metasploit",
+        "malware": False,
+        "ambiguous": True,
+        "severity": "low",
+        "notes": (
+            "Windows 10 socket ClientHello to an IP address; shared by Cobalt Strike "
+            "Beacon, Metasploit Meterpreter, and legitimate Windows apps (Salesforce JA3/JA3S). "
+            "Suspicious only together with the matching C2 JA3S."
+        ),
     },
     "a0e9f5d64349fb13191bc781f81f42e1": {
-        "client": "Cobalt Strike",
-        "malware": True,
-        "severity": "critical",
-        "notes": "Cobalt Strike Beacon variant",
+        "client": "shared by Cobalt Strike and Metasploit",
+        "malware": False,
+        "ambiguous": True,
+        "severity": "low",
+        "notes": (
+            "Windows 10 socket ClientHello to a domain name; the Windows-update-style "
+            "form of the same stack (Salesforce JA3/JA3S). Suspicious only together "
+            "with the matching C2 JA3S."
+        ),
     },
+    # This hash is the Cobalt Strike JA3S (server), not a client fingerprint.
     "b742b407517bac9536a77a7b0fee28e9": {
-        "client": "Cobalt Strike",
-        "malware": True,
-        "severity": "critical",
-        "notes": "Cobalt Strike malleable C2 profile",
+        "client": "Cobalt Strike server",
+        "malware": False,
+        "severity": "low",
+        "notes": (
+            "Salesforce JA3/JA3S: Cobalt Strike Server Hello answering the Windows 10 "
+            "socket. Not a client JA3, so it does not by itself map to a technique."
+        ),
     },
     # Banking Trojans
     "6734f37431670b3ab4292b8f60f29984": {
@@ -43,11 +66,25 @@ KNOWN_JA3_FINGERPRINTS = {
         "severity": "critical",
         "notes": "Trickbot banking trojan",
     },
+    # Windows Schannel ClientHello shared with legitimate clients. Wden, curl
+    # with --ssl-no-revoke, and Invoke-WebRequest all produce it
+    # (https://www.lkoskela.fi/blog/2023-09-02-wden-windows-503/). NETRESEC
+    # saw the same hash on ordinary Windows applications and on IcedID, and
+    # says it cannot uniquely identify the malware
+    # (https://www.netresec.com/?page=Blog&month=2021-04&post=Analysing-a-malware-PCAP-with-IcedID-and-Cobalt-Strike-traff).
+    # Not Salesforce's Emotet hash (4d7a28d6f2263ed61de88ca66eb011e3). No JA3S
+    # in those sources separates the legitimate clients from the malware, so
+    # the hash alone must not become a technique.
     "3b5074b1b5d032e5620f69f9f700ff0e": {
-        "client": "Emotet",
-        "malware": True,
-        "severity": "critical",
-        "notes": "Emotet malware/loader",
+        "client": "shared by legitimate Windows clients",
+        "malware": False,
+        "ambiguous": True,
+        "severity": "low",
+        "notes": (
+            "Windows Schannel ClientHello also produced by Wden, curl, and "
+            "Invoke-WebRequest (L. Koskela; NETRESEC). Not a unique malware "
+            "fingerprint. Map a technique only when a corroborating JA3S is known."
+        ),
     },
     "51c64c77e60f3980eea90869b68c58a8": {
         "client": "Dridex",
@@ -68,11 +105,13 @@ KNOWN_JA3_FINGERPRINTS = {
         "notes": "IcedID/BokBot banking trojan",
     },
     # Remote Access Trojans (RAT)
+    # Salesforce JA3/JA3S: standard Tor client, paired with JA3S
+    # a95ca7eab4d47d051a5cd4fb7b6005dc. Not AsyncRAT.
     "e7d705a3286e19ea42f587b344ee6865": {
-        "client": "AsyncRAT",
-        "malware": True,
-        "severity": "critical",
-        "notes": "AsyncRAT remote access trojan",
+        "client": "Tor",
+        "malware": False,
+        "severity": "low",
+        "notes": "Standard Tor client (Salesforce JA3/JA3S). Not AsyncRAT.",
     },
     "05af1f5ca1b87cc9cc9b25185115607d": {
         "client": "Remcos RAT",
@@ -244,6 +283,35 @@ def lookup_ja3(ja3_hash: str) -> dict[str, Any] | None:
         return result
 
     return None
+
+
+# Server Hellos that separate the ambiguous Windows socket from ordinary Windows
+# traffic. Source: Salesforce JA3/JA3S, John Althouse.
+# https://engineering.salesforce.com/tls-fingerprinting-with-ja3-and-ja3s-247362855967/
+_AMBIGUOUS_JA3S = {
+    ("72a589da586844d7f0818ce684948eea", "b742b407517bac9536a77a7b0fee28e9"): "Cobalt Strike",
+    ("a0e9f5d64349fb13191bc781f81f42e1", "b742b407517bac9536a77a7b0fee28e9"): "Cobalt Strike",
+    ("72a589da586844d7f0818ce684948eea", "70999de61602be74d4b25185843bd18e"): "Metasploit",
+    ("a0e9f5d64349fb13191bc781f81f42e1", "70999de61602be74d4b25185843bd18e"): "Metasploit",
+}
+
+
+def corroborated_ja3_family(ja3_hash: str | None, ja3s_hash: str | None) -> str | None:
+    """Return the family when an ambiguous Windows JA3 meets its C2 JA3S.
+
+    The JA3 alone is also used by legitimate Windows software. Salesforce's
+    Cobalt Strike and Metasploit Server Hellos are the corroborating signal.
+
+    Args:
+        ja3_hash: Client fingerprint.
+        ja3s_hash: Server fingerprint from the same handshake, when one was observed.
+
+    Returns:
+        ``"Cobalt Strike"`` or ``"Metasploit"``, or None when the pair is not that signal.
+    """
+    if not isinstance(ja3_hash, str) or not isinstance(ja3s_hash, str):
+        return None
+    return _AMBIGUOUS_JA3S.get((ja3_hash.lower(), ja3s_hash.lower()))
 
 
 def extract_ja3_from_zeek(ssl_log_path: str | Path) -> pd.DataFrame:

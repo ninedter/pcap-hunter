@@ -122,3 +122,26 @@ def test_completed_job_restores_persisted_analysis(tmp_path, monkeypatch):
     assert run["loaded"] is True
     assert fake_st.session_state[bg.BACKGROUND_RUN_KEY]["loaded"] is True
     assert repo.get_case(case_id).status.value == "open"
+
+
+def test_background_queue_uses_default_worker_count_and_respects_env(tmp_path, monkeypatch):
+    seen: list[int] = []
+
+    class _FakeQueue:
+        def __init__(self, repo, max_workers=2, queue_depth=100):
+            seen.append(max_workers)
+
+    monkeypatch.setattr(bg, "get_background_repo", lambda: CaseRepository(db_path=str(tmp_path / "c.db")))
+    monkeypatch.setattr(bg, "InProcessJobQueue", _FakeQueue)
+    monkeypatch.setattr(bg, "default_worker_count", lambda: 1)
+
+    monkeypatch.delenv("PCAP_HUNTER_UI_WORKERS", raising=False)
+    bg.get_background_queue.cache_clear()
+    bg.get_background_queue()
+
+    monkeypatch.setenv("PCAP_HUNTER_UI_WORKERS", "3")
+    bg.get_background_queue.cache_clear()
+    bg.get_background_queue()
+    bg.get_background_queue.cache_clear()
+
+    assert seen == [1, 3]

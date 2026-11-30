@@ -10,8 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import plotly.graph_objects as go
-import pyshark
 
+from app.pipeline.pyshark_pass import parse_pcap_pyshark
 from app.pipeline.zeek import load_zeek_any, run_zeek
 from app.reports.chart_images import figure_to_data_uri
 from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
@@ -61,11 +61,9 @@ def probe():
         text=True,
     ).splitlines()
     assert len(frames) == 20
-    capture = pyshark.FileCapture(capture_path, keep_packets=False)
-    try:
-        assert next(iter(capture)).number == "1"
-    finally:
-        capture.close()
+    parsed = parse_pcap_pyshark(capture_path, limit_packets=None, phase=None, total_packets=len(frames))
+    assert parsed["parse_stats"]["lines_read"] == 20
+    assert parsed["parse_stats"]["error"] is None
     with tempfile.TemporaryDirectory() as directory:
         logs = run_zeek(capture_path, directory)
         assert "conn.log" in logs
@@ -88,7 +86,7 @@ def probe():
     assert Path(capture_path).is_file()
     return {
         "tshark_packets": len(frames),
-        "pyshark_pdml_xml": True,
+        "tshark_field_parser": True,
         "zeek_connections": connections,
         "offline_bar_and_geographic_png": True,
         "pdf_with_embedded_charts": True,

@@ -9,6 +9,7 @@ from pathlib import PurePath
 
 from app import config as C
 from app.analysis.flow_analysis import DIRECTION_OUTBOUND, classify_direction
+from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
 
 logger = logging.getLogger(__name__)
@@ -667,17 +668,23 @@ class ATTACKMapper:
         if not ja3_list:
             return techniques
 
-        # Known malicious JA3 patterns (subset for demonstration)
-        # In production, this would query a threat intel database
-        known_malware_ja3 = {
-            "72a589da586844d7f0818ce684948eea": "Emotet",
-            "a0e9f5d64349fb13191bc781f81f42e1": "TrickBot",
-        }
-
+        # Family labels come only from app.pipeline.ja3. A hash marked ambiguous
+        # is shared with legitimate clients, so it is never standalone malware.
+        # It maps to a technique only when corroborated_ja3_family knows the JA3S.
         for ja3 in ja3_list:
-            ja3_hash = ja3 if isinstance(ja3, str) else ja3.get("hash", "")
-            if ja3_hash in known_malware_ja3:
-                malware_name = known_malware_ja3[ja3_hash]
+            ja3s = ""
+            if isinstance(ja3, str):
+                ja3_hash = ja3
+            elif isinstance(ja3, dict):
+                ja3_hash = str(ja3.get("hash") or ja3.get("ja3") or "")
+                ja3s = str(ja3.get("ja3s") or "")
+            else:
+                continue
+            info = lookup_ja3(ja3_hash) if ja3_hash else None
+            if not info:
+                continue
+            if info.get("malware"):
+                malware_name = str(info.get("client") or "unknown malware")
                 techniques.append(
                     TechniqueMatch(
                         technique_id="T1071.001",
@@ -687,6 +694,22 @@ class ATTACKMapper:
                         evidence=[f"Known malware JA3 fingerprint detected: {malware_name}"],
                     )
                 )
+                continue
+            if not info.get("ambiguous"):
+                continue
+            family = corroborated_ja3_family(ja3_hash, ja3s)
+            if not family:
+                # Low-confidence overlap with legitimate Windows clients. No technique.
+                continue
+            techniques.append(
+                TechniqueMatch(
+                    technique_id="T1071.001",
+                    technique_name="Web Protocols",
+                    tactic="command-and-control",
+                    confidence=0.7,
+                    evidence=[f"Ambiguous Windows socket JA3 corroborated by JA3S as {family}"],
+                )
+            )
 
         return techniques
 

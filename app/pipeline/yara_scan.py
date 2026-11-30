@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app import config as C
+from app.services.paths import DataPaths
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -198,9 +199,15 @@ class YARAScanner:
             self._rules_dirs = [Path(d) for d in rules_dirs if Path(d).exists()]
         else:
             # Check default rule locations in priority order; use all that exist.
+            paths = DataPaths.resolve()
+            # Retain the old C.DATA_DIR monkeypatch point for callers/tests that
+            # have not moved to a per-process data-root setting yet.
+            rules_dir = (
+                DataPaths.resolve(root=C.DATA_DIR).yara_rules if C.DATA_DIR != C._DATA_PATHS.root else paths.yara_rules
+            )
             candidates = [
                 Path(__file__).parent.parent / "data" / "yara",
-                C.DATA_DIR / "yara_rules",
+                rules_dir,
             ]
             self._rules_dirs = [d for d in candidates if d.exists()]
 

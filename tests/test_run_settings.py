@@ -1,0 +1,178 @@
+"""Effective analysis settings must preserve explicit values and policy ceilings."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import UploadFile
+
+from app.services.settings import RunSettings, effective_option_snapshot, run_profile
+
+
+def test_explicit_zero_and_false_win_over_saved_and_environment():
+    settings = RunSettings.resolve(
+        explicit={"pyshark_packet_limit": 0, "osint_enabled": False, "do_zeek": False, "osint_top_n": 0},
+        saved={"cfg_pyshark_limit": 300, "cfg_osint_top_ips": 30, "cfg_do_zeek": True},
+        environ={"PCAP_HUNTER_PYSHARK_LIMIT": "500", "PCAP_HUNTER_OSINT_TOP_IPS": "70"},
+    )
+    assert settings.options.pyshark_packet_limit == 0
+    assert settings.options.osint_top_n == 0
+    assert settings.options.do_zeek is False
+    assert settings.options.osint_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("explicit", "policy", "expected_policy", "expected_osint"),
+    [
+        ({"egress_policy": "full", "osint_enabled": True}, "offline", "offline", False),
+        ({"egress_policy": "full", "osint_enabled": True}, "intel-only", "intel-only", True),
+        ({"egress_policy": "offline", "osint_enabled": True}, None, "offline", False),
+        ({"osint_enabled": True}, None, "intel-only", True),
+    ],
+)
+def test_case_policy_is_a_hard_ceiling(explicit, policy, expected_policy, expected_osint):
+    settings = RunSettings.resolve(explicit=explicit, saved={}, environ={}, policy=policy)
+    assert settings.egress_policy == expected_policy
+    assert settings.options.osint_enabled is expected_osint
+
+
+def test_agent_offline_run_does_not_depend_on_unrelated_llm_configuration():
+    settings = RunSettings.resolve(
+        explicit={"osint_enabled": False, "llm_enabled": False, "pyshark_packet_limit": 200000},
+        saved={"cfg_llm_provider": "invalid-old-value", "cfg_openai_base_url": "bad-url"},
+        environ={"OPENAI_API_KEY": "cloud-secret"},
+        policy="offline",
+    )
+    assert settings.egress_policy == "offline"
+    assert settings.options.osint_enabled is False
+    assert settings.options.llm_enabled is False
+    assert settings.llm.api_key is None
+
+
+def test_api_ingress_keeps_llm_opt_in_even_when_full_egress_is_selected(tmp_path, monkeypatch):
+    from app.api.routers import pcaps
+    from app.database.repository import CaseRepository
+    from app.security.egress import EgressPolicy
+
+    fixture = Path(__file__).parent / "fixtures" / "tiny.pcap"
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    submissions = []
+
+    class Queue:
+        def enqueue(self, submission):
+            submissions.append(submission)
+            return "j_api"
+
+    monkeypatch.setattr(pcaps, "get_queue", lambda: Queue())
+    monkeypatch.setattr(
+        pcaps,
+        "get_config_manager",
+        lambda: SimpleNamespace(load_saved=lambda: {"cfg_llm_enabled": True, "cfg_llm_provider": "bad-old-value"}),
+    )
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    upload = UploadFile(file=BytesIO(fixture.read_bytes()), filename="tiny.pcap")
+
+    asyncio.run(
+        pcaps.submit_pcap(
+            pcap=upload,
+            name="example",
+            tags=None,
+            severity_hint=None,
+            osint_enabled=None,
+            egress_policy=EgressPolicy.FULL,
+            pyshark_packet_limit=None,
+            _scope=None,
+            repo=repo,
+            settings=SimpleNamespace(max_pcap_bytes=1024 * 1024),
+        )
+    )
+    assert len(submissions) == 1
+    assert submissions[0].options["llm_enabled"] is False
+
+
+def test_environment_key_is_withheld_for_changed_origin():
+    settings = RunSettings.resolve(
+        explicit={"llm_enabled": True},
+        saved={"cfg_llm_provider": "openai", "cfg_openai_base_url": "https://proxy.example/v1"},
+        environ={"OPENAI_API_KEY": "environment-secret", "OPENAI_BASE_URL": "https://api.openai.com/v1"},
+    )
+    assert settings.llm.api_key is None
+    assert "llm_env_key_withheld_base_url_changed" in settings.warnings
+
+
+def test_stored_key_can_bind_to_its_saved_destination():
+    settings = RunSettings.resolve(
+        explicit={},
+        saved={
+            "cfg_llm_provider": "openai",
+            "cfg_openai_base_url": "https://proxy.example/v1",
+            "cfg_openai_cloud_key": "stored-secret",
+        },
+        environ={"OPENAI_API_KEY": "environment-secret"},
+    )
+    assert settings.llm.api_key == "stored-secret"
+
+
+def test_osint_key_shape_and_short_saved_key_fallback_match_worker():
+    settings = RunSettings.resolve(
+        explicit={"egress_policy": "intel-only"},
+        saved={"cfg_vt_key": "short", "cfg_otx_key": "saved-otx-key"},
+        environ={"VT_KEY": "environment-vt-key"},
+    )
+    assert settings.osint_keys == {"VT_KEY": "environment-vt-key", "OTX_KEY": "saved-otx-key"}
+
+
+def test_run_profile_is_stable_and_never_serializes_keys():
+    settings = RunSettings.resolve(
+        explicit={"pyshark_packet_limit": 0, "egress_policy": "full"},
+        saved={"cfg_llm_provider": "openai", "cfg_openai_cloud_key": "stored-secret", "cfg_vt_key": "vt-secret-key"},
+        environ={},
+    )
+    first = run_profile(settings, tool_versions={"zeek": "9.0.1", "tshark": "4.6.9"}, rules_sha256="abc")
+    second = run_profile(settings, tool_versions={"tshark": "4.6.9", "zeek": "9.0.1"}, rules_sha256="abc")
+    assert first == second
+    assert first["profile_sha256"] and len(first["profile_sha256"]) == 64
+    serialized = json.dumps(first)
+    assert "stored-secret" not in serialized
+    assert "vt-secret-key" not in serialized
+    assert first["pyshark_packet_limit"] == 0
+    snapshot = json.dumps(effective_option_snapshot(settings))
+    assert "stored-secret" not in snapshot
+    assert "vt-secret-key" not in snapshot
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        {"cfg_llm_provider": "bad-provider"},
+        {"cfg_llm_provider": "lmstudio", "cfg_openai_auth_mode": "subscription", "cfg_llm_endpoint": "bad-url"},
+        {"cfg_llm_provider": "openai", "cfg_openai_base_url": "https://key:secret@example.com/v1"},
+    ],
+)
+def test_invalid_provider_or_active_endpoint_fails_closed(saved):
+    with pytest.raises(ValueError):
+        RunSettings.resolve(explicit={}, saved=saved, environ={})
+
+
+def test_legacy_session_keeps_explicit_zero_limits(tmp_path, monkeypatch):
+    import streamlit as st
+
+    from app.ui.config_ui import init_config_defaults
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(config_path=tmp_path / "settings.json")
+    manager.set("cfg_pyshark_limit", 0)
+    manager.set("cfg_osint_top_ips", 0)
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    st.session_state.clear()
+    try:
+        init_config_defaults()
+        assert st.session_state["cfg_limit_packets"] == 0
+        assert st.session_state["cfg_osint_top_ips"] == 0
+    finally:
+        st.session_state.clear()

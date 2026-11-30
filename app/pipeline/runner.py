@@ -56,6 +56,7 @@ from app.pipeline.zeek import (
     run_zeek,
 )
 from app.security.egress import EgressPolicy
+from app.services.paths import DataPaths
 from app.threat_intel.attack_mapping import ATTACKMapper
 from app.utils.retention import carved_ttl_days
 from app.utils.string_utils import uniq_sorted
@@ -265,15 +266,16 @@ def run_pipeline(
     # Per-run output dirs: concurrent jobs (API queue, max_workers=2) must never
     # share Zeek/carve output or they clobber each other's fixed-name artifacts.
     run_id = _derive_run_id(case_id)
-    zeek_run_dir = C.ZEEK_DIR / run_id
-    carve_run_dir = C.CARVE_DIR / run_id
+    paths = DataPaths.resolve()
+    zeek_run_dir = paths.zeek_run(run_id)
+    carve_run_dir = paths.carved_run(run_id)
     # Saved analyses still re-read ssl.log for JA3 on reopen/report refresh.
     if options.do_zeek and os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") != "1":
-        _prune_stale_run_dirs(C.ZEEK_DIR, C.RUN_DIR_RETENTION_SECONDS)
+        _prune_stale_run_dirs(paths.zeek, C.RUN_DIR_RETENTION_SECONDS)
     if options.do_carve:
         carved_retention_seconds = _carved_run_retention_seconds()
         if carved_retention_seconds:
-            _prune_stale_run_dirs(C.CARVE_DIR, carved_retention_seconds)
+            _prune_stale_run_dirs(paths.carved, carved_retention_seconds)
 
     # Working state accumulated across stages — declared up front so analyzer
     # returns always have safe defaults even when their stage is skipped or fails.

@@ -20,6 +20,7 @@ import logging
 import os
 import pathlib
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -40,19 +41,43 @@ _STRING_FIELDS = ("model", "system_prompt", "prompt")
 def ensure_token(path: pathlib.Path) -> str:
     """Return the bridge token, creating a private (0600) token file when missing or empty."""
     path = pathlib.Path(path)
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        existing = ""
-    if existing:
-        return existing
+    if path.is_symlink():
+        raise ValueError("Bridge token path must not be a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = secrets.token_urlsafe(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow)
+    except FileNotFoundError:
+        fd = None
+    if fd is not None:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ValueError("Bridge token path must be a regular file")
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
+            else:
+                os.chmod(path, 0o600)
+            existing = fh.read().strip()
+            if existing:
+                return existing
+    flags = os.O_RDWR | os.O_CREAT | nofollow
+    with os.fdopen(os.open(path, flags, 0o600), "r+", encoding="utf-8") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError("Bridge token path must be a regular file")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fh.fileno(), 0o600)
+        else:
+            os.chmod(path, 0o600)
+        existing = fh.read().strip()
+        if existing:
+            return existing
+        token = secrets.token_urlsafe(32)
+        fh.seek(0)
+        fh.truncate()
         fh.write(token + "\n")
-    os.chmod(path, 0o600)  # O_CREAT mode is ignored when the file already existed
-    return token
+        fh.flush()
+        os.fsync(fh.fileno())
+        return token
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -199,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Host helper that lets Docker use your signed-in Claude Code / Codex.")
     parser.add_argument("--host", default=subscription_cli.BRIDGE_HOST_DEFAULT)
     parser.add_argument("--port", type=int, default=subscription_cli.BRIDGE_PORT_DEFAULT)
-    parser.add_argument("--token-file", default=subscription_cli.BRIDGE_TOKEN_FILE_DEFAULT)
+    parser.add_argument("--token-file", default=subscription_cli.bridge_token_file_default())
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -216,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     print(f"Subscription bridge listening on http://{args.host}:{server.server_address[1]}")
-    print(f"Token file: {token_path} (the workbench reads it from data/)")
+    print(f"Token file: {token_path}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

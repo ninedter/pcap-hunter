@@ -55,7 +55,7 @@ def bridge_token() -> str:
     token = os.getenv(BRIDGE_TOKEN_ENV, "").strip()
     if token:
         return token
-    path = os.getenv(BRIDGE_TOKEN_FILE_ENV) or subscription_cli.BRIDGE_TOKEN_FILE_DEFAULT
+    path = os.getenv(BRIDGE_TOKEN_FILE_ENV) or subscription_cli.bridge_token_file_default()
     try:
         with open(path, encoding="utf-8") as handle:
             return handle.read().strip()

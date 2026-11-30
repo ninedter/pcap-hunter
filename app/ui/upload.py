@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import BinaryIO, Iterable
 
 from app import config as C
+from app.services.paths import DataPaths
 from app.utils.common import ensure_dir
 from app.utils.pcap_validation import is_valid_pcap_magic
 
@@ -48,7 +49,7 @@ def _read_chunks(uploaded: BinaryIO) -> Iterable[bytes]:
 
 def save_uploaded_pcaps(
     uploaded_files: list[BinaryIO],
-    data_dir: pathlib.Path | str = C.DATA_DIR,
+    data_dir: pathlib.Path | str | None = None,
     *,
     timestamp: int | None = None,
     run_id: str | None = None,
@@ -63,7 +64,7 @@ def save_uploaded_pcaps(
     if not uploaded_files:
         return []
 
-    target_dir = pathlib.Path(data_dir).resolve()
+    target_dir = pathlib.Path(data_dir).resolve() if data_dir is not None else DataPaths.resolve().root
     ensure_dir(target_dir)
     ts = int(time.time()) if timestamp is None else timestamp
     token = run_id or uuid.uuid4().hex[:8]

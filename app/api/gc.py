@@ -7,9 +7,10 @@ import os
 import pathlib
 import shutil
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from app import config as C
+from app.api.feed import parse_feed_timestamp
 from app.api.settings import APISettings
 from app.database.repository import CaseRepository
 
@@ -36,7 +37,8 @@ def gc_sweep(
         "PCAP_HUNTER_CARVED_TTL_DAYS", getattr(settings, "artifact_ttl_days", C.CARVED_TTL_DAYS_DEFAULT)
     )
     cases_deleted = 0 if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1" else _gc_old_cases(repo, case_ttl)
-    pcaps_deleted = _gc_files(uploads_dir, capture_ttl)
+    protected_uploads = _active_capture_entries(repo, uploads_dir) if capture_ttl else None
+    pcaps_deleted = _gc_files(uploads_dir, capture_ttl, protected=protected_uploads)
     artifacts_deleted = _gc_files(artifacts_dir, carved_ttl)
     # Cached PDFs are derived artifacts — reaping them is safe because the report
     # route regenerates on demand (cache-miss triggers a fresh render).
@@ -74,16 +76,18 @@ def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
     """Delete expired saved cases after excluding recently active work."""
     if ttl_days == 0:
         return 0
-    cutoff = (datetime.now() - timedelta(days=ttl_days)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=ttl_days)).timestamp()
     conn = repo._get_conn()
     try:
+        conn.create_function("ph_gc_epoch", 1, _stored_epoch, deterministic=True)
         rows = conn.execute(
             """SELECT c.id FROM cases c
-               WHERE datetime(c.updated_at) < datetime(?)
+               WHERE ph_gc_epoch(c.updated_at) < ?
                  AND NOT EXISTS (SELECT 1 FROM analyses a WHERE a.case_id=c.id
-                                 AND datetime(a.analyzed_at) >= datetime(?))
+                                 AND (ph_gc_epoch(a.analyzed_at) IS NULL OR ph_gc_epoch(a.analyzed_at) >= ?))
                  AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.case_id=c.id
-                                 AND datetime(COALESCE(n.updated_at,n.created_at)) >= datetime(?))
+                                 AND (ph_gc_epoch(COALESCE(n.updated_at,n.created_at)) IS NULL
+                                      OR ph_gc_epoch(COALESCE(n.updated_at,n.created_at)) >= ?))
                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.case_id=c.id
                                  AND j.status IN ('queued','running'))""",
             (cutoff, cutoff, cutoff),
@@ -93,7 +97,34 @@ def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
     return sum(bool(repo.delete_case(row["id"])) for row in rows)
 
 
-def _gc_files(dir_path: pathlib.Path, ttl_days: int) -> int:
+def _stored_epoch(value: str | None) -> float | None:
+    """Normalize offset-aware and legacy local-naive database timestamps."""
+    parsed = parse_feed_timestamp(value)
+    return parsed.timestamp() if parsed is not None else None
+
+
+def _active_capture_entries(repo: CaseRepository, uploads_dir: pathlib.Path) -> set[pathlib.Path]:
+    """Find top-level upload entries still needed by queued or running jobs."""
+    root = uploads_dir.resolve()
+    conn = repo._get_conn()
+    try:
+        rows = conn.execute("SELECT pcap_path FROM jobs WHERE status IN ('queued','running')").fetchall()
+    finally:
+        conn.close()
+    protected: set[pathlib.Path] = set()
+    for row in rows:
+        if not row["pcap_path"]:
+            continue
+        try:
+            relative = pathlib.Path(row["pcap_path"]).resolve().relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if relative.parts:
+            protected.add(root / relative.parts[0])
+    return protected
+
+
+def _gc_files(dir_path: pathlib.Path, ttl_days: int, *, protected: set[pathlib.Path] | None = None) -> int:
     """Remove expired entries directly under ``dir_path``.
 
     Handles both loose files (legacy flat layout) and top-level per-run
@@ -106,7 +137,7 @@ def _gc_files(dir_path: pathlib.Path, ttl_days: int) -> int:
     count = 0
     for entry in dir_path.iterdir():
         try:
-            if entry.is_symlink():
+            if entry.is_symlink() or (protected and entry.resolve() in protected):
                 continue
             if entry.is_file() and entry.stat().st_mtime < cutoff:
                 entry.unlink()

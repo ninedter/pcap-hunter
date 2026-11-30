@@ -6,11 +6,12 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.api import app as api_app
+from app.api import gc
 from app.api.feed import IOCFilter, query_iocs
 from app.api.gc import gc_sweep
 from app.api.settings import APISettings
@@ -55,6 +56,37 @@ def test_gc_removes_old_pcap_files(tmp_path):
     assert stats["pcaps_deleted"] == 1
     assert not old.exists()
     assert fresh.exists()
+
+
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.RUNNING])
+def test_gc_keeps_expired_capture_needed_by_active_job(tmp_path, monkeypatch, status):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    needed = uploads / "needed.pcap"
+    needed.write_bytes(b"capture")
+    unused = uploads / "unused.pcap"
+    unused.write_bytes(b"capture")
+    old = (datetime.now() - timedelta(days=10)).timestamp()
+    for capture in (needed, unused):
+        os.utime(capture, (old, old))
+
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    case_id = repo.create_case(Case(title="queued analysis"))
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(needed)))
+    if status == JobStatus.RUNNING:
+        repo.update_job_status(job_id, status)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_TTL_DAYS", "1")
+
+    stats = gc_sweep(repo, _settings(tmp_path), uploads, tmp_path / "artifacts")
+
+    assert stats["pcaps_deleted"] == 1
+    assert needed.exists()
+    assert not unused.exists()
+
+    repo.update_job_status(job_id, JobStatus.DONE)
+    after_completion = gc_sweep(repo, _settings(tmp_path), uploads, tmp_path / "artifacts")
+    assert after_completion["pcaps_deleted"] == 1
+    assert not needed.exists()
 
 
 def test_gc_deletes_old_job_rows(tmp_path):
@@ -355,6 +387,32 @@ def test_gc_keeps_old_case_with_recent_analysis_or_active_job(tmp_path, monkeypa
     assert stats["cases_deleted"] == 0
     assert repo.get_case("recent-analysis") is not None
     assert repo.get_case("active-job") is not None
+
+
+def test_gc_compares_recent_utc_analysis_against_utc_cutoff(tmp_path, monkeypatch):
+    """An UTC+8 server must not expire a case with a 19-hour-old UTC analysis."""
+    utc_now = datetime.now(timezone.utc)
+
+    class UTCPlusEightClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return (utc_now + timedelta(hours=8)).replace(tzinfo=None)
+            return utc_now.astimezone(tz)
+
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    case_id = repo.create_case(Case(title="recent UTC analysis"))
+    repo.save_analysis(Analysis(case_id=case_id, pcap_path="capture.pcap", analyzed_at=utc_now - timedelta(hours=19)))
+    old_local = (utc_now - timedelta(days=3) + timedelta(hours=8)).replace(tzinfo=None)
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old_local.isoformat(), case_id))
+
+    monkeypatch.setattr(gc, "datetime", UTCPlusEightClock)
+    monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "1")
+    stats = gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", tmp_path / "carved")
+
+    assert stats["cases_deleted"] == 0
+    assert repo.get_case(case_id) is not None
 
 
 def test_api_gc_loop_still_sweeps_raw_files_when_cases_are_preserved(tmp_path, monkeypatch):

@@ -24,6 +24,7 @@ from app import config as C
 from app.database.models import Job, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
+from app.utils.config_manager import usable_stored_provider_key
 from app.utils.network_utils import bulk_resolve_ips, is_public_ip, pick_top_public_ips
 
 if TYPE_CHECKING:
@@ -162,12 +163,16 @@ def _load_osint_keys() -> dict[str, str]:
     except Exception:
         logger.info("ConfigManager unavailable; falling back to env keys only")
 
+    def stored_or_env(cfg_key: str, env_name: str) -> str:
+        # A legacy 1–7 character secret is unset, so the environment can still win.
+        return usable_stored_provider_key(cfg_key, saved.get(cfg_key)) or os.getenv(env_name, "")
+
     keys = {
-        "OTX_KEY": saved.get("cfg_otx_key") or os.getenv("OTX_KEY", ""),
-        "VT_KEY": saved.get("cfg_vt_key") or os.getenv("VT_KEY", ""),
-        "ABUSEIPDB_KEY": saved.get("cfg_abuseipdb_key") or os.getenv("ABUSEIPDB_KEY", ""),
-        "GREYNOISE_KEY": saved.get("cfg_greynoise_key") or os.getenv("GREYNOISE_KEY", ""),
-        "SHODAN_KEY": saved.get("cfg_shodan_key") or os.getenv("SHODAN_KEY", ""),
+        "OTX_KEY": stored_or_env("cfg_otx_key", "OTX_KEY"),
+        "VT_KEY": stored_or_env("cfg_vt_key", "VT_KEY"),
+        "ABUSEIPDB_KEY": stored_or_env("cfg_abuseipdb_key", "ABUSEIPDB_KEY"),
+        "GREYNOISE_KEY": stored_or_env("cfg_greynoise_key", "GREYNOISE_KEY"),
+        "SHODAN_KEY": stored_or_env("cfg_shodan_key", "SHODAN_KEY"),
     }
     return {k: v for k, v in keys.items() if v}
 
@@ -465,16 +470,26 @@ def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool, str]:
         model = str(saved.get(model_key) or "") if model_key in explicit else ""
     elif provider == llm_providers.PROVIDER_OPENAI:
         base_url = _saved_or_env(saved, explicit, "cfg_openai_base_url", "OPENAI_BASE_URL", "")
-        api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_openai_cloud_key"))
+        api_key, withheld = resolve_llm_api_key(
+            provider,
+            base_url,
+            usable_stored_provider_key("cfg_openai_cloud_key", saved.get("cfg_openai_cloud_key")),
+        )
         model = _saved_or_env(saved, explicit, "cfg_openai_model", "OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT)
     elif provider == llm_providers.PROVIDER_ANTHROPIC:
         base_url = ""
-        api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_anthropic_key"))
+        api_key, withheld = resolve_llm_api_key(
+            provider,
+            base_url,
+            usable_stored_provider_key("cfg_anthropic_key", saved.get("cfg_anthropic_key")),
+        )
         model = _saved_or_env(saved, explicit, "cfg_anthropic_model", "ANTHROPIC_MODEL", C.ANTHROPIC_MODEL_DEFAULT)
     else:
         # default_llm_base_url already applies LMSTUDIO_BASE_URL when the endpoint was not saved.
         base_url = _saved_or_env(saved, explicit, "cfg_llm_endpoint", None, default_llm_base_url(provider))
-        api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_openai_key"))
+        api_key, withheld = resolve_llm_api_key(
+            provider, base_url, usable_stored_provider_key("cfg_openai_key", saved.get("cfg_openai_key"))
+        )
         model = _saved_or_env(saved, explicit, "cfg_llm_model", "LMSTUDIO_MODEL", C.LM_MODEL)
     if withheld:
         logger.warning(

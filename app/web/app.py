@@ -51,7 +51,12 @@ from app.llm.subscription_cli import (
     SubscriptionCliError,
     validate_model,
 )
-from app.utils.config_manager import MIN_PROVIDER_KEY_LENGTH, SENSITIVE_KEYS, get_config_manager
+from app.utils.config_manager import (
+    MIN_PROVIDER_KEY_LENGTH,
+    SENSITIVE_KEYS,
+    get_config_manager,
+    usable_stored_provider_key,
+)
 from app.utils.geo_data import get_cities, get_continents, get_countries, get_location_details
 from app.utils.network_utils import _validate_domain, get_whois_info, is_public_ipv4
 from app.web.agent_routes import router as local_agent_router
@@ -783,7 +788,10 @@ def create_app() -> FastAPI:
         if provider == "lmstudio":
             base_url = _draft_value(payload, "base_url", saved.get("cfg_llm_endpoint"))
             api_key = _destination_key(
-                payload, saved.get("cfg_openai_key"), base_url, str(saved.get("cfg_llm_endpoint") or "")
+                payload,
+                usable_stored_provider_key("cfg_openai_key", saved.get("cfg_openai_key")),
+                base_url,
+                str(saved.get("cfg_llm_endpoint") or ""),
             )
             if not base_url:
                 raise HTTPException(status_code=422, detail="llm_base_url_required")
@@ -797,7 +805,7 @@ def create_app() -> FastAPI:
             base_url = _validated_model_base_url(base_url or "https://api.openai.com/v1")
             api_key = _destination_key(
                 payload,
-                saved.get("cfg_openai_cloud_key"),
+                usable_stored_provider_key("cfg_openai_cloud_key", saved.get("cfg_openai_cloud_key")),
                 base_url,
                 str(saved.get("cfg_openai_base_url") or "https://api.openai.com/v1"),
             )
@@ -809,7 +817,11 @@ def create_app() -> FastAPI:
         else:
             # Anthropic's official SDK does not accept a user supplied base URL.
             base_url = ""
-            api_key = _draft_value(payload, "api_key", saved.get("cfg_anthropic_key"))
+            api_key = _draft_value(
+                payload,
+                "api_key",
+                usable_stored_provider_key("cfg_anthropic_key", saved.get("cfg_anthropic_key")),
+            )
             api_key = resolve_llm_api_key(provider, base_url, api_key)[0]
             if not api_key:
                 raise HTTPException(status_code=422, detail="anthropic_api_key_required")

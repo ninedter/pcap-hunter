@@ -142,6 +142,45 @@ class TestJResponseClassification:
         assert secret not in result["_error"]
         assert "***" in result["_error"]
 
+    def test_stored_two_character_vt_key_never_reaches_the_provider(self, tmp_path, monkeypatch, caplog):
+        """A legacy cfg_vt_key of 'AB' is unset for provider use and is not logged."""
+        from app.api.queue import _load_osint_keys
+        from app.pipeline.osint import _query_provider
+        from app.utils import config_manager as config_manager_module
+        from app.utils.config_manager import ConfigManager
+
+        config_manager_module._UNUSABLE_PROVIDER_KEYS_WARNED.clear()
+        manager = ConfigManager(tmp_path / "settings.json")
+        manager.set("cfg_vt_key", "AB")
+        monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+        monkeypatch.delenv("VT_KEY", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="app.utils.config_manager"):
+            keys = _load_osint_keys()
+            again = _load_osint_keys()
+        assert "AB" not in keys.values()
+        assert "AB" not in again.values()
+        assert "VT_KEY" not in keys
+        assert "AB" not in caplog.text
+        warnings = [
+            record
+            for record in caplog.records
+            if record.levelno >= logging.WARNING and "cfg_vt_key" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+
+        with patch("app.pipeline.osint._j", side_effect=AssertionError("provider was called")):
+            result, cached = _query_provider(
+                "8.8.8.8",
+                "vt_ip",
+                "VT_KEY",
+                keys,
+                "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8",
+                headers={"x-apikey": "__KEY__"},
+            )
+        assert result is None
+        assert cached is False
+
     def test_three_character_header_key_is_redacted_in_the_stored_result(self):
         """A stored 3-character header secret must not survive into the provider result."""
         secret = "ABC"

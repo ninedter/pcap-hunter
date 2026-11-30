@@ -212,6 +212,71 @@ def test_legacy_streamlit_save_keeps_a_provider_the_user_already_set(manager, mo
         st.session_state.clear()
 
 
+def test_legacy_save_does_not_pin_environment_seeded_credentials(manager, monkeypatch):
+    """An unrelated legacy save must not freeze keys that init copied from the environment.
+
+    Reviewer probe: empty config, LLM_PROVIDER and OPENAI_API_KEY set, plus VT_KEY.
+    After init and a save that only changes the OSINT limit, rotating those env
+    vars still wins.
+    """
+    import streamlit as st
+
+    from app.api.queue import _load_osint_keys
+    from app.ui.config_ui import init_config_defaults, save_config
+
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "env-openai-key-1")
+    monkeypatch.setenv("VT_KEY", "vt-env-key-1")
+    st.session_state.clear()
+    try:
+        init_config_defaults()
+        seeded = st.session_state.get("_env_seeded_keys")
+        assert isinstance(seeded, dict)
+        assert "cfg_openai_api_key" in seeded
+        assert "cfg_vt" in seeded
+        st.session_state["cfg_osint_top_ips"] = 10
+
+        assert save_config() is True
+        assert manager.load()["cfg_osint_top_ips"] == 10
+        assert "cfg_openai_cloud_key" not in manager.explicit_keys()
+        assert "cfg_vt_key" not in manager.explicit_keys()
+        assert "cfg_llm_provider" not in manager.explicit_keys()
+
+        monkeypatch.setenv("OPENAI_API_KEY", "rotated-openai-key-2")
+        monkeypatch.setenv("VT_KEY", "vt-env-key-2")
+        provider, _base, api_key = _load_llm_settings()[:3]
+        assert provider == "openai"
+        assert api_key == "rotated-openai-key-2"
+        assert _load_osint_keys()["VT_KEY"] == "vt-env-key-2"
+        stored = manager.config_path.read_text()
+        assert "env-openai-key-1" not in stored
+        assert "vt-env-key-1" not in stored
+    finally:
+        st.session_state.clear()
+
+
+def test_legacy_save_keeps_a_key_the_user_changed_away_from_the_env_seed(manager, monkeypatch):
+    import streamlit as st
+
+    from app.ui.config_ui import init_config_defaults, save_config
+
+    monkeypatch.setattr("app.ui.config_ui.get_config_manager", lambda: manager)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "env-openai-key-1")
+    st.session_state.clear()
+    try:
+        init_config_defaults()
+        st.session_state["cfg_openai_api_key"] = "user-typed-key-1"
+        assert save_config() is True
+        assert "cfg_openai_cloud_key" in manager.explicit_keys()
+
+        monkeypatch.setenv("OPENAI_API_KEY", "rotated-openai-key-2")
+        assert _load_llm_settings()[2] == "user-typed-key-1"
+    finally:
+        st.session_state.clear()
+
+
 def test_legacy_save_rejects_a_provider_key_shorter_than_8_characters(manager, monkeypatch):
     import streamlit as st
 

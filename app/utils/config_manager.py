@@ -38,6 +38,8 @@ _EXPLICIT_RECORD = "_explicit_keys"
 _MISSING = object()
 # Provider API keys shorter than this are rejected at both settings saves.
 MIN_PROVIDER_KEY_LENGTH = 8
+# Setting names already reported as too short to send. One warning per name.
+_UNUSABLE_PROVIDER_KEYS_WARNED: set[str] = set()
 
 # Default configuration values
 DEFAULT_CONFIG = {
@@ -76,6 +78,38 @@ def _values_match(left: Any, right: Any) -> bool:
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left == right
     return type(left) is type(right) and left == right
+
+
+def usable_stored_provider_key(key: str, value: Any) -> str:
+    """Return a stored provider key that is long enough to send.
+
+    Legacy files can still hold a 1–7 character secret. Those values stay in
+    ``load()`` but are unset for provider calls, so they are never placed on a
+    request or copied into an error string. Empty and whitespace stay unset
+    without a warning. The warning names the setting and is logged once per
+    key name.
+
+    Args:
+        key: Config setting name, used only in the warning.
+        value: Stored secret. The secret itself is not logged.
+
+    Returns:
+        The stripped key, or ``""`` when it is missing or shorter than
+        ``MIN_PROVIDER_KEY_LENGTH``.
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return ""
+    if len(text) >= MIN_PROVIDER_KEY_LENGTH:
+        return text
+    if key not in _UNUSABLE_PROVIDER_KEYS_WARNED:
+        _UNUSABLE_PROVIDER_KEYS_WARNED.add(key)
+        logger.warning(
+            "Ignoring stored %s: provider API keys shorter than %s characters are unset",
+            key,
+            MIN_PROVIDER_KEY_LENGTH,
+        )
+    return ""
 
 
 class ConfigManager:

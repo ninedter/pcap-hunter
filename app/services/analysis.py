@@ -12,6 +12,9 @@ from app.analysis.flow_analysis import detect_flow_asymmetry
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
 from app.database.models import Analysis
+from app.detectors.profiles import load_detection_profile
+from app.detectors.registry import DetectionContext, run_detectors
+from app.pipeline.ja3 import populate_ja3_artifacts
 from app.threat_intel.attack_mapping import ATTACKMapper
 
 if TYPE_CHECKING:
@@ -36,6 +39,8 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         The saved analysis, including its repository-assigned ID.
     """
     features = dict(source.features or {})
+    profile = load_detection_profile(source.detection_profile)
+    populate_ja3_artifacts(features, source.ja3.records)
     beacons = list(source.beacon_records or [])
     features["beacon_records"] = beacons
     osint = dict(source.osint or {})
@@ -43,7 +48,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     flows = features.get("flows") or []
 
     try:
-        asymmetry = detect_flow_asymmetry(flows) if flows else []
+        asymmetry = detect_flow_asymmetry(flows, profile=profile) if flows else []
         correlations = [
             result.to_dict()
             for result in correlate_indicators(
@@ -112,6 +117,22 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     if provenance is not None and isinstance(provenance.get("egress"), dict):
         metrics["egress"] = provenance["egress"]
 
+    findings, detector_versions = run_detectors(
+        DetectionContext(
+            features=features,
+            dns=source.dns_analysis,
+            tls=source.tls_analysis,
+            beacons=beacons,
+            yara=source.yara_results,
+            osint=osint,
+            correlations=correlations,
+            asymmetry=asymmetry,
+            ja3_records=source.ja3.records,
+            zeek_tables=source.zeek_tables,
+            profile=profile,
+        )
+    )
+
     if source.ja3.coverage not in {"complete", "not_run", "unavailable"}:
         raise ValueError("invalid JA3 coverage")
     artifacts = {
@@ -151,6 +172,9 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         correlations=correlations,
         attack_timeline=timeline,
         session_artifacts=artifacts,
+        findings=findings,
+        detector_versions=detector_versions,
+        detection_profile_hash=profile.sha256,
         **kwargs,
     )
     analysis.iocs = repo.extract_iocs(analysis)

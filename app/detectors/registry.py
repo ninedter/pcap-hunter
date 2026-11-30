@@ -1,0 +1,416 @@
+"""Adapters that expose current detector outputs as stable Finding records."""
+
+from __future__ import annotations
+
+import ipaddress
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from app.contracts.findings import EvidenceRef, Finding
+from app.detectors.profiles import DetectionProfile, load_detection_profile
+from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
+from app.pipeline.tls_certs import certificate_alerts_from_analysis
+
+
+@dataclass(frozen=True)
+class DetectionContext:
+    """Saved stage outputs consumed by registry adapters without rerunning tools."""
+
+    features: dict[str, Any]
+    dns: dict[str, Any] | None = None
+    tls: dict[str, Any] | None = None
+    beacons: list[dict[str, Any]] = field(default_factory=list)
+    yara: dict[str, Any] | None = None
+    osint: dict[str, Any] | None = None
+    correlations: list[dict[str, Any]] | None = None
+    asymmetry: list[Any] = field(default_factory=list)
+    ja3_records: list[dict[str, Any]] = field(default_factory=list)
+    zeek_tables: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    profile: DetectionProfile = field(default_factory=load_detection_profile)
+
+
+class Detector(Protocol):
+    """A deterministic, versioned adapter over already produced stage evidence."""
+
+    name: str
+    version: str
+    inputs: tuple[str, ...]
+
+    def run(self, ctx: DetectionContext) -> list[Finding]: ...
+
+
+@dataclass(frozen=True)
+class _Adapter:
+    name: str
+    version: str
+    inputs: tuple[str, ...]
+    function: Callable[[DetectionContext], list[Finding]]
+
+    def run(self, ctx: DetectionContext) -> list[Finding]:
+        return self.function(ctx)
+
+
+_REGISTRY: dict[str, Detector] = {}
+
+
+def register(detector: Detector) -> Detector:
+    """Register one unique detector name for finalization and plugin callers."""
+    if detector.name in _REGISTRY:
+        raise ValueError(f"Duplicate detector: {detector.name}")
+    _REGISTRY[detector.name] = detector
+    return detector
+
+
+def registered_detectors() -> Mapping[str, Detector]:
+    return dict(_REGISTRY)
+
+
+def run_detectors(ctx: DetectionContext) -> tuple[list[Finding], dict[str, str]]:
+    """Adapt every available stage output and return findings plus version map."""
+    findings: dict[str, Finding] = {}
+    versions = {}
+    for name, detector in _REGISTRY.items():
+        versions[name] = detector.version
+        for finding in detector.run(ctx):
+            if finding.detector != name:
+                raise ValueError(f"Detector {name} produced a foreign finding")
+            findings[finding.id] = finding
+    return list(findings.values()), versions
+
+
+def _finding(
+    name: str,
+    key: dict[str, Any],
+    *,
+    category: str,
+    severity: str,
+    confidence: float,
+    title: str,
+    summary: str,
+    entities: dict[str, list[str]],
+    ref: EvidenceRef,
+    techniques: list[str] | None = None,
+) -> Finding:
+    return Finding.create(
+        detector=name,
+        detector_version=_REGISTRY[name].version,
+        key=key,
+        category=category,
+        severity=severity,
+        confidence=max(0.0, min(1.0, confidence)),
+        title=title,
+        summary=summary,
+        entities=entities,
+        evidence_refs=[ref],
+        mitre_techniques=techniques or [],
+    )
+
+
+def _dns_rows(ctx: DetectionContext, source: str, flag: str, detector: str, title: str) -> list[Finding]:
+    rows = (ctx.dns or {}).get(source) or []
+    result = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get(flag) or not row.get("domain"):
+            continue
+        domain = str(row["domain"]).lower().rstrip(".")
+        score = float(row.get("score") or 0)
+        result.append(
+            _finding(
+                detector,
+                {"domain": domain},
+                category="dns",
+                severity="high" if score >= 0.75 else "medium",
+                confidence=score,
+                title=title,
+                summary=str(row.get("reason") or title),
+                entities={"domains": [domain]},
+                ref=EvidenceRef(source="zeek:dns.log"),
+            )
+        )
+    return result
+
+
+def _beacon(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in ctx.beacons:
+        score = float(row.get("score") or 0)
+        if score <= ctx.profile.get("beacon_finding_score"):
+            continue
+        src, dst, port = str(row.get("src") or ""), str(row.get("dst") or ""), str(row.get("dport") or "")
+        if not src or not dst:
+            continue
+        result.append(
+            _finding(
+                "beacon",
+                {"src": src, "dst": dst, "port": port, "aggregation": row.get("aggregation")},
+                category="beacon",
+                severity="high" if score >= 0.75 else "medium",
+                confidence=score,
+                title="Periodic network traffic",
+                summary=f"Beacon score {score:.2f} to {dst}:{port}",
+                entities={"ips": [src, dst]},
+                ref=EvidenceRef(source="flow", t0=row.get("first_ts"), t1=row.get("last_ts"), src=src, dst=dst),
+            )
+        )
+    return result
+
+
+def _tls(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in certificate_alerts_from_analysis(ctx.tls or {}):
+        dst = str(row.get("dst_ip") or "")
+        kind = str(row.get("type") or "")
+        if not kind:
+            continue
+        result.append(
+            _finding(
+                "tls_cert_alerts",
+                {"dst": dst, "type": kind, "subject": row.get("subject")},
+                category="tls",
+                severity="high" if kind in {"expired", "self_signed"} else "medium",
+                confidence=0.8,
+                title=f"TLS certificate: {kind.replace('_', ' ')}",
+                summary=str(row.get("reason") or kind),
+                entities={"ips": [dst] if dst else []},
+                ref=EvidenceRef(source="zeek:ssl.log", uid=row.get("uid"), src=row.get("src_ip"), dst=dst),
+            )
+        )
+    return result
+
+
+def _ja3(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in ctx.ja3_records:
+        client, server = str(row.get("ja3") or "").lower(), str(row.get("ja3s") or "").lower()
+        family = corroborated_ja3_family(client, server)
+        standalone = lookup_ja3(client)
+        if not family and not (standalone and standalone.get("malware")):
+            continue
+        src, dst = str(row.get("src") or ""), str(row.get("dst") or "")
+        label = family or str(standalone["client"])
+        result.append(
+            _finding(
+                "ja3",
+                {"src": src, "dst": dst, "ja3": client, "ja3s": server},
+                category="tls",
+                severity="high",
+                confidence=0.9 if family else 0.8,
+                title=f"JA3 fingerprint: {label}",
+                summary=f"{label} TLS fingerprint corroboration" if family else label,
+                entities={"ips": [item for item in (src, dst) if item], "ja3": [client]},
+                ref=EvidenceRef(source="zeek:ssl.log", uid=row.get("uid"), src=src, dst=dst),
+                techniques=["T1071.001"] if family else [],
+            )
+        )
+    return result
+
+
+def _exfil(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for item in ctx.asymmetry:
+        row = item.to_dict() if hasattr(item, "to_dict") else item
+        if not isinstance(row, dict) or not row.get("is_suspicious"):
+            continue
+        src, dst = str(row["src"]), str(row["dst"])
+        result.append(
+            _finding(
+                "flow_exfil",
+                {"src": src, "dst": dst},
+                category="flow",
+                severity="high",
+                confidence=float(row.get("score") or 0),
+                title="Outbound traffic asymmetry",
+                summary=str(row.get("reason") or "Asymmetric transfer"),
+                entities={"ips": [src, dst]},
+                ref=EvidenceRef(source="flow", src=src, dst=dst),
+            )
+        )
+    return result
+
+
+def _yara(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in (ctx.yara or {}).get("results") or []:
+        if not isinstance(row, dict) or not row.get("matches"):
+            continue
+        filename = str(row.get("file") or row.get("filename") or "")
+        for match in row["matches"]:
+            rule = str(match.get("rule") if isinstance(match, dict) else match)
+            result.append(
+                _finding(
+                    "yara",
+                    {"file": filename, "rule": rule},
+                    category="file",
+                    severity="high",
+                    confidence=0.9,
+                    title=f"YARA match: {rule}",
+                    summary=f"Rule {rule} matched {filename}",
+                    entities={"hashes": [str(row["sha256"])] if row.get("sha256") else []},
+                    ref=EvidenceRef(source="carved"),
+                )
+            )
+    return result
+
+
+def _osint(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for kind in ("ips", "domains"):
+        for entity, providers in ((ctx.osint or {}).get(kind) or {}).items():
+            if not isinstance(providers, dict):
+                continue
+            signals = []
+            if (providers.get("greynoise") or {}).get("classification") == "malicious":
+                signals.append("GreyNoise malicious")
+            vt = (providers.get("vt") or {}).get("data", {}).get("attributes", {})
+            if vt.get("reputation", 0) < 0 or vt.get("last_analysis_stats", {}).get("malicious", 0) > 0:
+                signals.append("VirusTotal malicious")
+            if (providers.get("abuseipdb") or {}).get("data", {}).get("abuseConfidenceScore", 0) > 50:
+                signals.append("AbuseIPDB abuse score")
+            if signals:
+                result.append(
+                    _finding(
+                        "osint_reputation",
+                        {"kind": kind, "entity": entity},
+                        category="reputation",
+                        severity="high",
+                        confidence=0.8,
+                        title=f"Threat intelligence: {entity}",
+                        summary=", ".join(signals),
+                        entities={kind: [entity]},
+                        ref=EvidenceRef(source="osint"),
+                    )
+                )
+    return result
+
+
+def _correlation(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in ctx.correlations or []:
+        if not row.get("signals") or row.get("verdict") == "low":
+            continue
+        entity = str(row.get("indicator") or "")
+        kind = "domains" if row.get("type") == "domain" else "ips"
+        result.append(
+            _finding(
+                "correlation",
+                {"kind": kind, "entity": entity},
+                category="correlation",
+                severity=str(row.get("verdict") or "medium"),
+                confidence=float(row.get("composite_score") or 0),
+                title=f"Correlated risk: {entity}",
+                summary=f"{len(row['signals'])} corroborating signals",
+                entities={kind: [entity]},
+                ref=EvidenceRef(source="correlation"),
+            )
+        )
+    return result
+
+
+def _notice(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in ctx.zeek_tables.get("notice.log") or []:
+        note = str(row.get("note") or "")
+        if not note:
+            continue
+        src, dst = str(row.get("src") or row.get("id.orig_h") or ""), str(row.get("dst") or row.get("id.resp_h") or "")
+        result.append(
+            _finding(
+                "notice",
+                {"uid": row.get("uid"), "note": note, "src": src, "dst": dst},
+                category="notice",
+                severity="medium",
+                confidence=0.7,
+                title=f"Zeek notice: {note}",
+                summary=str(row.get("msg") or note),
+                entities={"ips": [ip for ip in (src, dst) if ip]},
+                ref=EvidenceRef(source="zeek:notice.log", uid=row.get("uid"), src=src, dst=dst),
+            )
+        )
+    return result
+
+
+def _files(ctx: DetectionContext) -> list[Finding]:
+    result = []
+    for row in ctx.zeek_tables.get("files.log") or []:
+        digest = str(row.get("sha256") or "")
+        if not digest:
+            continue
+        result.append(
+            _finding(
+                "files",
+                {"sha256": digest},
+                category="file",
+                severity="low",
+                confidence=1.0,
+                title="Observed file hash",
+                summary=f"SHA-256 {digest}",
+                entities={"hashes": [digest]},
+                ref=EvidenceRef(source="zeek:files.log", uid=row.get("fuid")),
+            )
+        )
+    return result
+
+
+def _http(ctx: DetectionContext) -> list[Finding]:
+    rows = ctx.zeek_tables.get("http.log") or []
+    agents = Counter(str(row.get("user_agent") or "") for row in rows)
+    result = []
+    for row in rows:
+        host = str(row.get("host") or "")
+        agent = str(row.get("user_agent") or "")
+        indicators = []
+        try:
+            ipaddress.ip_address(host)
+            indicators.append("IP literal Host")
+        except ValueError:
+            pass
+        if agent and agents[agent] <= ctx.profile.get("http_rare_user_agent_max_uses"):
+            indicators.append("rare User-Agent")
+        if str(row.get("username") or "") or str(row.get("password") or ""):
+            indicators.append("cleartext HTTP authentication")
+        if not indicators:
+            continue
+        uid = str(row.get("uid") or "")
+        src, dst = str(row.get("id.orig_h") or ""), str(row.get("id.resp_h") or "")
+        result.append(
+            _finding(
+                "http",
+                {"uid": uid, "host": host, "uri": row.get("uri"), "signals": indicators},
+                category="http",
+                severity="high" if "cleartext HTTP authentication" in indicators else "medium",
+                confidence=0.75,
+                title="HTTP anomaly",
+                summary=", ".join(indicators),
+                entities={"ips": [ip for ip in (src, dst) if ip], "domains": [host] if host else []},
+                ref=EvidenceRef(source="zeek:http.log", uid=uid or None, src=src, dst=dst),
+            )
+        )
+    return result
+
+
+for _name, _inputs, _function in (
+    ("dns_dga", ("dns",), lambda ctx: _dns_rows(ctx, "dga_detections", "is_dga", "dns_dga", "Generated domain")),
+    (
+        "dns_tunnel",
+        ("dns",),
+        lambda ctx: _dns_rows(ctx, "tunneling_detections", "is_tunneling", "dns_tunnel", "DNS tunneling"),
+    ),
+    (
+        "dns_fast_flux",
+        ("dns",),
+        lambda ctx: _dns_rows(ctx, "fast_flux_detections", "is_fast_flux", "dns_fast_flux", "Fast flux DNS"),
+    ),
+    ("beacon", ("beacons",), _beacon),
+    ("tls_cert_alerts", ("tls",), _tls),
+    ("ja3", ("ja3_records",), _ja3),
+    ("flow_exfil", ("asymmetry",), _exfil),
+    ("yara", ("yara",), _yara),
+    ("osint_reputation", ("osint",), _osint),
+    ("correlation", ("correlations",), _correlation),
+    ("notice", ("zeek_tables",), _notice),
+    ("files", ("zeek_tables",), _files),
+    ("http", ("zeek_tables",), _http),
+):
+    register(_Adapter(_name, "1.0.0", _inputs, _function))

@@ -39,6 +39,7 @@ import pandas as pd
 
 from app import config as C
 from app.analysis.visibility import build_capture_metrics
+from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.carve import CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
@@ -136,6 +137,7 @@ class PipelineOptions:
     pyshark_packet_limit: int | None = None
     osint_top_n: int = 50
     deadline: JobDeadline | None = None
+    detection_profile: str = "default"
 
 
 @dataclass
@@ -259,6 +261,7 @@ def run_pipeline(
     ``PipelineOptions`` flag. Failures in individual stages are recorded in
     ``result.warnings`` rather than aborting the run.
     """
+    profile = load_detection_profile(options.detection_profile)
     start = time.time()
     filename = pathlib.Path(pcap_path).name
     stages_run: list[str] = []
@@ -441,7 +444,7 @@ def run_pipeline(
 
     def _run_dns(h) -> None:
         try:
-            outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h) or {}}
+            outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h, profile=profile) or {}}
             h.done("DNS analysis complete.")
         except Exception as exc:
             logger.error("DNS analysis failed: %s", exc)
@@ -465,7 +468,7 @@ def run_pipeline(
     def _run_beacon(h) -> None:
         try:
             h.set(30, "Scoring flows…")
-            beacon_df = rank_beaconing(features["flows"], top_n=20)
+            beacon_df = rank_beaconing(features["flows"], top_n=20, profile=profile)
             if not isinstance(beacon_df, pd.DataFrame):
                 beacon_df = pd.DataFrame()
             h.set(90, "Sorting top candidates…")

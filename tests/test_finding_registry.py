@@ -1,0 +1,141 @@
+"""Versioned finding, detector, and persistence contracts."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.database.models import Case
+from app.database.repository import CaseRepository
+
+
+def test_finding_id_is_stable_and_blob_upgrades_legacy_rows():
+    from app.contracts.blobs import decode_blob, encode_blob
+    from app.contracts.findings import EvidenceRef, Finding
+
+    evidence = EvidenceRef(source="zeek:dns.log", uid="C123", frames=[4, 5], t0=12.0, t1=13.0, src="10.0.0.1")
+    first = Finding.create(
+        detector="dns_dga",
+        detector_version="1",
+        key={"domain": "example.test"},
+        category="dns",
+        severity="high",
+        confidence=0.81,
+        title="Generated domain",
+        summary="High DGA score",
+        entities={"domains": ["example.test"]},
+        evidence_refs=[evidence],
+    )
+    updated = Finding.create(
+        detector="dns_dga",
+        detector_version="2",
+        key={"domain": "example.test"},
+        category="dns",
+        severity="medium",
+        confidence=0.73,
+        title="Updated title",
+        summary="Updated explanation",
+        entities={"domains": ["example.test"]},
+    )
+    assert first.id == updated.id
+    assert Finding.from_dict(first.to_dict()) == first
+    legacy = first.to_dict() | {"schema_version": 0}
+    assert Finding.from_dict(decode_blob("findings", encode_blob("findings", [legacy]))[0]).id == first.id
+    with pytest.raises(ValueError, match="version"):
+        Finding.from_dict(first.to_dict() | {"schema_version": 99})
+
+
+def test_registry_covers_saved_stage_outputs_and_finalizer_persists_metadata(tmp_path):
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.detectors.registry import registered_detectors
+    from app.services.analysis import finalize_analysis
+
+    names = set(registered_detectors())
+    assert {
+        "dns_dga",
+        "dns_tunnel",
+        "dns_fast_flux",
+        "beacon",
+        "tls_cert_alerts",
+        "ja3",
+        "flow_exfil",
+        "yara",
+        "osint_reputation",
+        "correlation",
+        "notice",
+        "files",
+        "http",
+    } <= names
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="registry"))
+    source = FinalizationInput(
+        case_id=case_id,
+        pcap_path="sample.pcap",
+        pcap_hash="a" * 64,
+        packet_count=5,
+        features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": []}},
+        osint={},
+        yara_results=None,
+        dns_analysis={
+            "dga_detections": [{"domain": "xkqjzvbnmwpl.test", "score": 0.9, "is_dga": True, "reason": "random"}]
+        },
+        tls_analysis=None,
+        beacon_records=[],
+        zeek_tables={},
+        zeek_log_paths={},
+        ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
+        carved_items=[],
+        stages_run=["dns_analysis"],
+        warnings=[],
+        duration_seconds=1.0,
+        report="",
+        provenance=None,
+        rdns_map={},
+    )
+    saved = finalize_analysis(source, repo=repo)
+    reopened = repo.get_analysis(saved.id)
+    assert any(f.detector == "dns_dga" for f in reopened.findings)
+    assert reopened.detector_versions["dns_dga"]
+    assert len(reopened.detection_profile_hash) == 64
+    assert reopened.findings == saved.findings
+
+
+def test_ja3_pair_from_saved_evidence_reaches_attack_mapping(tmp_path):
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.services.analysis import finalize_analysis
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="paired TLS"))
+    row = {
+        "src": "10.0.0.5",
+        "dst": "93.184.216.34",
+        "ja3": "72a589da586844d7f0818ce684948eea",
+        "ja3s": "b742b407517bac9536a77a7b0fee28e9",
+    }
+    saved = finalize_analysis(
+        FinalizationInput(
+            case_id=case_id,
+            pcap_path="sample.pcap",
+            pcap_hash="b" * 64,
+            packet_count=1,
+            features={"flows": [], "artifacts": {"ips": [row["src"], row["dst"]], "domains": [], "ja3": []}},
+            osint={},
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            beacon_records=[],
+            zeek_tables={},
+            zeek_log_paths={},
+            ja3=Ja3Evidence(records=[row], summary={}, coverage="complete"),
+            carved_items=[],
+            stages_run=["zeek"],
+            warnings=[],
+            duration_seconds=1.0,
+            report="",
+            provenance=None,
+            rdns_map={},
+        ),
+        repo=repo,
+    )
+    assert {"ja3": row["ja3"], "ja3s": row["ja3s"]} in saved.features["artifacts"]["ja3"]
+    assert any(f.detector == "ja3" and "Cobalt Strike" in f.summary for f in saved.findings)
+    assert any(t.get("technique_id") == "T1071.001" for t in saved.attack_mapping.get("techniques", []))

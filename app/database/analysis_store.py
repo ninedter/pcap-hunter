@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.contracts.blobs import UnsupportedBlobVersion, decode_blob, encode_blob, normalize_json, redact_stored_osint
+from app.contracts.findings import Finding
 from app.database.evidence_store import EvidenceStore
 from app.database.models import (
     IOC,
@@ -116,6 +117,15 @@ class AnalysisStore:
                 if analysis.session_artifacts is not None
                 else None
             )
+            findings_json = encode_blob(
+                "findings",
+                [
+                    finding.to_dict() | {"suppressed": False, "suppression_reason": None}
+                    for finding in analysis.findings
+                ],
+                gzip_bytes=True,
+            )
+            detector_versions_json = encode_blob("detector_versions", analysis.detector_versions, gzip_bytes=True)
 
             params = (
                 analysis.id,
@@ -135,6 +145,9 @@ class AnalysisStore:
                 correlations_json,
                 attack_timeline_json,
                 session_artifacts_json,
+                findings_json,
+                detector_versions_json,
+                analysis.detection_profile_hash,
                 # Bound to the DO UPDATE branch only: a first insert leaves
                 # report_updated_at NULL ("no rewrite since analysis").
                 datetime.now(timezone.utc).isoformat(),
@@ -145,8 +158,9 @@ class AnalysisStore:
                 (id, case_id, pcap_path, pcap_hash, packet_count, analyzed_at,
                  features_json, osint_json, report_md, yara_json, dns_json, tls_json,
                  attack_mapping_json, capture_metrics_json, correlations_json,
-                 attack_timeline_json, session_artifacts_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 attack_timeline_json, session_artifacts_json, findings_json, detector_versions_json,
+                 detection_profile_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     -- Evaluated against the pre-update row: the stamp moves only
                     -- when the narrative text actually changed.
@@ -170,7 +184,10 @@ class AnalysisStore:
                     capture_metrics_json = excluded.capture_metrics_json,
                     correlations_json = excluded.correlations_json,
                     attack_timeline_json = excluded.attack_timeline_json,
-                    session_artifacts_json = excluded.session_artifacts_json
+                    session_artifacts_json = excluded.session_artifacts_json,
+                    findings_json = excluded.findings_json,
+                    detector_versions_json = excluded.detector_versions_json,
+                    detection_profile_hash = excluded.detection_profile_hash
                 """,
                 params,
             )
@@ -197,7 +214,7 @@ class AnalysisStore:
         finally:
             conn.close()
 
-    def get_analysis(self, analysis_id: str) -> Analysis | None:
+    def get_analysis(self, analysis_id: str, *, at: datetime | None = None) -> Analysis | None:
         """
         Get analysis by ID.
 
@@ -213,7 +230,7 @@ class AnalysisStore:
             if not row:
                 return None
 
-            return self._row_to_analysis(dict(row), conn)
+            return self._row_to_analysis(dict(row), conn, at=at)
         finally:
             conn.close()
 
@@ -249,7 +266,9 @@ class AnalysisStore:
             IOC(ioc_type=IOCType.HASH, value=value, context="Carved file hash") for value in artifacts.get("hashes", [])
         )
         iocs.extend(
-            IOC(ioc_type=IOCType.JA3, value=value, context="TLS fingerprint") for value in artifacts.get("ja3", [])
+            IOC(ioc_type=IOCType.JA3, value=value, context="TLS fingerprint")
+            for item in artifacts.get("ja3", [])
+            if (value := item if isinstance(item, str) else item.get("ja3") if isinstance(item, dict) else None)
         )
 
         return iocs
@@ -323,6 +342,7 @@ class AnalysisStore:
         conn: sqlite3.Connection,
         *,
         iocs: list[IOC] | None = None,
+        at: datetime | None = None,
     ) -> Analysis:
         """Convert database row to Analysis object."""
         analyzed_at = row.get("analyzed_at")
@@ -346,6 +366,9 @@ class AnalysisStore:
         correlations = decode_blob("correlations", row.get("correlations_json"))
         attack_timeline = decode_blob("attack_timeline", row.get("attack_timeline_json"))
         session_artifacts = decode_blob("session_artifacts", row.get("session_artifacts_json"))
+        findings = [Finding.from_dict(item) for item in (decode_blob("findings", row.get("findings_json")) or [])]
+        findings = self._apply_finding_suppressions(conn, row["id"], findings, at=at)
+        detector_versions = decode_blob("detector_versions", row.get("detector_versions_json")) or {}
 
         if iocs is None:
             ioc_rows = conn.execute("SELECT * FROM iocs WHERE analysis_id = ? ORDER BY id", (row["id"],)).fetchall()
@@ -369,6 +392,9 @@ class AnalysisStore:
             correlations=correlations,
             attack_timeline=attack_timeline,
             session_artifacts=session_artifacts,
+            findings=findings,
+            detector_versions=detector_versions,
+            detection_profile_hash=row.get("detection_profile_hash"),
             iocs=iocs,
             report_updated_at=report_updated_at if isinstance(report_updated_at, datetime) else None,
         )

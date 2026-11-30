@@ -75,6 +75,7 @@ def _do_auth(request: Request, authorization: str | None, required: Scope) -> Sc
             required=required,
         )
         request.state.key_name = result.key_name
+        request.state.key_id = result.api_key.id if result.api_key is not None else result.source
         return result.scope
     except ValueError as exc:
         # RFC 6750 §3: Bearer-auth APIs must advertise the scheme on 401.

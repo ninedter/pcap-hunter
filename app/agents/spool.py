@@ -563,6 +563,7 @@ def collect(repo, now=None):
                 duration_seconds=data.get("duration_seconds"),
                 provenance=provenance,
                 rdns_map={},
+                detection_profile=str(opts.get("detection_profile") or "default"),
             )
             try:
                 analysis = finalize_analysis(source, repo=repo)

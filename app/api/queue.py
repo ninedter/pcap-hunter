@@ -1003,6 +1003,7 @@ def _persist_analysis(
             duration_seconds=result.duration_seconds,
             provenance=provenance,
             rdns_map=rdns_map,
+            detection_profile=str(provenance_options.get("detection_profile") or "default"),
         )
         analysis = finalize_analysis(source, repo=repo)
         result.analysis_id = analysis.id

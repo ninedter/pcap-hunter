@@ -1,0 +1,113 @@
+"""Ratchet detector accuracy over committed, independently labelled cases."""
+
+from __future__ import annotations
+
+import json
+
+from app import config as C
+from scripts.make_corpus import DEFAULT_SEED, FLOW_SAMPLE_CAP, generate
+from tests.corpus.harness import (
+    CORPUS_ROOT,
+    DETECTORS,
+    CaseResult,
+    baseline_payload,
+    case_dirs,
+    evaluate_corpus,
+    fixture_digest,
+    metrics,
+)
+
+
+def test_metric_accounting_counts_findings_and_benign_false_positives():
+    """One repeated identity counts once, and benign mistakes remain visible."""
+    blank = {detector: frozenset() for detector in DETECTORS}
+    benign = CaseResult(
+        "benign/example",
+        "benign",
+        blank,
+        {**blank, "dga": frozenset({("cdn.test",)})},
+        0,
+        0,
+    )
+    malicious = CaseResult(
+        "malicious/example",
+        "malicious",
+        {**blank, "dga": frozenset({("one.test",), ("two.test",)})},
+        {**blank, "dga": frozenset({("one.test",), ("other.test",)})},
+        0,
+        0,
+    )
+    assert metrics([benign, malicious])["dga"] == {
+        "tp": 1,
+        "fp": 2,
+        "fn": 1,
+        "precision": 0.333333,
+        "recall": 0.5,
+        "benign_fp": 1,
+    }
+
+
+def test_corpus_is_reproducible_and_small(tmp_path):
+    """Committed fixtures must match the generator and remain cheap to distribute."""
+    assert FLOW_SAMPLE_CAP == C.MAX_FLOW_SAMPLES
+    generated = generate(tmp_path, seed=DEFAULT_SEED)
+    committed = [path for case in case_dirs() for path in case.parent.iterdir() if path.name != "baseline.json"]
+    assert {path.relative_to(tmp_path) for path in generated} == {path.relative_to(CORPUS_ROOT) for path in committed}
+    assert fixture_digest(tmp_path) == fixture_digest()
+    assert sum(path.stat().st_size for path in generated) < 5_000_000
+
+
+def test_corpus_covers_required_scenarios_and_late_evidence():
+    """The last critical observations must sit beyond early 100/250 row views."""
+    cases = {path.parent.name for path in case_dirs()}
+    assert {
+        "polling_heartbeat",
+        "backup_upload",
+        "noisy_cdn_dns",
+        "ipv6_traffic",
+        "jittered_c2_beacon",
+        "low_and_slow_beacon",
+        "dga_burst",
+        "dns_tunnel",
+        "fast_flux",
+        "bad_cert_c2",
+        "high_volume_exfil",
+        "late_critical_ioc",
+    } <= cases
+    late = CORPUS_ROOT / "malicious" / "late_critical_ioc"
+    dns_rows = [json.loads(line) for line in (late / "dns.log").read_text(encoding="utf-8").splitlines()]
+    ssl_rows = [json.loads(line) for line in (late / "ssl.log").read_text(encoding="utf-8").splitlines()]
+    flows = json.loads((late / "flow_features.json").read_text(encoding="utf-8"))["flows"]
+    assert len(dns_rows) > 300 and dns_rows[300]["query"] == "xkqjzvbnmwpl.test"
+    assert len(ssl_rows) > 300 and ssl_rows[300]["ja3"] == "72a589da586844d7f0818ce684948eea"
+    assert len(flows) > 260 and flows[260]["dport"] == "4444"
+
+
+def test_detector_precision_recall_and_benign_fp_do_not_regress():
+    """Keep the current measured floor without pretending it is a quality target."""
+    baseline = json.loads((CORPUS_ROOT / "baseline.json").read_text(encoding="utf-8"))
+    cases = evaluate_corpus()
+    current = baseline_payload(cases)
+    assert baseline["schema"] == 1
+    assert baseline["fixture_sha256"] == current["fixture_sha256"]
+    assert baseline["cases"] == current["cases"]
+    measured = metrics(cases)
+    for detector in DETECTORS:
+        old = baseline["metrics"][detector]
+        now = measured[detector]
+        assert now["tp"] >= old["tp"], detector
+        assert now["fp"] <= old["fp"], detector
+        assert now["fn"] <= old["fn"], detector
+        assert now["precision"] >= old["precision"], detector
+        assert now["recall"] >= old["recall"], detector
+        assert now["benign_fp"] <= old["benign_fp"], detector
+
+    # Aggregate counts can hide a traded detection. Retain every already found
+    # labelled identity in its original case.
+    for case in cases:
+        for detector in DETECTORS:
+            previous = {tuple(identity) for identity in baseline["observed_true_positives"][case.case_id][detector]}
+            assert previous <= case.expected[detector] & case.observed[detector]
+            old = baseline["case_counts"][case.case_id][detector]
+            tp, fp, fn = case.confusion(detector)
+            assert tp >= old["tp"] and fp <= old["fp"] and fn <= old["fn"]

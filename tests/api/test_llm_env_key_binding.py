@@ -29,15 +29,27 @@ ENV_NAMES = (
     "LMSTUDIO_API_KEY",
     "LMSTUDIO_BASE_URL",
     "LMSTUDIO_MODEL",
+    "LMSTUDIO_LANGUAGE",
+    "LLM_CONTEXT_WINDOW",
+    "LLM_UNLIMITED_CONTEXT",
 )
 
 
 class _Saved:
+    """Stand-in that records which keys were saved.
+
+    A real ConfigManager.load() also merges DEFAULT_CONFIG. explicit_keys()
+    is how the worker tells those defaults from values the caller stored.
+    """
+
     def __init__(self, values: dict) -> None:
         self.values = values
 
     def load(self) -> dict:
         return dict(self.values)
+
+    def explicit_keys(self) -> set[str]:
+        return set(self.values)
 
 
 @pytest.fixture

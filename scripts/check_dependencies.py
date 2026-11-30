@@ -150,8 +150,6 @@ PYTHON_PACKAGES: list[tuple[str, bool]] = [
     ("streamlit", True),
     ("pandas", True),
     ("numpy", True),
-    ("pyshark", True),
-    ("scapy", True),
     ("openai", True),
     ("anthropic", True),
     ("requests", True),

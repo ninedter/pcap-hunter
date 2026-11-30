@@ -93,6 +93,11 @@ OSINT_SLEEP_SLICE_SECONDS = 0.5  # backoff sleeps are sliced so a skip request i
 PARALLEL_PARSE_ENABLED = True  # Run PyShark + Zeek in parallel
 MAX_PARALLEL_WORKERS = 3  # Max worker threads for pipeline stages
 
+# Worker pool sizing: estimated peak memory per concurrent pipeline worker process
+# (tshark + Zeek + pandas tables + analysis), used to cap default worker counts
+# against container cgroup memory limits.
+WORKER_MEMORY_BUDGET_BYTES = int(1.5 * 1024**3)  # 1.5 GiB per worker
+
 # Subprocess wall-clock timeouts (seconds). A malformed PCAP must never hang the pipeline.
 ZEEK_TIMEOUT_SECONDS = 600
 PYSHARK_TIMEOUT_SECONDS = 900  # tshark field pass; sized for a 200K-packet parse on slow disks
@@ -100,6 +105,10 @@ PCAP_COUNT_TIMEOUT_SECONDS = 120
 CARVE_TIMEOUT_SECONDS = 300
 TLS_EXTRACT_TIMEOUT_SECONDS = 300
 LLM_PROBE_TIMEOUT_SECONDS = 15.0  # test_connection / fetch_models quick probes
+
+# Kaleido headless-Chrome chart rendering timeouts (seconds).
+KALEIDO_BATCH_TIMEOUT_SECONDS = 60.0  # Total wall-clock budget for one PDF's chart worker process
+KALEIDO_RENDER_TIMEOUT_SECONDS = 30.0  # Per-figure timeout passed to Kaleido(timeout=...)
 
 # Per-flow cap on stored packet timestamps/lengths. Beacon statistics are stable far
 # below this; keep-first preserves true inter-arrival deltas (sampling would not).

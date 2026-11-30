@@ -19,7 +19,7 @@ from app.database.repository import CaseRepository
 from app.pipeline.geoip import GeoIP
 from app.pipeline.rdns_cache import get_rdns_cache
 from app.utils.common import is_public_ipv4
-from app.utils.config_manager import get_config_manager
+from app.utils.config_manager import SENSITIVE_KEYS, get_config_manager
 
 _SERIES_COLORS = ["#2b8de0", "#7d46c8", "#2fac55", "#f3aa35", "#5f6f89"]
 _TRAFFIC_REPLAY_MAX_EVENTS = 2_000
@@ -757,6 +757,45 @@ def _histogram(values: list[float], buckets: int = 8) -> list[dict[str, int | st
     return [{"bucket": str(round(low + index * width, 2)), "count": count} for index, count in enumerate(counts)]
 
 
+def _attack_timeline_chart_rows(events: list[dict], capture_start: float | None) -> list[dict[str, Any]]:
+    """Project saved timeline evidence onto the React scatter chart's numeric axes."""
+    from app.analysis.narrator import parse_observed_time
+
+    if capture_start is None:
+        # Beacon-only analyses may have observed event times but no saved flow
+        # bounds. Anchor their chart to the earliest observed event.
+        observed_times = []
+        for event in events:
+            if isinstance(event, dict) and event.get("time_observed") is not False:
+                observed = parse_observed_time(event.get("timestamp"))
+                if observed is not None:
+                    observed_times.append(observed.timestamp())
+        capture_start = min(observed_times, default=None)
+        if capture_start is None:
+            return []
+    severity_levels = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+    rows = []
+    for event in events:
+        if not isinstance(event, dict) or event.get("time_observed") is False:
+            continue
+        observed = parse_observed_time(event.get("timestamp"))
+        severity_label = str(event.get("severity") or "").lower()
+        severity = severity_levels.get(severity_label)
+        if observed is None or severity is None:
+            continue
+        rows.append(
+            {
+                **event,
+                "time": round(max(0, observed.timestamp() - capture_start) / 60, 2),
+                "severity_label": severity_label,
+                "severity": severity,
+                "size": severity + 1,
+            }
+        )
+    rows.sort(key=lambda row: (row["time"], -row["severity"]))
+    return rows
+
+
 def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     config = get_config_manager().load()
     home = {
@@ -887,7 +926,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "heatmap": heatmap,
         "sankey": _sankey(flows),
         "network": _network(flows),
-        "attack_timeline": [],
+        "attack_timeline": _attack_timeline_chart_rows(analysis.attack_timeline or [], capture_summary["first_seen"]),
         "report": analysis.report or "",
         "egress": (analysis.capture_metrics or {}).get("egress")
         or (artifacts.get("evidence_provenance") or {}).get("egress"),
@@ -909,20 +948,14 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
 
 
 def public_config() -> dict[str, Any]:
-    """Return saved configuration without exposing provider secrets to the browser."""
+    """Return saved configuration without exposing provider secrets to the browser.
+
+    The secret set is :data:`app.utils.config_manager.SENSITIVE_KEYS`. A second
+    copy here would ship any newly added credential to the browser in clear text.
+    """
     config = get_config_manager().load()
-    sensitive = {
-        "cfg_vt_key",
-        "cfg_greynoise_key",
-        "cfg_shodan_key",
-        "cfg_abuseipdb_key",
-        "cfg_otx_key",
-        "cfg_openai_key",
-        "cfg_openai_cloud_key",
-        "cfg_anthropic_key",
-    }
-    result = {key: value for key, value in config.items() if key not in sensitive}
-    result["configured_providers"] = {key: bool(config.get(key)) for key in sensitive}
+    result = {key: value for key, value in config.items() if key not in SENSITIVE_KEYS}
+    result["configured_providers"] = {key: bool(config.get(key)) for key in SENSITIVE_KEYS}
     return result
 
 

@@ -540,3 +540,37 @@ def test_critical_ioc_after_preview_boundary_affects_full_dashboard_risk():
     assert result["alerts"] == 1 and result["risk"] == "HIGH"
     assert result["evidence_total"] == 101
     assert result["evidence"][0]["value"] == "critical.invalid"
+
+
+def test_saved_timeline_uses_numeric_workbench_chart_contract(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from app.analysis.narrator import TimelineEvent
+
+    capture_start = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    events = [
+        TimelineEvent(capture_start + timedelta(minutes=2), "c2_beacon", "Beacon", "critical"),
+        TimelineEvent(capture_start + timedelta(minutes=1), "dns_query", "Query", "info"),
+        TimelineEvent("", "yara_match", "Untimed match", "high", time_observed=False),
+    ]
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="chart-case", title="Chart case"))
+    repo.save_analysis(
+        Analysis(
+            id="chart-analysis",
+            case_id="chart-case",
+            features={
+                "flows": [{"src": "10.0.0.1", "dst": "8.8.8.8", "count": 2, "first_ts": capture_start.timestamp()}]
+            },
+            attack_timeline=[event.to_dict() for event in events],
+        )
+    )
+
+    chart_rows = build_workbench_state(repo)["dashboard"]["attack_timeline"]
+
+    assert [row["time"] for row in chart_rows] == [1, 2]
+    assert [row["severity"] for row in chart_rows] == [0, 4]
+    assert all(isinstance(row["size"], (int, float)) and row["size"] > 0 for row in chart_rows)
+    assert [row["event_type"] for row in chart_rows] == ["dns_query", "c2_beacon"]
+    # The persisted report source keeps canonical event data, including untimed evidence.
+    assert repo.get_case("chart-case").analyses[0].attack_timeline == [event.to_dict() for event in events]

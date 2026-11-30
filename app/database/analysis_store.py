@@ -168,6 +168,7 @@ class AnalysisStore:
                 # report_updated_at NULL ("no rewrite since analysis").
                 datetime.now(timezone.utc).isoformat(),
             )
+            self.assert_job_lease_for_analysis(conn)
             conn.execute(
                 """
                 INSERT INTO analyses

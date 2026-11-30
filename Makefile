@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: install install-system install-python check-deps doctor test test-pdf verify lint format run clean fix-permissions help run-api run-api-dev smoke-api docker-build docker-up docker-down docker-verify web-build run-web lock lock-check subscription-bridge
+.PHONY: install install-system install-python check-deps doctor test test-pdf verify lint format run clean fix-permissions help run-api run-api-dev run-jobs smoke-api docker-build docker-up docker-down docker-verify web-build run-web lock lock-check subscription-bridge
 
 # Prefer the Python interpreter that streamlit is installed under. Falls back
 # to whatever python3 is on $PATH. This matters on macOS where framework
@@ -103,6 +103,9 @@ web-build:
 
 run-web: web-build
 	PYTHONPATH=. uvicorn app.web.app:create_app --factory --host 127.0.0.1 --port 8501
+
+run-jobs:
+	PYTHONPATH=. $(PYTHON) -m app.services.jobs
 
 # -------------------------------------------------------------------------
 # Dependency locks
@@ -212,6 +215,7 @@ help:
 	@echo "  make subscription-bridge  Run the host helper that lets Docker use your signed-in Claude Code / Codex subscription"
 	@echo "  make run-api          Start the integrations API on :8000"
 	@echo "  make run-api-dev      Run API with --reload + debug logging"
+	@echo "  make run-jobs         Run the shared jobs service on the host"
 	@echo "  make smoke-api        End-to-end smoke test against local API"
 	@echo "  make lock             Recompile the three uv lock files from their inputs"
 	@echo "  make lock-check       Fail if the committed locks differ from a fresh compile"

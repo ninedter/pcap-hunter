@@ -575,6 +575,21 @@ make run-web     # v3 workbench on the host, for development (also needs Node.js
 5. **Review** — Move from Dashboard and Findings into Evidence, Traffic, MITRE ATT&CK, Threat intelligence, Raw data, Reports, and Cases.
 6. **Export** — Download CSV/JSON data, PDF reports, STIX bundles, ATT&CK Navigator layers, or CEF syslog events.
 
+### Running the Jobs Service
+
+Compose runs one `pcap-hunter-jobs` service for both the workbench and Integrations
+API. A standalone host server defaults to `PCAP_HUNTER_JOBS_MODE=in-process`, which
+runs the same jobs service for that server. When running the workbench and API as
+separate host processes, set `PCAP_HUNTER_JOBS_MODE=external` on both and run
+`make run-jobs` once from the same checkout. All three processes must use the same
+case database, capture paths, and trusted egress settings. Configure runtime
+credentials and subscription-bridge access on the jobs process.
+
+If the external service is down, submitted jobs stay in SQLite and show
+**Waiting for jobs service** until a worker claims them. On a planned migration
+from an older deployment, stop the earlier web and API processes before
+starting the new services so their queues can be adopted safely.
+
 ### Reviewing and Refreshing Reports
 
 Open **Reports → AI threat report** to view the saved narrative, evidence-coverage breakdown, and egress receipt. **Refresh** reloads saved state from the backend — it does **not** start a new LLM job. To generate a report with a different LLM provider, model, language, or egress policy, update **Settings → LLM & reports** (and save) before submitting a new analysis run. Deterministic evidence, PDFs, and structured exports remain available without an LLM.

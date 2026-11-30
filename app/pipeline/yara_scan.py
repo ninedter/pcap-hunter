@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app import config as C
+from app.pipeline.carve import WRAPPED_CARVE_HEADER, read_carved
+from app.pipeline.progress import JobDeadline
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+WARNING_YARA_BUDGET_EXCEEDED = "yara_budget_exceeded"
 
 
 def _is_safe_path(base_path: str | Path, target_path: str | Path) -> bool:
@@ -320,7 +324,7 @@ class YARAScanner:
                 continue
         return result
 
-    def scan_file(self, file_path: str) -> YARAScanResult:
+    def scan_file(self, file_path: str, *, timeout_seconds: int | None = None) -> YARAScanResult:
         """
         Scan a single file with YARA rules.
 
@@ -358,13 +362,22 @@ class YARAScanner:
             result.error = f"Cannot access file: {e}"
             return result
 
-        # Check size limit
-        if result.file_size > self.MAX_FILE_SIZE:
-            result.error = f"File too large: {result.file_size} bytes (max: {self.MAX_FILE_SIZE})"
-            return result
-
         if result.file_size == 0:
             result.error = "File is empty"
+            return result
+
+        # Older raw files can be rejected by disk size before allocation.
+        # Wrapped files need an unwrapped-size check after reading instead.
+        try:
+            with path.open("rb") as capture:
+                wrapped = (
+                    path.name.endswith(".carved.gz") and capture.read(len(WRAPPED_CARVE_HEADER)) == WRAPPED_CARVE_HEADER
+                )
+        except OSError as e:
+            result.error = f"Cannot access file: {e}"
+            return result
+        if not wrapped and result.file_size > self.MAX_FILE_SIZE:
+            result.error = f"File too large: {result.file_size} bytes (max: {self.MAX_FILE_SIZE})"
             return result
 
         # Check if YARA is available
@@ -374,17 +387,20 @@ class YARAScanner:
 
         # Read file and compute hash
         try:
-            with open(file_path, "rb") as f:
-                data = f.read()
+            data = read_carved(file_path)
+            result.file_size = len(data)
+            if result.file_size > self.MAX_FILE_SIZE:
+                result.error = f"File too large: {result.file_size} bytes (max: {self.MAX_FILE_SIZE})"
+                return result
             result.file_hash = hashlib.sha256(data).hexdigest()
-        except OSError as e:
+        except (OSError, ValueError, EOFError) as e:
             result.error = f"Error reading file: {e}"
             return result
 
         # Scan with YARA
         start_time = time.time()
         try:
-            matches = self._rules.match(data=data, timeout=self.MAX_SCAN_TIMEOUT)
+            matches = self._rules.match(data=data, timeout=timeout_seconds or self.MAX_SCAN_TIMEOUT)
             result.scan_time = time.time() - start_time
 
             # Convert matches
@@ -408,7 +424,7 @@ class YARAScanner:
 
         return result
 
-    def scan_carved(self, carved: list[dict], phase=None) -> dict:
+    def scan_carved(self, carved: list[dict], phase=None, *, deadline: JobDeadline | None = None) -> dict:
         """
         Scan all carved files with progress tracking.
 
@@ -427,6 +443,7 @@ class YARAScanner:
             "by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0, "clean": 0},
             "yara_available": self.is_available,
             "rule_count": self._rule_count,
+            "warnings": [],
         }
 
         if not carved:
@@ -452,18 +469,30 @@ class YARAScanner:
             return results
 
         total = len(carved)
+        scan_deadline = time.monotonic() + max(0, C.YARA_TOTAL_BUDGET_SECONDS)
+        if deadline is not None:
+            scan_deadline = min(scan_deadline, deadline.expires_at)
         if phase:
             phase.set(5, f"Scanning {total} files...")
 
         for i, item in enumerate(carved, start=1):
             if phase and phase.should_skip():
                 break
+            remaining = scan_deadline - time.monotonic()
+            if remaining <= 0:
+                warning = (
+                    "job_deadline" if deadline is not None and deadline.expired() else WARNING_YARA_BUDGET_EXCEEDED
+                )
+                results["warnings"].append(warning)
+                break
 
             file_path = item.get("path")
             if not file_path:
                 continue
 
-            scan_result = self.scan_file(file_path)
+            scan_result = self.scan_file(
+                file_path, timeout_seconds=max(1, min(self.MAX_SCAN_TIMEOUT, math.ceil(remaining)))
+            )
             results["scanned"] += 1
 
             if scan_result.error:
@@ -512,7 +541,9 @@ class YARAScanner:
         return self.scan_carved(carved, phase)
 
 
-def scan_carved_files(carved: list[dict], rules_dirs: list[str] | None = None, phase=None) -> dict:
+def scan_carved_files(
+    carved: list[dict], rules_dirs: list[str] | None = None, phase=None, *, deadline: JobDeadline | None = None
+) -> dict:
     """
     Convenience function to scan carved files.
 
@@ -525,4 +556,4 @@ def scan_carved_files(carved: list[dict], rules_dirs: list[str] | None = None, p
         Scan results dictionary.
     """
     scanner = YARAScanner(rules_dirs)
-    return scanner.scan_carved(carved, phase)
+    return scanner.scan_carved(carved, phase, deadline=deadline)

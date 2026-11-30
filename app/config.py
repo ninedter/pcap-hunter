@@ -16,6 +16,15 @@ ZEEK_DIR = DATA_DIR / "zeek"
 # dirs use the shared carved TTL (new variable, then legacy API artifact TTL).
 RUN_DIR_RETENTION_SECONDS = 7 * 24 * 3600  # 7 days
 
+# Upload and optional-stage resource budgets. The API's per-file cap remains
+# configurable via PCAP_HUNTER_API_MAX_PCAP_BYTES; this caps a workbench batch.
+UPLOAD_MAX_BATCH_BYTES = 5 * 1024**3
+JOB_DEADLINE_SECONDS = float(os.getenv("JOB_DEADLINE_SECONDS", "1800"))
+CARVE_MAX_FILES = 1000
+CARVE_MAX_FILE_BYTES = 100 * 1024**2
+CARVE_MAX_TOTAL_BYTES = 1024**3
+YARA_TOTAL_BUDGET_SECONDS = 600.0
+
 # Hourly API garbage collection. Saved cases default to unlimited retention;
 # raw captures and carved payloads have independent expiry windows. A zero
 # value for any window disables that category's expiry.

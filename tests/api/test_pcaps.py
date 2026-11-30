@@ -109,6 +109,21 @@ def test_post_with_invalid_magic_returns_415(client):
         files={"pcap": ("not.pcap", b"PK\x03\x04" + b"\x00" * 200)},
     )
     assert r.status_code == 415
+    assert r.json()["code"] == "pcap_invalid_format"
+
+
+def test_pcap_upload_openapi_describes_multipart_contract():
+    from fastapi import FastAPI
+
+    from app.api.routers.pcaps import router
+
+    app = FastAPI()
+    app.include_router(router)
+    body = app.openapi()["paths"]["/api/v1/pcaps"]["post"]["requestBody"]
+    schema = body["content"]["multipart/form-data"]["schema"]
+    assert schema["properties"]["pcap"]["format"] == "binary"
+    assert "pcap" in schema["required"]
+    assert {"name", "tags", "severity_hint", "osint_enabled", "pyshark_packet_limit"} <= set(schema["properties"])
 
 
 def test_invalid_magic_does_not_initialize_queue(client, monkeypatch):

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -26,6 +29,8 @@ from app.pipeline.osint import (
     resolve_cache_enabled,
 )
 from app.pipeline.osint_cache import OSINTCache
+from app.pipeline.progress import JobDeadline
+from app.security.opsec import hardened_session
 
 KEYS = {"VT_KEY": "vt-key-12345", "OTX_KEY": "otx-key-12345", "SHODAN_KEY": "sh-key-12345"}
 
@@ -43,6 +48,14 @@ class FakeResponse:
         if self._body is None:
             raise ValueError("no json body")
         return self._body
+
+    def iter_content(self, chunk_size=1):
+        body = self.text.encode()
+        for offset in range(0, len(body), chunk_size):
+            yield body[offset : offset + chunk_size]
+
+    def close(self):
+        self.closed = True
 
 
 class Router:
@@ -63,6 +76,135 @@ class Router:
 
     def count(self, needle: str) -> int:
         return sum(1 for u in self.calls if needle in u)
+
+
+def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result(monkeypatch):
+    calls = []
+
+    class Session:
+        def get(self, url, *, timeout=None, **kwargs):
+            calls.append((url, timeout))
+            if "8.8.8.8" in url:
+                return FakeResponse(200, {"reputation": "known"})
+            time.sleep(timeout + 0.01)
+            raise TimeoutError("request timed out")
+
+    cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
+    monkeypatch.setattr(osint, "_get_cache", lambda: cache)
+    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn: query_fn())
+    monkeypatch.setattr(osint, "_get_session", Session)
+    monkeypatch.setattr(osint, "_IP_PROVIDERS", [osint._IP_PROVIDERS[0]])
+    monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
+    monkeypatch.setattr(osint, "resolve_ip", lambda ip: None)
+    monkeypatch.setattr(osint.GeoIP, "lookup", classmethod(lambda cls, ip: None))
+    deadline = JobDeadline.after(0.05)
+
+    result = enrich(
+        {"ips": ["8.8.8.8", "1.1.1.1"], "domains": []},
+        {"GREYNOISE_KEY": "example-key"},
+        throttle=0,
+        deadline=deadline,
+    )
+
+    assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
+    assert calls[1][1] is not None and 0 < calls[1][1] <= 0.05
+    assert deadline.expired()
+
+
+def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_result(monkeypatch):
+    class TrickleResponse(FakeResponse):
+        def __init__(self):
+            super().__init__(200, {"reputation": "too late"})
+            self.closed = False
+
+        def iter_content(self, chunk_size=1):
+            for char in self.text.encode():
+                time.sleep(0.025)
+                yield bytes([char])
+
+        def json(self):
+            return json.loads(b"".join(self.iter_content()).decode())
+
+    slow = TrickleResponse()
+
+    class Session:
+        def get(self, url, **kwargs):
+            if "8.8.8.8" in url:
+                return FakeResponse(200, {"reputation": "known"})
+            return slow
+
+    cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
+    monkeypatch.setattr(osint, "_get_cache", lambda: cache)
+    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn: query_fn())
+    monkeypatch.setattr(osint, "_get_session", Session)
+    monkeypatch.setattr(osint, "_IP_PROVIDERS", [osint._IP_PROVIDERS[0]])
+    monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
+    monkeypatch.setattr(osint, "resolve_ip", lambda ip: None)
+    monkeypatch.setattr(osint.GeoIP, "lookup", classmethod(lambda cls, ip: None))
+    deadline = JobDeadline.after(0.09)
+    started = time.monotonic()
+
+    result = enrich(
+        {"ips": ["8.8.8.8", "1.1.1.1"], "domains": []},
+        {"GREYNOISE_KEY": "example-key"},
+        throttle=0,
+        deadline=deadline,
+    )
+
+    assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
+    assert result["ips"]["1.1.1.1"]["greynoise"]["_skipped"] is True
+    assert slow.closed
+    assert time.monotonic() - started < 0.3
+
+
+def test_trickled_response_headers_obey_absolute_deadline(monkeypatch):
+    stop = threading.Event()
+    disconnected = threading.Event()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(2)
+    port = listener.getsockname()[1]
+
+    def send_slow_headers():
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(1)
+                connection.recv(4096)
+                for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}":
+                    if stop.is_set():
+                        break
+                    try:
+                        connection.sendall(bytes([byte]))
+                    except OSError:
+                        disconnected.set()
+                        break
+                    time.sleep(0.025)
+        except OSError:
+            pass
+        finally:
+            listener.close()
+
+    server = threading.Thread(target=send_slow_headers, daemon=True)
+    server.start()
+    monkeypatch.setattr(osint, "_get_session", lambda: hardened_session(timeout=12))
+    deadline = JobDeadline.after(0.12)
+    started = time.monotonic()
+    try:
+        result = _j_with_retry(f"http://127.0.0.1:{port}/lookup", provider="vt", guard=ProviderGuard(deadline=deadline))
+        elapsed = time.monotonic() - started
+        assert result["_skipped"] is True
+        assert elapsed < 0.3
+        assert disconnected.wait(0.4), "expired request left the header socket open"
+    finally:
+        stop.set()
+        server.join(timeout=2)
+
+
+def test_expired_osint_budget_without_phase_returns_empty_evidence():
+    result = enrich({"ips": ["8.8.8.8"], "domains": []}, KEYS, deadline=JobDeadline.after(0))
+    assert result == {"ips": {}, "domains": {}, "ja3": {}}
 
 
 @pytest.fixture

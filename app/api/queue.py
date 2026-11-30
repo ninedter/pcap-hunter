@@ -28,6 +28,7 @@ from app import config as C
 from app.database.models import Job, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
+from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
 from app.security.egress import (
     EgressDenied,
     EgressKind,
@@ -263,6 +264,20 @@ def _json_safe_records(value: Any) -> list[dict]:
     return []
 
 
+def _deadline_reached(result: PipelineResult) -> bool:
+    """Record one partial-result warning when a job's optional work expires."""
+    deadline = result.deadline
+    if deadline is None or not deadline.expired():
+        return False
+    if WARNING_JOB_DEADLINE not in result.warnings:
+        result.warnings.append(WARNING_JOB_DEADLINE)
+    return True
+
+
+def _skip_expired_stage(repo: CaseRepository, job_id: str, stage: str) -> None:
+    _update_manual_stage(repo, job_id, stage, completed=True, message="Skipped: job deadline reached")
+
+
 def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseRepository) -> dict | None:
     """Stage 8: YARA over carved files (mirrors app/main.py); returns results, or None when skipped or failed.
 
@@ -281,7 +296,13 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
                 rules_dir = (get_config_manager().load() or {}).get("cfg_yara_rules_dir") or ""
             except Exception:
                 logger.info("ConfigManager unavailable; using default YARA rules")
-            yara_results = scan_carved_files(result.carved_items, rules_dirs=[rules_dir] if rules_dir.strip() else None)
+            scan_options = {"deadline": result.deadline} if result.deadline is not None else {}
+            yara_results = scan_carved_files(
+                result.carved_items, rules_dirs=[rules_dir] if rules_dir.strip() else None, **scan_options
+            )
+            for warning in yara_results.get("warnings", []):
+                if warning not in result.warnings:
+                    result.warnings.append(warning)
             result.stages_run.append("yara_scan")
         except Exception:
             logger.exception("Job %s: yara stage failed", job_id)
@@ -409,8 +430,14 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
                     if top_n > 0
                     else [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
                 )
+                enrich_options = {"deadline": result.deadline} if result.deadline is not None else {}
                 osint_data = osint_enrich(
-                    arts, keys, dns_analysis=result.dns_analysis or None, resolve_ptr=False, on_request=note_request
+                    arts,
+                    keys,
+                    dns_analysis=result.dns_analysis or None,
+                    resolve_ptr=False,
+                    on_request=note_request,
+                    **enrich_options,
                 )
                 osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
                 metrics["osint_requests"] = osint_data.get("request_counts") or request_counts
@@ -419,6 +446,9 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
                 logger.exception("Job %s: osint stage failed", job_id)
                 result.warnings.append(WARNING_OSINT_FAILED)
         _update_manual_stage(repo, job_id, "OSINT enrichment", completed=True, message="Provider enrichment complete")
+
+    if _deadline_reached(result):
+        return osint_data
 
     # The OSINT helper's own PTR pass is disabled above. This is the only PTR
     # path for a worker run and it shares the policy's OSINT opt-out.
@@ -783,9 +813,11 @@ def _run_llm_stage(
             "osint_top_n": opts.get("osint_top_n", C.OSINT_TOP_IPS_DEFAULT),
         },
     }
+    stage_message = "No threat narrative generated"
     try:
+        report_options = {"deadline_monotonic": result.deadline.expires_at} if result.deadline is not None else {}
         metrics["llm"]["attempted"] = True
-        result.summary_narrative = llm_providers.synthesize_report(
+        narrative = llm_providers.synthesize_report(
             provider,
             base_url=base_url,
             api_key=api_key,
@@ -796,18 +828,29 @@ def _run_llm_stage(
             unlimited_context=unlimited_context,
             auth_mode=auth_mode,
             egress_policy=_effective_egress_policy(opts),
+            **report_options,
         )
-        if result.summary_narrative:
-            result.stages_run.append("llm")
+        if _deadline_reached(result):
+            stage_message = "Skipped: job deadline reached"
+        elif narrative and not isinstance(narrative, llm_providers.ReportFailure):
+            result.summary_narrative = narrative
+            if "llm" not in result.stages_run:
+                result.stages_run.append("llm")
+            stage_message = "Threat narrative saved"
+        elif WARNING_LLM_FAILED not in result.warnings:
+            result.warnings.append(WARNING_LLM_FAILED)
     except EgressDenied:
         metrics["llm"]["blocked"] = True
         result.warnings.append(WARNING_CLOUD_LLM_BLOCKED)
         _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Blocked by egress policy")
         return
     except Exception:
-        logger.exception("Job %s: LLM stage failed", job_id)
-        result.warnings.append(WARNING_LLM_FAILED)
-    _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Threat narrative saved")
+        if _deadline_reached(result):
+            stage_message = "Skipped: job deadline reached"
+        else:
+            logger.exception("Job %s: LLM stage failed", job_id)
+            result.warnings.append(WARNING_LLM_FAILED)
+    _update_manual_stage(repo, job_id, "LLM report", completed=True, message=stage_message)
 
 
 def _persist_analysis(
@@ -908,7 +951,9 @@ def _persist_analysis(
         result.warnings.append(WARNING_PERSISTENCE_FAILED)
 
 
-def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> None:
+def _run_llm_report_job(
+    job: Job, options_dict: dict, repo: CaseRepository, deadline: JobDeadline | None = None
+) -> None:
     """Regenerate only a persisted analysis report without rerunning packet stages."""
     from app.pipeline.runner import PipelineResult
 
@@ -937,8 +982,13 @@ def _run_llm_report_job(job: Job, options_dict: dict, repo: CaseRepository) -> N
         carved_items=list(artifacts.get("carved") or []),
         attack_mapping=analysis.attack_mapping,
         capture_metrics={key: value for key, value in (analysis.capture_metrics or {}).items() if key != "egress"},
+        deadline=deadline,
     )
-    _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results)
+    _egress_metrics(result, options_dict)
+    if _deadline_reached(result):
+        _skip_expired_stage(repo, job.id, "LLM report")
+    else:
+        _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results)
     if result.summary_narrative:
         analysis.report = result.summary_narrative
     artifacts["pipeline_stages"] = list(result.stages_run)
@@ -1041,7 +1091,10 @@ def _worker_run(
             repo.complete_job_stage(job_id, event.title, event.message)
 
     progress = CallbackProgress(callback=_on_event, total_phases=10)
-    options = PipelineOptions(**{k: v for k, v in options_dict.items() if k in PipelineOptions.__dataclass_fields__})
+    options = PipelineOptions(
+        **{k: v for k, v in options_dict.items() if k in PipelineOptions.__dataclass_fields__ and k != "deadline"}
+    )
+    options.deadline = JobDeadline.after(C.JOB_DEADLINE_SECONDS)
 
     # Terminal writes below are compare-and-set: if recovery (or a cancel)
     # already closed this job, the late outcome is dropped instead of
@@ -1049,7 +1102,7 @@ def _worker_run(
     with _JobHeartbeat(repo, job_id):
         try:
             if options_dict.get("_job_type") == "llm_report":
-                _run_llm_report_job(job, options_dict, repo)
+                _run_llm_report_job(job, options_dict, repo, options.deadline)
                 return
 
             result = run_pipeline(
@@ -1059,11 +1112,25 @@ def _worker_run(
                 progress=progress,
                 heartbeat=lambda: repo.touch_job_heartbeat(job_id),
             )
+            result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
-            yara_results = _run_yara_stage(result, opts, job_id, repo)
-            osint_data = _run_osint_stage(result, opts, job_id, repo)
-            _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results)
+            _egress_metrics(result, opts)
+            if _deadline_reached(result):
+                yara_results = None
+                result.stages_run.append("yara_scan_skipped")
+                _skip_expired_stage(repo, job_id, "YARA Scanning")
+            else:
+                yara_results = _run_yara_stage(result, opts, job_id, repo)
+            if _deadline_reached(result):
+                osint_data = {"ips": {}, "domains": {}, "ja3": {}}
+                _skip_expired_stage(repo, job_id, "OSINT enrichment")
+            else:
+                osint_data = _run_osint_stage(result, opts, job_id, repo)
+            if _deadline_reached(result):
+                _skip_expired_stage(repo, job_id, "LLM report")
+            else:
+                _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results)
 
             _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo)
             if result.analysis_id is None:

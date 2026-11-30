@@ -44,7 +44,7 @@ from app.pipeline.beacon import rank_beaconing
 from app.pipeline.carve import CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
 from app.pipeline.pcap_count import count_packets_fast
-from app.pipeline.progress import Progress
+from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline, Progress
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
 from app.pipeline.tls_certs import analyze_certificates
 from app.pipeline.zeek import (
@@ -135,6 +135,7 @@ class PipelineOptions:
     # 0 (or negative) = explicitly unlimited.
     pyshark_packet_limit: int | None = None
     osint_top_n: int = 50
+    deadline: JobDeadline | None = None
 
 
 @dataclass
@@ -164,6 +165,7 @@ class PipelineResult:
     zeek_tables: dict = field(default_factory=dict)
     zeek_log_paths: dict[str, str] = field(default_factory=dict)
     carved_items: list[dict] = field(default_factory=list)
+    deadline: JobDeadline | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -480,12 +482,28 @@ def run_pipeline(
             h.done("Beaconing failed.")
 
     def _run_carve(h) -> None:
+        if options.deadline is not None and options.deadline.expired():
+            outcomes["carve"] = {"warning": WARNING_JOB_DEADLINE}
+            h.done("HTTP carving skipped: job deadline reached.")
+            return
         try:
-            carved_out = carve_http_payloads(pcap_path, str(carve_run_dir), phase=h)
-            entry: dict = {"result": list(carved_out)}
-            if getattr(carved_out, "timed_out", False):
-                logger.warning("HTTP carving for %s timed out; results are partial", filename)
-                entry["partial_warning"] = WARNING_CARVE_TIMEOUT
+            carve_warnings: list[str] = []
+            carve_phase = DeadlinePhaseHandle(h, options.deadline) if options.deadline is not None else h
+            carve_options = {"deadline": options.deadline} if options.deadline is not None else {}
+            carved_out = carve_http_payloads(
+                pcap_path, str(carve_run_dir), phase=carve_phase, warnings=carve_warnings, **carve_options
+            )
+            entry: dict = {"result": list(carved_out), "warnings": carve_warnings}
+            if getattr(carved_out, "timed_out", False) and not getattr(carved_out, "deadline_hit", False):
+                if options.deadline is None or not options.deadline.expired():
+                    logger.warning("HTTP carving for %s timed out; results are partial", filename)
+                    entry["partial_warning"] = WARNING_CARVE_TIMEOUT
+            if (
+                options.deadline is not None
+                and options.deadline.expired()
+                and WARNING_JOB_DEADLINE not in carve_warnings
+            ):
+                carve_warnings.append(WARNING_JOB_DEADLINE)
             outcomes["carve"] = entry
             h.done("HTTP carving complete.")
         except CarveError as exc:
@@ -530,6 +548,7 @@ def run_pipeline(
         if "partial_warning" in out:
             warnings.append(out["partial_warning"])
         stages_run.append(name)
+        warnings.extend(out.get("warnings", []))
         if name == "dns_analysis":
             dns_result = out["result"]
         elif name == "tls_certs":
@@ -579,6 +598,7 @@ def run_pipeline(
         zeek_tables=zeek_tables,
         zeek_log_paths=zeek_log_paths,
         carved_items=carved,
+        deadline=options.deadline,
         mitre_techniques=[technique.technique_id for technique in partial_mapping.techniques],
         attack_mapping=partial_mapping.to_dict(),
         capture_metrics=capture_metrics,

@@ -4,6 +4,7 @@ import ast
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -184,7 +185,24 @@ def test_prompt_goes_through_stdin_not_argv():
     kw = run.call_args.kwargs
     assert kw["check"] is False and kw["capture_output"] is True
     assert "ANTHROPIC_API_KEY" not in kw["env"] and kw["env"]["NO_COLOR"] == "1"
-    assert kw["cwd"] and kw["timeout"] == sc.SUBSCRIPTION_TIMEOUT_SECONDS
+    assert kw["cwd"] and 0 < kw["timeout"] <= sc.SUBSCRIPTION_TIMEOUT_SECONDS
+
+
+def test_run_charges_status_checks_to_job_budget():
+    out = json.dumps({"type": "result", "is_error": False, "result": "ok"})
+
+    def slow_status(cli, **kwargs):
+        assert kwargs["timeout"] <= 0.1
+        time.sleep(0.03)
+        return _ready(cli)
+
+    with (
+        patch(f"{MOD}.cli_status", side_effect=slow_status),
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run", return_value=_cp(out)) as run,
+    ):
+        assert run_subscription_cli("claude", system_prompt="s", prompt="p", timeout=0.2) == "ok"
+    assert 0 < run.call_args.kwargs["timeout"] < 0.19
 
 
 def test_claude_success_returns_result_text():

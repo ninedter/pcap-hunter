@@ -6,6 +6,56 @@ from __future__ import annotations
 from app.pipeline.runner import PipelineOptions, PipelineResult
 
 
+def test_expired_job_deadline_skips_carve_and_returns_partial_result(monkeypatch, tmp_path):
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress, JobDeadline
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+    def unexpected_carve(*args, **kwargs):
+        raise AssertionError("carve must not start after the deadline")
+
+    monkeypatch.setattr(R, "carve_http_payloads", unexpected_carve)
+    result = R.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(
+            pre_count=False,
+            do_pyshark=False,
+            do_zeek=False,
+            do_carve=True,
+            deadline=JobDeadline.after(0),
+        ),
+        CallbackProgress(lambda _event: None),
+    )
+    assert "job_deadline" in result.warnings
+    assert "carve" not in result.stages_run
+    assert result.analysis_id is None
+
+
+def test_carve_cap_warning_reaches_pipeline_result(monkeypatch, tmp_path):
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+    def capped_carve(_pcap, _dir, phase=None, warnings=None):
+        warnings.append("carve_truncated")
+        return []
+
+    monkeypatch.setattr(R, "carve_http_payloads", capped_carve)
+    result = R.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, do_carve=True),
+        CallbackProgress(lambda _event: None),
+    )
+    assert "carve" in result.stages_run
+    assert result.warnings == ["carve_truncated"]
+
+
 def test_pipeline_options_defaults():
     opts = PipelineOptions()
     assert opts.osint_enabled is True
@@ -320,7 +370,7 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
         captured["zeek_dirs"].append(d)
         return dict(zeek_logs or {})
 
-    def _fake_carve(p, d, phase=None):
+    def _fake_carve(p, d, phase=None, warnings=None):
         captured["carve_dirs"].append(d)
         return []
 

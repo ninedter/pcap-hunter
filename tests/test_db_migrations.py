@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +18,141 @@ from app.api.key_repository import KeyRepository
 from app.database import migrations
 from app.database.migrations import UnsupportedSchemaVersion
 from app.database.repository import CaseRepository
+
+HISTORICAL_SCHEMAS = Path(__file__).parent / "fixtures"
+
+
+HISTORICAL_START = """
+import pathlib
+import sys
+import time
+from app.api.key_repository import KeyRepository
+from app.database.repository import CaseRepository
+
+path, role, gate = sys.argv[1:]
+gate = pathlib.Path(gate)
+(gate / f"{role}.ready").write_text("ready", encoding="utf-8")
+deadline = time.monotonic() + 20
+while not all((gate / f"{name}.ready").exists() for name in ("cases", "keys")):
+    if time.monotonic() > deadline:
+        raise TimeoutError("second migration process did not reach the barrier")
+    time.sleep(0.01)
+if role == "cases":
+    CaseRepository(path)
+else:
+    KeyRepository(path)
+sys.stdout.write("ok\\n")
+"""
+
+
+def _seed_historical_db(path: Path, tag: str) -> None:
+    """Populate every user table from the checked-in tag's DDL snapshot."""
+    schema = (HISTORICAL_SCHEMAS / f"historical_schema_{tag}.sql").read_text(encoding="utf-8")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(schema)
+        conn.execute("INSERT INTO cases (id,title) VALUES ('case-old','Historical case')")
+        conn.execute(
+            "INSERT INTO analyses (id,case_id,pcap_path,features_json,osint_json) VALUES (?,?,?,?,?)",
+            (
+                "analysis-old",
+                "case-old",
+                "old.pcap",
+                gzip.compress(b'{"flows":[],"artifacts":{}}', mtime=0),
+                gzip.compress(b'{"vt":{"198.51.100.7":{"verdict":"unknown"}}}', mtime=0),
+            ),
+        )
+        conn.execute("INSERT INTO iocs (analysis_id,ioc_type,value) VALUES ('analysis-old','ip','198.51.100.7')")
+        conn.execute("INSERT INTO notes (case_id,content) VALUES ('case-old','Keep this note')")
+        conn.execute("INSERT INTO tags (name) VALUES ('incident')")
+        conn.execute("INSERT INTO case_tags VALUES ('case-old',1)")
+        conn.execute(
+            "INSERT INTO jobs (id,case_id,pcap_path,options_json,status) VALUES (?,?,?,?,?)",
+            ("job-old", "case-old", "old.pcap", '{"_agent_id":"agent-old"}', "done"),
+        )
+        conn.execute(
+            "INSERT INTO api_keys (id,key_hash,key_prefix,name) VALUES ('key-old','hash-old','prefix','Historical key')"
+        )
+        conn.execute("INSERT INTO api_key_usage (key_id,date,requests) VALUES ('key-old','2026-01-01',7)")
+        if tag == "v3.1.0":
+            conn.execute("INSERT INTO agent_state VALUES ('cursor_key',?)", ("ab" * 32,))
+            conn.execute(
+                "INSERT INTO agent_keys VALUES (?,?,?,?,?,?,0,?,?,?,?)",
+                (
+                    "agent-old",
+                    "agent-hash",
+                    "Historical agent",
+                    '["cases:read"]',
+                    '["case-old"]',
+                    "2030-01-01T00:00:00+00:00",
+                    60,
+                    2000,
+                    5,
+                    "2026-01-01T00:00:00+00:00",
+                ),
+            )
+            conn.execute("INSERT INTO agent_usage VALUES ('agent-old','day:20260101',3)")
+            conn.execute(
+                "INSERT INTO agent_audit (actor,action,case_id,outcome,request_id,at) "
+                "VALUES ('agent-old','read','case-old',1,'request-old','2026-01-01T00:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO agent_retries VALUES (?,?,?,?,?,?)",
+                ("agent-old", "retry-old", "read", "digest-old", '{"ok":true}', "2026-01-01T00:00:00+00:00"),
+            )
+            manifest = '{"schema_version":"1","analysis_id":"analysis-old","case_id":"case-old"}'
+            record = '{"id":"evidence-old","type":"ip","value":"198.51.100.7"}'
+            snapshot_id = hashlib.sha256((manifest + record).encode()).hexdigest()
+            conn.execute(
+                "INSERT INTO evidence_snapshots VALUES (?,?,?,?,?)",
+                ("analysis-old", snapshot_id, "case-old", manifest, "2026-01-01T00:00:00+00:00"),
+            )
+            conn.execute(
+                "INSERT INTO evidence_records VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "analysis-old",
+                    snapshot_id,
+                    "evidence",
+                    0,
+                    "evidence-old",
+                    "ip",
+                    "198.51.100.7",
+                    "",
+                    "",
+                    "",
+                    record,
+                ),
+            )
+
+
+def _historical_rows(
+    path: Path, columns: dict[str, tuple[str, ...]] | None = None
+) -> tuple[dict[str, tuple[int, str]], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    with sqlite3.connect(path) as conn:
+        tables = [
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        ]
+        if columns is None:
+            columns = {table: tuple(row[1] for row in conn.execute(f"PRAGMA table_info({table})")) for table in tables}
+        fingerprints = {}
+        for table, names in columns.items():
+            selected = ",".join(f'"{name}"' for name in names)
+            rows = [tuple(row) for row in conn.execute(f"SELECT {selected} FROM {table} ORDER BY rowid")]
+            fingerprints[table] = (len(rows), hashlib.sha256(repr(rows).encode()).hexdigest())
+        ids = {
+            table: tuple(row[0] for row in conn.execute(f"SELECT {column} FROM {table} ORDER BY rowid"))
+            for table, column in (
+                ("cases", "id"),
+                ("analyses", "id"),
+                ("jobs", "id"),
+                ("api_keys", "id"),
+                ("agent_keys", "id"),
+                ("evidence_snapshots", "snapshot_id"),
+                ("evidence_records", "id"),
+            )
+            if table in tables
+        }
+        return fingerprints, ids, columns
 
 
 def _version(path):
@@ -111,6 +252,24 @@ def test_partial_legacy_key_schema_is_added_without_losing_key(tmp_path):
     assert _version(path) == 1
 
 
+@pytest.mark.parametrize("future_version", [2, 3])
+def test_key_only_future_version_rejects_before_any_ddl(tmp_path, future_version):
+    path = tmp_path / "future-keys.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE api_keys (id TEXT PRIMARY KEY, key_hash TEXT UNIQUE, key_prefix TEXT, name TEXT)")
+        conn.execute("INSERT INTO api_keys VALUES ('k1','hash','prefix','name')")
+        conn.execute(f"PRAGMA user_version={future_version}")
+        before = conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+
+    for repository in (KeyRepository, CaseRepository):
+        with pytest.raises(UnsupportedSchemaVersion):
+            repository(str(path))
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall() == before
+        assert conn.execute("SELECT id,key_hash FROM api_keys").fetchall() == [("k1", "hash")]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == future_version
+
+
 def test_failed_ddl_rolls_back_and_retry_completes(tmp_path, monkeypatch):
     path = tmp_path / "retry.db"
     with sqlite3.connect(path) as conn:
@@ -130,3 +289,55 @@ def test_failed_ddl_rolls_back_and_retry_completes(tmp_path, monkeypatch):
     monkeypatch.setattr(migrations, "_evidence_schema", original)
     CaseRepository(str(path))
     assert _version(path) == 3
+
+
+@pytest.mark.parametrize("tag", ["v2.0.0", "v3.1.0"])
+def test_populated_historical_db_survives_two_process_start_and_repeat_open(tmp_path, monkeypatch, tag):
+    path = tmp_path / f"{tag}.db"
+    _seed_historical_db(path, tag)
+    before, before_ids, original_columns = _historical_rows(path)
+    assert all(count == 1 for count, _ in before.values()), before
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(path))
+
+    gate = tmp_path / "barrier"
+    gate.mkdir()
+    root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-c", HISTORICAL_START, str(path), role, str(gate)],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for role in ("cases", "keys")
+    ]
+    try:
+        outcomes = [worker.communicate(timeout=60) for worker in workers]
+        assert [worker.returncode for worker in workers] == [0, 0], outcomes
+        assert len({worker.pid for worker in workers}) == 2
+        assert all((gate / f"{role}.ready").exists() for role in ("cases", "keys"))
+        assert [stdout for stdout, _ in outcomes] == ["ok\n", "ok\n"]
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name='agent_cancelled_job_no_analysis'").fetchone()
+    migrated, migrated_ids, _ = _historical_rows(path, original_columns)
+    assert migrated == before
+    assert {table: migrated_ids[table] for table in before_ids} == before_ids
+
+    CaseRepository(str(path))
+    KeyRepository(str(path))
+    reopened, reopened_ids, _ = _historical_rows(path, original_columns)
+    assert reopened == before
+    assert {table: reopened_ids[table] for table in before_ids} == before_ids

@@ -16,6 +16,7 @@ import pytest
 
 from app import config as C
 from app.reports import chart_images
+from tests.chart_process_assertions import assert_pid_dead, assert_process_group_dead, linux_stat_fields
 
 
 def _fresh_cache() -> None:
@@ -23,20 +24,52 @@ def _fresh_cache() -> None:
     chart_images._kaleido_available.cache_clear()
 
 
-def _assert_process_group_dead(pgid: int) -> None:
-    """Assert no process remains alive in process group ``pgid`` (POSIX)."""
-    if os.name != "posix":
-        return
-    with pytest.raises(ProcessLookupError):
-        os.killpg(pgid, 0)
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc zombie semantics")
+def test_unreaped_zombie_is_not_a_live_pid_or_process_group():
+    """An exited child remains in /proc until reaped, but cannot do any work."""
+    proc = subprocess.Popen([sys.executable, "-I", "-c", "pass"], start_new_session=True)
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            stat = linux_stat_fields(proc.pid)
+            if stat is not None and stat[0] == "Z":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("child did not enter zombie state")
+
+        os.kill(proc.pid, 0)
+        os.killpg(proc.pid, 0)
+        assert chart_images._pid_is_alive(proc.pid) is False
+        assert chart_images._process_group_is_alive(proc.pid) is False
+    finally:
+        proc.wait(timeout=5)
 
 
-def _assert_pid_dead(pid: int) -> None:
-    """Assert process ``pid`` is no longer alive (POSIX)."""
-    if os.name != "posix":
-        return
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc process-group semantics")
+def test_running_child_and_process_group_are_live():
+    """The zombie check must still find a running worker."""
+    proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        assert chart_images._pid_is_alive(proc.pid) is True
+        assert chart_images._process_group_is_alive(proc.pid) is True
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc process-group semantics")
+def test_running_child_stays_live_when_proc_is_unavailable(tmp_path, monkeypatch):
+    """Without procfs, the signal probe must not mistake a live child for a zombie."""
+    real_path = chart_images.Path
+    monkeypatch.setattr(chart_images, "Path", lambda path: tmp_path if path == "/proc" else real_path(path))
+    proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        assert chart_images._pid_is_alive(proc.pid) is True
+        assert chart_images._process_group_is_alive(proc.pid) is True
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 class TestKaleidoAvailability:
@@ -80,7 +113,7 @@ class TestKaleidoAvailability:
         assert available is False
         assert elapsed < 2.0, f"availability probe hung for {elapsed:.2f}s"
         assert len(pgids) == 1
-        _assert_process_group_dead(pgids[0])
+        assert_process_group_dead(pgids[0])
 
 
 class TestFigureToDataUri:
@@ -327,9 +360,9 @@ class TestSubprocessChartRendering:
         assert grandchild_pid != pgids[0]
 
         try:
-            _assert_process_group_dead(pgids[0])
-            _assert_process_group_dead(grandchild_pid)
-            _assert_pid_dead(grandchild_pid)
+            assert_process_group_dead(pgids[0])
+            assert_process_group_dead(grandchild_pid)
+            assert_pid_dead(grandchild_pid)
         finally:
             # Safety cleanup if a test failure left the detached grandchild alive.
             if os.name == "posix":
@@ -409,7 +442,7 @@ class TestSubprocessChartRendering:
         )
 
         assert len(pgids) == 1
-        _assert_process_group_dead(pgids[0])
+        assert_process_group_dead(pgids[0])
         charts_section = html[
             html.index('<section id="charts">') : html.index("</section>", html.index('<section id="charts">'))
         ]
@@ -450,7 +483,7 @@ class TestSubprocessChartRendering:
         )
         assert res1.data_uris == [None]
         assert res1.omitted_count == 1
-        _assert_process_group_dead(pgids[0])
+        assert_process_group_dead(pgids[0])
 
         res2 = chart_images.render_charts_batch(
             [

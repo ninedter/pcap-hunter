@@ -1,0 +1,20 @@
+schema: 1
+description: One successful 48 MB upload to an unapproved HTTP destination
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil:
+  - src: 10.17.0.5
+    dst: 93.184.216.36
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- Successful HTTP and a DNS-shaped Host provide no destination approval.

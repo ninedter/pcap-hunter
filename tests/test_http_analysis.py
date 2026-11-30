@@ -172,3 +172,44 @@ def test_missing_log_is_empty():
         "periodic_post_count": 0,
         "basic_auth_count": 0,
     }
+
+
+def test_http_caps_report_populations_and_each_truncated_dimension(monkeypatch):
+    import app.pipeline.http_analysis as http
+
+    monkeypatch.setattr(http, "MAX_HTTP_FINDINGS", 2)
+    monkeypatch.setattr(http, "MAX_POST_GROUPS", 3)
+    monkeypatch.setattr(http, "MAX_POST_TIMESTAMPS", 8)
+    monkeypatch.setattr(http, "MAX_TRACKED_USER_AGENTS", 2)
+    rows = [
+        {
+            "ts": float(index * 60),
+            "id.orig_h": "10.1.0.5",
+            "id.resp_h": f"203.0.113.{group}",
+            "method": "POST",
+            "host": f"203.0.113.{group}",
+            "uri": "/health",
+            "user_agent": f"curl/8.5.{group}",
+            "username": "",
+        }
+        for group in range(1, 5)
+        for index in range(10)
+    ]
+    result = http.analyze_http(pd.DataFrame.from_records(rows))
+    assert result["truncated"] is True
+    assert result["alerts"] == {
+        "ip_literal_host_count": 4,
+        "suspicious_ua_count": 4,
+        "periodic_post_count": 3,
+        "basic_auth_count": 4,
+    }
+    assert {cap["dimension"]: cap["dropped"] for cap in result["caps"]} == {
+        "ip_literal_hosts": 2,
+        "basic_auth": 2,
+        "suspicious_user_agents": 2,
+        "periodic_posts": 1,
+        "post_groups": 1,
+        "post_timestamps": 6,
+        "untracked_user_agent_observations": 20,
+    }
+    assert all(row["count"] == 10 and row["sample_count"] == 8 for row in result["periodic_posts"])

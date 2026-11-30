@@ -22,6 +22,7 @@ expected:
   http_periodic_post:
   - src: 10.17.0.5
     dst: 151.101.1.70
+    host: 151.101.1.70
     uri: /health
   http_basic_auth:
   - src: 10.17.0.5

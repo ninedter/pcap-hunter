@@ -809,7 +809,6 @@ with tab_progress:
                 from app.analysis.flow_analysis import (
                     detect_flow_asymmetry,
                     detect_port_anomalies,
-                    http_rows_for_asymmetry,
                 )
 
                 correlations = correlate_indicators(
@@ -825,7 +824,6 @@ with tab_progress:
                 if features.get("flows"):
                     st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
                         features["flows"],
-                        http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables")),
                         profile=profile,
                     )
                     st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"], profile=profile)
@@ -903,7 +901,6 @@ with tab_progress:
                 from app.analysis.flow_analysis import (
                     detect_flow_asymmetry,
                     detect_port_anomalies,
-                    http_rows_for_asymmetry,
                 )
 
                 correlations = correlate_indicators(
@@ -919,7 +916,6 @@ with tab_progress:
                 if features.get("flows"):
                     st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
                         features["flows"],
-                        http_rows=http_rows_for_asymmetry(features, zeek_tables),
                         profile=profile,
                     )
                     st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"], profile=profile)

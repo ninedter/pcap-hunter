@@ -55,7 +55,8 @@ def test_corpus_is_reproducible_and_small(tmp_path):
     """Committed fixtures must match the generator and remain cheap to distribute."""
     assert FLOW_SAMPLE_CAP == C.MAX_FLOW_SAMPLES
     generated = generate(tmp_path, seed=DEFAULT_SEED)
-    committed = [path for case in case_dirs() for path in case.parent.iterdir() if path.name != "baseline.json"]
+    committed = [CORPUS_ROOT / "detection-profile.yaml"]
+    committed.extend(path for case in case_dirs() for path in case.parent.iterdir())
     assert {path.relative_to(tmp_path) for path in generated} == {path.relative_to(CORPUS_ROOT) for path in committed}
     assert fixture_digest(tmp_path) == fixture_digest()
     assert sum(path.stat().st_size for path in generated) < 5_000_000
@@ -92,6 +93,11 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
         "heldout_raw_upload",
         "heldout_fixed_pool",
         "heldout_named_theft",
+        "heldout_48mb_named_theft",
+        "heldout_shared_destination_upload",
+        "heldout_reused_small_flux_pool",
+        "heldout_reused_large_flux_pool",
+        "heldout_http_virtual_hosts",
         "heldout_monitoring_http",
     } <= cases
     late = CORPUS_ROOT / "malicious" / "late_critical_ioc"

@@ -255,7 +255,9 @@ def test_stages_4_to_7_run_concurrently(monkeypatch, tmp_path):
 
     monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 10)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
-    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(tmp_path / "d.log")})
+    dns_log = tmp_path / "d.log"
+    dns_log.write_text('{"query":"a.com"}\n', encoding="utf-8")
+    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(dns_log)})
     monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.com"]}))
     monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
 
@@ -326,7 +328,9 @@ def test_stage_order_deterministic_and_carve_hashes_backfilled(monkeypatch, tmp_
 
     monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 10)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
-    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(tmp_path / "d.log")})
+    dns_log = tmp_path / "d.log"
+    dns_log.write_text('{"query":"a.com"}\n', encoding="utf-8")
+    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(dns_log)})
     monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.com"]}))
     monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
     monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
@@ -355,7 +359,6 @@ def test_zeek_http_notice_and_file_logs_reach_the_runner(monkeypatch, tmp_path):
     stages_run; this fixture has all three.
     """
     import json
-    import pathlib
 
     import pandas as pd
 
@@ -411,17 +414,17 @@ def test_zeek_http_notice_and_file_logs_reach_the_runner(monkeypatch, tmp_path):
         ),
     }
 
-    def _load(path, max_rows=None):
-        return frames.get(pathlib.Path(path).name, pd.DataFrame({"query": ["a.com"]}))
+    frames["dns.log"] = pd.DataFrame({"query": ["a.com"]})
+    for name, frame in frames.items():
+        frame.to_json(tmp_path / name, orient="records", lines=True)
 
     monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 4)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
     monkeypatch.setattr(
         R,
         "run_zeek",
-        lambda p, d, phase=None: {name: str(tmp_path / name) for name in ("dns.log", *frames)},
+        lambda p, d, phase=None: {name: str(tmp_path / name) for name in frames},
     )
-    monkeypatch.setattr(R, "load_zeek_any", _load)
     monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
     monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
     monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
@@ -635,7 +638,9 @@ def test_run_pipeline_records_zeek_log_paths(monkeypatch, tmp_path):
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineResult, run_pipeline
 
-    log_path = str(tmp_path / "d.log")
+    log = tmp_path / "d.log"
+    log.write_text('{"query":"example.test"}\n')
+    log_path = str(log)
     captured = _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs={"dns.log": log_path})
     assert captured is not None
     pcap = tmp_path / "fake.pcap"

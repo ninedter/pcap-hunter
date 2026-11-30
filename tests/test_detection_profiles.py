@@ -66,6 +66,23 @@ def test_named_profile_cannot_resolve_as_a_different_worker_profile(tmp_path, mo
     assert receipt["detection_profile_hash"] == profiles.load_detection_profile("triage").sha256
 
 
+@pytest.mark.parametrize(
+    "entries",
+    [
+        "  '*.service.test': [192.0.2.1]\n",
+        "  backup.service.test: []\n",
+        "  backup.service.test: [bad-address]\n",
+    ],
+)
+def test_approved_upload_inventory_rejects_wildcards_and_invalid_addresses(tmp_path, entries):
+    from app.detectors.profiles import load_detection_profile
+
+    path = tmp_path / "invalid.yaml"
+    path.write_text(load_detection_profile().path.read_text() + "approved_uploads:\n" + entries)
+    with pytest.raises(ValueError):
+        load_detection_profile(path=path)
+
+
 @pytest.mark.parametrize("reload", [False, True], ids=["startup", "reload"])
 def test_legacy_config_loads_saved_detection_profile_for_foreground_run(tmp_path, monkeypatch, reload):
     import streamlit as st

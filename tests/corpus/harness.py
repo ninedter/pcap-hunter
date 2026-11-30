@@ -13,7 +13,7 @@ import yaml
 
 from app import config as C
 from app.analysis.correlation import correlate_indicators
-from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
+from app.analysis.flow_analysis import detect_flow_asymmetry
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.dns_analysis import analyze_dns
@@ -54,10 +54,10 @@ _FIELD_ORDER = {
     "zeek_file_hash": ("hash",),
     "http_ip_host": ("src", "dst", "host"),
     "http_suspicious_ua": ("src", "dst", "user_agent"),
-    "http_periodic_post": ("src", "dst", "uri"),
+    "http_periodic_post": ("src", "dst", "host", "uri"),
     "http_basic_auth": ("src", "dst", "host"),
 }
-_LOWER_FIELDS = {"domain", "ja3", "host", "user_agent", "uri", "hash", "username"}
+_LOWER_FIELDS = {"domain", "ja3", "host", "user_agent", "hash", "username"}
 
 
 @dataclass(frozen=True)
@@ -176,13 +176,11 @@ def evaluate_case(labels_path: Path) -> CaseResult:
     # Keep the runner's data paths: Zeek DNS is merged into feature artifacts,
     # DNS/TLS consume Zeek DataFrames, beacon/flow analysis consume sampled flows.
     merge_zeek_dns(zeek_tables, features)
-    profile = load_detection_profile()
+    profile = load_detection_profile(path=case_dir.parent.parent / "detection-profile.yaml")
     dns_analysis = analyze_dns(zeek_tables, profile=profile)
     tls_analysis = analyze_certificates(pcap_path=None, zeek_tables=zeek_tables)
     beacon_df = rank_beaconing(features["flows"], top_n=20, profile=profile)
-    asymmetry = detect_flow_asymmetry(
-        features["flows"], http_rows=http_rows_for_asymmetry(features, zeek_tables), profile=profile
-    )
+    asymmetry = detect_flow_asymmetry(features["flows"], profile=profile)
     _, ja3_analysis = extract_ja3_from_zeek_tables(log_paths)
     notice_analysis = analyze_notices(zeek_tables.get("notice.log"))
     file_analysis = extract_file_hashes(zeek_tables.get("files.log"))
@@ -222,7 +220,8 @@ def evaluate_case(labels_path: Path) -> CaseResult:
             for row in http_analysis["suspicious_user_agents"]
         ),
         "http_periodic_post": frozenset(
-            (str(row["src"]), str(row["dst"]), str(row["uri"]).lower()) for row in http_analysis["periodic_posts"]
+            (str(row["src"]), str(row["dst"]), str(row["host"]).lower(), str(row["uri"]))
+            for row in http_analysis["periodic_posts"]
         ),
         "http_basic_auth": frozenset(
             (str(row["src"]), str(row["dst"]), str(row["host"]).lower()) for row in http_analysis["basic_auth"]
@@ -292,12 +291,12 @@ def metrics(cases: list[CaseResult]) -> dict[str, dict[str, float | int]]:
 
 
 def fixture_digest(root: Path = CORPUS_ROOT) -> str:
-    """Hash paths and bytes of all labels, logs, and feature JSON files."""
+    """Hash the corpus profile and all labels, logs, and feature JSON files."""
     digest = hashlib.sha256()
     for path in sorted(
         path
         for path in root.rglob("*")
-        if path.name == "labels.yaml" or path.suffix == ".log" or path.name == "flow_features.json"
+        if path.name in {"detection-profile.yaml", "labels.yaml", "flow_features.json"} or path.suffix == ".log"
     ):
         digest.update(path.relative_to(root).as_posix().encode("utf-8"))
         digest.update(b"\0")

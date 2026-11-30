@@ -1,26 +1,18 @@
 import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { isPrivacyMode } from "./privacy.js";
 const AgentsSettings = lazy(() => import("./AgentsSettings.jsx"));
 import {
-  ArrowLeft,
   ArrowRight,
   Brain,
   ChartPieSlice,
   CheckCircle,
   ClockCounterClockwise,
   Code,
-  Copy,
   Database,
-  File,
-  FolderSimple,
   GlobeHemisphereWest,
   HardDrives,
   Key,
-  MagnifyingGlass,
   MapPin,
-  Plus,
   SlidersHorizontal,
-  Target,
   WarningCircle,
 } from "@phosphor-icons/react";
 
@@ -32,7 +24,6 @@ import { acceptsLlmDiscoveryResponse, describeSubscriptionStatus, getLlmConnecti
 import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
 import { PageHeading } from "./components/PageHeading.jsx";
-import { SegmentedTabs } from "./components/SegmentedTabs.jsx";
 import { Toggle } from "./components/Toggle.jsx";
 import { Notice } from "./components/Notice.jsx";
 import { EgressPolicyControl } from "./components/EgressControls.jsx";
@@ -41,6 +32,7 @@ const FindingsScreen = lazy(() => import("./features/findings/FindingsScreen.jsx
 const DashboardScreen = lazy(() => import("./features/dashboard/DashboardScreen.jsx"));
 const InvestigateScreen = lazy(() => import("./features/investigate/InvestigateScreen.jsx"));
 const ReportsScreen = lazy(() => import("./features/reports/ReportsScreen.jsx"));
+const CasesScreen = lazy(() => import("./features/cases/CasesScreen.jsx"));
 
 const settingsNavigation = [
   { id: "llm", label: "LLM & reports", icon: Brain },
@@ -53,44 +45,6 @@ const settingsNavigation = [
   { id: "data", label: "Data & retention", icon: Database },
   { id: "logs", label: "Runtime logs", icon: Code },
 ];
-
-function Cases({ workbench, onNavigate }) {
-  const [detailId, setDetailId] = useState("");
-  const [search, setSearch] = useState("");
-  const [created, setCreated] = useState(false);
-  const [createError, setCreateError] = useState("");
-  const [creating, setCreating] = useState(false);
-  const cases = workbench.cases || [];
-  const visible = cases.filter((item) => `${item.id} ${item.title} ${item.description} ${(item.tags || []).join(" ")}`.toLowerCase().includes(search.toLowerCase()));
-  if (detailId) return <CaseDetail item={cases.find((item) => item.id === detailId)} workbench={workbench} onBack={() => setDetailId("")} />;
-  const totalAnalyses = cases.reduce((sum, item) => sum + item.analysis_count, 0);
-  const totalIocs = cases.reduce((sum, item) => sum + item.ioc_count, 0);
-  const openCases = cases.filter((item) => item.status !== "closed").length;
-  const create = async () => {
-    setCreateError(""); setCreating(true);
-    try { const result = await workbench.createCase(); setCreated(true); if (result?.id) setDetailId(result.id); }
-    catch (error) { setCreated(false); setCreateError(error?.message || "The case could not be created."); }
-    finally { setCreating(false); }
-  };
-  return <div className="screen"><PageHeading title="Cases" description="Keep captures, analyses, IOCs, and analyst notes together across sessions." actions={<><button className="button secondary" onClick={() => onNavigate("analyze")}><Copy size={17} /> Analyze into a case</button><button className="button primary" onClick={create} disabled={creating}><Plus size={17} /> {creating ? "Creating…" : "New case"}</button></>} />{created && <Notice onClose={() => setCreated(false)}>The new investigation case is saved and ready for notes or analyses.</Notice>}{createError && <div className="error-notice" role="alert"><WarningCircle size={19} /><span>{createError}</span></div>}<div className="metric-grid four"><article><strong>{cases.length}</strong><span>Total cases</span></article><article><strong>{totalAnalyses}</strong><span>Analyses</span></article><article><strong>{totalIocs}</strong><span>IOCs</span></article><article><strong>{openCases}</strong><span>Open cases</span></article></div><div className="case-filter-bar"><div className="investigation-search"><MagnifyingGlass size={19} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search title, description, or tag…" /></div><button className="button secondary" onClick={() => setSearch("")}><Target size={17} /> Clear search</button></div><div className="case-list">{visible.map((item) => <button className="case-row" onClick={() => setDetailId(item.id)} key={item.id}><span className="case-icon"><FolderSimple size={25} weight="duotone" /></span><div><small>{item.id}</small><h2>{item.title}</h2><p>{item.analysis_count} captures · {item.ioc_count} IOCs</p></div><span className={`severity-tag ${item.severity}`}>{item.severity}</span><span className="case-status">{item.status.replaceAll("_", " ")}</span><span className="case-updated">{new Date(item.updated_at).toLocaleDateString()}</span><ArrowRight size={19} /></button>)}{!visible.length && <div className="empty-state-note"><FolderSimple size={18} /><span>No cases match this search.</span></div>}</div></div>;
-}
-
-function CaseDetail({ item, workbench, onBack }) {
-  const [tab, setTab] = useState("analyses");
-  const [note, setNote] = useState("");
-  const [noteError, setNoteError] = useState("");
-  const [savingNote, setSavingNote] = useState(false);
-  if (!item) return <div className="screen"><button className="back-button" onClick={onBack}><ArrowLeft size={16} /> Back to cases</button><Notice>This case is no longer available.</Notice></div>;
-  const addNote = async () => {
-    if (!note.trim()) return;
-    setNoteError(""); setSavingNote(true);
-    try { await workbench.addNote(item.id, note.trim()); setNote(""); }
-    catch (error) { setNoteError(error?.message || "The note could not be saved. Your text is still in the box."); }
-    finally { setSavingNote(false); }
-  };
-  const caseEvidence = item.id === workbench.active_case_id ? workbench.dashboard.evidence : [];
-  return <div className="screen"><button className="back-button upper-layer-back" onClick={onBack}><ArrowLeft size={16} /> Back to cases</button><PageHeading title={item.title} description={`${item.id} · ${item.status.replaceAll("_", " ")} · ${item.severity} severity · updated ${new Date(item.updated_at).toLocaleString()}`} /><div className="case-meta"><span><strong>{item.analysis_count}</strong> captures</span><span><strong>{item.ioc_count}</strong> IOCs</span><span><strong>{item.note_count}</strong> notes</span><span><strong>Tags</strong> {(item.tags || []).join(" · ") || "none"}</span></div><SegmentedTabs items={[{ id: "analyses", label: "Analyses" }, { id: "notes", label: "Notes" }, { id: "iocs", label: "IOCs" }]} active={tab} onChange={setTab} label="Case detail" />{tab === "analyses" && <section className="panel"><div className="panel-title"><div><h2>Saved analyses</h2><p>Every completed upload is autosaved here by the background worker.</p></div></div>{item.analyses.map((analysis) => <div className="analysis-row" key={analysis.id}><File size={21} /><div><strong>{analysis.name}</strong><span>{analysis.packet_count} packets · {analysis.flow_count} flows · analyzed {new Date(analysis.analyzed_at).toLocaleString()}</span></div><span>{analysis.ioc_count} IOCs</span><button type="button" className="button secondary" disabled={isPrivacyMode(window.location.search)} onClick={async () => { await workbench.selectAnalysis(analysis.id); window.location.assign(`/investigate${window.location.search}`); }}>Open in Investigate</button></div>)}{!item.analyses.length && <div className="empty-state-note"><File size={17} /><span>No analyses have been added to this case.</span></div>}</section>}{tab === "notes" && <section className="panel notes-panel"><textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add an investigation note…" />{noteError && <div className="error-notice" role="alert"><WarningCircle size={19} /><span>{noteError}</span></div>}<button className="button primary" disabled={!note.trim() || savingNote} onClick={addNote}>{savingNote ? "Saving…" : "Add note"}</button>{item.notes.map((entry) => <div className="note-item" key={entry.id}><strong>{new Date(entry.created_at).toLocaleString()}</strong><p>{entry.content}</p></div>)}</section>}{tab === "iocs" && <section className="panel table-panel"><div className="panel-title compact"><div><h2>Case IOCs</h2><p>{caseEvidence.length ? "Evidence from the active analysis." : "Open the active case to view its in-memory evidence inventory."}</p></div></div><div className="data-table"><div className="table-row table-head"><span>Value</span><span>Type</span><span>Context</span><span>Severity</span><span>Analysis</span></div>{caseEvidence.map((entry) => <div className="table-row" key={`${entry.type}-${entry.value}`}><strong>{entry.value}</strong><span>{entry.type}</span><span>{entry.context}</span><span>{entry.status}</span><span>{entry.source}</span></div>)}</div></section>}</div>;
-}
 
 const SettingsFeedbackContext = createContext({ errors: {}, clearedKeys: [], draft: {} });
 
@@ -349,7 +303,7 @@ export function App() {
     if (screen === "dashboard") return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "investigate") return <InvestigateScreen workbench={workbench} onOpenTrafficView={openTrafficView} />;
     if (screen === "reports") return <ReportsScreen workbench={workbench} />;
-    if (screen === "cases") return <Cases onNavigate={navigate} workbench={workbench} />;
+    if (screen === "cases") return <CasesScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "settings") return <Settings workbench={workbench} />;
     return <FindingsScreen onNavigate={navigate} workbench={workbench} />;
   };

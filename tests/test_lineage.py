@@ -43,8 +43,9 @@ def test_evidence_ref_has_only_the_lineage_fields():
     ref = EvidenceRef(source="zeek.conn", uid="Cabc", frames=[1, 2], t0=1.0, t1=2.0, src=CLIENT, dst=SERVER)
     assert set(EvidenceRef.__dataclass_fields__) == {"source", "uid", "frames", "t0", "t1", "src", "dst"}
     assert ref.to_dict()["uid"] == "Cabc"
-    with pytest.raises(ValueError):
-        EvidenceRef.from_dict({"source": "zeek.conn", "frames": [True]})
+    for frames in ([True], [0], [-1], [1.5], False):
+        with pytest.raises(ValueError):
+            EvidenceRef.from_dict({"source": "zeek.conn", "frames": frames})
 
 
 def _flow(**overrides) -> dict:

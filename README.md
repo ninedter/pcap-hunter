@@ -175,7 +175,7 @@ secrets stay write-only and are encrypted at rest.
 ### Cross-Indicator Correlation & Risk Scoring
 - **Independence-complement formula** — Uses `1 − Π(1 − wᵢsᵢ)` (Bayesian independence model) instead of linear summation, producing diminishing returns while allowing multiple weak signals to compound meaningfully.
 - **Tiered corroboration & strong-signal floors** — Confirmed Tier 1 OSINT detections (such as VirusTotal or malicious GreyNoise hits) set a minimum score floor; contextual signals alone stay bounded while multi-tier corroboration elevates indicators to High or Critical.
-- **Broad signal coverage** — Aggregates signals across OSINT, beaconing, DNS (DGA, tunneling, fast flux), TLS/JA3, YARA, and flow analysis, covering both IPv4 and IPv6 indicators.
+- **Broad signal coverage** — Aggregates signals across OSINT, beaconing, DNS (DGA, tunneling, fast flux), TLS/JA3, YARA, flow analysis, and Zeek `notice.log` / `http.log` anomalies, covering both IPv4 and IPv6 indicators.
 - Produces composite threat scores per indicator with verdict classification (critical / high / medium / low) and persists correlations and the attack timeline with every saved analysis.
 
 ### Flow Analysis & Exfiltration Detection
@@ -203,7 +203,7 @@ secrets stay write-only and are encrypted at rest.
 
 ### Zeek Integration
 - Automated Zeek execution on uploaded PCAPs — no manual CLI required.
-- Parses and correlates core Zeek logs (`conn.log`, `dns.log`, `http.log`, `ssl.log`) and collects optional `files.log`, `notice.log`, `weird.log`, and `x509.log` when present for inspection in **Raw data** (dedicated `notice.log`/`http.log` anomaly detectors and `files.log` hash IOC export are planned in the upcoming detector update).
+- Parses and correlates core Zeek logs (`conn.log`, `dns.log`, `http.log`, `ssl.log`) and collects optional `files.log`, `notice.log`, `weird.log`, and `x509.log` when present — surfacing `notice.log` alerts, `http.log` anomalies (IP-literal `Host`, rare UAs, periodic POST URIs, cleartext Basic auth), and `files.log` MD5/SHA1/SHA256 digests in IOC exports alongside carved HTTP hashes.
 
 ### Advanced DNS & TLS Forensics
 - **DGA Detection** — Shannon entropy-based Domain Generation Algorithm identification.
@@ -259,7 +259,7 @@ Integrates with leading threat intelligence providers:
 - Multi-page PDF reports with executive summary, key findings, technical analysis, and recommendations.
 - **Self-consistent section registry** — section numbering and the table of contents are generated from one registry, so they always agree; LLM-authored headings are demoted below section level.
 - **Risk Matrix & IOC Summary** — rendered as real tables in the PDF, not prose.
-- **Embedded dashboard charts** — protocol distribution, top talkers, flow timeline, network graph, world map — rendered to PNG via kaleido for static handoff.
+- **Embedded dashboard charts** — protocol distribution, top talkers, flow timeline, network graph, world map — embedded as SVG for static handoff.
 - **Timezone-aware timestamps** plus configurable TLP classification and analyst metadata.
 
 ### Export Formats
@@ -322,15 +322,16 @@ app/
 │   ├── rdns_cache.py    # SQLite reverse-DNS caching layer (bounded top-N & timeout breaker)
 │   ├── tls_certs.py # Certificate validation
 │   └── yara_scan.py # YARA rule scanning (bounded time budget)
-├── reports/         # PDF report generation (WeasyPrint + kaleido charts)
+├── reports/         # PDF report generation (WeasyPrint + SVG charts, charts.py & colors.py)
 ├── security/        # Egress policy, parser env/rlimit isolation, OPSEC hardening & sanitization
-├── services/        # Application services (finalize_analysis, RunSettings, DataPaths)
+├── services/        # Application services (finalize_analysis, RunSettings, DataPaths, lineage)
 ├── threat_intel/    # MITRE ATT&CK mapping
 ├── web/             # Production FastAPI UI service, optional launch token, React static assets
-├── ui/              # Legacy Streamlit interface (runnable via `make run`, no longer the product UI)
+├── ui/              # Optional legacy Streamlit interface (`pip install -e '.[legacy]'`)
 ├── utils/           # Export, GeoIP, config, binary discovery, retention, CEF, STIX
+├── cli.py           # Packaged `pcap-hunter` CLI entry point
 ├── config.py        # Application defaults
-└── main.py          # Legacy Streamlit entry point (`make run`)
+└── main.py          # Optional legacy Streamlit entry point (`make run`)
 
 prototype-friendly-ui/
 ├── src/             # React 19 workbench, linked filters, maps, privacy mode, generated .d.ts
@@ -365,7 +366,7 @@ Zeek next runs, including when saved-case preservation is enabled.
 ### Option A — Docker (recommended)
 
 The canonical build-and-verify path. The image bakes in tshark, zeek, the
-WeasyPrint libraries, Chrome Headless Shell, and all Python runtime deps —
+WeasyPrint libraries, and all Python runtime deps —
 nothing to install on the host but Docker itself.
 
 **Want to skip compiling Zeek and TShark locally?** Pull a signed, multi-arch
@@ -393,15 +394,20 @@ Compose notes:
   starting Compose. If your host UID is not `1000`, run a privileged ownership
   change such as `mkdir -p ./data && sudo chown -R 1000:1000 ./data` (or grant
   equivalent write access to `uid 1000` on that bind path).
-- The UI and API stream multipart request chunks **directly** into destination
-  files under `./data/uploads` (mounted at `/app/data/uploads`) without spooling
-  a second copy in `pcap-hunter-upload-tmp` (`TMPDIR=/app/upload-tmp` is a
-  separate private volume for scratch/temp files, not a second upload buffer).
-  Ensure free space on the actual data bind (`./data` or
-  `PCAP_HUNTER_DATA_BIND`) — expanding `pcap-hunter-upload-tmp` will not fix a
-  full data bind. If limits, magic-byte validation, or queueing fail, any files
-  created for that batch are removed. The workbench accepts up to 2 GiB per file
-  by default, 5 GiB per batch, and 50 files.
+- The workbench (`POST /api/ui/uploads`) and Integrations API capture upload
+  (`POST /api/v1/pcaps`) stream multipart request chunks **directly** into
+  destination files under `./data/uploads` (mounted at `/app/data/uploads`)
+  without spooling a second copy in `pcap-hunter-upload-tmp`
+  (`TMPDIR=/app/upload-tmp`). Ensure free space on the actual data bind
+  (`./data` or `PCAP_HUNTER_DATA_BIND`) — expanding `pcap-hunter-upload-tmp`
+  will not fix a full data bind for those routes. By contrast, case-scoped
+  agent capture submissions (`POST /api/v1/agent/captures`) use FastAPI
+  `UploadFile` / `request.form()`, which spools through Starlette to
+  `TMPDIR` (`/app/upload-tmp`) before copying into `./data/uploads` (capped at
+  100 MiB), so `pcap-hunter-upload-tmp` still needs room for agent captures
+  alongside tool scratch files. If limits, magic-byte validation, or queueing
+  fail, any files created for that batch are removed. The workbench accepts up
+  to 2 GiB per file by default, 5 GiB per batch, and 50 files.
 - Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable automatic expiry
   of **saved cases** in the Integrations API's hourly GC only. It does **not**
   preserve raw per-run Zeek log directories, raw uploads, or carved files on
@@ -431,7 +437,7 @@ Compose notes:
 - A second compose service (`pcap-hunter-api`) serves the Integrations API on
   port 8000 from the same image.
 
-### Option B — Standalone install (host development & legacy Streamlit UI)
+### Option B — Standalone install (host development & optional legacy Streamlit UI)
 
 > **This is not the supported production path for the v3 workbench.** **Docker
 > (Option A)** — or a [prebuilt GHCR image](docs/install-prebuilt-image.md) — is
@@ -439,11 +445,13 @@ Compose notes:
 > Developers who need the v3 workbench on the host can use `make run-web` (needs
 > Node.js/npm on top of this install; see [Make targets](#make-targets)).
 >
-> **Legacy Streamlit UI & runtime dependencies:** `make run` starts the legacy
-> Streamlit UI (`app/main.py` + `app/ui/`), which is no longer the product UI
-> (moving Streamlit out of `requirements-runtime.txt` into an optional `legacy`
-> extra is planned for the upcoming packaging update). Unused runtime packages
-> `matplotlib`, `pyshark`, and `scapy` are already removed from runtime
+> **Streamlit is an optional legacy extra:** the legacy Streamlit UI (`make run`,
+> `app/main.py` + `app/ui/`) is outside `requirements-runtime.txt` and the
+> production Docker image (`requirements-legacy.txt`). Core PDF/chart generation
+> lives in `app/reports/` (`charts.py` and `colors.py`) and does not require
+> Streamlit. Install the optional `legacy` extra (`pip install -e '.[legacy]'`)
+> only if you specifically need `make run`. Unused runtime packages
+> `matplotlib`, `pyshark`, and `scapy` are also removed from runtime
 > dependencies — packet parsing invokes `tshark` directly.
 >
 > **Python:** 3.13 is the supported, tested version — the Docker image, CI and
@@ -472,22 +480,14 @@ What it installs per platform:
 
 It then pip-installs `requirements.txt` and runs the dependency checker.
 
-PDF chart images are rendered by `kaleido>=1.5,<2`, which **does not bundle a
-browser** — it drives a Chrome or Chromium that must already be on the host.
-The installer renders a test chart and prints a warning if none is found. To
-fix it, either run `plotly_get_chrome` (installed with Plotly; downloads a
-private Chrome), or install Chrome/Chromium yourself and, if it is not
-detected automatically, set `BROWSER_PATH` to its executable. Without a
-browser everything still works except chart images in PDF reports. (The Docker
-image ships a checksum-pinned Chrome Headless Shell, so this only concerns
-standalone installs.)
+PDF reports embed vector charts as SVG and render them offline with WeasyPrint.
 
-Required Python runtime packages are verified by name (streamlit, pandas,
+Required Python runtime packages are verified by name (pandas,
 numpy, openai, anthropic, requests, cryptography,
-plotly, kaleido, markdown, jinja2, fastapi, uvicorn); `weasyprint` and
+plotly, markdown, jinja2, fastapi, uvicorn); `streamlit` (only needed
+for the optional `legacy` extra / `make run` UI), `weasyprint`, and
 `yara-python` are optional — the app degrades gracefully without
-them (`streamlit` is slated to move to an optional legacy extra in the upcoming
-packaging update).
+them.
 
 Prefer your platform's usual workflow? These wrappers all delegate to the same
 `install.py`:
@@ -716,10 +716,9 @@ identical gate inside the runtime image, independent of the host Python setup.
 ### Container security maintenance
 
 The runtime uses signed packages from the public Wolfi repository. Debian is
-used only in isolated Node/browser build stages; those operating systems are
+used only in the isolated Node build stage; its operating system is
 not copied into the runtime. TShark 4.6.9 and Zeek 9.0.1 LTS are compiled from
-checksum-pinned upstream sources. Offline chart export uses a checksum-pinned
-Chrome Headless Shell bundle. Native versions, source URLs and hashes are in
+checksum-pinned upstream sources. Native versions, source URLs and hashes are in
 [`docker/native-components.json`](docker/native-components.json).
 
 The image build checks TShark's linkage to the patched system XML library,
@@ -822,7 +821,7 @@ PCAP Hunter uses **production-shape test data**, not simplified inputs. See `tes
 - **[Integrations API Reference](docs/API.md)** — OpenAPI-generated route/schema reference, authentication, configuration
 - **[API Integration Guides](docs/api/README.md)** — SIEM / SOAR integration recipes
 - **[Agent Usage & MCP Setup](docs/AGENT_USAGE.md)** · **[代理程式操作說明 (繁體中文)](docs/zh-TW/AGENT_USAGE.md)** — case-scoped credentials and local stdio MCP
-- **[Legacy Streamlit User Manual (English)](docs/en/USER_MANUAL.md)** · **[舊版使用手冊 (繁體中文)](docs/zh-TW/USER_MANUAL.md)** — legacy `make run` interface
+- **[Legacy Streamlit User Manual (English)](docs/en/USER_MANUAL.md)** · **[舊版使用手冊 (繁體中文)](docs/zh-TW/USER_MANUAL.md)** — optional legacy `make run` interface
 - **[中文說明 (Traditional Chinese README)](docs/zh-TW/README.md)** — 繁體中文版 README
 
 ---

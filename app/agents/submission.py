@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import uuid
 
 from fastapi import Depends, File, HTTPException, Request, UploadFile
@@ -15,6 +16,8 @@ from app.api.deps import get_queue, get_repo, get_settings
 from app.api.routers.pcaps import _uploads_dir
 from app.api.validation import is_valid_pcap_magic
 from app.database.models import JobKind
+from app.detectors.profiles import load_detection_profile
+from app.utils.config_manager import get_config_manager
 
 _upload_slot = asyncio.Semaphore(1)
 
@@ -64,6 +67,14 @@ async def submit(request: Request, pcap: UploadFile = File(...), principal=Depen
         with registry.connection(write=True) as conn:
             result = registry.retry(conn, principal["id"], key, "capture", fingerprint)
             if result is None:
+                try:
+                    saved = get_config_manager().load_saved()
+                    profile_name = saved.get("cfg_detection_profile") or os.getenv(
+                        "PCAP_HUNTER_DETECTION_PROFILE", "default"
+                    )
+                    options["detection_profile"] = load_detection_profile(str(profile_name)).name
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(422, "invalid_detection_profile") from exc
                 used = conn.execute(
                     "SELECT count(*) FROM agent_retries WHERE actor=? AND operation='capture' AND at>=?",
                     (principal["id"], utcnow().strftime("%Y-%m-%d")),

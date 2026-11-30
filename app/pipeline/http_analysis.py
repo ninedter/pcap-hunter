@@ -18,12 +18,15 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
 from app.pipeline.beacon import jitter_score, periodicity_score
 from app.pipeline.zeek import parse_zeek_timestamp
+
+if TYPE_CHECKING:
+    from app.detectors.profiles import DetectionProfile
 
 # Same consumer gate as beacon correlation (score > 0.5). The web-port prior
 # is intentionally not applied: it would hide the periodic posts this detector
@@ -149,11 +152,12 @@ def _ua_reason(user_agent: str, *, rare: bool) -> str:
     return ""
 
 
-def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
+def analyze_http(http_log: pd.DataFrame | None, *, profile: DetectionProfile | None = None) -> dict[str, Any]:
     """Run the four http.log detectors.
 
     Args:
         http_log: Parsed http.log, or None when Zeek did not write one.
+        profile: Optional tuning for the upper bound on rare User-Agent observations.
 
     Returns:
         Finding lists (``ip_literal_hosts``, ``suspicious_user_agents``,
@@ -166,8 +170,8 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
     seen_basic: set[tuple[str, str, str]] = set()
     ua_counts: dict[str, int] = {}
     ua_endpoints: dict[str, tuple[str, str]] = {}
-    tool_ids: list[tuple[str, str, str]] = []
-    seen_tool: set[tuple[str, str, str]] = set()
+    tool_ids: dict[tuple[str, str, str], dict[str, str]] = {}
+    ua_requests: dict[str, dict[str, str]] = {}
     total_requests = 0
     posts: dict[tuple[str, str, str, str], list[float]] = {}
     post_hosts: dict[tuple[str, str, str, str], str] = {}
@@ -176,6 +180,7 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
         src = _endpoint(row, "id.orig_h")
         dst = _endpoint(row, "id.resp_h")
         host = _text(row.get("host"))
+        request_ref = {"uid": _text(row.get("uid")), "host": host, "uri": _text(row.get("uri"))}
         total_requests += 1
         if host_is_ip_literal(host) and len(ip_hosts) < MAX_HTTP_FINDINGS:
             identity = (src, dst, host.lower())
@@ -203,7 +208,8 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                         "dst": dst,
                         "host": host,
                         "username": "" if _blank(row.get("username")) else _text(row.get("username")),
-                        "uid": _text(row.get("uid")),
+                        "uid": request_ref["uid"],
+                        "uri": request_ref["uri"],
                         # Presence only. The secret is not copied out of the log.
                         "password_present": not _blank(row.get("password")),
                     }
@@ -213,11 +219,10 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
         if agent in ua_counts or len(ua_counts) < MAX_TRACKED_USER_AGENTS:
             ua_counts[agent] = ua_counts.get(agent, 0) + 1
             ua_endpoints.setdefault(agent, (src, dst))
+            ua_requests.setdefault(agent, request_ref)
         if _ua_reason(agent, rare=False) and len(tool_ids) < MAX_HTTP_FINDINGS:
             tool_identity = (src, dst, agent)
-            if tool_identity not in seen_tool:
-                seen_tool.add(tool_identity)
-                tool_ids.append(tool_identity)
+            tool_ids.setdefault(tool_identity, request_ref)
 
         if _text(row.get("method")).upper() == "POST":
             uri = _text(row.get("uri")) or "/"
@@ -241,7 +246,7 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
 
     suspicious: list[dict[str, Any]] = []
     seen_ua: set[tuple[str, str, str]] = set()
-    for src, dst, agent in tool_ids:
+    for (src, dst, agent), request_ref in tool_ids.items():
         identity = (src, dst, agent.lower())
         if identity in seen_ua:
             continue
@@ -253,13 +258,15 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                 "user_agent": agent,
                 "reason": _ua_reason(agent, rare=False),
                 "count": ua_counts.get(agent, 0),
+                **request_ref,
             }
         )
+    rare_max_uses = profile.get("http_rare_user_agent_max_uses") if profile else 1
     if population and len(suspicious) < MAX_HTTP_FINDINGS:
         for agent, count in ua_counts.items():
             if len(suspicious) >= MAX_HTTP_FINDINGS:
                 break
-            if not agent or count != 1 or _ua_reason(agent, rare=False):
+            if not agent or count > rare_max_uses or _ua_reason(agent, rare=False):
                 continue
             src, dst = ua_endpoints.get(agent, ("", ""))
             identity = (src, dst, agent.lower())
@@ -273,6 +280,7 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
                     "user_agent": agent,
                     "reason": "rare",
                     "count": count,
+                    **ua_requests[agent],
                 }
             )
 

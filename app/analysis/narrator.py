@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from app.contracts.tls import certificate_alerts_from_analysis
 
 if TYPE_CHECKING:
+    from app.detectors.profiles import DetectionProfile
     from app.threat_intel.attack_mapping import AttackMapping
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,7 @@ def build_saved_findings(
     dns_analysis: dict | None = None,
     tls_analysis: dict | None = None,
     yara_results: dict | None = None,
+    profile: DetectionProfile | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Build JSON-safe correlation and timeline records for every analysis writer."""
     correlations: list[dict] = []
@@ -160,7 +162,9 @@ def build_saved_findings(
         from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
 
         flows = features.get("flows") or []
-        asymmetry = detect_flow_asymmetry(flows, http_rows=http_rows_for_asymmetry(features)) if flows else []
+        asymmetry = (
+            detect_flow_asymmetry(flows, http_rows=http_rows_for_asymmetry(features), profile=profile) if flows else []
+        )
         correlations = [
             result.to_dict()
             for result in correlate_indicators(

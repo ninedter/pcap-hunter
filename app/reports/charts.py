@@ -327,10 +327,10 @@ def plot_flow_timeline(flows: list[dict[str, Any]]) -> go.Figure:
     return fig
 
 
-def plot_top_n_charts(data: dict[str, dict[str, int]], title: str, count_label: str = "Flows") -> go.Figure:
+def plot_top_n_charts(data: dict[str, int], title: str, count_label: str = "Flows") -> go.Figure:
     """
     Plots horizontal bar charts for TopN analysis.
-    data: { "category": { "label": count, ... }, ... }
+    data: { "label": count, ... }
     count_label: what the values count — the dashboard passes flow counts
     ("Flows"), the PDF passes packet sums ("Packets").
     Refined with 'premium' styling.
@@ -514,7 +514,7 @@ def plot_network_graph(
         return go.Figure()
 
     # Simple circular layout
-    nodes = list(node_set)
+    nodes = [node for node, _ in top_nodes]
     n = len(nodes)
     pos = {}
     for i, node in enumerate(nodes):

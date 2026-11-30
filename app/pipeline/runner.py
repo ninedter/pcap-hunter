@@ -40,6 +40,7 @@ import pandas as pd
 from app import config as C
 from app.analysis.flow_analysis import project_http_exfil_rows
 from app.analysis.visibility import build_capture_metrics
+from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.carve import WARNING_CARVE_TRUNCATED, CarveError, carve_http_payloads
 from app.pipeline.dns_analysis import analyze_dns
@@ -146,6 +147,7 @@ class PipelineOptions:
     pyshark_packet_limit: int | None = None
     osint_top_n: int = 50
     deadline: JobDeadline | None = None
+    detection_profile: str = "default"
 
 
 @dataclass
@@ -330,6 +332,7 @@ def run_pipeline(
     ``PipelineOptions`` flag. Failures in individual stages are recorded in
     ``result.warnings`` rather than aborting the run.
     """
+    profile = load_detection_profile(options.detection_profile)
     start = time.time()
     filename = pathlib.Path(pcap_path).name
     stages_run: list[str] = []
@@ -558,7 +561,7 @@ def run_pipeline(
     def _run_dns(h) -> None:
         with perf.stage("dns_analysis"):
             try:
-                outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h) or {}}
+                outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h, profile=profile) or {}}
                 h.done("DNS analysis complete.")
             except Exception as exc:
                 logger.error("DNS analysis failed: %s", exc)
@@ -588,7 +591,7 @@ def run_pipeline(
     def _run_beacon_body(h) -> None:
         try:
             h.set(30, "Scoring flows…")
-            beacon_df = rank_beaconing(features["flows"], top_n=20)
+            beacon_df = rank_beaconing(features["flows"], top_n=20, profile=profile)
             if not isinstance(beacon_df, pd.DataFrame):
                 beacon_df = pd.DataFrame()
             h.set(90, "Sorting top candidates…")
@@ -690,30 +693,27 @@ def run_pipeline(
             finally:
                 # Copy what the detectors need, then drop the full tables before
                 # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
-                http_frame = zeek_full.get("http.log") if zeek_full else None
-                notice_frame = zeek_full.get("notice.log") if zeek_full else None
-                files_frame = zeek_full.get("files.log") if zeek_full else None
-                http_exfil_rows = project_http_exfil_rows(http_frame)
+                # Do not name the frames here. The coverage test weakrefs the full
+                # tables and expects them gone once this block releases zeek_full.
+                http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
                 http_out, http_err = _time_detector(
                     "http_analysis",
-                    http_frame,
-                    analyze_http,
+                    zeek_full.get("http.log") if zeek_full else None,
+                    lambda frame: analyze_http(frame, profile=profile),
                     partial=bool((zeek_coverage.get("http.log") or {}).get("analysis_truncated")),
                 )
                 notice_out, notice_err = _time_detector(
                     "zeek_notice",
-                    notice_frame,
+                    zeek_full.get("notice.log") if zeek_full else None,
                     analyze_notices,
                     partial=bool((zeek_coverage.get("notice.log") or {}).get("analysis_truncated")),
                 )
                 files_out, files_err = _time_detector(
                     "zeek_files",
-                    files_frame,
+                    zeek_full.get("files.log") if zeek_full else None,
                     extract_file_hashes,
                     partial=bool((zeek_coverage.get("files.log") or {}).get("analysis_truncated")),
                 )
-                # The timer must not keep the analyzer frames alive past this block.
-                del http_frame, notice_frame, files_frame
                 zeek_full = {}
         _emit_heartbeat()
     zeek_full = {}

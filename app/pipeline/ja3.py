@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from app.contracts.analysis import Ja3Evidence
 
 logger = logging.getLogger(__name__)
+WARNING_JA3_UNAVAILABLE = "ja3_unavailable"
 
 # Known JA3 fingerprints database
 # Format: {ja3_hash: {client, malware, notes, severity}}
@@ -318,117 +319,104 @@ def corroborated_ja3_family(ja3_hash: str | None, ja3s_hash: str | None) -> str 
     return _AMBIGUOUS_JA3S.get((ja3_hash.lower(), ja3s_hash.lower()))
 
 
-def extract_ja3_from_zeek(ssl_log_path: str | Path) -> pd.DataFrame:
-    """
-    Extract JA3/JA3S data from Zeek ssl.log.
+class Ja3ExtractionError(ValueError):
+    """An existing Zeek TLS log could not be read or parsed completely."""
+
+    def __init__(self, rows: list[dict]):
+        super().__init__("The Zeek TLS log could not be read completely")
+        self.frame = pd.DataFrame.from_records(rows)
+
+
+def extract_ja3_from_zeek(ssl_log_path: str | Path, *, strict: bool = False) -> pd.DataFrame:
+    """Extract JA3/JA3S rows from JSON or tab-separated Zeek ssl.log.
 
     Args:
-        ssl_log_path: Path to Zeek ssl.log file
+        ssl_log_path: Path to Zeek ssl.log file.
+        strict: Raise with any valid rows attached when the log is incomplete.
 
     Returns:
-        DataFrame with JA3 data and lookups
+        DataFrame with JA3 data and lookups.
     """
-    ssl_log_path = Path(ssl_log_path)
-    if not ssl_log_path.exists():
-        return pd.DataFrame()
-
     from app.services.lineage import clean_uid
 
     rows = []
-
-    # Try JSON format first
+    columns = None
+    malformed = False
     try:
-        with open(ssl_log_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
+        with open(ssl_log_path, "rb") as source:
+            for raw in source:
                 try:
-                    record = json.loads(line)
-                    ja3 = record.get("ja3")
-                    ja3s = record.get("ja3s")
-
-                    if ja3 or ja3s:
-                        row = {
-                            "src": record.get("id.orig_h"),
-                            "dst": record.get("id.resp_h"),
-                            "sport": record.get("id.orig_p"),
-                            "dport": record.get("id.resp_p"),
-                            "server_name": record.get("server_name", ""),
-                            "ja3": ja3 or "",
-                            "ja3s": ja3s or "",
-                            "version": record.get("version", ""),
-                            "cipher": record.get("cipher", ""),
-                            "uid": clean_uid(record.get("uid")) or "",
-                        }
-
-                        # Lookup JA3
-                        if ja3:
-                            lookup = lookup_ja3(ja3)
-                            if lookup:
-                                row["ja3_client"] = lookup.get("client", "")
-                                row["ja3_malware"] = lookup.get("malware", False)
-                                row["ja3_notes"] = lookup.get("notes", "")
-                            else:
-                                row["ja3_client"] = "Unknown"
-                                row["ja3_malware"] = False
-                                row["ja3_notes"] = ""
-
-                        rows.append(row)
-                except json.JSONDecodeError:
+                    line = raw.decode("utf-8").rstrip("\r\n")
+                except UnicodeDecodeError:
+                    malformed = True
                     continue
-    except Exception:
-        pass
-
-    if not rows:
-        # Try ASCII format
-        try:
-            cols = None
-            with open(ssl_log_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("#fields"):
-                        cols = line.split("\t")[1:]
+                if line.startswith("#fields"):
+                    marker, *fields = line.split("\t")
+                    if (
+                        marker != "#fields"
+                        or not fields
+                        or len(set(fields)) != len(fields)
+                        or any(not field or any(char.isspace() for char in field) for field in fields)
+                    ):
+                        malformed = True
+                        columns = None
+                    else:
+                        columns = fields
+                    continue
+                if not line.strip() or line.startswith("#"):
+                    continue
+                if columns is None:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        malformed = True
                         continue
-                    if line.startswith("#") or not line:
+                    if not isinstance(record, dict):
+                        malformed = True
                         continue
-                    if cols:
-                        values = line.split("\t")
-                        if len(values) >= len(cols):
-                            record = dict(zip(cols, values))
-                            ja3 = record.get("ja3", "-")
-                            ja3s = record.get("ja3s", "-")
+                else:
+                    values = line.split("\t")
+                    if len(values) != len(columns):
+                        malformed = True
+                        continue
+                    record = dict(zip(columns, values))
 
-                            if ja3 != "-" or ja3s != "-":
-                                row = {
-                                    "src": record.get("id.orig_h", ""),
-                                    "dst": record.get("id.resp_h", ""),
-                                    "sport": record.get("id.orig_p", ""),
-                                    "dport": record.get("id.resp_p", ""),
-                                    "server_name": record.get("server_name", ""),
-                                    "ja3": ja3 if ja3 != "-" else "",
-                                    "ja3s": ja3s if ja3s != "-" else "",
-                                    "version": record.get("version", ""),
-                                    "cipher": record.get("cipher", ""),
-                                    "uid": clean_uid(record.get("uid")) or "",
-                                }
+                ja3, ja3s = record.get("ja3"), record.get("ja3s")
+                if any(value is not None and not isinstance(value, str) for value in (ja3, ja3s)):
+                    malformed = True
+                    continue
+                ja3 = "" if ja3 in (None, "-") else ja3
+                ja3s = "" if ja3s in (None, "-") else ja3s
+                if not ja3 and not ja3s:
+                    continue
+                default = "" if columns is not None else None
+                row = {
+                    "src": record.get("id.orig_h", default),
+                    "dst": record.get("id.resp_h", default),
+                    "sport": record.get("id.orig_p", default),
+                    "dport": record.get("id.resp_p", default),
+                    "server_name": record.get("server_name", ""),
+                    "ja3": ja3,
+                    "ja3s": ja3s,
+                    "version": record.get("version", ""),
+                    "cipher": record.get("cipher", ""),
+                    "uid": clean_uid(record.get("uid")) or "",
+                }
+                if ja3:
+                    lookup = lookup_ja3(ja3) or {"client": "Unknown"}
+                    row.update(
+                        ja3_client=lookup.get("client", ""),
+                        ja3_malware=lookup.get("malware", False),
+                        ja3_notes=lookup.get("notes", ""),
+                    )
+                rows.append(row)
+    except OSError as exc:
+        if strict:
+            raise Ja3ExtractionError(rows) from exc
 
-                                if ja3 and ja3 != "-":
-                                    lookup = lookup_ja3(ja3)
-                                    if lookup:
-                                        row["ja3_client"] = lookup.get("client", "")
-                                        row["ja3_malware"] = lookup.get("malware", False)
-                                        row["ja3_notes"] = lookup.get("notes", "")
-                                    else:
-                                        row["ja3_client"] = "Unknown"
-                                        row["ja3_malware"] = False
-                                        row["ja3_notes"] = ""
-
-                                rows.append(row)
-        except Exception:
-            pass
-
-    return pd.DataFrame(rows) if rows else pd.DataFrame()
+    if strict and malformed:
+        raise Ja3ExtractionError(rows)
+    return pd.DataFrame.from_records(rows)
 
 
 def analyze_ja3_results(df: pd.DataFrame) -> dict[str, Any]:
@@ -492,11 +480,24 @@ def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
     if not ssl_log:
         return Ja3Evidence(records=[], summary={}, coverage="not_run")
     if not Path(ssl_log).is_file():
+        logger.warning("JA3 evidence unavailable: the Zeek TLS log is missing")
         return Ja3Evidence(records=[], summary={}, coverage="unavailable")
 
-    frame = extract_ja3_from_zeek(ssl_log)
-    records = json.loads(frame.to_json(orient="records", date_format="iso"))
-    summary = analyze_ja3_results(pd.DataFrame.from_records(records))
+    coverage = "complete"
+    try:
+        frame = extract_ja3_from_zeek(ssl_log, strict=True)
+    except Ja3ExtractionError as exc:
+        logger.warning("JA3 evidence unavailable: the Zeek TLS log could not be read completely")
+        coverage = "unavailable"
+        frame = exc.frame
+        if frame.empty:
+            return Ja3Evidence(records=[], summary={}, coverage="unavailable")
+    try:
+        records = json.loads(frame.to_json(orient="records", date_format="iso"))
+        summary = analyze_ja3_results(pd.DataFrame.from_records(records))
+    except (ValueError, TypeError):
+        logger.warning("JA3 evidence unavailable: the Zeek TLS log could not be read completely", exc_info=True)
+        return Ja3Evidence(records=[], summary={}, coverage="unavailable")
     # ``nunique`` and ``value_counts`` can return NumPy integer scalars. The
     # result crosses a bounded JSON spool and is then stored as strict JSON.
     summary = {
@@ -507,7 +508,22 @@ def derive_ja3_evidence(zeek_log_paths: Mapping[str, str]) -> Ja3Evidence:
         "unknown_ja3": int(summary["unknown_ja3"]),
         "top_clients": {str(name): int(count) for name, count in summary["top_clients"].items()},
     }
-    return Ja3Evidence(records=records, summary=summary, coverage="complete")
+    return Ja3Evidence(records=records, summary=summary, coverage=coverage)
+
+
+def populate_ja3_artifacts(features: dict, records: list[dict]) -> None:
+    """Keep client hashes compatible with existing readers and retain JA3S alongside."""
+    from app.contracts.ja3 import ja3_artifact_servers, with_ja3_artifacts
+
+    artifacts = features.get("artifacts") or {}
+    servers_by_client = ja3_artifact_servers(artifacts)
+    for row in records:
+        client, server = str(row.get("ja3") or "").lower(), str(row.get("ja3s") or "").lower()
+        if client:
+            servers = servers_by_client.setdefault(client, set())
+            if server:
+                servers.add(server)
+    features["artifacts"] = with_ja3_artifacts(artifacts, servers_by_client)
 
 
 def extract_ja3_from_multiple_runs(paths_list: list[dict[str, str]]) -> tuple[pd.DataFrame, dict[str, Any]]:

@@ -163,7 +163,7 @@ def _version(path):
 def test_new_and_partial_legacy_case_schema_are_upgraded(tmp_path):
     fresh = tmp_path / "fresh.db"
     CaseRepository(str(fresh))
-    assert _version(fresh) == 3
+    assert _version(fresh) == 5
     assert _version(fresh) == _version(tmp_path / "fresh.db")
 
     legacy = tmp_path / "legacy.db"
@@ -195,7 +195,7 @@ def test_new_and_partial_legacy_case_schema_are_upgraded(tmp_path):
             "correlations_json",
             "attack_timeline_json",
         }
-    assert _version(legacy) == 3
+    assert _version(legacy) == 5
 
 
 def test_simultaneous_migrators_serialize_and_future_version_rejects(tmp_path):
@@ -203,7 +203,7 @@ def test_simultaneous_migrators_serialize_and_future_version_rejects(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(lambda _: CaseRepository(str(path))._db_path, range(2)))
     assert ids == [path, path]
-    assert _version(path) == 3
+    assert _version(path) == 5
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA user_version=999")
     with pytest.raises(UnsupportedSchemaVersion):
@@ -229,7 +229,7 @@ def test_simultaneous_case_and_key_startup_promotes_to_combined(tmp_path):
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='agent_cancelled_job_no_analysis'").fetchone()
-    assert _version(path) == 3
+    assert _version(path) == 5
 
 
 def test_api_shared_path_initializes_combined_schema_before_key_repo(tmp_path, monkeypatch):
@@ -288,7 +288,7 @@ def test_failed_ddl_rolls_back_and_retry_completes(tmp_path, monkeypatch):
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='injected_partial'").fetchone()
     monkeypatch.setattr(migrations, "_evidence_schema", original)
     CaseRepository(str(path))
-    assert _version(path) == 3
+    assert _version(path) == 5
 
 
 @pytest.mark.parametrize("tag", ["v2.0.0", "v3.1.0"])
@@ -329,7 +329,7 @@ def test_populated_historical_db_survives_two_process_start_and_repeat_open(tmp_
 
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='agent_cancelled_job_no_analysis'").fetchone()
     migrated, migrated_ids, _ = _historical_rows(path, original_columns)

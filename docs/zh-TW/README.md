@@ -144,7 +144,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 ### 跨指標關聯與風險評分
 - **獨立互補公式** — 採用 `1 − Π(1 − wᵢsᵢ)`（貝氏獨立模型）取代線性加總，產生報酬遞減效果，同時讓多個弱訊號得以有意義地疊加。
 - **分層佐證與強訊號下限** — 已確認的第一層 OSINT 偵測（如 VirusTotal 或 GreyNoise 惡意命中）會自動設定最低分數下限；單純的情境訊號維持在適中區間，而跨層級交叉佐證才會推升至高或嚴重等級。
-- **廣泛訊號彙整** — 彙整 OSINT、信標偵測、DNS（DGA、通道、Fast Flux）、TLS／JA3、YARA 與流量分析訊號，涵蓋 IPv4 與 IPv6 指標。
+- **廣泛訊號彙整** — 彙整 OSINT、信標偵測、DNS（DGA、通道、Fast Flux）、TLS／JA3、YARA、流量分析與 Zeek `notice.log`／`http.log` 異常訊號，涵蓋 IPv4 與 IPv6 指標。
 - 為每個指標產生複合威脅分數與判定分類（嚴重 / 高 / 中 / 低），並隨每筆分析持久化保存關聯結果與攻擊時間軸。
 
 ### 流量分析與資料外洩偵測
@@ -172,7 +172,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### Zeek 整合
 - 上傳 PCAP 後自動執行 Zeek — 無需手動下指令。
-- 解析並關聯核心 Zeek log（`conn.log`、`dns.log`、`http.log`、`ssl.log`），並在產生時一併收集 `files.log`、`notice.log`、`weird.log` 與 `x509.log` 供 **Raw data** 檢視（專屬的 `notice.log`／`http.log` 異常偵測器與 `files.log` 檔案雜湊 IOC 匯出規劃於後續偵測器更新中推出）。
+- 解析並關聯核心 Zeek log（`conn.log`、`dns.log`、`http.log`、`ssl.log`），並在產生時一併收集 `files.log`、`notice.log`、`weird.log` 與 `x509.log`——呈現 `notice.log` 警示、偵測 `http.log` 異常（IP 字面值 `Host`、罕見 User-Agent、週期性 POST URI、明文 Basic 驗證），並將 `files.log` 的 MD5／SHA1／SHA256 檔案雜湊與提取檔雜湊一併納入 IOC 匯出。
 
 ### 進階 DNS 與 TLS 鑑識
 - **DGA 偵測** — 基於夏農熵（Shannon Entropy）的網域生成演算法識別。
@@ -226,7 +226,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 - 多頁 PDF 報告，包含執行摘要、關鍵發現、技術分析與建議事項。
 - **自我一致的章節登錄** — 章節編號與目錄由同一份登錄產生，因此永遠一致；LLM 撰寫的標題會降階至章節層級之下。
 - **風險矩陣與 IOC 摘要** — 在 PDF 中以真正的表格呈現，而非散文。
-- **內嵌儀表板圖表** — 協定分佈、流量大戶、流量時間軸、網路圖、世界地圖 — 透過 kaleido 轉為 PNG，便於靜態交付。
+- **內嵌儀表板圖表** — 協定分佈、流量大戶、流量時間軸、網路圖、世界地圖 — 直接嵌入 SVG，便於靜態交付。
 - **具時區資訊的時間戳記**，外加可設定的 TLP 分級與分析師中繼資料。
 
 ### 匯出格式
@@ -279,15 +279,16 @@ app/
 │   ├── rdns_cache.py    # SQLite 反向 DNS 快取層（前 N 名上限與逾時斷路器）
 │   ├── tls_certs.py # 憑證驗證
 │   └── yara_scan.py # YARA 規則掃描（具時間預算上限）
-├── reports/         # PDF 報告產生（WeasyPrint + kaleido 圖表）
+├── reports/         # PDF 報告產生（WeasyPrint + SVG 圖表、charts.py 與 colors.py）
 ├── security/        # 網路對外連線政策、解析器環境與 rlimit 隔離、OPSEC 強化與資料清理
-├── services/        # 應用程式服務（finalize_analysis、RunSettings、DataPaths）
+├── services/        # 應用程式服務（finalize_analysis、RunSettings、DataPaths、lineage）
 ├── threat_intel/    # MITRE ATT&CK 對應
 ├── web/             # 正式 FastAPI UI 服務、選用啟動 token、React 靜態檔案
-├── ui/              # 舊版 Streamlit 介面（可透過 `make run` 執行，已非主要產品介面）
+├── ui/              # 選用舊版 Streamlit 介面（`pip install -e '.[legacy]'`）
 ├── utils/           # 匯出、GeoIP、設定、執行檔探索、資料保留、CEF、STIX
+├── cli.py           # 封裝的 `pcap-hunter` CLI 進入點
 ├── config.py        # 應用程式預設值
-└── main.py          # 舊版 Streamlit 進入點（`make run`）
+└── main.py          # 選用舊版 Streamlit 進入點（`make run`）
 
 prototype-friendly-ui/
 ├── src/             # React 19 工作台、連動篩選、地圖、隱私模式、自動產生的 .d.ts 型別檔
@@ -316,7 +317,7 @@ prototype-friendly-ui/
 
 ### 方案 A — Docker（建議）
 
-這是標準的建置與驗證路徑。映像檔已內建 tshark、zeek、WeasyPrint 函式庫、Chrome Headless Shell 與所有 Python 執行階段相依套件——主機上只需要安裝 Docker。
+這是標準的建置與驗證路徑。映像檔已內建 tshark、zeek、WeasyPrint 函式庫與所有 Python 執行階段相依套件——主機上只需要安裝 Docker。
 
 **想略過在本機編譯 Zeek 與 TShark？** 可直接從 GHCR 拉取已簽署的多架構（`linux/amd64` + `linux/arm64`）發佈映像檔，附帶 SLSA 來源證明與 CycloneDX SBOM 認證：請見 **[預先建置映像檔安裝指南](install-prebuilt-image.md)**。
 
@@ -334,18 +335,18 @@ Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入。若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。
-- UI 與 API 會將 multipart 上傳請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp` 中另外暫存第二份副本（`TMPDIR=/app/upload-tmp` 是獨立的私有暫存空間，供工具暫存檔使用，並非第二份上傳緩衝區）。請確保實際資料綁定掛載（`./data` 或 `PCAP_HUNTER_DATA_BIND`）具備足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決資料目錄已滿的問題。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
+- 工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）會將 multipart 上傳請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp`（`TMPDIR=/app/upload-tmp`）中另外暫存第二份副本。請確保實際資料綁定掛載（`./data` 或 `PCAP_HUNTER_DATA_BIND`）具備足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決這些路徑的資料目錄已滿問題。相對地，限案件範圍的代理程式擷取提交端點（`POST /api/v1/agent/captures`）使用 FastAPI `UploadFile`／`request.form()`，會先透過 Starlette 暫存至 `TMPDIR`（`/app/upload-tmp`）再複製至 `./data/uploads`（上限 100 MiB），因此 `pcap-hunter-upload-tmp` 仍需保留空間供代理程式提交與工具暫存檔使用。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
 - Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，但此旗標**只**停用整合 API 每小時清理對**已儲存案件**的自動過期刪除，**不會**保留磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3/JA3S 紀錄、關聯結果、時間軸與 IOC）保存在 SQLite 中，重新開啟分析或重新整理報告時不需依賴原始 Zeek log；而超過 7 天的原始 Zeek 執行目錄仍會在每次啟用 Zeek 的分析時清除，超過 30 天的提取檔執行目錄也會在下次酬載提取及 API 清理時清除。舊版平面目錄中的單獨檔案不在這項清理範圍；被清除的提取檔路徑將無法再存取。另請注意，每小時清理排程**僅**由 `pcap-hunter-api` 執行——若僅啟動 UI（不含 API），舊上傳檔、快取 PDF 與已完成工作不會有每小時自動清理。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
 
-### 方案 B — 獨立安裝（主機開發與舊版 Streamlit 介面）
+### 方案 B — 獨立安裝（主機開發與選用舊版 Streamlit 介面）
 
 > **這不是正式環境執行 v3 工作台的支援路徑。** **Docker（方案 A）**——或[預先建置的 GHCR 映像檔](install-prebuilt-image.md)——才是執行視覺導覽中 React 工作台的支援方式。需要在主機上執行工作台的開發者可使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
 >
-> **舊版 Streamlit 介面與執行階段相依套件：** `make run` 啟動的是舊版 Streamlit 介面（`app/main.py` + `app/ui/`），已非正式產品 UI（後續打包更新計畫將 Streamlit 移出 `requirements-runtime.txt` 改為選用 `legacy` 套件組）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
+> **Streamlit 為選用舊版套件組：** 舊版 Streamlit 介面（`make run`、`app/main.py` + `app/ui/`）不在 `requirements-runtime.txt` 與正式 Docker 映像檔中（定義於 `requirements-legacy.txt`）。核心 PDF 與圖表產生已獨立於 `app/reports/`（`charts.py` 與 `colors.py`），不需依賴 Streamlit。只有在確實需要 `make run` 時，才安裝選用的 `legacy` 套件組（`pip install -e '.[legacy]'`）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）亦已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
 >
 > **Python：** 支援且經過測試的版本是 3.13——Docker 映像檔、CI 與含雜湊的 `requirements*.lock` 鎖定檔都以它為目標。獨立安裝程式是依 `requirements.txt` 中未鎖定的版本範圍安裝，而不是使用鎖定檔；CI 不會驗證其他直譯器版本。
 
@@ -368,9 +369,9 @@ make run              # 舊版 Streamlit 介面 → http://localhost:8501
 
 接著它會以 pip 安裝 `requirements.txt`，並執行相依性檢查。
 
-PDF 圖表影像由 `kaleido>=1.5,<2` 產生，這個版本**不再內建瀏覽器**——它需要主機上已有 Chrome 或 Chromium。安裝程式會試著產生一張測試圖表，找不到瀏覽器時會顯示警告。解決方式有兩種：執行 `plotly_get_chrome`（隨 Plotly 安裝，會下載一份專用的 Chrome）；或自行安裝 Chrome/Chromium，若未被自動偵測到，再將 `BROWSER_PATH` 設為其執行檔路徑。沒有瀏覽器時，除了 PDF 報告中的圖表影像之外，其餘功能都能正常運作。（Docker 映像檔已內建經校驗碼固定的 Chrome Headless Shell，因此這只影響獨立安裝。）
+PDF 報告直接嵌入 SVG 向量圖表，並使用 WeasyPrint 離線轉譯。
 
-必要的 Python 執行階段套件會逐一驗證（streamlit、pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級（後續打包更新計畫將 `streamlit` 移至選用舊版套件組）。
+必要的 Python 執行階段套件會逐一驗證（pandas、numpy、openai、anthropic、requests、cryptography、plotly、markdown、jinja2、fastapi、uvicorn）；`streamlit`（僅在執行選用 `legacy` 套件組／`make run` 介面時需要）、`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
 
 偏好平台慣用的工作流程？以下包裝指令全都委派給同一個 `install.py`：
 
@@ -522,7 +523,7 @@ make verify     # 格式檢查 + lint + 完整測試套件
 
 ### 容器安全維護
 
-執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node／瀏覽器建置階段，這些作業系統不會被複製進執行階段。TShark 4.6.9 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。離線圖表匯出使用以校驗碼固定的 Chrome Headless Shell 套件。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
+執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node 建置階段，這些作業系統不會被複製進執行階段。TShark 4.6.9 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
 
 映像檔建置時會以 `docker/verify_runtime.py` 檢查 TShark 是否連結至已修補的系統 XML 函式庫、元件最低版本，以及已移除的套件家族。執行階段的 Python／測試／建置相依套件各有獨立的雜湊鎖定檔。編譯器與測試相依套件不會進入執行階段。
 
@@ -601,7 +602,7 @@ PCAP Hunter 使用**與生產環境相同形狀的測試資料**，而非簡化�
 - **[整合 API 參考文件](../API.md)** — 由 OpenAPI 自動產生的路由與結構參考、認證與設定（英文）
 - **[API 整合指南（繁體中文）](api/README.md)** — SIEM / SOAR 整合範例
 - **[代理程式操作說明（繁體中文）](AGENT_USAGE.md)** · **[Agent Usage & MCP Setup (English)](../AGENT_USAGE.md)** — 案件範圍憑證與本機 stdio MCP
-- **[舊版使用手冊（繁體中文）](USER_MANUAL.md)** · **[Legacy Streamlit User Manual (English)](../en/USER_MANUAL.md)** — 舊版 `make run` 介面
+- **[舊版使用手冊（繁體中文）](USER_MANUAL.md)** · **[Legacy Streamlit User Manual (English)](../en/USER_MANUAL.md)** — 選用的舊版 `make run` 介面
 - **[English README](../../README.md)** — 英文版說明
 
 ---

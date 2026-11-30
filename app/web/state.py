@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app import __version__
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.contracts.ui import PUBLIC_CONFIG_KEYS
 from app.database.models import Analysis, AnalysisSummary, Case
 from app.database.repository import CaseRepository
@@ -687,13 +688,18 @@ def _evidence_rows(analysis: Analysis | None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     labels = {"ips": "IP", "domains": "Domain", "hashes": "Hash", "ja3": "JA3", "urls": "URL"}
     for key, label in labels.items():
-        for value in artifacts.get(key) or []:
+        values = (
+            ja3_artifact_contexts(artifacts).items()
+            if key == "ja3"
+            else ((value, "Observed in capture") for value in artifacts.get(key) or [])
+        )
+        for value, context in values:
             rows.append(
                 {
                     "value": str(value),
                     "hostname": rdns_map.get(str(value)) if label == "IP" else None,
                     "type": label,
-                    "context": "Observed in capture",
+                    "context": context,
                     "status": "Observed",
                     "source": source,
                 }

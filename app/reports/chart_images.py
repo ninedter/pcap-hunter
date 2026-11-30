@@ -105,54 +105,188 @@ def _worker_command() -> list[str]:
     return [sys.executable, "-I", str(_WORKER_SCRIPT)]
 
 
-def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
-    """Kill the worker and every descendant in its process group, then reap."""
-    pgid: int | None = None
-    if os.name == "posix":
-        pgid = proc.pid  # start_new_session=True makes proc.pid the process group id
+def _read_proc_pid_ppid_pairs(proc_dir: Path = Path("/proc")) -> list[tuple[int, int]]:
+    """Scan Linux ``/proc/<pid>/stat`` for ``(pid, ppid)`` pairs without shelling out to ``ps``."""
+    pairs: list[tuple[int, int]] = []
+    try:
+        entries = list(proc_dir.iterdir())
+    except OSError:
+        return pairs
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
         try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
         except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    else:
+            continue
+        # Format: "<pid> (<comm>) <state> <ppid> ..." — comm may contain spaces and ')'.
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        after = raw[rparen + 1 :].split()
+        if len(after) < 2:
+            continue
+        try:
+            pairs.append((int(entry.name), int(after[1])))
+        except ValueError:
+            continue
+    return pairs
+
+
+def _list_pid_ppid_pairs() -> list[tuple[int, int]]:
+    """Return ``(pid, ppid)`` pairs on POSIX: ``/proc`` on Linux, ``ps`` elsewhere."""
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        return _read_proc_pid_ppid_pairs(proc_dir)
+
+    pairs: list[tuple[int, int]] = []
+    try:
+        res = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return pairs
+
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pairs.append((int(parts[0]), int(parts[1])))
+        except ValueError:
+            continue
+    return pairs
+
+
+def _collect_descendant_pids(root_pid: int, *, pairs: list[tuple[int, int]] | None = None) -> list[int]:
+    """Walk the process tree from ``root_pid`` and return all descendant PIDs."""
+    by_ppid: dict[int, list[int]] = {}
+    for pid, ppid in _list_pid_ppid_pairs() if pairs is None else pairs:
+        by_ppid.setdefault(ppid, []).append(pid)
+
+    descendants: list[int] = []
+    seen = {root_pid}
+    queue = list(by_ppid.get(root_pid, ()))
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants.append(pid)
+        queue.extend(by_ppid.get(pid, ()))
+    return descendants
+
+
+def _signal_pgid(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _signal_pid(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the worker and ALL descendants — including separate-session Chrome groups — then reap."""
+    if os.name != "posix":
         try:
             proc.kill()
         except OSError:
             pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child
+            pass
+        return
+
+    worker_pid = proc.pid
+    my_pgid = os.getpgrp()
+
+    # Pause the worker briefly so it cannot fork new children while we snapshot its tree.
+    if worker_pid != my_pgid:
+        _signal_pgid(worker_pid, signal.SIGSTOP)
+
+    # Enumerate descendants BEFORE killing the worker (killing the worker first would
+    # reparent Chrome — which Choreographer starts with start_new_session=True — to PID 1).
+    descendants = _collect_descendant_pids(worker_pid)
+    target_pgids: set[int] = set()
+    if worker_pid > 0 and worker_pid != my_pgid:
+        target_pgids.add(worker_pid)
+    for dpid in descendants:
+        try:
+            pg = os.getpgid(dpid)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+        if pg > 0 and pg != my_pgid:
+            target_pgids.add(pg)
+
+    # Kill descendant process groups and PIDs first, then the worker process group.
+    for pg in target_pgids:
+        if pg != worker_pid:
+            _signal_pgid(pg, signal.SIGKILL)
+    for dpid in descendants:
+        _signal_pid(dpid, signal.SIGKILL)
+    if worker_pid != my_pgid:
+        _signal_pgid(worker_pid, signal.SIGKILL)
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child
         pass
 
-    if os.name == "posix" and pgid is not None:
-        # Wait briefly for killed grandchildren (Chrome helpers) to clear the group
-        # so no process from this batch remains alive when we return. On macOS/BSD,
-        # killpg(pgid, 0) can transiently raise PermissionError while a killed
-        # grandchild is exiting / being reaped by PID 1; keep polling until ESRCH.
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
+    # Wait briefly until every killed process group and descendant PID clears the OS table
+    # (on macOS/BSD, kill/killpg(..., 0) can transiently raise PermissionError while a killed
+    # process is being reaped by PID 1; keep polling until ProcessLookupError).
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        still_present = False
+        for pg in list(target_pgids):
             try:
-                os.killpg(pgid, 0)
+                os.killpg(pg, 0)
             except ProcessLookupError:
-                break
+                target_pgids.discard(pg)
+                continue
             except PermissionError:
-                time.sleep(0.02)
+                still_present = True
                 continue
             except OSError:
-                break
+                target_pgids.discard(pg)
+                continue
+            _signal_pgid(pg, signal.SIGKILL)
+            still_present = True
+
+        for dpid in list(descendants):
             try:
-                os.killpg(pgid, signal.SIGKILL)
+                os.kill(dpid, 0)
             except ProcessLookupError:
-                break
+                descendants.remove(dpid)
+                continue
+            except PermissionError:
+                still_present = True
+                continue
             except OSError:
-                pass
-            time.sleep(0.02)
+                descendants.remove(dpid)
+                continue
+            _signal_pid(dpid, signal.SIGKILL)
+            still_present = True
+
+        if not still_present:
+            break
+        time.sleep(0.02)
 
 
 def _serialize_batch_payload(specs: Sequence[ChartSpec], non_none_indices: list[int]) -> bytes:
@@ -305,15 +439,15 @@ def render_charts_batch(specs: Sequence[ChartSpec]) -> ChartBatchResult:
         timed_out = True
         stdout_bytes = exc.output if isinstance(exc.output, bytes) else None
         error_msg = f"chart renderer timed out after {total_timeout_s}s"
-        logger.warning("Chart render worker timed out after %ss; killing process group %s", total_timeout_s, proc.pid)
-        _kill_process_group(proc)
+        logger.warning("Chart render worker timed out after %ss; killing process tree %s", total_timeout_s, proc.pid)
+        _kill_process_tree(proc)
     except Exception as exc:
         error_msg = f"chart worker failed: {exc}"
         logger.warning("Chart render worker failed unexpectedly: %s", exc)
-        _kill_process_group(proc)
+        _kill_process_tree(proc)
     finally:
         if proc.poll() is None:
-            _kill_process_group(proc)
+            _kill_process_tree(proc)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:

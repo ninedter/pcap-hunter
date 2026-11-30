@@ -31,6 +31,14 @@ def _assert_process_group_dead(pgid: int) -> None:
         os.killpg(pgid, 0)
 
 
+def _assert_pid_dead(pid: int) -> None:
+    """Assert process ``pid`` is no longer alive (POSIX)."""
+    if os.name != "posix":
+        return
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
 class TestKaleidoAvailability:
     def test_charts_available_when_kaleido_missing(self):
         _fresh_cache()
@@ -55,6 +63,8 @@ class TestKaleidoAvailability:
         real_popen = subprocess.Popen
 
         def spy_popen(cmd, **kwargs):
+            if cmd and cmd[0] == "ps":
+                return real_popen(cmd, **kwargs)
             proc = real_popen([sys.executable, "-I", "-c", hang_script], **kwargs)
             pgids.append(proc.pid)
             return proc
@@ -158,6 +168,8 @@ class TestSubprocessChartRendering:
         real_popen = subprocess.Popen
 
         def spy_popen(cmd, **kwargs):
+            if cmd and cmd[0] == "ps":
+                return real_popen(cmd, **kwargs)
             spawn_calls.append(list(cmd))
             assert kwargs.get("start_new_session") is (os.name == "posix")
             return real_popen([sys.executable, "-I", "-c", fake_worker_script], **kwargs)
@@ -238,62 +250,64 @@ class TestSubprocessChartRendering:
         assert [row["index"] for row in emitted] == [0, 1, 2, 3, 4, 5]
 
     @pytest.mark.parametrize(
-        ("phase_name", "worker_code", "expected_rendered"),
+        ("phase_name", "mode", "expected_rendered"),
         [
-            (
-                "startup_hang",
-                (
-                    "import subprocess, sys, time\n"
-                    "sys.stdin.read()\n"
-                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                    "time.sleep(60)\n"
-                ),
-                0,
-            ),
-            (
-                "mid_render_hang",
-                (
-                    "import base64, json, subprocess, sys, time\n"
-                    "sys.stdin.read()\n"
-                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                    "b64 = base64.b64encode(b'PNG-0').decode()\n"
-                    "sys.stdout.write(json.dumps({'index': 0, 'png_b64': b64}) + '\\n')\n"
-                    "sys.stdout.flush()\n"
-                    "time.sleep(60)\n"
-                ),
-                1,
-            ),
-            (
-                "synchronous_close_hang",
-                (
-                    "import base64, json, subprocess, sys, time\n"
-                    "payload = json.loads(sys.stdin.read())\n"
-                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                    "for item in payload['charts']:\n"
-                    "    raw = f'PNG-{item[\"index\"]}'.encode()\n"
-                    "    b64 = base64.b64encode(raw).decode()\n"
-                    "    sys.stdout.write(json.dumps({'index': item['index'], 'png_b64': b64}) + '\\n')\n"
-                    "    sys.stdout.flush()\n"
-                    "# Simulate synchronous stall inside Kaleido.close() with Chrome still alive.\n"
-                    "time.sleep(60)\n"
-                ),
-                2,
-            ),
+            ("startup_hang", "startup", 0),
+            ("mid_render_hang", "mid_render", 1),
+            ("synchronous_close_hang", "close", 3),
         ],
     )
-    def test_child_hang_kills_entire_process_group_and_returns_bounded(
-        self, monkeypatch, phase_name, worker_code, expected_rendered
+    def test_child_hang_kills_entire_process_tree_including_new_session_grandchild(
+        self, tmp_path, monkeypatch, phase_name, mode, expected_rendered
     ):
-        """Startup, mid-render, or synchronous close hang returns within timeout with whole process group dead."""
+        """Startup, mid-render, or sync-close hang kills worker AND start_new_session grandchild."""
+        pid_file = tmp_path / f"{phase_name}.grandchild.pid"
+        # Mirror Choreographer's real behavior: spawn grandchild with start_new_session=True
+        # (a DIFFERENT process group from the worker) and wait for it to record its PID
+        # before emitting lines and stalling so tests never flake on startup timing.
+        grandchild_code = (
+            "import os, pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(60)\n"
+        )
+        worker_code = (
+            "import base64, json, os, pathlib, subprocess, sys, time\n"
+            "mode = sys.argv[1]\n"
+            "pid_path = pathlib.Path(sys.argv[2])\n"
+            "gc_code = sys.argv[3]\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "kw = {'start_new_session': True} if os.name == 'posix' else {}\n"
+            "subprocess.Popen([sys.executable, '-I', '-c', gc_code, str(pid_path)], **kw)\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not pid_path.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "if mode == 'mid_render':\n"
+            "    b64 = base64.b64encode(b'PNG-0').decode()\n"
+            "    sys.stdout.write(json.dumps({'index': 0, 'png_b64': b64}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "elif mode == 'close':\n"
+            "    for item in payload['charts']:\n"
+            "        raw = f'PNG-{item[\"index\"]}'.encode()\n"
+            "        b64 = base64.b64encode(raw).decode()\n"
+            "        sys.stdout.write(json.dumps({'index': item['index'], 'png_b64': b64}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+
         pgids: list[int] = []
         real_popen = subprocess.Popen
 
         def spawn_hanging_worker(cmd, **kwargs):
-            proc = real_popen([sys.executable, "-I", "-c", worker_code], **kwargs)
+            if cmd and cmd[0] == "ps":
+                return real_popen(cmd, **kwargs)
+            proc = real_popen(
+                [sys.executable, "-I", "-c", worker_code, mode, str(pid_file), grandchild_code],
+                **kwargs,
+            )
             pgids.append(proc.pid)
             return proc
 
-        monkeypatch.setattr(C, "KALEIDO_BATCH_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(C, "KALEIDO_BATCH_TIMEOUT_SECONDS", 1.0)
         monkeypatch.setattr(chart_images.subprocess, "Popen", spawn_hanging_worker)
 
         specs = [
@@ -306,23 +320,51 @@ class TestSubprocessChartRendering:
         batch = chart_images.render_charts_batch(specs)
         elapsed = time.monotonic() - t0
 
-        assert elapsed < 2.5, f"{phase_name} hung for {elapsed:.2f}s"
+        assert elapsed < 3.5, f"{phase_name} hung for {elapsed:.2f}s"
         assert len(pgids) == 1
-        _assert_process_group_dead(pgids[0])
+        assert pid_file.exists(), f"{phase_name}: detached grandchild did not start before timeout"
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert grandchild_pid != pgids[0]
+
+        try:
+            _assert_process_group_dead(pgids[0])
+            _assert_process_group_dead(grandchild_pid)
+            _assert_pid_dead(grandchild_pid)
+        finally:
+            # Safety cleanup if a test failure left the detached grandchild alive.
+            if os.name == "posix":
+                import signal
+
+                for target in (grandchild_pid, pgids[0]):
+                    try:
+                        os.killpg(target, signal.SIGKILL)
+                    except OSError:
+                        pass
+
         assert batch.error is not None
         rendered = [uri for uri in batch.data_uris if uri is not None]
-        if expected_rendered == 0:
-            assert rendered == []
-            assert batch.omitted_count == 3
-        elif expected_rendered == 1:
-            assert len(rendered) == 1
+        assert len(rendered) == expected_rendered
+        assert batch.omitted_count == 3 - expected_rendered
+        if expected_rendered == 1:
             assert base64.b64decode(rendered[0].split(",", 1)[1]) == b"PNG-0"
-            assert batch.omitted_count == 2
-        else:
-            # All 3 charts flushed before close() hung; batch timed out during close,
-            # process group is dead, and already-flushed charts are retained.
-            assert len(rendered) == 3
-            assert batch.omitted_count == 0
+
+    def test_proc_stat_parser_walks_descendant_tree_without_ps(self, tmp_path):
+        """Linux /proc/<pid>/stat parser handles spaces/parens in comm and walks multi-level trees."""
+        entries = {
+            100: "100 (python3) S 1 100 100 0 -1 0\n",
+            101: "101 (chrome (wrapper)) S 100 101 101 0 -1 0\n",
+            102: "102 (chrome helper (gpu)) S 101 101 101 0 -1 0\n",
+            103: "103 (unrelated) S 1 103 103 0 -1 0\n",
+        }
+        for pid, content in entries.items():
+            pdir = tmp_path / str(pid)
+            pdir.mkdir()
+            (pdir / "stat").write_text(content, encoding="utf-8")
+        (tmp_path / "self").mkdir()  # non-numeric /proc entry must be ignored
+
+        pairs = chart_images._read_proc_pid_ppid_pairs(tmp_path)
+        descendants = chart_images._collect_descendant_pids(100, pairs=pairs)
+        assert set(descendants) == {101, 102}
 
     def test_pdf_renders_omitted_note_on_worker_timeout(self, monkeypatch):
         """When the chart worker times out, PDFReportGenerator renders a visible omission note."""
@@ -338,6 +380,8 @@ class TestSubprocessChartRendering:
         real_popen = subprocess.Popen
 
         def spawn_hanging_worker(cmd, **kwargs):
+            if cmd and cmd[0] == "ps":
+                return real_popen(cmd, **kwargs)
             proc = real_popen([sys.executable, "-I", "-c", hang_script], **kwargs)
             pgids.append(proc.pid)
             return proc
@@ -390,6 +434,8 @@ class TestSubprocessChartRendering:
         )
 
         def spawn_worker(cmd, **kwargs):
+            if cmd and cmd[0] == "ps":
+                return real_popen(cmd, **kwargs)
             run_no["n"] += 1
             script = hang_script if run_no["n"] == 1 else ok_script
             proc = real_popen([sys.executable, "-I", "-c", script], **kwargs)
@@ -434,6 +480,8 @@ class TestSubprocessChartRendering:
         real_popen = subprocess.Popen
 
         def spawn_worker(cmd, **kwargs):
+            if cmd and cmd[0] == "ps":
+                return real_popen(cmd, **kwargs)
             proc = real_popen([sys.executable, "-I", "-c", worker_script], **kwargs)
             with pid_lock:
                 pids.append(proc.pid)

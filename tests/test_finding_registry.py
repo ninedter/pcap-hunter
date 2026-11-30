@@ -206,8 +206,12 @@ def test_ja3_database_evidence_imports_leave_pipeline_unloaded():
 
 def test_empty_finding_metadata_does_not_add_bootstrap_blob_reads(tmp_path, monkeypatch):
     from app.database import analysis_store
+    from app.utils.config_manager import ConfigManager
     from app.web.state import build_workbench_state
 
+    # Never read the developer's real ~/.pcap_hunter_config.json (it may hold keys this test cannot decrypt).
+    config = ConfigManager(tmp_path / "config.json")
+    monkeypatch.setattr("app.web.state.get_config_manager", lambda: config)
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case_id = repo.create_case(Case(title="Capture without findings"))
     analysis = Analysis(case_id=case_id, pcap_path="sample.pcap", features={"flows": [], "artifacts": {}})

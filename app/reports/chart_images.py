@@ -105,6 +105,21 @@ def _worker_command() -> list[str]:
     return [sys.executable, "-I", str(_WORKER_SCRIPT)]
 
 
+def _parse_proc_stat(raw: str) -> tuple[str, int, int] | None:
+    """Read state, parent PID and process group from Linux proc stat text."""
+    # The command name is parenthesized and may itself contain spaces or ')'.
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[1]), int(fields[2])
+    except ValueError:
+        return None
+
+
 def _read_proc_pid_ppid_pairs(proc_dir: Path = Path("/proc")) -> list[tuple[int, int]]:
     """Scan Linux ``/proc/<pid>/stat`` for ``(pid, ppid)`` pairs without shelling out to ``ps``."""
     pairs: list[tuple[int, int]] = []
@@ -120,17 +135,10 @@ def _read_proc_pid_ppid_pairs(proc_dir: Path = Path("/proc")) -> list[tuple[int,
             raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Format: "<pid> (<comm>) <state> <ppid> ..." — comm may contain spaces and ')'.
-        rparen = raw.rfind(")")
-        if rparen < 0:
+        stat = _parse_proc_stat(raw)
+        if stat is None:
             continue
-        after = raw[rparen + 1 :].split()
-        if len(after) < 2:
-            continue
-        try:
-            pairs.append((int(entry.name), int(after[1])))
-        except ValueError:
-            continue
+        pairs.append((int(entry.name), stat[1]))
     return pairs
 
 
@@ -196,6 +204,68 @@ def _signal_pid(pid: int, sig: int) -> None:
         pass
 
 
+def _pid_is_alive(pid: int) -> bool:
+    """Check PID liveness, treating an unreaped Linux zombie as dead."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    if sys.platform == "linux":
+        proc_dir = Path("/proc")
+        if not (proc_dir / "self" / "stat").is_file():
+            return True
+        try:
+            stat = _parse_proc_stat((proc_dir / str(pid) / "stat").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat is not None and stat[0] in {"Z", "X"}:
+            return False
+    return True
+
+
+def _process_group_is_alive(pgid: int) -> bool:
+    """Check group liveness; a Linux group containing only zombies is dead."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    if sys.platform == "linux":
+        proc_dir = Path("/proc")
+        if not (proc_dir / "self" / "stat").is_file():
+            return True
+        try:
+            entries = list(proc_dir.iterdir())
+        except OSError:
+            return True
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = _parse_proc_stat((entry / "stat").read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if stat is None:
+                return True
+            if stat[2] == pgid and stat[0] not in {"Z", "X"}:
+                return True
+        return False
+    return True
+
+
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     """Kill the worker and ALL descendants — including separate-session Chrome groups — then reap."""
     if os.name != "posix":
@@ -248,37 +318,20 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child
         pass
 
-    # Wait briefly until every killed process group and descendant PID clears the OS table
-    # (on macOS/BSD, kill/killpg(..., 0) can transiently raise PermissionError while a killed
-    # process is being reaped by PID 1; keep polling until ProcessLookupError).
+    # Wait briefly until no killed process is alive. Without an init process, Linux
+    # can retain reparented grandchildren as zombies, which still answer kill(..., 0).
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         still_present = False
         for pg in list(target_pgids):
-            try:
-                os.killpg(pg, 0)
-            except ProcessLookupError:
-                target_pgids.discard(pg)
-                continue
-            except PermissionError:
-                still_present = True
-                continue
-            except OSError:
+            if not _process_group_is_alive(pg):
                 target_pgids.discard(pg)
                 continue
             _signal_pgid(pg, signal.SIGKILL)
             still_present = True
 
         for dpid in list(descendants):
-            try:
-                os.kill(dpid, 0)
-            except ProcessLookupError:
-                descendants.remove(dpid)
-                continue
-            except PermissionError:
-                still_present = True
-                continue
-            except OSError:
+            if not _pid_is_alive(dpid):
                 descendants.remove(dpid)
                 continue
             _signal_pid(dpid, signal.SIGKILL)

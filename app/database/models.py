@@ -193,6 +193,7 @@ class Analysis:
     # derived artifacts (the cached PDF) can tell a rewritten report from a
     # re-save that left ``analyzed_at`` untouched. ``None`` on legacy rows.
     report_updated_at: datetime | None = None
+    bootstrap_charts: dict | None = field(default=None, compare=False, repr=False)
 
     @property
     def sort_timestamp(self) -> float:

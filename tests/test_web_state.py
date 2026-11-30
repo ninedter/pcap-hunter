@@ -605,3 +605,56 @@ def test_saved_timeline_uses_numeric_workbench_chart_contract(tmp_path):
     assert [row["event_type"] for row in chart_rows] == ["dns_query", "c2_beacon"]
     # The persisted report source keeps canonical event data, including untimed evidence.
     assert repo.get_case("chart-case").analyses[0].attack_timeline == [event.to_dict() for event in events]
+
+
+def test_bootstrap_reuses_dashboard_and_refreshes_after_external_write(tmp_path, monkeypatch):
+    from app.web import state
+
+    path = str(tmp_path / "cached.db")
+    repo = CaseRepository(path)
+    writer = CaseRepository(path)
+    repo.create_case(Case(id="cache", title="Cache"))
+    analysis = Analysis(id="saved", case_id="cache", report="first")
+    repo.save_analysis(analysis)
+    original = state._dashboard_state
+    calls = []
+
+    def count(value):
+        calls.append(value.id)
+        return original(value)
+
+    monkeypatch.setattr(state, "_dashboard_state", count)
+    first = build_workbench_state(repo)
+    second = build_workbench_state(repo)
+    assert first == second
+    assert calls == ["saved"]
+    analysis.report = "updated"
+    writer.save_analysis(analysis)
+    assert build_workbench_state(repo)["dashboard"]["report"] == "updated"
+    assert calls == ["saved", "saved"]
+
+
+def test_saved_packet_charts_are_versioned_and_legacy_rows_recompute(tmp_path):
+    from app.contracts.blobs import encode_blob
+
+    repo = CaseRepository(str(tmp_path / "charts.db"))
+    repo.create_case(Case(id="charts", title="Charts"))
+    analysis = Analysis(
+        id="capture",
+        case_id="charts",
+        features={"flows": [{"src": "10.0.0.1", "dst": "10.0.0.2", "pkt_lens": [60, 90], "pkt_times": [10, 12]}]},
+    )
+    repo.save_analysis(analysis)
+    saved = repo.get_analysis(analysis.id)
+    assert saved.bootstrap_charts["schema_version"] == 1
+    expected = build_workbench_state(repo)["dashboard"]
+    assert sum(row["count"] for row in expected["packet_sizes"]) == 2
+    for legacy in (analysis.features, analysis.features | {"_bootstrap_charts": {"schema_version": 0}}):
+        with repo._get_conn() as conn:
+            conn.execute(
+                "UPDATE analyses SET features_json=? WHERE id=?",
+                (encode_blob("features", legacy, gzip_bytes=True), analysis.id),
+            )
+        fresh = build_workbench_state(repo)["dashboard"]
+        for field in ("packet_sizes", "inter_arrivals", "heatmap"):
+            assert fresh[field] == expected[field]

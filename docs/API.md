@@ -451,6 +451,8 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 **`GET /api/v1/iocs.json`** — Iocs Json
 
+Page with the opaque `next_cursor` from the previous response. Numeric cursor values remain supported as deprecated row offsets.
+
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
 | `since` | `query` | string (nullable) | no | — | — |
@@ -466,7 +468,7 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 **`GET /api/v1/iocs.stix`** — Iocs Stix
 
-STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor`` as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so rows can repeat or be skipped if the feed changes between pages (see ``_build_filter``). The bundle itself carries no cursor; request pages with ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON feed with the same filters. Numeric cursor values remain supported as deprecated row offsets. STIX bundles do not include a cursor.
 
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
@@ -483,7 +485,7 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 
 **`GET /api/v1/iocs/stix`** — Iocs Stix
 
-STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Paging uses the same offset ``cursor`` as the JSON/CSV feeds and shares its limitation: it is not a snapshot, so rows can repeat or be skipped if the feed changes between pages (see ``_build_filter``). The bundle itself carries no cursor; request pages with ``limit``/``cursor`` and stop when a page returns fewer than ``limit`` rows.
+STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). Pass the opaque cursor from the JSON feed with the same filters. Numeric cursor values remain supported as deprecated row offsets. STIX bundles do not include a cursor.
 
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
@@ -1541,15 +1543,15 @@ All feed endpoints require `feed` scope (a `full`-scope key also works), are rea
 | `tag` | string | | Only IOCs from cases carrying this tag |
 | `case_id` | string | | Restrict to a single case |
 | `limit` | integer | `1000` | Results per page, 1–10000 (422 outside that range) |
-| `cursor` | string | | Pagination cursor from the previous response's `next_cursor` (an absolute row offset). A non-numeric, negative or over-long (more than 12 digits) value is rejected with `422 invalid_cursor` |
+| `cursor` | string | | Opaque pagination cursor from the previous JSON response's `next_cursor`. Numeric row offsets of up to 12 digits remain supported and are deprecated. Invalid cursors return `422 invalid_cursor` |
 
 **Feed semantics:**
 
 - **Scoring:** each indicator's `score` derives from the **worst** severity recorded across its sightings: `low` = 25, `medium` = 50, `high` = 75, `critical` = 100; `severity` is the matching label.
 - **Deduplication:** the same indicator appearing in multiple analyses collapses to a single row carrying that maximum severity/score; `first_seen`/`last_seen` span all sightings and `case_ids` lists every contributing case. `mitre_techniques` contains the distinct persisted ATT&CK technique IDs observed in those contributing analyses.
 - **Filtering:** `min_score` is applied in SQL (not post-filtered), so it composes correctly with `limit`/`cursor` — pages are always full up to `limit` and no matching rows are dropped at page boundaries.
-- **Ordering:** deterministic — `last_seen` descending, then indicator value ascending as a tie-breaker. Stable ordering makes cursor pagination reliable.
-- **Pagination:** `next_cursor` is non-null exactly when the page came back full (`count == limit`); pass it as `cursor` for the next page. (CSV/STIX responses don't carry a cursor — page by incrementing `cursor` by `limit` while pages stay full.) The cursor is a row offset, not a snapshot: if indicators are added or removed between page requests, later pages can repeat or skip rows. For an exact incremental pull, page until `next_cursor` is null, then poll with `since` set to the time of the previous pull.
+- **Ordering:** deterministic — `last_seen` descending, then indicator value and type ascending as tie-breakers. Stable ordering makes cursor pagination reliable.
+- **Pagination:** `next_cursor` is non-null when more rows match. Pass it as `cursor` with the same filters. The cursor excludes later IOC inserts, including new observations of an existing IOC. Deletions, replacements, and edits can still affect results, and removal of the preceding page's last indicator observation can invalidate a cursor. CSV and STIX can use the same cursor as JSON and do not return one in their response. Legacy numeric offsets still work, but feeds that change between requests can repeat or skip rows with offset pagination.
 
 **Caching:** responses include `ETag` (SHA-256 of the body), `Cache-Control: private, max-age=60`, and `Last-Modified` (RFC 7231 IMF-fixdate, e.g. `Fri, 12 Jun 2026 01:14:02 GMT`, derived from the newest `last_seen` in the response). Send `If-None-Match` with the saved ETag to receive `304 Not Modified` (empty body) when data hasn't changed.
 
@@ -1608,7 +1610,7 @@ curl "http://localhost:8000/api/v1/iocs.json?min_score=50&type=ip,domain&limit=1
 | 401 | `missing_or_malformed_auth` / `invalid_key` | Auth failure |
 | 422 | `validation_error` | Query constraint violated (e.g. `min_score=200`, `limit=0`) |
 | 422 | `invalid_since` | `since` is not an ISO 8601 datetime ("since must be an ISO 8601 datetime, for example 2026-08-01T00:00:00Z.") |
-| 422 | `invalid_cursor` | `cursor` is not a `next_cursor` value (non-numeric, negative or over-long) |
+| 422 | `invalid_cursor` | `cursor` is invalid, expired by removal of its boundary observation, or bound to different filters |
 | 429 | `rate_limit_exceeded` | DB key over its per-minute limit |
 
 Example `422`:

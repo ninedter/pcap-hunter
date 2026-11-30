@@ -20,6 +20,7 @@ from app.contracts.blobs import (
     normalize_json,
     redact_stored_osint,
 )
+from app.contracts.bootstrap import BOOTSTRAP_CHART_KEY, packet_sample_charts
 from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts, ja3_artifact_servers, with_ja3_artifacts
 from app.database.evidence_store import EvidenceStore
@@ -80,10 +81,15 @@ class AnalysisStore:
             analysis.id = str(uuid.uuid4())[:12]
 
         evidence = EvidenceStore(self)
+        prepared_evidence = evidence.prepare(
+            analysis, provenance=(analysis.session_artifacts or {}).get("evidence_provenance")
+        )
         conn = self._get_conn()
         try:
             # Compress JSON fields
-            features_json = encode_blob("features", analysis.features, gzip_bytes=True)
+            features = analysis.features or {}
+            charts = packet_sample_charts(features.get("flows") or [])
+            features_json = encode_blob("features", features | {BOOTSTRAP_CHART_KEY: charts}, gzip_bytes=True)
             osint_json = encode_blob("osint", redact_stored_osint(analysis.osint), gzip_bytes=True)
             yara_json = (
                 encode_blob("yara", analysis.yara_results, gzip_bytes=True)
@@ -222,9 +228,7 @@ class AnalysisStore:
                 ],
             )
 
-            evidence.capture(
-                analysis, provenance=(analysis.session_artifacts or {}).get("evidence_provenance"), connection=conn
-            )
+            evidence.persist(prepared_evidence, connection=conn)
             conn.commit()
             logger.info("Saved analysis: %s", analysis.id)
             return analysis.id
@@ -376,6 +380,7 @@ class AnalysisStore:
         artifacts = features.get("artifacts") or {}
         if any(isinstance(item, dict) for item in artifacts.get("ja3") or []):
             features["artifacts"] = with_ja3_artifacts(artifacts, ja3_artifact_servers(artifacts))
+        bootstrap_charts = features.pop(BOOTSTRAP_CHART_KEY, None)
         osint = redact_stored_osint(decode_blob("osint", row.get("osint_json")) or {})
         yara_results = decode_blob("yara", row.get("yara_json"))
         dns_analysis = decode_blob("dns", row.get("dns_json"))
@@ -401,6 +406,7 @@ class AnalysisStore:
             packet_count=row.get("packet_count") or 0,
             analyzed_at=analyzed_at or datetime.now(timezone.utc),
             features=features,
+            bootstrap_charts=bootstrap_charts,
             osint=osint,
             report=row.get("report_md") or "",
             yara_results=yara_results,

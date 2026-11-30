@@ -105,24 +105,23 @@ def test_stix_endpoint_emits_normalised_timestamps(client):
 
 @pytest.mark.parametrize("path", ["/api/v1/iocs.json", "/api/v1/iocs.csv", "/api/v1/iocs.stix", "/api/v1/iocs/stix"])
 @pytest.mark.parametrize("cursor", ["abc", "-1", "1.5", "0x10", "１２"])
-def test_non_numeric_cursor_is_rejected_with_422(client, path, cursor):
+def test_invalid_cursor_is_rejected_with_422(client, path, cursor):
     response = client.get(path, params={"cursor": cursor}, headers=FEED)
     assert response.status_code == 422
     assert response.json()["code"] == "invalid_cursor"
 
 
-def test_numeric_cursor_still_pages(client):
+def test_legacy_numeric_cursor_still_pages(client):
     for index in range(3):
         _seed(datetime(2026, 4, 27, 12, index, tzinfo=timezone.utc), f"d{index}.example")
 
     first = client.get("/api/v1/iocs.json", params={"limit": 2}, headers=FEED).json()
-    assert first["next_cursor"] == "2"
-    second = client.get("/api/v1/iocs.json", params={"limit": 2, "cursor": first["next_cursor"]}, headers=FEED).json()
-    assert {row["value"] for row in first["iocs"]} | {row["value"] for row in second["iocs"]} == {
-        "d0.example",
-        "d1.example",
-        "d2.example",
-    }
+    assert first["next_cursor"].startswith("v1.")
+    response = client.get("/api/v1/iocs.json", params={"limit": 2, "cursor": "2"}, headers=FEED)
+    assert response.status_code == 200
+    second = response.json()
+    assert [row["value"] for row in first["iocs"] + second["iocs"]] == ["d2.example", "d1.example", "d0.example"]
+    assert second["next_cursor"] is None
 
 
 @pytest.mark.parametrize("since", ["yesterday", "2026-99-99", "12345"])
@@ -157,3 +156,32 @@ def test_query_iocs_rejects_a_bad_since_instead_of_ignoring_it(client):
 
     with pytest.raises(ValueError):
         query_iocs(get_repo(), IOCFilter(since="not-a-date"))
+
+
+def test_cursor_keeps_original_page_membership_during_inserts(client):
+    at = datetime(2026, 4, 27, tzinfo=timezone.utc)
+    _seed(at, "tie.example", IOCType.DOMAIN)
+    _seed(at, "tie.example", IOCType.URL)
+    _seed(at, "z.example")
+    url = "/api/v1/iocs.json"
+    first = client.get(url, params={"limit": 1}, headers=FEED).json()
+    _seed(at + timedelta(days=1), "new.example")
+    _seed(at + timedelta(days=1), "z.example")
+    _seed(at - timedelta(days=1), "backdated.example")
+    cursor = first["next_cursor"]
+    seen = first["iocs"]
+    while cursor:
+        response = client.get(url, params={"limit": 1, "cursor": cursor}, headers=FEED)
+        assert response.status_code == 200
+        page = response.json()
+        seen += page["iocs"]
+        cursor = page["next_cursor"]
+    assert [(row["type"], row["value"]) for row in seen] == [
+        ("domain", "tie.example"),
+        ("url", "tie.example"),
+        ("domain", "z.example"),
+    ]
+    assert seen[-1]["last_seen"] == at.isoformat()
+    cursor = first["next_cursor"]
+    for params in ({"cursor": cursor + "x"}, {"cursor": cursor, "min_score": 50}):
+        assert client.get(url, params=params, headers=FEED).json()["code"] == "invalid_cursor"

@@ -8,6 +8,7 @@ import pathlib
 import shutil
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +37,15 @@ def _fake_cited_report(summary, kwargs):
         snapshot_id=kwargs["snapshot_id"],
         prompted_evidence_count=len(kwargs["evidence_records"]),
     )
+
+
+@pytest.fixture
+def deadline_clock(monkeypatch):
+    from app.pipeline import progress
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
 
 
 def test_jobqueue_is_abstract():
@@ -626,21 +636,22 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     assert "ja3_unavailable" in persisted.session_artifacts["pipeline_warnings"]
 
 
-def test_osint_expiring_mid_stage_keeps_partial_data_and_skips_rdns(monkeypatch):
+def test_osint_expiring_mid_stage_keeps_partial_data_and_skips_rdns(monkeypatch, deadline_clock):
     from app.pipeline.progress import JobDeadline
     from app.pipeline.runner import PipelineResult
 
     result = PipelineResult(
         case_id="case0001",
         features={"flows": [], "artifacts": {"ips": ["8.8.8.8"], "domains": []}},
-        deadline=JobDeadline.after(0.01),
+        deadline=JobDeadline.after(10),
     )
     monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"GREYNOISE_KEY": "key"})
     monkeypatch.setattr(queue_mod, "_update_manual_stage", lambda *args, **kwargs: None)
 
     def fake_enrich(artifacts, keys, **kwargs):
         assert kwargs["deadline"] is result.deadline
-        time.sleep(0.02)
+        assert result.deadline.remaining_seconds() == 10
+        deadline_clock.now = result.deadline.expires_at
         return {"ips": {"8.8.8.8": {"greynoise": {"reputation": "known"}}}, "domains": {}, "ja3": {}}
 
     def unexpected_rdns(*args, **kwargs):
@@ -948,7 +959,7 @@ def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
     assert saved.capture_metrics["report_egress"]["llm"]["attempted"] is False
 
 
-def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_path, monkeypatch):
+def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_path, monkeypatch, deadline_clock):
     import app.llm.providers as provider_mod
 
     monkeypatch.setattr(queue_mod.C, "JOB_DEADLINE_SECONDS", 1.0)
@@ -961,9 +972,8 @@ def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_
 
     def expires_during_call(*args, **kwargs):
         called.append(True)
-        remaining = kwargs["deadline_monotonic"] - time.monotonic()
-        assert remaining > 0
-        time.sleep(remaining + 0.01)
+        assert kwargs["deadline_monotonic"] - deadline_clock.now == 1
+        deadline_clock.now = kwargs["deadline_monotonic"]
         return _fake_cited_report("_Anthropic report generation failed: Job deadline reached_", kwargs)
 
     monkeypatch.setattr(provider_mod, "synthesize_cited_report", expires_during_call)

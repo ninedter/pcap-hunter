@@ -13,7 +13,6 @@ delta across their own interval, and those numbers overlap. Do not add them.
 from __future__ import annotations
 
 import logging
-import resource
 import sys
 import threading
 import time
@@ -21,6 +20,11 @@ from pathlib import Path
 from types import TracebackType
 
 from app.contracts.perf import PERF_SCHEMA_VERSION, STAGE_ORDER
+
+try:
+    import resource
+except ImportError:  # Native Windows has no resource module.
+    resource = None
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +69,17 @@ def normalize_peak_rss(self_maxrss: int, child_maxrss: int, platform_name: str) 
 
 
 def child_cpu_seconds() -> float:
-    """Return accumulated user+system CPU of waited-for child processes."""
+    """Return accumulated child CPU, or zero without OS resource counters."""
+    if resource is None:
+        return 0.0
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return float(usage.ru_utime) + float(usage.ru_stime)
 
 
-def peak_rss_bytes() -> int:
-    """Return the current process and child RSS high-water mark, in bytes."""
+def peak_rss_bytes() -> int | None:
+    """Return the RSS high-water mark in bytes if the OS provides it."""
+    if resource is None:
+        return None
     self_usage = resource.getrusage(resource.RUSAGE_SELF)
     child_usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return normalize_peak_rss(self_usage.ru_maxrss, child_usage.ru_maxrss, sys.platform)

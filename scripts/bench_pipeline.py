@@ -38,6 +38,7 @@ import pandas as pd
 from app import config as C
 from app.analysis.narrator import build_saved_findings
 from app.contracts.perf import STAGE_ORDER
+from app.database.models import Analysis, Case
 from app.database.repository import JSON_COMPRESSION_LEVEL, CaseRepository
 from app.pipeline.progress import CallbackProgress, ProgressEvent
 from app.pipeline.runner import PipelineOptions, PipelineResult, run_pipeline
@@ -302,7 +303,7 @@ def _one_run(capture: Path, packet_limit: int | None) -> tuple[dict, PipelineRes
             "warnings": result.warnings,
             "parsed_packets": result.features.get("parse_stats", {}).get("lines_read", 0),
             "parsed_flows": len(flows),
-            "perf": _persisted_perf(result),
+            "perf": _persisted_perf(result, db_path=temp_path / "benchmark.db", capture=capture),
         }
     return row, result
 
@@ -421,10 +422,22 @@ def _hardware() -> dict:
     }
 
 
-def _persisted_perf(result: PipelineResult) -> dict:
-    """Return the pipeline's perf block, or an empty object when it is absent."""
-    metrics = result.capture_metrics if isinstance(result.capture_metrics, dict) else {}
-    perf = metrics.get("perf")
+def _persisted_perf(result: PipelineResult, *, db_path: Path, capture: Path) -> dict:
+    """Read the perf block through the analysis blob codec after saving it to SQLite."""
+    if not result.capture_metrics or "perf" not in result.capture_metrics:
+        return {}
+    repo = CaseRepository(db_path=str(db_path))
+    case_id = repo.create_case(Case(title="Pipeline benchmark"))
+    analysis = Analysis(
+        case_id=case_id,
+        pcap_path=str(capture),
+        packet_count=result.packet_count,
+        capture_metrics=result.capture_metrics,
+    )
+    saved = repo.get_analysis(repo.save_analysis(analysis))
+    if saved is None:
+        raise RuntimeError("Benchmark analysis could not be read back after saving")
+    perf = (saved.capture_metrics or {}).get("perf")
     return perf if isinstance(perf, dict) else {}
 
 

@@ -29,6 +29,7 @@ import math
 import pathlib
 import re
 import shutil
+import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -399,7 +400,7 @@ def run_pipeline(
 
     # --- Stage 1: Packet counting (tshark) ---
     if options.pre_count:
-        with perf.stage("pcap_count", bytes_read=pcap_bytes):
+        with perf.stage("pcap_count") as sample:
             h = progress.start_phase("Packet counting (tshark)")
             h.set(5, "Counting packets…")
             try:
@@ -411,6 +412,7 @@ def run_pipeline(
                 warnings.append(WARNING_PCAP_COUNT_UNAVAILABLE)
                 h.done("Count unavailable.")
             else:
+                sample.set_bytes(read=pcap_bytes)
                 stages_run.append("pcap_count")
                 h.done(f"Found ~{total_pkts:,} packets.")
         _emit_heartbeat()
@@ -422,8 +424,7 @@ def run_pipeline(
     # the ScriptRunContext which is only available on the main thread.
     # Worker threads receive pre-created handles and only call set()/done().
     def _run_pyshark(h) -> None:
-        nonlocal features
-        with perf.stage("pyshark_pass", bytes_read=pcap_bytes) as sample:
+        with perf.stage("pyshark_pass") as sample:
             _run_pyshark_body(h, sample)
 
     def _run_pyshark_body(h, sample) -> None:
@@ -441,6 +442,8 @@ def run_pipeline(
             parse_stats = features.get("parse_stats") if isinstance(features.get("parse_stats"), dict) else {}
             if parse_stats.get("timed_out") or parse_stats.get("limit_reached"):
                 sample.mark_partial()
+            else:
+                sample.set_bytes(read=pcap_bytes)
             if parse_stats.get("timed_out"):
                 logger.warning("Packet parse for %s timed out; flows are partial", filename)
                 warnings.append(WARNING_PYSHARK_TIMEOUT)
@@ -457,8 +460,7 @@ def run_pipeline(
             h.done("Parsing failed.")
 
     def _run_zeek(h) -> None:
-        nonlocal zeek_tables
-        with perf.stage("zeek", bytes_read=pcap_bytes) as sample:
+        with perf.stage("zeek") as sample:
             _run_zeek_body(h, sample)
 
     def _run_zeek_body(h, sample) -> None:
@@ -466,13 +468,13 @@ def run_pipeline(
         try:
             logs = run_zeek(pcap_path, str(zeek_run_dir), phase=h)
         except Exception as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                sample.mark_partial()
             logger.error("Zeek failed for %s: %s", filename, exc)
             logs = {}
             warnings.append(WARNING_ZEEK_FAILED)
         if logs:
-            written = sum_file_sizes(logs.values())
-            if written is not None:
-                sample.set_bytes(written=written)
+            sample.set_bytes(read=pcap_bytes, written=sum_file_sizes(logs.values()))
             zeek_log_paths.update(logs)
             row_cap = C.ZEEK_ANALYSIS_MAX_ROWS if C.ZEEK_ANALYSIS_MAX_ROWS > 0 else None
             display_rows = max(0, C.ZEEK_DISPLAY_ROWS)
@@ -559,7 +561,9 @@ def run_pipeline(
     outcomes: dict[str, dict] = {}
 
     def _run_dns(h) -> None:
-        with perf.stage("dns_analysis"):
+        with perf.stage("dns_analysis") as sample:
+            if (zeek_coverage.get("dns.log") or {}).get("analysis_truncated"):
+                sample.mark_partial()
             try:
                 outcomes["dns_analysis"] = {"result": analyze_dns(zeek_full, phase=h, profile=profile) or {}}
                 h.done("DNS analysis complete.")
@@ -569,7 +573,9 @@ def run_pipeline(
                 h.done("DNS analysis failed.")
 
     def _run_tls(h) -> None:
-        with perf.stage("tls_certs", bytes_read=pcap_bytes) as sample:
+        with perf.stage("tls_certs") as sample:
+            if (zeek_coverage.get("ssl.log") or {}).get("analysis_truncated"):
+                sample.mark_partial()
             try:
                 tls_out = analyze_certificates(pcap_path=pcap_path, zeek_tables=zeek_full, phase=h) or {}
                 entry: dict = {"result": tls_out}
@@ -577,6 +583,8 @@ def run_pipeline(
                     logger.warning("TLS certificate extraction for %s timed out; results are partial", filename)
                     entry["partial_warning"] = WARNING_TLS_CERTS_TIMEOUT
                     sample.mark_partial()
+                else:
+                    sample.set_bytes(read=pcap_bytes)
                 outcomes["tls_certs"] = entry
                 h.done("TLS analysis complete.")
             except Exception as exc:
@@ -617,9 +625,10 @@ def run_pipeline(
             h.done("Beaconing failed.")
 
     def _run_carve(h) -> None:
-        with perf.stage("carve", bytes_read=pcap_bytes) as sample:
+        with perf.stage("carve") as sample:
             if options.deadline is not None and options.deadline.expired():
                 sample.mark_partial()
+                sample.set_bytes(read=0, written=0)
                 outcomes["carve"] = {"warning": WARNING_JOB_DEADLINE}
                 h.done("HTTP carving skipped: job deadline reached.")
                 return
@@ -634,17 +643,18 @@ def run_pipeline(
                 pcap_path, str(carve_run_dir), phase=carve_phase, warnings=carve_warnings, **carve_options
             )
             entry: dict = {"result": list(carved_out), "warnings": carve_warnings}
+            timed_out = getattr(carved_out, "timed_out", False)
+            deadline_hit = getattr(carved_out, "deadline_hit", False)
             written = _sum_known_ints(entry["result"], "content_length")
-            if written is not None:
-                sample.set_bytes(written=written)
+            sample.set_bytes(read=None if timed_out or deadline_hit else pcap_bytes, written=written)
             if (
-                getattr(carved_out, "timed_out", False)
-                or getattr(carved_out, "deadline_hit", False)
+                timed_out
+                or deadline_hit
                 or WARNING_CARVE_TRUNCATED in carve_warnings
                 or WARNING_JOB_DEADLINE in carve_warnings
             ):
                 sample.mark_partial()
-            if getattr(carved_out, "timed_out", False) and not getattr(carved_out, "deadline_hit", False):
+            if timed_out and not deadline_hit:
                 if options.deadline is None or not options.deadline.expired():
                     logger.warning("HTTP carving for %s timed out; results are partial", filename)
                     entry["partial_warning"] = WARNING_CARVE_TIMEOUT

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 
 import pytest
 
@@ -23,6 +24,20 @@ def test_rss_high_water_is_bytes_on_macos_and_kib_on_linux() -> None:
     assert rss_to_bytes(2048, platform_name="linux") == 2048 * 1024
     assert normalize_peak_rss(1000, 2500, "darwin") == 2500
     assert normalize_peak_rss(1000, 2500, "linux") == 2500 * 1024
+
+
+def test_stage_timer_records_wall_when_platform_has_no_resource_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.pipeline.perf.resource", None)
+    monkeypatch.setattr("app.pipeline.perf.time.perf_counter", iter((1.0, 1.5)).__next__)
+
+    collector = PerfCollector()
+    with collector.stage("beacon"):
+        pass
+
+    stage = collector.to_block()["stages"]["beacon"]
+    assert stage["wall_seconds"] == 0.5
+    assert stage["child_cpu_seconds"] == 0.0
+    assert stage["peak_rss_bytes"] is None
 
 
 def test_stage_timer_records_wall_child_cpu_rss_bytes_and_partial(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,16 +368,44 @@ def test_run_pipeline_persists_partial_stage_samples(monkeypatch: pytest.MonkeyP
     assert perf["schema_version"] == 1
     stages = perf["stages"]
     assert stages["pyshark_pass"]["partial"] is True
-    assert stages["pyshark_pass"]["bytes_read"] == 16
+    assert stages["pyshark_pass"]["bytes_read"] is None
     assert stages["zeek"]["partial"] is True
+    assert stages["zeek"]["bytes_read"] == 16
     assert stages["zeek"]["bytes_written"] == 12
+    assert stages["dns_analysis"]["partial"] is True
     assert stages["tls_certs"]["partial"] is True
+    assert stages["tls_certs"]["bytes_read"] is None
     assert stages["carve"]["partial"] is True
+    assert stages["carve"]["bytes_read"] is None
     assert stages["carve"]["bytes_written"] == 12
     assert stages["http_analysis"]["partial"] is True
     assert stages["pcap_count"]["partial"] is False
     assert "attack_mapping" in stages
     assert list(stages).index("pcap_count") < list(stages).index("carve")
+
+
+def test_zeek_timeout_marks_stage_partial(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from app.pipeline import runner
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"pcap")
+
+    def timed_out(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["zeek"], timeout=3)
+
+    monkeypatch.setattr(runner, "run_zeek", timed_out)
+    result = runner.run_pipeline(
+        str(pcap),
+        "zeek-timeout",
+        runner.PipelineOptions(pre_count=False, do_pyshark=False, do_carve=False),
+        CallbackProgress(lambda _event: None),
+    )
+
+    assert "zeek_failed" in result.warnings
+    stage = result.capture_metrics["perf"]["stages"]["zeek"]
+    assert stage["partial"] is True
+    assert stage["bytes_read"] is None
 
 
 def test_carve_cap_marks_the_stage_partial(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -447,7 +490,17 @@ def test_benchmark_row_includes_persisted_perf(monkeypatch: pytest.MonkeyPatch, 
         )
 
     monkeypatch.setattr("scripts.bench_pipeline.run_pipeline", fake_run)
+    reloaded_metrics = []
+    get_analysis = CaseRepository.get_analysis
+
+    def read_analysis(repo, analysis_id):
+        saved = get_analysis(repo, analysis_id)
+        reloaded_metrics.append(saved.capture_metrics)
+        return saved
+
+    monkeypatch.setattr(CaseRepository, "get_analysis", read_analysis)
     row, _result = _one_run(capture, None)
+    assert row["perf"] == reloaded_metrics[0]["perf"] == perf
     assert row["perf"]["stages"]["zeek"]["partial"] is True
 
     entry = benchmark_capture(capture, runs=1, packet_limit=10)

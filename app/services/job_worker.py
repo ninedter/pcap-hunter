@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 import pandas as pd
 
 from app import config as C
+from app.contracts.perf import copy_perf
 from app.database.job_store import LEASE_PREFIX, JobLease
 from app.database.models import Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
@@ -903,7 +904,8 @@ def _run_llm_stage(
         logger.exception("Job %s: ATT&CK mapping for LLM context failed", job_id)
 
     try:
-        existing_egress = (result.capture_metrics or {}).get("egress")
+        previous_metrics = result.capture_metrics or {}
+        existing_egress = previous_metrics.get("egress")
         result.capture_metrics = build_capture_metrics(
             {
                 "features": result.features,
@@ -919,6 +921,7 @@ def _run_llm_stage(
         )
         if existing_egress is not None:
             result.capture_metrics["egress"] = existing_egress
+        copy_perf(previous_metrics, result.capture_metrics)
     except Exception:
         logger.exception("Job %s: capture metrics for LLM context failed", job_id)
 
@@ -1074,7 +1077,9 @@ def _persist_analysis(
                 }
             )
         provenance = capture_provenance(job, provenance_options)
-        provenance["egress"] = (result.capture_metrics or {}).get("egress", {})
+        metrics = result.capture_metrics or {}
+        provenance["egress"] = metrics.get("egress", {})
+        perf = metrics.get("perf")
         rdns_map = {
             ip: data["ptr"]
             for ip, data in (osint_data or {}).get("ips", {}).items()
@@ -1109,6 +1114,7 @@ def _persist_analysis(
             provenance=provenance,
             rdns_map=rdns_map,
             detection_profile=str(provenance_options.get("detection_profile") or "default"),
+            perf=perf if isinstance(perf, dict) else None,
         )
         analysis = finalize_analysis(source, repo=repo)
         result.analysis_id = analysis.id

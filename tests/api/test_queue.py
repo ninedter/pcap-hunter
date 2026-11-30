@@ -245,6 +245,10 @@ def test_worker_persists_analysis_and_iocs(tmp_path):
     assert analysis.pcap_hash and len(analysis.pcap_hash) == 64
     assert analysis.features.get("flows"), "features must be persisted"
     assert analysis.capture_metrics["egress"]["policy"] == "offline"
+    perf = analysis.capture_metrics["perf"]
+    assert perf["schema_version"] == 1
+    assert perf["stages"]["pyshark_pass"]["bytes_read"] == FIXTURE_PCAP.stat().st_size
+    assert perf == result["capture_metrics"]["perf"]
     assert analysis.session_artifacts["evidence_provenance"]["egress"]["rdns"]["lookups"] == 0
 
     case = repo.get_case("cafe0001")
@@ -659,8 +663,13 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     import app.llm.providers as provider_mod
     import app.pipeline.runner as runner_mod
     from app.detectors import profiles
+    from app.pipeline.perf import PerfCollector
     from app.pipeline.runner import PipelineResult
 
+    collector = PerfCollector()
+    with collector.stage("pyshark_pass", bytes_read=24):
+        pass
+    perf = collector.to_block()
     default = profiles.load_detection_profile()
     monkeypatch.setattr(profiles, "_ROOT", tmp_path)
     (tmp_path / "default.yaml").write_text(default.path.read_text())
@@ -674,6 +683,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
         return PipelineResult(
             case_id=case_id,
             packet_count=1,
+            capture_metrics={"perf": perf},
             features={
                 "flows": [
                     {
@@ -724,6 +734,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     persisted = repo.get_analysis(result["analysis_id"])
     assert result["summary_narrative"] == "# Durable report"
     assert persisted.report == "# Durable report"
+    assert result["capture_metrics"]["perf"] == persisted.capture_metrics["perf"] == perf
     assert persisted.capture_metrics["egress"]["llm"] == {
         "provider": "lmstudio",
         "endpoint_class": "local",

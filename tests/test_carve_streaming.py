@@ -494,12 +494,19 @@ class TestCarveStreaming:
             # Incomplete trailing fragment: claims 100 bytes, only wrote 2 bytes ('AB'), NO newline
             "sys.stdout.write('1700000001.0\\t2\\tapplication/octet-stream\\t100\\t4142')\n"
             "sys.stdout.flush()\n"
+            "print('ready', file=sys.stderr, flush=True)\n"
             "time.sleep(10)\n"
         )
         real_popen = subprocess.Popen
 
         def spawn_child(cmd, **kwargs):
-            return real_popen([sys.executable, "-c", script], **kwargs)
+            kwargs["stderr"] = subprocess.PIPE
+            proc = real_popen([sys.executable, "-c", script], **kwargs)
+            # Keep the short watchdog focused on killing a partial write, even
+            # when a busy host delays the Python child's startup.
+            with proc.stderr:
+                assert proc.stderr.readline() == "ready\n"
+            return proc
 
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),

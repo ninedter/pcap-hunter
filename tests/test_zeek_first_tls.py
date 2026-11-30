@@ -21,6 +21,9 @@ def _covered_tables(fingerprint: str = "ab" * 32) -> dict[str, pd.DataFrame]:
         [
             {
                 "frame.time_epoch": "1700000000.0",
+                "frame.number": 12,
+                "chain_length": 1,
+                "cert_role": "server",
                 "fingerprint_sha256": fingerprint,
                 "id.orig_h": "10.0.0.5",
                 "id.resp_h": "203.0.113.9",
@@ -34,14 +37,16 @@ def _covered_tables(fingerprint: str = "ab" * 32) -> dict[str, pd.DataFrame]:
         [
             {
                 "fingerprint": fingerprint,
+                "fingerprint_sha1": "ab" * 20,
                 "certificate.subject": "CN=evil.example,O=Evil",
                 "certificate.issuer": "CN=evil.example,O=Evil",
+                "certificate.serial": "01",
                 "certificate.not_valid_before": "1600000000",
                 "certificate.not_valid_after": "1800000000",
                 "certificate.key_type": "rsa",
                 "certificate.key_length": 512,
                 "certificate.sig_alg": "sha1WithRSAEncryption",
-                "host_cert": True,
+                "san.dns": ["evil.example"],
             }
         ]
     )
@@ -126,7 +131,35 @@ def test_stock_logs_still_call_tshark():
     extract.assert_called_once()
 
 
-@pytest.mark.parametrize("drop", ["frame.time_epoch", "fingerprint_sha256"])
+def test_unmatched_leaf_requires_deep_extraction():
+    tables = _covered_tables()
+    tables["ssl.log"].loc[0, "fingerprint_sha256"] = "cd" * 32
+    assert deep_certificate_extraction_reason(tables) == "leaf-certificate-not-found"
+
+
+def test_capped_x509_log_requires_deep_extraction():
+    from app.pipeline.zeek import ATTR_TRUNCATED
+
+    tables = _covered_tables()
+    tables["x509.log"].attrs[ATTR_TRUNCATED] = True
+    assert deep_certificate_extraction_reason(tables) == "incomplete-log:x509.log"
+
+
+def test_invalid_certificate_frame_time_requires_deep_extraction():
+    tables = _covered_tables()
+    tables["ssl.log"].loc[0, "frame.time_epoch"] = "-"
+    assert deep_certificate_extraction_reason(tables) == "invalid-field:ssl.log:frame.time_epoch"
+
+
+def test_nullable_zeek_key_type_requires_deep_extraction():
+    tables = _covered_tables()
+    tables["x509.log"]["certificate.key_type"] = pd.Series([pd.NA], dtype="string")
+    assert deep_certificate_extraction_reason(tables) == "invalid-field:x509.log:certificate-key"
+
+
+@pytest.mark.parametrize(
+    "drop", ["frame.time_epoch", "fingerprint_sha256", "frame.number", "cert_role", "chain_length"]
+)
 def test_each_missing_ssl_column_is_named(drop: str):
     tables = _covered_tables()
     tables["ssl.log"] = tables["ssl.log"].drop(columns=[drop])

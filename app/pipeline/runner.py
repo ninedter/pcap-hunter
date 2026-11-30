@@ -232,7 +232,7 @@ def resolve_packet_limit(value: int | None) -> int:
 # read dns.log, ``analyze_certificates`` reads ssl.log, and the http/notice/files
 # detectors read those three logs. Every other log is only stored and displayed,
 # so it is loaded at display size and never held in memory in full.
-ZEEK_ANALYZED_LOGS = frozenset({"dns.log", "ssl.log", "http.log", "notice.log", "files.log"})
+ZEEK_ANALYZED_LOGS = frozenset({"dns.log", "ssl.log", "x509.log", "http.log", "notice.log", "files.log"})
 
 
 def _run_detector(frame: pd.DataFrame | None, fn: Callable) -> tuple[dict | None, Exception | None]:

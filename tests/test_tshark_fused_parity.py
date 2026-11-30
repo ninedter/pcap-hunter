@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import shutil
+import struct
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from app.pipeline.carve import carve_http_payloads, read_carved
-from app.pipeline.tls_certs import TSHARK_CERT_FIELDS, analyze_certificates, certificate_from_tshark_line
+from app.pipeline.tls_certs import (
+    TSHARK_CERT_FIELDS,
+    analyze_certificates,
+    certificate_from_tshark_line,
+    extract_certificates_tshark,
+)
 from app.pipeline.tshark_fused import FUSED_FIELDS, FusedSession, carve_tab_line, fused_tshark_command
-from scripts.make_bench_capture import write_capture
+from scripts.make_bench_capture import _tcp_session, write_capture
 
 pytestmark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark is not installed")
 
@@ -20,35 +27,6 @@ _MANIFEST_KEYS = ("time", "tcp_stream", "content_type", "content_length", "sha25
 
 def _manifest(items: list[dict]) -> list[dict]:
     return [{key: item.get(key, "") for key in _MANIFEST_KEYS} for item in items]
-
-
-def _cert_record(cert: dict) -> dict:
-    """Fields that decide alert records and the carved-file comparison's sibling."""
-    return {
-        key: cert.get(key)
-        for key in (
-            "subject_cn",
-            "issuer_cn",
-            "fingerprint_sha256",
-            "fingerprint_sha1",
-            "server_name",
-            "dst_ip",
-            "dst_port",
-            "server_ip",
-            "server_port",
-            "client_ip",
-            "is_self_signed",
-            "is_expired",
-            "is_not_yet_valid",
-            "risk_score",
-            "risk_reasons",
-            "cert_role",
-            "chain_length",
-            "observed_at",
-            "frame_number",
-            "server_ips",
-        )
-    }
 
 
 def test_fused_command_reads_the_capture_once_and_keeps_the_launcher():
@@ -147,17 +125,140 @@ def test_fused_pass_matches_separate_tls_alerts_and_carve_manifest(tmp_path):
     session.run_once()
     fused_tls = analyze_certificates(pcap_path=capture, extracted=session.certificates)
 
-    assert fused_tls["alerts"] == separate_tls["alerts"]
-    assert fused_tls["certificate_alerts"] == separate_tls["certificate_alerts"]
-    assert [_cert_record(cert) for cert in fused_tls["certificates"]] == [
-        _cert_record(cert) for cert in separate_tls["certificates"]
-    ]
+    assert fused_tls == separate_tls
     assert _manifest(list(session.carved)) == _manifest(list(separate_carve))
     for new, old in zip(session.carved, separate_carve, strict=True):
-        assert read_carved(new["path"]) == read_carved(old["path"])
+        assert Path(new["path"]).read_bytes() == Path(old["path"]).read_bytes()
     assert "tls.handshake.certificate" in session.command
     assert "http.file_data" in session.command
     assert session.command.count("-r") == 1
+
+
+def test_zeek_first_exact_fields_reproduce_fixture_tls_records(tmp_path):
+    import pandas as pd
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    extracted = extract_certificates_tshark(capture)
+    assert len(extracted) == 12
+    ssl_rows = []
+    x509_by_fingerprint = {}
+    for cert in reversed(extracted):
+        ssl_rows.append(
+            {
+                "frame.number": cert.frame_number,
+                "frame.time_epoch": cert.observed_at.timestamp(),
+                "fingerprint_sha256": cert.fingerprint_sha256,
+                "server_name": cert.server_name,
+                "id.orig_h": cert.src_ip,
+                "id.resp_h": cert.dst_ip,
+                "id.resp_p": cert.dst_port,
+                "cert_role": cert.cert_role,
+                "chain_length": cert.chain_length,
+            }
+        )
+        x509_by_fingerprint[cert.fingerprint_sha256] = {
+            "fingerprint": cert.fingerprint_sha256,
+            "fingerprint_sha1": cert.fingerprint_sha1,
+            "certificate.subject": f"CN={cert.subject_cn},O={cert.subject_o}",
+            "certificate.issuer": f"CN={cert.issuer_cn},O={cert.issuer_o}",
+            "certificate.serial": cert.serial,
+            "certificate.not_valid_before": cert.not_before.timestamp(),
+            "certificate.not_valid_after": cert.not_after.timestamp(),
+            "certificate.key_type": cert.key_type.lower(),
+            "certificate.key_length": cert.key_bits,
+            "certificate.sig_alg": cert.signature_algorithm,
+            "san.dns": cert.sans,
+        }
+    tables = {"ssl.log": pd.DataFrame(ssl_rows), "x509.log": pd.DataFrame(x509_by_fingerprint.values())}
+    expected = analyze_certificates(pcap_path=capture, zeek_tables=tables, extracted=extracted)
+    assert expected["certificate_alerts"]
+    with patch("app.pipeline.tls_certs.extract_certificates_tshark", side_effect=AssertionError("unexpected read")):
+        assert analyze_certificates(pcap_path=capture, zeek_tables=tables) == expected
+
+
+def test_fused_carve_preserves_multiple_http_occurrences(tmp_path):
+    """Keep TShark's comma-joined body and metadata for pipelined responses."""
+    request = b"GET /one HTTP/1.1\r\nHost: bench.example\r\n\r\nGET /two HTTP/1.1\r\nHost: bench.example\r\n\r\n"
+    response = (
+        b'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream; name="one,two|three"\r\n'
+        b"Content-Length: 3\r\n\r\nfoo"
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; name=x\\y\r\nContent-Length: 3\r\n\r\nbar"
+    )
+    packets = []
+    _tcp_session(packets, 0, "192.0.2.1", 42000, 80, [(True, request), (False, response)])
+    capture = tmp_path / "pipelined.pcap"
+    with capture.open("wb") as output:
+        output.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        for offset, packet in sorted(packets):
+            output.write(struct.pack("<IIII", 1700000000, round(offset * 1_000_000), len(packet), len(packet)))
+            output.write(packet)
+
+    separate = carve_http_payloads(str(capture), str(tmp_path / "separate"))
+    assert len(separate) == 1
+    assert separate[0]["content_length"] == "3,3"
+    assert read_carved(separate[0]["path"]) == b"666f6f,626172"
+
+    session = FusedSession(str(capture), str(tmp_path / "fused"))
+    session.run_once()
+    assert _manifest(session.carved) == _manifest(separate)
+    assert read_carved(session.carved[0]["path"]) == read_carved(separate[0]["path"])
+
+
+def test_fused_deadline_keeps_complete_carves_and_later_certificates(tmp_path, monkeypatch):
+    from app import config as C
+    from app.pipeline.progress import WARNING_JOB_DEADLINE, DeadlinePhaseHandle, JobDeadline
+    from app.pipeline.tshark_fused import time
+    from tests.test_carve_streaming import FakePhase, FakePopen
+
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    output = subprocess.check_output(fused_tshark_command(shutil.which("tshark"), str(capture)), text=True)
+    lines = output.splitlines(keepends=True)
+    certificate = next(line for line in lines if line.rstrip().endswith("|"))
+    bodies = [line for line in lines if not line.rstrip().endswith("|")]
+    assert len(bodies) > 1
+    now = 100.0
+
+    def reached_deadline():
+        nonlocal now
+        yield bodies[0]
+        now += 2
+        yield certificate
+        yield bodies[1]
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(C, "CARVE_TIMEOUT_SECONDS", 20)
+    monkeypatch.setattr(C, "TLS_EXTRACT_TIMEOUT_SECONDS", 30)
+    process = FakePopen(reached_deadline())
+    deadline = JobDeadline.after(1)
+    phase = DeadlinePhaseHandle(FakePhase(), deadline)
+    session = FusedSession(str(capture), str(tmp_path / "fused"), deadline=deadline, carve_phase=phase)
+    with patch("subprocess.Popen", return_value=process):
+        session.run_once()
+
+    assert len(session.carved) == 1
+    assert session.warnings == [WARNING_JOB_DEADLINE]
+    assert session.carved.deadline_hit and session.carved.timed_out
+    assert len(session.certificates) == 1
+    assert not session.certificates.timed_out
+
+
+def test_fused_carve_cap_keeps_tls_coverage(tmp_path, monkeypatch):
+    from app import config as C
+    from app.pipeline.carve import WARNING_CARVE_TRUNCATED
+
+    monkeypatch.setattr(C, "CARVE_MAX_FILES", 2)
+    capture = tmp_path / "mixed.pcap"
+    write_capture(capture, size_bytes=256 * 1024, seed=20261130)
+    warnings = []
+    separate = carve_http_payloads(str(capture), str(tmp_path / "separate"), warnings=warnings)
+    session = FusedSession(str(capture), str(tmp_path / "fused"))
+    session.run_once()
+
+    assert _manifest(session.carved) == _manifest(separate)
+    assert session.warnings == warnings == [WARNING_CARVE_TRUNCATED]
+    assert len(session.certificates) == 12
 
 
 def test_runner_fused_session_launches_one_tshark(tmp_path, monkeypatch):
@@ -220,19 +321,16 @@ def _has_tshark(cmd: list[str]) -> bool:
 
 def test_runner_keeps_a_separate_carve_when_zeek_covers_tls(tmp_path, monkeypatch):
     """Covered Zeek logs skip the deep read, so carve must not ride a fused tshark."""
-    import pandas as pd
-
     import app.pipeline.runner as R
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from tests.test_zeek_first_tls import _covered_tables
 
     covered = _covered_tables()
-    merged = pd.concat([covered["ssl.log"], covered["x509.log"]], axis=1)
     capture = tmp_path / "bench.pcap"
     write_capture(capture, size_bytes=256 * 1024, seed=20261130)
     monkeypatch.setattr(R, "run_zeek", lambda _path, _out, phase=None: {"ssl.log": "ssl.log", "x509.log": "x509.log"})
-    monkeypatch.setattr(R, "load_zeek_any", lambda _path, max_rows=None: merged)
+    monkeypatch.setattr(R, "load_zeek_any", lambda path, max_rows=None: covered[path])
     monkeypatch.setattr(R, "analyze_dns", lambda *_args, **_kwargs: {})
 
     launched: list[list[str]] = []

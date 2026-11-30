@@ -881,22 +881,27 @@ def _zeek_certificate_alerts(zeek_certs: list[dict[str, Any]], seen: set[tuple[s
 ZEEK_TLS_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "ssl.log": (
         "frame.time_epoch",
+        "frame.number",
         "fingerprint_sha256",
         "id.orig_h",
         "id.resp_h",
         "id.resp_p",
         "server_name",
+        "cert_role",
+        "chain_length",
     ),
     "x509.log": (
         "fingerprint",
+        "fingerprint_sha1",
         "certificate.subject",
         "certificate.issuer",
+        "certificate.serial",
         "certificate.not_valid_before",
         "certificate.not_valid_after",
         "certificate.key_type",
         "certificate.key_length",
         "certificate.sig_alg",
-        "host_cert",
+        "san.dns",
     ),
 }
 
@@ -915,21 +920,14 @@ def _zeek_text(value: Any) -> str:
     return text
 
 
-def _zeek_bool(value: Any) -> bool:
-    if isinstance(value, str):
-        return value.strip().lower() in {"t", "true", "1", "yes"}
-    if value is None or isinstance(value, float) and value != value:
-        return False
-    return bool(value)
-
-
 def _zeek_int(value: Any) -> int:
     text = _zeek_text(value)
     if not text:
         return 0
     try:
-        return int(float(text))
-    except ValueError:
+        number = float(text)
+        return int(number) if number.is_integer() else 0
+    except (OverflowError, ValueError):
         return 0
 
 
@@ -957,38 +955,70 @@ def _fingerprint_text(value: Any) -> str:
     return _zeek_text(value).lower().replace(":", "").replace(" ", "")
 
 
-def deep_certificate_extraction_reason(zeek_tables: dict[str, pd.DataFrame] | None) -> str | None:
-    """Why tshark must read certificate bytes, or None when Zeek already has them.
+def _zeek_sans(value: Any) -> list[str]:
+    names = value if isinstance(value, (list, tuple)) else _zeek_text(value).split(",")
+    return [name for item in names if (name := _zeek_text(item))]
 
-    The reason is a stable code, not a silent branch:
-    ``zeek-tables-absent``, ``missing-log:<name>``, ``missing-field:<log>:<column>``,
-    or ``fingerprint-not-sha256`` when ``x509.log`` ``fingerprint`` is not 64 hex
-    characters (Zeek's hash function was not SHA-256).
+
+def deep_certificate_extraction_reason(zeek_tables: dict[str, pd.DataFrame] | None) -> str | None:
+    """Explain why deep extraction is needed for the existing certificate output.
 
     Args:
         zeek_tables: Loaded Zeek logs, or None when Zeek did not run.
 
     Returns:
-        A reason string, or None when every required column is present and every
-        recorded fingerprint is SHA-256. An empty frame with those columns means
-        Zeek saw no certificates.
+        A stable reason code for incomplete or incompatible evidence, or None
+        when both logs can provide certificate records and packet lineage.
     """
+    from app.pipeline.zeek import ATTR_BAD_LINES, ATTR_TRUNCATED
+
     if not zeek_tables:
         return "zeek-tables-absent" if zeek_tables is None else "missing-log:ssl.log"
     for log_name, columns in ZEEK_TLS_REQUIRED_FIELDS.items():
         frame = zeek_tables.get(log_name)
         if not isinstance(frame, pd.DataFrame):
             return f"missing-log:{log_name}"
+        if frame.attrs.get(ATTR_TRUNCATED) or frame.attrs.get(ATTR_BAD_LINES):
+            return f"incomplete-log:{log_name}"
         for column in columns:
             if column not in frame.columns:
                 return f"missing-field:{log_name}:{column}"
-    fingerprints = zeek_tables["x509.log"]["fingerprint"].tolist() if len(zeek_tables["x509.log"]) else []
-    for value in fingerprints:
-        text = _fingerprint_text(value)
-        if not text:
+    fingerprints = {_fingerprint_text(value) for value in zeek_tables["x509.log"]["fingerprint"]}
+    referenced = {_fingerprint_text(value) for value in zeek_tables["ssl.log"]["fingerprint_sha256"]}
+    if any(not re.fullmatch(r"[0-9a-f]{64}", fingerprint) for fingerprint in fingerprints | referenced):
+        return "fingerprint-not-sha256"
+    if not referenced <= fingerprints:
+        return "leaf-certificate-not-found"
+    validators = {
+        "ssl.log": {
+            "frame.time_epoch": _zeek_time,
+            "frame.number": lambda value: _zeek_int(value) > 0,
+            "id.orig_h": _zeek_text,
+            "id.resp_h": _zeek_text,
+            "id.resp_p": lambda value: 0 < _zeek_int(value) <= 65535,
+            "cert_role": lambda value: _zeek_text(value) in {"server", "client"},
+            "chain_length": lambda value: _zeek_int(value) > 0,
+        },
+        "x509.log": {
+            "fingerprint_sha1": lambda value: re.fullmatch(r"[0-9a-f]{40}", _fingerprint_text(value)),
+            "certificate.serial": lambda value: re.fullmatch(r"[0-9a-f]+", _fingerprint_text(value)),
+            "certificate.not_valid_before": _zeek_time,
+            "certificate.not_valid_after": _zeek_time,
+            "certificate.sig_alg": _zeek_text,
+        },
+    }
+    for log_name, columns in validators.items():
+        for column, validate in columns.items():
+            if any(not validate(value) for value in zeek_tables[log_name][column]):
+                return f"invalid-field:{log_name}:{column}"
+    for key_type, key_length in zeek_tables["x509.log"][["certificate.key_type", "certificate.key_length"]].itertuples(
+        index=False, name=None
+    ):
+        if isinstance(key_type, str) and not key_type and _zeek_int(key_length) == 0 and _zeek_text(key_length) == "0":
+            # The DER parser leaves key details empty for types it does not score.
             continue
-        if len(text) != 64 or any(char not in "0123456789abcdef" for char in text):
-            return "fingerprint-not-sha256"
+        if _zeek_text(key_type).upper() not in {"RSA", "EC"} or _zeek_int(key_length) <= 0:
+            return "invalid-field:x509.log:certificate-key"
     return None
 
 
@@ -1017,11 +1047,8 @@ def certificates_from_zeek(
             continue
         subject = _zeek_text(info.get("certificate.subject"))
         issuer = _zeek_text(info.get("certificate.issuer"))
-        role = "client" if _zeek_bool(info.get("client_cert")) else "server"
-        frame_text = _zeek_text(row.get("frame.number"))
-        frame_number = int(frame_text) if frame_text.isdigit() and int(frame_text) > 0 else None
         cert = Certificate(
-            serial=_zeek_text(info.get("certificate.serial")),
+            serial=_fingerprint_text(info["certificate.serial"]).lstrip("0") or "0",
             subject_cn=_rdn(subject, "CN"),
             subject_o=_rdn(subject, "O"),
             issuer_cn=_rdn(issuer, "CN"),
@@ -1030,8 +1057,8 @@ def certificates_from_zeek(
             not_after=_zeek_time(info.get("certificate.not_valid_after")),
             fingerprint_sha256=fingerprint,
             fingerprint_sha1=_fingerprint_text(info.get("fingerprint_sha1")),
-            sans=[part.strip() for part in _zeek_text(info.get("san.dns")).split(",") if part.strip()],
-            key_type=_zeek_text(info.get("certificate.key_type")),
+            sans=_zeek_sans(info["san.dns"]),
+            key_type=_zeek_text(info["certificate.key_type"]).upper(),
             key_bits=_zeek_int(info.get("certificate.key_length")),
             signature_algorithm=_zeek_text(info.get("certificate.sig_alg")),
             server_name=_zeek_text(row.get("server_name")),
@@ -1039,13 +1066,13 @@ def certificates_from_zeek(
             dst_ip=_zeek_text(row.get("id.resp_h")),
             dst_port=_zeek_int(row.get("id.resp_p")),
             observed_at=_zeek_time(row.get("frame.time_epoch")),
-            cert_role=role,
-            chain_length=max(1, _zeek_int(row.get("chain_length")) or 1),
-            frame_number=frame_number,
+            cert_role=_zeek_text(row["cert_role"]),
+            chain_length=_zeek_int(row["chain_length"]),
+            frame_number=_zeek_int(row["frame.number"]),
         )
         _analyze_certificate(cert, reference_time=reference_time)
         certificates.append(cert)
-    return CertificateResults(certificates)
+    return CertificateResults(sorted(certificates, key=lambda cert: cert.frame_number or 0))
 
 
 def analyze_certificates(

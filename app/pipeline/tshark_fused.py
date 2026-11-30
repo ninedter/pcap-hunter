@@ -28,8 +28,6 @@ from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
 from app.pipeline.tls_certs import (
     TSHARK_CERT_FIELDS,
     CertificateResults,
-    _first_occurrence,
-    _split_tshark_fields,
     certificate_from_tshark_line,
 )
 
@@ -39,8 +37,19 @@ logger = logging.getLogger(__name__)
 # fields stay a prefix so ``_parse_tshark_cert_line`` keeps its indexes.
 FUSED_EXTRA_FIELDS = ("tcp.stream", "http.content_type", "http.content_length", "http.file_data")
 FUSED_FIELDS = TSHARK_CERT_FIELDS + FUSED_EXTRA_FIELDS
+_CARVE_FIELDS = (
+    "frame.time_epoch",
+    "tcp.stream",
+    "http.content_type",
+    "http.content_length",
+    "http.file_data",
+    "ip.src",
+    "ip.dst",
+    "ipv6.src",
+    "ipv6.dst",
+)
+_CARVE_COLUMNS = tuple(FUSED_FIELDS.index(name) for name in _CARVE_FIELDS)
 _FUSED: contextvars.ContextVar[FusedSession | None] = contextvars.ContextVar("pcap_hunter_fused_tshark", default=None)
-_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def current_fused_session() -> FusedSession | None:
@@ -90,24 +99,26 @@ def fused_tshark_command(tshark: str, pcap_path: str) -> list[str]:
     return command
 
 
-def _first_file_data(value: str) -> str:
-    """First ``http.file_data`` occurrence when tshark comma-joins hex blobs.
-
-    ``-E occurrence=a`` is required for certificate chains. A byte field joined
-    the same way is comma-separated hex. Text that itself contains commas is
-    left intact so the carve decoder's non-hex fallback still sees it.
-    """
-    if "," not in value:
-        return value
-    pieces = [piece.strip() for piece in value.split(",") if piece.strip()]
-
-    def _hex_piece(piece: str) -> bool:
-        compact = piece.replace(":", "").replace(" ", "")
-        return bool(compact) and len(compact) % 2 == 0 and all(char in _HEX_DIGITS for char in compact)
-
-    if pieces and all(_hex_piece(piece) for piece in pieces):
-        return pieces[0]
-    return value
+def _unquote_fields(line: str) -> list[str]:
+    """Remove TShark's quoting while retaining its unquoted field escapes."""
+    fields = []
+    start = 0
+    for _ in FUSED_FIELDS:
+        if line.startswith('"', start):
+            end = line.find('"', start + 1)
+            while end >= 0 and line.startswith('"', end + 1):
+                end = line.find('"', end + 2)
+            if end < 0 or (end + 1 < len(line) and line[end + 1] != "|"):
+                return []
+            fields.append(line[start + 1 : end].replace('""', '"'))
+            start = end + 2
+        else:
+            end = line.find("|", start)
+            if end < 0:
+                end = len(line)
+            fields.append(line[start:end])
+            start = end + 1
+    return fields
 
 
 def carve_tab_line(line: str) -> str | None:
@@ -119,23 +130,24 @@ def carve_tab_line(line: str) -> str | None:
     Returns:
         A tab-separated carve line, or None when the packet has no HTTP body.
     """
-    parts = _split_tshark_fields(line.rstrip("\r\n"), "|")
-    fields = {name: parts[index] if index < len(parts) else "" for index, name in enumerate(FUSED_FIELDS)}
-    body = _first_file_data(fields.get("http.file_data", ""))
-    if not body:
+    line = line.rstrip("\r\n")
+    if line.endswith("|"):
         return None
-    columns = [
-        _first_occurrence(fields.get("frame.time_epoch", "")),
-        _first_occurrence(fields.get("tcp.stream", "")),
-        _first_occurrence(fields.get("http.content_type", "")),
-        _first_occurrence(fields.get("http.content_length", "")),
-        body,
-        _first_occurrence(fields.get("ip.src", "")),
-        _first_occurrence(fields.get("ip.dst", "")),
-        _first_occurrence(fields.get("ipv6.src", "")),
-        _first_occurrence(fields.get("ipv6.dst", "")),
-    ]
-    return "\t".join(columns)
+    fields = _unquote_fields(line)
+    if not fields or not fields[-1]:
+        return None
+    return "\t".join(fields[index] for index in _CARVE_COLUMNS)
+
+
+def _has_certificate(line: str) -> bool:
+    # The first four fields are a frame number, IP addresses and a port.
+    start = 0
+    for _ in range(4):
+        end = line.find("|", start)
+        if end < 0:
+            return False
+        start = end + 1
+    return line.startswith('"', start)
 
 
 class FusedSession:
@@ -208,7 +220,7 @@ class FusedSession:
     def _ingest(
         self, raw_line: str, acc: CarveAccumulator, certs: list, *, accept_cert: bool, accept_carve: bool
     ) -> None:
-        if accept_cert:
+        if accept_cert and _has_certificate(raw_line):
             if self.tls_phase and len(certs) % 10 == 0:
                 self.tls_phase.set(min(70, 10 + len(certs) // 10), f"Processing certificate {len(certs) + 1}...")
             try:
@@ -218,9 +230,7 @@ class FusedSession:
             else:
                 if cert is not None:
                     certs.append(cert)
-        if not accept_carve or len(acc.results) >= C.CARVE_MAX_FILES:
-            if accept_carve and len(acc.results) >= C.CARVE_MAX_FILES:
-                acc.truncated = True
+        if not accept_carve or raw_line.rstrip("\r\n").endswith("|"):
             return
         tab = carve_tab_line(raw_line)
         if tab is not None:
@@ -267,6 +277,8 @@ class FusedSession:
         certs: list = []
         tls_timed_out = False
         carve_timed_out = False
+        carve_capped = False
+        carve_skipped = False
         skipped_early = False
         timed_out = threading.Event()
         stderr_lines: list[str] = []
@@ -308,33 +320,34 @@ class FusedSession:
                 stderr_thread = threading.Thread(target=_drain_stderr, name="fused-stderr-drain", daemon=True)
                 stderr_thread.start()
 
-            unterminated: str | None = None
+            unterminated: tuple[str, bool, bool] | None = None
             max_line_chars = 3 * C.CARVE_MAX_FILE_BYTES + 8 * _MAX_CARVE_METADATA_CHARS + 10
             try:
                 for raw_line in _bounded_tshark_lines(proc.stdout, max_line_chars):
                     elapsed = time.monotonic() - started
                     accept_cert = elapsed < tls_limit
-                    accept_carve = elapsed < carve_limit and len(acc.results) < C.CARVE_MAX_FILES
-                    if self.carve_phase and self.carve_phase.should_skip():
-                        accept_carve = False
-                    if not accept_cert:
-                        tls_timed_out = True
-                    if not accept_carve and elapsed >= carve_limit:
+                    if not carve_capped and not carve_skipped and elapsed >= carve_limit:
                         carve_timed_out = True
+                    if not carve_timed_out and self.carve_phase and self.carve_phase.should_skip():
+                        carve_skipped = True
+                    accept_carve = not (carve_capped or carve_skipped or carve_timed_out)
+                    tls_timed_out = not accept_cert
                     if not accept_cert and not accept_carve:
                         skipped_early = True
-                        timed_out.set()
                         break
                     if raw_line is None:
-                        acc.lines_read += 1
-                        acc.truncated = True
+                        if accept_carve:
+                            acc.lines_read += 1
+                            acc.truncated = True
                         continue
+                    if accept_carve and len(acc.results) >= C.CARVE_MAX_FILES:
+                        carve_capped = not raw_line.rstrip("\r\n").endswith("|")
+                        if carve_capped:
+                            acc.truncated = True
+                            accept_carve = False
                     if not raw_line.endswith(("\n", "\r")):
-                        unterminated = (unterminated or "") + raw_line
+                        unterminated = (raw_line, accept_cert, accept_carve)
                         continue
-                    if unterminated is not None:
-                        raw_line = unterminated + raw_line
-                        unterminated = None
                     self._ingest(raw_line, acc, certs, accept_cert=accept_cert, accept_carve=accept_carve)
                 if not skipped_early:
                     proc.wait()
@@ -348,7 +361,8 @@ class FusedSession:
                         None,
                     )
                 ):
-                    self._ingest(unterminated, acc, certs, accept_cert=True, accept_carve=True)
+                    fragment, accept_cert, accept_carve = unterminated
+                    self._ingest(fragment, acc, certs, accept_cert=accept_cert, accept_carve=accept_carve)
                 elif unterminated is not None:
                     logger.debug("Discarding unterminated final fused fragment after interrupted tshark exit")
             except subprocess.TimeoutExpired as exc:
@@ -374,9 +388,7 @@ class FusedSession:
             elapsed = time.monotonic() - started
             if elapsed >= tls_limit:
                 tls_timed_out = True
-            carve_still_open = len(acc.results) < C.CARVE_MAX_FILES and not (
-                self.carve_phase is not None and self.carve_phase.should_skip()
-            )
+            carve_still_open = not (carve_capped or carve_skipped)
             if elapsed >= carve_limit and carve_still_open:
                 carve_timed_out = True
 
@@ -386,8 +398,8 @@ class FusedSession:
         if acc.truncated and WARNING_CARVE_TRUNCATED not in self.warnings:
             self.warnings.append(WARNING_CARVE_TRUNCATED)
 
-        if proc is not None and not carve_timed_out and not skipped_early and proc.returncode not in (0, None):
-            if not acc.results:
+        if proc is not None and proc.returncode not in (0, None):
+            if not (carve_timed_out or carve_capped or carve_skipped or skipped_early or acc.results):
                 if proc.returncode == 127:
                     self.carve_error = CarveError("tshark exec failed: parser launcher could not start tshark (rc=127)")
                 else:

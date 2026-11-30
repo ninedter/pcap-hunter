@@ -36,7 +36,7 @@ def _finite(value):
 
 def process(job_id):
     from app.agents.provenance import capture_provenance
-    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from app.pipeline.yara_scan import scan_carved_files
@@ -49,7 +49,12 @@ def process(job_id):
     capture = inbox / "capture.pcap"
     if capture.is_symlink() or not capture.is_file() or capture.stat().st_size > 100 * 1024 * 1024:
         raise ValueError("invalid capture")
-    options = {"osint_enabled": False, "llm_enabled": False, "pyshark_packet_limit": 200000}
+    options = {
+        "osint_enabled": False,
+        "llm_enabled": False,
+        "pyshark_packet_limit": 200000,
+        "detection_profile": request.get("detection_profile") or "default",
+    }
 
     # Stage progress stays inside the container: the trusted launcher publishes only
     # its own heartbeat, so a parser cannot influence what the job status reports.
@@ -57,8 +62,10 @@ def process(job_id):
     result = run_pipeline(str(capture), request["case_id"], PipelineOptions(**options), progress)
     result.capture_metrics = dict(result.capture_metrics or {})
     result.capture_metrics["egress"] = new_egress_receipt(EgressPolicy.OFFLINE)
-    data = result.to_dict() | {"features": result.features}
     ja3 = derive_ja3_evidence(result.zeek_log_paths)
+    if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
+        result.warnings.append(WARNING_JA3_UNAVAILABLE)
+    data = result.to_dict() | {"features": result.features}
     data["ja3"] = {"records": ja3.records, "summary": ja3.summary, "coverage": ja3.coverage}
     from app.pipeline.zeek import redact_zeek_tables
 

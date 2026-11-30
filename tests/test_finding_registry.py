@@ -119,13 +119,14 @@ def test_ja3_pair_from_saved_evidence_reaches_attack_mapping(tmp_path):
         "ja3": "72a589da586844d7f0818ce684948eea",
         "ja3s": "b742b407517bac9536a77a7b0fee28e9",
     }
+    features = {"flows": [], "artifacts": {"ips": [row["src"], row["dst"]], "domains": [], "ja3": []}}
     saved = finalize_analysis(
         FinalizationInput(
             case_id=case_id,
             pcap_path="sample.pcap",
             pcap_hash="b" * 64,
             packet_count=1,
-            features={"flows": [], "artifacts": {"ips": [row["src"], row["dst"]], "domains": [], "ja3": []}},
+            features=features,
             osint={},
             yara_results=None,
             dns_analysis=None,
@@ -144,7 +145,28 @@ def test_ja3_pair_from_saved_evidence_reaches_attack_mapping(tmp_path):
         ),
         repo=repo,
     )
-    assert {"ja3": row["ja3"], "ja3s": row["ja3s"]} in saved.features["artifacts"]["ja3"]
+    assert features["artifacts"]["ja3"] == []
+    assert "ja3s_by_client" not in features["artifacts"]
+    assert saved.features["artifacts"]["ja3"] == [row["ja3"]]
+    assert saved.features["artifacts"]["ja3s_by_client"] == {row["ja3"]: [row["ja3s"]]}
+
+    from app.reports.pdf_generator import PDFReportGenerator
+    from app.utils.ioc_export import IOCExporter
+
+    (exported,) = [item for item in IOCExporter(saved.features).extract_iocs() if item.ioc_type == "ja3"]
+    assert exported.value == row["ja3"]
+    assert row["ja3s"] in exported.context
+    table = PDFReportGenerator()._render_ioc_table(saved.features, {})
+    assert f"<td class='hash'>{row['ja3']}</td>" in table
+    assert row["ja3s"] in table
+
+    # Analyses written by the earlier registry retain their server context on read.
+    old = replace(saved, id="inline-ja3", features={"artifacts": {"ja3": [{"ja3": row["ja3"], "ja3s": row["ja3s"]}]}})
+    repo.save_analysis(old)
+    assert repo.get_analysis(old.id).features["artifacts"] == {
+        "ja3": [row["ja3"]],
+        "ja3s_by_client": {row["ja3"]: [row["ja3s"]]},
+    }
     assert any(f.detector == "ja3" and "Cobalt Strike" in f.summary for f in saved.findings)
     assert any(t.get("technique_id") == "T1071.001" for t in saved.attack_mapping.get("techniques", []))
 
@@ -195,6 +217,7 @@ def test_empty_finding_metadata_does_not_add_bootstrap_blob_reads(tmp_path, monk
             "SELECT findings_json, detector_versions_json FROM analyses WHERE id=?", (analysis.id,)
         ).fetchone()
     assert tuple(row) == (None, None)
+    assert repo.get_analysis(analysis.id).findings == []
 
     decode = analysis_store.decode_blob
 
@@ -230,6 +253,52 @@ def test_zeek_adapters_use_authoritative_detector_outputs():
     ]
     (file_finding,) = [finding for finding in findings if finding.detector == "files"]
     assert file_finding.entities["hashes"] == [files[0][algorithm] for algorithm in ("sha256", "sha1", "md5")]
-    assert len([finding for finding in findings if finding.detector == "http"]) == sum(http["alerts"].values())
+    http_findings = [finding for finding in findings if finding.detector == "http"]
+    assert len(http_findings) <= sum(http["alerts"].values())
+    assert {signal for finding in http_findings for signal in finding.summary.split(", ")} == {
+        "IP literal HTTP Host",
+        "Suspicious HTTP User-Agent",
+        "Periodic HTTP POST",
+        "Cleartext HTTP Basic authentication",
+    }
     assert any(finding.title == "Periodic HTTP POST" for finding in findings)
     assert not any("example-user" in finding.summary for finding in findings)
+
+
+def test_exfil_findings_keep_distinct_ports_for_one_flagged_pair():
+    from app.analysis.flow_analysis import detect_flow_asymmetry
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    flows = [
+        {"src": "10.0.0.5", "dst": "93.184.216.34", "dport": port, "count": 1, "bytes": 2_000_000}
+        for port in (443, 8443)
+    ]
+    findings, _ = run_detectors(DetectionContext(features={"flows": flows}, asymmetry=detect_flow_asymmetry(flows)))
+    assert len({finding.id for finding in findings if finding.detector == "flow_exfil"}) == 2
+
+
+def test_http_request_id_is_stable_when_basic_auth_adds_a_signal():
+    import pandas as pd
+
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.pipeline.http_analysis import analyze_http
+
+    row = {
+        "uid": "C123",
+        "id.orig_h": "10.0.0.5",
+        "id.resp_h": "93.184.216.34",
+        "host": "93.184.216.34",
+        "uri": "/status",
+        "user_agent": "Mozilla/5.0",
+        "username": "-",
+    }
+
+    def findings(record):
+        result, _ = run_detectors(DetectionContext(features={"http_analysis": analyze_http(pd.DataFrame([record]))}))
+        return [finding for finding in result if finding.detector == "http"]
+
+    (original,) = findings(row)
+    assert original.severity == "medium"
+    (changed,) = findings({**row, "username": "synthetic-user"})
+    assert changed.id == original.id
+    assert changed.severity == "high"

@@ -9,6 +9,7 @@ from pathlib import PurePath
 
 from app import config as C
 from app.analysis.flow_analysis import DIRECTION_OUTBOUND, classify_direction
+from app.contracts.ja3 import ja3_artifact_servers
 from app.contracts.tls import certificate_alerts_from_analysis
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 
@@ -663,24 +664,12 @@ class ATTACKMapper:
         """Check JA3 fingerprints from features artifacts for known malware signatures."""
         techniques = []
         artifacts = features.get("artifacts", {})
-        ja3_list = artifacts.get("ja3", [])[:MAX_JA3_FINGERPRINTS]
+        fingerprints = ja3_artifact_servers(artifacts)
 
-        if not ja3_list:
-            return techniques
-
-        # Family labels come only from app.pipeline.ja3. A hash marked ambiguous
-        # is shared with legitimate clients, so it is never standalone malware.
-        # It maps to a technique only when corroborated_ja3_family knows the JA3S.
-        for ja3 in ja3_list:
-            ja3s = ""
-            if isinstance(ja3, str):
-                ja3_hash = ja3
-            elif isinstance(ja3, dict):
-                ja3_hash = str(ja3.get("hash") or ja3.get("ja3") or "")
-                ja3s = str(ja3.get("ja3s") or "")
-            else:
-                continue
-            info = lookup_ja3(ja3_hash) if ja3_hash else None
+        # An ambiguous client is shared with legitimate software. Its server
+        # fingerprint must corroborate a family before it supports a technique.
+        for ja3_hash, servers in list(fingerprints.items())[:MAX_JA3_FINGERPRINTS]:
+            info = lookup_ja3(ja3_hash)
             if not info:
                 continue
             if info.get("malware"):
@@ -697,7 +686,10 @@ class ATTACKMapper:
                 continue
             if not info.get("ambiguous"):
                 continue
-            family = corroborated_ja3_family(ja3_hash, ja3s)
+            family = next(
+                (match for server in sorted(servers) if (match := corroborated_ja3_family(ja3_hash, server))),
+                None,
+            )
             if not family:
                 # Low-confidence overlap with legitimate Windows clients. No technique.
                 continue

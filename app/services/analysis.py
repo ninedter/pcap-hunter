@@ -14,7 +14,7 @@ from app.analysis.visibility import build_capture_metrics
 from app.database.models import Analysis
 from app.detectors.profiles import load_detection_profile
 from app.detectors.registry import DetectionContext, run_detectors
-from app.pipeline.ja3 import populate_ja3_artifacts
+from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, populate_ja3_artifacts
 from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.threat_intel.attack_mapping import ATTACKMapper
 
@@ -46,7 +46,13 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
     beacons = list(source.beacon_records or [])
     features["beacon_records"] = beacons
     osint = dict(source.osint or {})
+    if set(osint) <= {"ips", "domains", "ja3"} and not any(osint.values()):
+        # The API worker's skipped stage returns three empty buckets; agent and
+        # legacy adapters use {}. Both mean there was no enrichment evidence.
+        osint = {}
     warnings = list(source.warnings or [])
+    if source.ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in warnings:
+        warnings.append(WARNING_JA3_UNAVAILABLE)
     flows = features.get("flows") or []
     zeek_tables = redact_zeek_tables(source.zeek_tables)
     scrub_password_logs(source.zeek_log_paths)
@@ -153,6 +159,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         "ja3_records": list(source.ja3.records),
         "ja3_analysis": dict(source.ja3.summary),
         "ja3_coverage": source.ja3.coverage,
+        "detection_profile": profile.name,
         "pipeline_warnings": warnings,
         "pipeline_stages": list(source.stages_run or []),
         "duration_seconds": source.duration_seconds,

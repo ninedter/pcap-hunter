@@ -13,7 +13,6 @@ pyyaml>=6,<7
 cryptography>=50.0.2,<51
 filelock>=4.2.1,<5
 plotly>=6.8,<7
-kaleido>=1.5,<2
 maxminddb-geolite2==2018.703
 python-whois>=0.9,<1
 yara-python>=4.3,<5

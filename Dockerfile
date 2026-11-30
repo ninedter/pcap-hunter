@@ -49,11 +49,6 @@ RUN python3.13 -m venv --without-pip /opt/venv \
  && python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r requirements.lock \
  && python3.13 -m pip --python /opt/venv/bin/python uninstall -y setuptools wheel uv
 
-FROM python:3.13-slim-trixie@sha256:2d44738ebf4ce5f63b9d9ea871e9c7cfdc0426f7b0c97cac915fd88ded1d86bb AS browser-builder
-ARG TARGETARCH
-COPY docker/fetch_browser.py /fetch_browser.py
-RUN python3 /fetch_browser.py "$TARGETARCH" /opt/chrome
-
 FROM node:22-trixie-slim@sha256:2117f713a417f3aff682ac8f5bc2ebbdf1beed51f36e67ab1e0fd3866b6d2d8f AS web-builder
 WORKDIR /web
 COPY prototype-friendly-ui/package.json prototype-friendly-ui/package-lock.json ./
@@ -67,16 +62,14 @@ FROM os-base AS runtime-base
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
  PYTHONPATH=/app \
  PATH="/opt/venv/bin:/opt/zeek/bin:/opt/wireshark/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
- LD_LIBRARY_PATH="/opt/zeek/lib:/opt/zeek/lib64:/opt/wireshark/lib" BROWSER_PATH=/opt/chrome/chrome-headless-shell
-RUN apk update && apk upgrade && apk add --no-cache python-3.13 pango cairo font-opensans 'libpcap>=1.10.7' libstdc++ openssl zlib glib libgcrypt pcre2 'c-ares>=1.34.9' 'libxml2>=2.15.4-r1' libxslt nghttp2 lz4 zstd libmaxminddb speexdsp zeromq \
- so:libnss3.so so:libnspr4.so so:libatk-1.0.so.0 so:libatk-bridge-2.0.so.0 so:libcups.so.2 so:libdbus-1.so.3 so:libdrm.so.2 so:libgbm.so.1 so:libXcomposite.so.1 so:libXdamage.so.1 so:libXrandr.so.2 so:libxkbcommon.so.0 so:libasound.so.2
+ LD_LIBRARY_PATH="/opt/zeek/lib:/opt/zeek/lib64:/opt/wireshark/lib"
+RUN apk update && apk upgrade && apk add --no-cache python-3.13 pango cairo font-opensans 'libpcap>=1.10.7' libstdc++ openssl zlib glib libgcrypt pcre2 'c-ares>=1.34.9' 'libxml2>=2.15.4-r1' libxslt nghttp2 lz4 zstd libmaxminddb speexdsp zeromq
 FROM runtime-base AS native-runtime
 COPY --from=python-builder /opt/venv /opt/venv
 COPY --from=zeek-builder /opt/zeek /opt/zeek
 COPY --from=wireshark-builder /opt/wireshark /opt/wireshark
-COPY --from=browser-builder /opt/chrome /opt/chrome
-# Resolve the parser/browser ABIs from the corresponding signed library packages.
-RUN apk add --no-cache so:liblz4.so.1 so:libXfixes.so.3 so:libudev.so.1
+# Resolve the parser ABI from the corresponding signed library package.
+RUN apk add --no-cache so:liblz4.so.1
 COPY --from=wireshark-builder /tmp/wireshark-4.6.9/COPYING /usr/share/licenses/pcap-hunter/tshark-COPYING
 COPY --from=zeek-builder /tmp/zeek-9.0.1/COPYING /usr/share/licenses/pcap-hunter/zeek-COPYING
 FROM native-runtime AS runtime

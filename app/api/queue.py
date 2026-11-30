@@ -57,6 +57,7 @@ WARNING_YARA_FAILED = "yara_failed"
 WARNING_LLM_NOT_CONFIGURED = "llm_not_configured"
 WARNING_LLM_FAILED = "llm_failed"
 WARNING_LLM_SNAPSHOT_MISMATCH = "llm_snapshot_mismatch"
+WARNING_LLM_LEGACY_LIVE_SETTINGS = "llm_legacy_live_settings"
 WARNING_CLOUD_LLM_BLOCKED = "cloud_llm_blocked_by_egress_policy"
 WARNING_RDNS_COVERAGE_LIMITED = "rdns_coverage_limited"
 # An environment-supplied provider key was not sent because the configured base URL
@@ -335,22 +336,60 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
     return yara_results
 
 
-def _effective_egress_policy(opts: dict) -> EgressPolicy:
-    """Resolve a submitted policy, including legacy jobs with explicit OSINT opt-in."""
-    if opts.get("egress_policy") is not None:
-        return EgressPolicy(opts["egress_policy"])
-    # The legacy Streamlit UI has no policy selector. Preserve its pre-policy
-    # cloud-report behavior while the shipped workbench and API default offline.
-    if opts.get("_origin") == "streamlit":
+_EGRESS_RANK = {EgressPolicy.OFFLINE: 0, EgressPolicy.INTEL_ONLY: 1, EgressPolicy.FULL: 2}
+
+
+def _trusted_egress_ceiling() -> EgressPolicy:
+    """Read the current saved policy independently of a queued job's options."""
+    from app.utils.config_manager import get_config_manager
+
+    try:
+        manager = get_config_manager()
+        read_one = getattr(manager, "load_saved_value", None)
+        if callable(read_one):
+            value = read_one("cfg_egress_policy")
+        elif callable(read_saved := getattr(manager, "load_saved", None)):
+            value = (read_saved() or {}).get("cfg_egress_policy")
+        else:
+            # Support older config adapters that expose merged values plus
+            # explicit_keys(), without treating a filled default as saved.
+            value = manager.load().get("cfg_egress_policy") if "cfg_egress_policy" in manager.explicit_keys() else None
+    except Exception:
+        logger.warning("trusted_egress_config_unreadable: blocking external job calls")
+        return EgressPolicy.OFFLINE
+    if value is None:
+        value = os.environ.get("PCAP_HUNTER_EGRESS_POLICY")
+    if value is None:
         return EgressPolicy.FULL
-    return EgressPolicy.INTEL_ONLY if opts.get("osint_enabled") is True else EgressPolicy.OFFLINE
+    try:
+        return EgressPolicy(value)
+    except ValueError:
+        logger.warning("Invalid trusted egress policy; blocking external job calls")
+        return EgressPolicy.OFFLINE
 
 
-def _egress_metrics(result: PipelineResult, opts: dict) -> dict:
+def _effective_egress_policy(opts: dict) -> EgressPolicy:
+    """Apply the current trusted ceiling to the submitted policy."""
+    if opts.get("egress_policy") is not None:
+        submitted = EgressPolicy(opts["egress_policy"])
+    elif opts.get("_origin") == "streamlit":
+        # Pre-policy Streamlit jobs had no selector and allowed cloud reports.
+        submitted = EgressPolicy.FULL
+    else:
+        submitted = EgressPolicy.INTEL_ONLY if opts.get("osint_enabled") is True else EgressPolicy.OFFLINE
+    ceiling = _trusted_egress_ceiling()
+    return submitted if _EGRESS_RANK[submitted] <= _EGRESS_RANK[ceiling] else ceiling
+
+
+def _egress_metrics(result: PipelineResult, policy: EgressPolicy) -> dict:
     """Attach run-local egress accounting to existing capture metrics."""
     if result.capture_metrics is None:
         result.capture_metrics = {}
-    return result.capture_metrics.setdefault("egress", new_egress_receipt(_effective_egress_policy(opts)))
+    receipt = result.capture_metrics.setdefault("egress", new_egress_receipt(policy))
+    if receipt["policy"] != policy.value:
+        receipt.setdefault("initial_policy", receipt["policy"])
+        receipt["policy"] = policy.value
+    return receipt
 
 
 def _bounded_rdns(ips: list[str]) -> tuple[dict[str, str], dict[str, int]]:
@@ -425,54 +464,58 @@ def _run_osint_stage(result: PipelineResult, opts: dict, job_id: str, repo: Case
     """
     osint_data: dict = {"ips": {}, "domains": {}, "ja3": {}}
     policy = _effective_egress_policy(opts)
-    metrics = _egress_metrics(result, opts)
+    metrics = _egress_metrics(result, policy)
     feats = result.features if isinstance(result.features, dict) else {}
     public_ips = list(dict.fromkeys(ip for ip in feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)))
     if opts.get("osint_enabled") is False or not allows(policy, EgressKind.OSINT):
         metrics["rdns"]["skipped"] = len(public_ips)
         return osint_data
-    if allows(policy, EgressKind.OSINT):
-        _update_manual_stage(repo, job_id, "OSINT enrichment", message="Querying configured reputation providers")
-        keys = _load_osint_keys()
-        if not keys:
-            result.warnings.append(WARNING_OSINT_NOT_CONFIGURED)
-        else:
-            request_counts = metrics["osint_requests"]
+    _update_manual_stage(repo, job_id, "OSINT enrichment", message="Querying configured reputation providers")
+    keys = _load_osint_keys()
+    if not keys:
+        result.warnings.append(WARNING_OSINT_NOT_CONFIGURED)
+    else:
+        request_counts = metrics["osint_requests"]
 
-            def note_request(provider: str) -> None:
-                request_counts[provider] = request_counts.get(provider, 0) + 1
+        def note_request(provider: str) -> None:
+            request_counts[provider] = request_counts.get(provider, 0) + 1
 
-            try:
-                arts = dict(feats.get("artifacts", {}))
-                configured_top_n = opts.get("osint_top_n")
-                top_n = int(C.OSINT_TOP_IPS_DEFAULT if configured_top_n is None else configured_top_n)
-                arts["ips"] = (
-                    pick_top_public_ips(feats, top_n)
-                    if top_n > 0
-                    else [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
-                )
-                enrich_options = {"deadline": result.deadline} if result.deadline is not None else {}
-                osint_data = osint_enrich(
-                    arts,
-                    keys,
-                    dns_analysis=result.dns_analysis or None,
-                    resolve_ptr=False,
-                    on_request=note_request,
-                    **enrich_options,
-                )
-                osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
-                metrics["osint_requests"] = osint_data.get("request_counts") or request_counts
-                result.stages_run.append("osint")
-            except Exception:
-                logger.exception("Job %s: osint stage failed", job_id)
-                result.warnings.append(WARNING_OSINT_FAILED)
-        _update_manual_stage(repo, job_id, "OSINT enrichment", completed=True, message="Provider enrichment complete")
+        try:
+            arts = dict(feats.get("artifacts", {}))
+            configured_top_n = opts.get("osint_top_n")
+            top_n = int(C.OSINT_TOP_IPS_DEFAULT if configured_top_n is None else configured_top_n)
+            arts["ips"] = (
+                pick_top_public_ips(feats, top_n)
+                if top_n > 0
+                else [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
+            )
+            enrich_options = {"deadline": result.deadline} if result.deadline is not None else {}
+            osint_data = osint_enrich(
+                arts,
+                keys,
+                dns_analysis=result.dns_analysis or None,
+                resolve_ptr=False,
+                on_request=note_request,
+                **enrich_options,
+            )
+            osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
+            metrics["osint_requests"] = osint_data.get("request_counts") or request_counts
+            result.stages_run.append("osint")
+        except Exception:
+            logger.exception("Job %s: osint stage failed", job_id)
+            result.warnings.append(WARNING_OSINT_FAILED)
+    _update_manual_stage(repo, job_id, "OSINT enrichment", completed=True, message="Provider enrichment complete")
 
     if _deadline_reached(result):
         return osint_data
 
     # The OSINT helper's own PTR pass is disabled above. This is the only PTR
     # path for a worker run and it shares the policy's OSINT opt-out.
+    policy = _effective_egress_policy(opts)
+    _egress_metrics(result, policy)
+    if not allows(policy, EgressKind.RDNS):
+        metrics["rdns"]["skipped"] = len(public_ips)
+        return osint_data
     try:
         ranked = pick_top_public_ips(feats, C.RDNS_MAX_IPS)
         selected = list(dict.fromkeys([*ranked, *public_ips]))
@@ -699,7 +742,9 @@ def _queued_llm_settings(opts: dict) -> tuple[tuple[str, str, str, str, str, int
     fails closed, as does a changed endpoint path even when its origin is the same.
     """
     if not _LLM_SNAPSHOT_FIELDS.intersection(opts):
-        return _load_llm_settings(), ()
+        if opts.get("_llm_snapshot_required"):
+            raise ValueError("modern LLM job has no queued settings snapshot")
+        return _load_llm_settings(), (WARNING_LLM_LEGACY_LIVE_SETTINGS,)
     if not _LLM_SNAPSHOT_FIELDS.issubset(opts):
         raise ValueError("incomplete queued LLM settings")
 
@@ -764,7 +809,7 @@ def _run_llm_stage(
         settings, settings_warnings = _queued_llm_settings(opts)
     except (OSError, ValueError, TypeError):
         logger.warning("Job %s: queued LLM settings no longer match trusted configuration", job_id)
-        metrics = _egress_metrics(result, opts)
+        metrics = _egress_metrics(result, _effective_egress_policy(opts))
         metrics["llm"]["provider"] = opts.get("_llm_provider")
         metrics["llm"]["blocked"] = True
         result.warnings.append(WARNING_LLM_SNAPSHOT_MISMATCH)
@@ -774,7 +819,8 @@ def _run_llm_stage(
         if warning not in result.warnings:
             result.warnings.append(warning)
     provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode = settings
-    metrics = _egress_metrics(result, opts)
+    policy = _effective_egress_policy(opts)
+    metrics = _egress_metrics(result, policy)
     metrics["llm"] = {
         "provider": provider,
         "endpoint_class": llm_endpoint_class(provider, base_url, auth_mode),
@@ -782,7 +828,7 @@ def _run_llm_stage(
         "blocked": False,
     }
     try:
-        require_llm_egress(_effective_egress_policy(opts), provider, base_url, auth_mode)
+        require_llm_egress(policy, provider, base_url, auth_mode)
     except EgressDenied:
         metrics["llm"]["blocked"] = True
         result.warnings.append(WARNING_CLOUD_LLM_BLOCKED)
@@ -809,6 +855,7 @@ def _run_llm_stage(
     from app.analysis.correlation import correlate_indicators
     from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
     from app.analysis.visibility import build_capture_metrics
+    from app.detectors.profiles import load_detection_profile
     from app.threat_intel.attack_mapping import ATTACKMapper
 
     flows = result.features.get("flows") or []
@@ -816,10 +863,11 @@ def _run_llm_stage(
     port_anomalies = []
     try:
         if flows:
+            profile = load_detection_profile(str(opts.get("detection_profile") or "default"))
             flow_asymmetry = detect_flow_asymmetry(
-                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables)
+                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables), profile=profile
             )
-            port_anomalies = detect_port_anomalies(flows)
+            port_anomalies = detect_port_anomalies(flows, profile=profile)
     except Exception:
         logger.exception("Job %s: flow post-analysis for LLM context failed", job_id)
 
@@ -912,10 +960,10 @@ def _run_llm_stage(
         },
     }
     stage_message = "No threat narrative generated"
+    cited_report = None
     try:
         report_options = {"deadline_monotonic": result.deadline.expires_at} if result.deadline is not None else {}
-        metrics["llm"]["attempted"] = True
-        cited_report = None
+        page = None
         if result.analysis_id:
             from app.agents.evidence import EvidenceService
 
@@ -925,6 +973,15 @@ def _run_llm_stage(
             page = EvidenceService(repo).query(
                 analysis, "llm-report", kind="evidence", limit=llm_providers.CITED_MAX_RECORDS, order_by_severity=True
             )
+        if _deadline_reached(result):
+            _skip_expired_stage(repo, job_id, "LLM report")
+            return None
+        # Evidence retrieval can outlast the policy observed at stage entry.
+        policy = _effective_egress_policy(opts)
+        _egress_metrics(result, policy)
+        require_llm_egress(policy, provider, base_url, auth_mode)
+        metrics["llm"]["attempted"] = True
+        if page is not None:
             cited_report = llm_providers.synthesize_cited_report(
                 provider,
                 base_url=base_url,
@@ -937,7 +994,7 @@ def _run_llm_stage(
                 context_window_tokens=context_window,
                 unlimited_context=unlimited_context,
                 auth_mode=auth_mode,
-                egress_policy=_effective_egress_policy(opts),
+                egress_policy=policy,
                 **report_options,
             )
             narrative = cited_report.summary
@@ -953,7 +1010,7 @@ def _run_llm_stage(
                 context_window_tokens=context_window,
                 unlimited_context=unlimited_context,
                 auth_mode=auth_mode,
-                egress_policy=_effective_egress_policy(opts),
+                egress_policy=policy,
                 **report_options,
             )
         if _deadline_reached(result):
@@ -1099,13 +1156,19 @@ def _run_llm_report_job(
         summary=dict(artifacts.get("ja3_analysis") or {}),
         coverage=artifacts.get("ja3_coverage", "unavailable"),
     )
-    _egress_metrics(result, options_dict)
+    _egress_metrics(result, _effective_egress_policy(options_dict))
     cited_report = None
     if _deadline_reached(result):
         _skip_expired_stage(repo, job.id, "LLM report")
     else:
         cited_report = _run_llm_stage(
-            result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results, saved_ja3
+            result,
+            {**options_dict, "detection_profile": artifacts.get("detection_profile") or "default"},
+            job.id,
+            repo,
+            analysis.osint or {},
+            analysis.yara_results,
+            saved_ja3,
         )
     report_egress = (result.capture_metrics or {}).get("egress")
     if report_egress:
@@ -1225,6 +1288,10 @@ def _worker_run(
         try:
             if job.kind == JobKind.UNKNOWN:
                 raise JobKindError("unknown_job_kind", "Job kind is unknown; resubmit this job.")
+            # A saved policy may have tightened after enqueue. Apply its
+            # independent ceiling before any pipeline or report stage runs.
+            options.egress_policy = _effective_egress_policy(options_dict)
+            options.osint_enabled = options.osint_enabled and allows(options.egress_policy, EgressKind.OSINT)
             if job.kind == JobKind.LLM_REPORT:
                 if options_dict.get("_agent_id") or options_dict.get("_job_type") not in (
                     None,
@@ -1246,7 +1313,7 @@ def _worker_run(
             result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
-            _egress_metrics(result, opts)
+            _egress_metrics(result, options.egress_policy)
             if _deadline_reached(result):
                 yara_results = None
                 result.stages_run.append("yara_scan_skipped")
@@ -1258,9 +1325,11 @@ def _worker_run(
                 _skip_expired_stage(repo, job_id, "OSINT enrichment")
             else:
                 osint_data = _run_osint_stage(result, opts, job_id, repo)
-            from app.pipeline.ja3 import derive_ja3_evidence
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
 
             ja3 = derive_ja3_evidence(result.zeek_log_paths)
+            if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
+                result.warnings.append(WARNING_JA3_UNAVAILABLE)
             _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo, ja3)
             if result.analysis_id is None:
                 raise EvidencePersistenceError("Evidence persistence did not complete; the job cannot be marked done.")
@@ -1334,10 +1403,26 @@ class InProcessJobQueue(JobQueue):
         if active >= self._queue_depth:
             raise QueueFullError(f"queue full ({active}/{self._queue_depth})")
 
+        options = dict(submission.options)
+        if options.get("llm_enabled"):
+            from app.services.settings import CasePolicy, RunSettings, effective_option_snapshot
+            from app.utils.config_manager import get_config_manager
+
+            saved = get_config_manager().load_saved() or {}
+            policy = _effective_egress_policy(options)
+            effective = RunSettings.resolve(
+                explicit=options | {"egress_policy": policy.value},
+                saved=saved,
+                environ=os.environ,
+                policy=CasePolicy(policy),
+            )
+            options.update(effective_option_snapshot(effective))
+            options["_llm_snapshot_required"] = True
+
         job = Job(
             case_id=submission.case_id,
             pcap_path=submission.pcap_path,
-            options_json=json.dumps({**submission.options, "schema_version": 1}),
+            options_json=json.dumps({**options, "schema_version": 1}),
             owner_token=process_owner_token(),
             kind=submission.kind,
         )

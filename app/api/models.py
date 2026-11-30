@@ -84,6 +84,7 @@ class PcapSubmissionForm(BaseModel):
     osint_enabled: bool = False
     egress_policy: EgressPolicy = EgressPolicy.OFFLINE
     pyshark_packet_limit: int | None = None
+    detection_profile: str = "default"
 
     def parsed_tags(self) -> list[str]:
         if not self.tags:

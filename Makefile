@@ -36,12 +36,12 @@ test:
 	PYTHONPATH=. pytest tests/ -v --cov=app --cov-fail-under=$(COVERAGE_FLOOR)
 
 # Focused smoke test: PDF generation with charts + correlations + beacon DF.
-# Run this after any change to pdf_generator.py, chart_images.py, main.py
+# Run this after any change to pdf_generator.py, chart_svg.py, main.py
 # PDF section, or the charts module. Uses --no-header --no-summary for a
 # quick readable signal.
 test-pdf:
 	PYTHONPATH=. pytest tests/test_pdf_generator.py tests/test_pdf_integration.py \
-		tests/test_chart_images.py tests/test_chart_rendering.py -v
+		tests/test_chart_rendering.py -v
 
 lint:
 	ruff check .

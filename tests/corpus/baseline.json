@@ -1742,6 +1742,73 @@
         "tp": 0
       }
     },
+    "malicious/windows_ja3_c2": {
+      "beacon": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dga": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dns_tunnel": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "exfil": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "fast_flux": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_basic_auth": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_ip_host": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_periodic_post": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_suspicious_ua": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "ja3_malware": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "tls_cert_alerts": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_file_hash": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_notice": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      }
+    },
     "malicious/zeek_port_scan": {
       "beacon": {
         "fn": 0,
@@ -1837,9 +1904,10 @@
     "malicious/late_critical_ioc",
     "malicious/low_and_slow_beacon",
     "malicious/malware_upload",
+    "malicious/windows_ja3_c2",
     "malicious/zeek_port_scan"
   ],
-  "fixture_sha256": "e52291790519c7af7bf342306da6e062b98bda29e34ccfeb392cb28df9fa3f6a",
+  "fixture_sha256": "54e053a4bd5ad3a7f0ca31933543311cfccd357708eda33f0dae021639a4ef31",
   "metrics": {
     "beacon": {
       "benign_fp": 2,
@@ -2530,6 +2598,21 @@
           "1f7d2a81ff96aa38068443f71060566ff49d2b8fa4dc2193917fc11c1214a35a"
         ]
       ],
+      "zeek_notice": []
+    },
+    "malicious/windows_ja3_c2": {
+      "beacon": [],
+      "dga": [],
+      "dns_tunnel": [],
+      "exfil": [],
+      "fast_flux": [],
+      "http_basic_auth": [],
+      "http_ip_host": [],
+      "http_periodic_post": [],
+      "http_suspicious_ua": [],
+      "ja3_malware": [],
+      "tls_cert_alerts": [],
+      "zeek_file_hash": [],
       "zeek_notice": []
     },
     "malicious/zeek_port_scan": {

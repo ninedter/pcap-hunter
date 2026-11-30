@@ -2,7 +2,7 @@
 
 > **目前的 v3 React 工作台：**[閱讀工作台使用手冊](workbench-manual.md)。
 
-> ⚠️ **本手冊說明的是舊版 Streamlit 介面**（`make run`、分頁式版面；已非正式產品介面），尚未針對 `make docker-up` 所提供的第 3 版 React 工作台改寫。目前的工作台請閱讀 [v3 工作台使用手冊](workbench-manual.md)或參閱 README 的[視覺導覽](README.md#視覺導覽)與[使用指南](README.md#使用指南)。以下所述的分析管道、偵測邏輯、門檻值與匯出格式在兩種介面中相同；畫面、分頁名稱與操作動線則不同。
+> ⚠️ **本手冊說明的是選用的舊版 Streamlit 介面**（`make run`、分頁式版面；需另行安裝選用的 `legacy` 套件組 `pip install -e '.[legacy]'`，未包含於 `requirements-runtime.txt` 與 Docker 映像檔中），尚未針對 `make docker-up` 所提供的第 3 版 React 工作台改寫。目前的工作台請閱讀 [v3 工作台使用手冊](workbench-manual.md)或參閱 README 的[視覺導覽](README.md#視覺導覽)與[使用指南](README.md#使用指南)。以下所述的分析管道、偵測邏輯、門檻值與匯出格式在兩種介面中相同；畫面、分頁名稱與操作動線則不同。
 
 **PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它結合業界標準工具（**Zeek**、**TShark**）與 **LLM** 及 **OSINT** 威脅情資，從網路流量中快速攝取、分析並提取可執行的情資。
 

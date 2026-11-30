@@ -16,6 +16,7 @@
   "include": [
     "src/workbench.js",
     "src/EvidenceExplorer.jsx",
+    "src/features/findings/DetectorFindings.jsx",
     "src/AgentsSettings.jsx",
     "src/evidenceExport.js",
     "src/features/reports/ReportClaims.jsx",

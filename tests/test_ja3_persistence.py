@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import shutil
 
 import pandas as pd
+import pytest
 import streamlit as st
 
 from app.database.models import Analysis, Case
@@ -19,6 +21,7 @@ def _ssl_log(path, src: str, ja3: str) -> str:
     log.write_text(
         json.dumps(
             {
+                "uid": "Cja3partial",
                 "id.orig_h": src,
                 "id.resp_h": "8.8.8.8",
                 "id.orig_p": 54321,
@@ -54,6 +57,105 @@ def test_derive_ja3_retains_full_rows_and_distinguishes_coverage(tmp_path):
     assert empty.coverage == "complete"
     assert empty.records == []
     assert empty.summary["total_tls_sessions"] == 0
+
+
+def test_derive_ja3_marks_corrupt_existing_log_unavailable_with_warning(tmp_path, caplog):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = tmp_path / "ssl.log"
+    log.write_text("{broken json\n")
+
+    evidence = derive_ja3_evidence({"ssl.log": str(log)})
+
+    assert evidence.coverage == "unavailable"
+    assert evidence.records == []
+    assert evidence.summary == {}
+    assert "JA3" in caplog.text
+
+
+def test_derive_ja3_does_not_call_partly_corrupt_json_complete(tmp_path):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = _ssl_log(tmp_path / "zeek", "10.0.0.1", "72a589da586844d7f0818ce684948eea")
+    with open(log, "a", encoding="utf-8") as output:
+        output.write("{broken json\n")
+
+    evidence = derive_ja3_evidence({"ssl.log": log})
+
+    assert evidence.coverage == "unavailable"
+    assert [row["ja3"] for row in evidence.records] == ["72a589da586844d7f0818ce684948eea"]
+    assert [row["uid"] for row in evidence.records] == ["Cja3partial"]
+    assert evidence.summary["total_tls_sessions"] == 1
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "bad line\n#fields\tts\tja3\n1700000000\t-\n",
+        "#fields\tts\tja3\n1700000000\t-\textra\n",
+        "#fields ts ja3\n1700000000\t-\n",
+    ],
+)
+def test_derive_ja3_rejects_malformed_zeek_tsv(tmp_path, contents):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = tmp_path / "ssl.log"
+    log.write_text(contents)
+    assert derive_ja3_evidence({"ssl.log": str(log)}).coverage == "unavailable"
+
+
+def test_derive_ja3_accepts_valid_ascii_log_with_no_fingerprint(tmp_path):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = tmp_path / "ssl.log"
+    log.write_text("#fields\tts\tja3\tja3s\n1700000000\t-\t-\n")
+
+    evidence = derive_ja3_evidence({"ssl.log": str(log)})
+
+    assert evidence.coverage == "complete"
+    assert evidence.records == []
+    assert evidence.summary["total_tls_sessions"] == 0
+
+
+def test_derive_ja3_marks_unreadable_existing_log_unavailable_with_warning(tmp_path, monkeypatch, caplog):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = tmp_path / "ssl.log"
+    log.write_text('{"ja3":"72a589da586844d7f0818ce684948eea"}\n')
+    original_open = builtins.open
+
+    def denied_open(path, *args, **kwargs):
+        if str(path) == str(log):
+            raise PermissionError("test denied read")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", denied_open)
+    evidence = derive_ja3_evidence({"ssl.log": str(log)})
+
+    assert evidence.coverage == "unavailable"
+    assert evidence.records == []
+    assert evidence.summary == {}
+    assert "JA3" in caplog.text
+
+
+def test_derive_ja3_marks_log_removed_after_stat_unavailable(tmp_path, monkeypatch):
+    from app.pipeline.ja3 import derive_ja3_evidence
+
+    log = tmp_path / "ssl.log"
+    log.write_text('{"ja3":"72a589da586844d7f0818ce684948eea"}\n')
+    original_open = builtins.open
+
+    def removed_open(path, *args, **kwargs):
+        if str(path) == str(log):
+            log.unlink()
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", removed_open)
+
+    evidence = derive_ja3_evidence({"ssl.log": str(log)})
+
+    assert evidence.coverage == "unavailable"
+    assert evidence.records == []
 
 
 def test_single_and_batch_restore_read_saved_ja3_after_pruning(tmp_path):
@@ -163,3 +265,22 @@ def test_preserve_saved_cases_still_prunes_expired_zeek_run_dirs(tmp_path, monke
     )
 
     assert pruned == [(zeek_root, runner.C.RUN_DIR_RETENTION_SECONDS)]
+
+
+def test_backfill_keeps_valid_rows_from_partly_corrupt_historical_log(tmp_path):
+    from app.ui.cases_tab import backfill_saved_ja3
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="historical partial JA3"))
+    fingerprint = "72a589da586844d7f0818ce684948eea"
+    path = _ssl_log(tmp_path / "zeek", "10.0.0.1", fingerprint)
+    with open(path, "a", encoding="utf-8") as log:
+        log.write("{broken json\n")
+    analysis = Analysis(case_id=case_id, session_artifacts={"zeek_log_paths": {"ssl.log": path}})
+    repo.save_analysis(analysis)
+
+    assert backfill_saved_ja3(repo, analysis.id) is True
+    artifacts = repo.get_analysis(analysis.id).session_artifacts
+    assert artifacts["ja3_coverage"] == "unavailable"
+    assert [row["ja3"] for row in artifacts["ja3_records"]] == [fingerprint]
+    assert "ja3_unavailable" in artifacts["pipeline_warnings"]

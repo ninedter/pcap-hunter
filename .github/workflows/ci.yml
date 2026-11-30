@@ -18,17 +18,27 @@ concurrency:
   # the gate run for a push to main, which shares the same ref.
   group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: true
+
 jobs:
-  # Minutes-scale feedback that does not wait for the native image build. The
-  # canonical image still runs Ruff and the frontend tests itself; this job only
-  # reports the cheap failures early and additionally lints scripts/.
+  # ==========================================================================
+  # Required fast path (feeds the branch-protection check `test`)
+  # Target: < 10 minutes warm and cold — never builds or runs Docker images.
+  # ==========================================================================
+
   quick:
+    name: Fast lint, locks, docs and frontend
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Set up Node 22 with npm cache
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: prototype-friendly-ui/package-lock.json
       - name: Install the lock-pinned Ruff
         run: |
           # Take the exact version and hashes from the reviewed test lock, so this
@@ -52,20 +62,21 @@ jobs:
           "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
           "$RUNNER_TEMP/uv-venv/bin/uv" --version
           make lock-check UV="$RUNNER_TEMP/uv-venv/bin/uv"
-      - name: Check release workflow and tag promotion
+      - name: Check CI workflow, release workflow, and tag promotion
         run: |
           # Install only PyYAML from the reviewed test lock; the tests use stdlib assertions.
           awk '/^pyyaml==/{found=1} found{print} found && !/\\$/{exit}' requirements-test.lock > "$RUNNER_TEMP/pyyaml.lock"
           grep -q '^pyyaml==' "$RUNNER_TEMP/pyyaml.lock"
           "$RUNNER_TEMP/ruff-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/pyyaml.lock"
+          "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_ci_workflow.py
           "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_workflow.py
           "$RUNNER_TEMP/ruff-venv/bin/python" tests/test_release_tagging.py
       - name: Check documentation links and generated API reference
         run: |
-          # Stdlib-only fast checks; live app-to-OpenAPI drift is verified by pytest in platform-test.
+          # Stdlib-only fast checks; live app-to-OpenAPI drift is verified in python-fast and platform-test.
           python3 scripts/check_doc_links.py
           python3 scripts/export_api_openapi.py --check-rendered
-      - name: Frontend build and unit tests
+      - name: Frontend build, unit tests, and contract typecheck
         working-directory: prototype-friendly-ui
         run: |
           node --version
@@ -75,6 +86,87 @@ jobs:
           npm run test:ui
           npm run test:unit
           npm run typecheck:ui
+
+  python-fast:
+    name: Fast Python contracts and unit suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.13
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Cache uv wheel archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-py313-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements-test.lock', 'requirements-build.lock') }}
+      - name: Install lock-pinned Python test environment
+        run: |
+          awk '/^uv==/{found=1} found{print} found && !/\\$/{exit}' requirements-build.lock > "$RUNNER_TEMP/uv.lock"
+          grep -q '^uv==' "$RUNNER_TEMP/uv.lock"
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/uv-venv/bin/uv" pip install --python "$RUNNER_TEMP/test-venv/bin/python" \
+            --no-deps --require-hashes -r requirements-build.lock
+          "$RUNNER_TEMP/uv-venv/bin/uv" pip install --python "$RUNNER_TEMP/test-venv/bin/python" \
+            --no-deps --no-build-isolation --require-hashes -r requirements-test.lock
+      - name: OpenAPI and contract drift tests
+        run: |
+          PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" -m pytest \
+            tests/test_api_openapi.py \
+            tests/test_ui_openapi.py \
+            tests/test_blob_contracts.py \
+            tests/test_doc_links.py \
+            tests/test_layering.py \
+            tests/test_ci_workflow.py \
+            tests/test_release_workflow.py \
+            tests/test_release_tagging.py \
+            -q
+      - name: Fast Python test subset
+        run: |
+          # Native-binary (tshark/zeek), headless-browser chart rendering, WeasyPrint PDF,
+          # corpus ratchet, and benchmark suites run on the non-required slow path below.
+          PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" -m pytest tests/ -q \
+            --ignore=tests/test_chart_rendering.py \
+            --ignore=tests/test_pdf_generator.py \
+            --ignore=tests/test_pdf_integration.py \
+            --ignore=tests/test_e2e_pipeline.py \
+            --ignore=tests/test_corpus_detection.py \
+            --ignore=tests/test_bench_harness.py \
+            --ignore=tests/test_api_openapi.py \
+            --ignore=tests/test_ui_openapi.py \
+            --ignore=tests/test_blob_contracts.py \
+            --ignore=tests/test_doc_links.py \
+            --ignore=tests/test_layering.py \
+            --ignore=tests/test_ci_workflow.py \
+            --ignore=tests/test_release_workflow.py \
+            --ignore=tests/test_release_tagging.py
+
+  # Preserve the required status check name referenced by branch protection.
+  # Depends ONLY on the fast path; slow jobs run in parallel and report status
+  # without blocking PR feedback.
+  test:
+    needs: [quick, python-fast]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require fast gate checks
+        env:
+          QUICK_RESULT: ${{ needs.quick.result }}
+          PYTHON_FAST_RESULT: ${{ needs.python-fast.result }}
+        run: |
+          test "$QUICK_RESULT" = success
+          test "$PYTHON_FAST_RESULT" = success
+
+  # ==========================================================================
+  # Non-required slow path (reported on every PR/push/schedule, never in test.needs)
+  # ==========================================================================
 
   platform-test:
     name: Native ${{ matrix.arch }}
@@ -102,12 +194,9 @@ jobs:
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
           df -h /
       - name: Record native runner identity
-        run: |
-          mkdir -p .ci-evidence
-          test "$(uname -m)" = "${{ matrix.machine }}"
-          uname -a > .ci-evidence/runner.txt
-          docker version >> .ci-evidence/runner.txt
-          git rev-parse HEAD > .ci-evidence/tested-commit.txt
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: sh scripts/ci_native_acceptance.sh record-runner-identity
       - name: Set up native Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Size the Zeek source build to the runner
@@ -115,6 +204,32 @@ jobs:
         run: |
           # The Dockerfile default (2) suits small local machines; hosted runners have more cores.
           echo "zeek=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Compute content-addressed native build cache keys
+        id: cache-keys
+        env:
+          ARCH: ${{ matrix.arch }}
+          ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+        run: sh scripts/ci_native_acceptance.sh native-cache-keys
+      - name: Build and cache Zeek stage
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: zeek-builder
+          outputs: type=cacheonly
+          build-args: |
+            ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+          cache-from: type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
+          cache-to: type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }},mode=max
+      - name: Build and cache TShark stage
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: wireshark-builder
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
+          cache-to: type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }},mode=max
       - name: Build canonical test image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -125,68 +240,34 @@ jobs:
           load: true
           build-args: |
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
-          cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
+          cache-from: |
+            type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
+            type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
+            type=gha,scope=pcap-hunter-${{ matrix.arch }}
           cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
       - name: Python checks and offline PDF/security tests
-        run: |
-          docker run --rm --init --network none --no-healthcheck \
-            -v "$GITHUB_WORKSPACE/.github/workflows/release.yml:/release.yml:ro" \
-            -v "$GITHUB_WORKSPACE/scripts/release_tagging.py:/release-tagging.py:ro" \
-            -e PCAP_HUNTER_RELEASE_WORKFLOW=/release.yml \
-            -e PCAP_HUNTER_RELEASE_TAGGING=/release-tagging.py \
-            pcap-hunter:test
+        run: sh scripts/ci_native_acceptance.sh run-test-image
       - name: Build frontend and test browser logic
-        run: |
-          docker buildx build --load --platform ${{ matrix.platform }} --target web-builder -t pcap-hunter:web-test .
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/tests:/web/tests:ro" \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/scripts:/web/scripts:ro" \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/worker:/web/worker:ro" \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/.openai:/web/.openai:ro" \
-            --entrypoint sh pcap-hunter:web-test -c 'npm run build && npm run test:ui && npm audit --omit=dev'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: sh scripts/ci_native_acceptance.sh test-web-builder
       - name: Build runtime candidate
         env:
+          PLATFORM: ${{ matrix.platform }}
           ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
-        run: |
-          # The build arg is part of the Zeek layer's cache key: it must match the
-          # test-image build above or this step recompiles Zeek from source.
-          docker buildx build --load --platform ${{ matrix.platform }} --target runtime \
-            --build-arg "ZEEK_BUILD_JOBS=$ZEEK_BUILD_JOBS" -t pcap-hunter:candidate .
+        run: sh scripts/ci_native_acceptance.sh build-runtime-candidate
       - name: Real per-job filesystem, process and network isolation controls
-        run: |
-          socket_gid=$(stat -c '%g' /var/run/docker.sock)
-          docker run --rm --network none --group-add "$socket_gid" \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro \
-            -e PCAP_HUNTER_TEST_IMAGE=pcap-hunter:candidate \
-            --entrypoint python pcap-hunter:test tests/acceptance/worker_isolation.py
+        run: sh scripts/ci_native_acceptance.sh worker-isolation
       - name: Verify patched native and bundled components
-        run: |
-          test "$(docker image inspect pcap-hunter:candidate --format '{{.Os}}/{{.Architecture}}')" = "${{ matrix.platform }}"
-          docker image inspect pcap-hunter:candidate --format '{{.Id}}' > .ci-evidence/runtime-image.txt
-          docker run --rm --network none pcap-hunter:candidate python /usr/share/pcap-hunter/verify_runtime.py > .ci-evidence/native-runtime.json
-          cat .ci-evidence/native-runtime.json
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: sh scripts/ci_native_acceptance.sh verify-runtime
       - name: Actual offline parser, chart and PDF controls
-        run: |
-          docker run --rm --init --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 \
-            --cap-drop ALL --security-opt no-new-privileges:true \
-            -v "$GITHUB_WORKSPACE/tests/fixtures:/fixtures:ro" \
-            -v "$GITHUB_WORKSPACE/tests/acceptance/native_runtime.py:/native-runtime.py:ro" \
-            --entrypoint python pcap-hunter:candidate /native-runtime.py > .ci-evidence/native-controls.json
-          cat .ci-evidence/native-controls.json
+        run: sh scripts/ci_native_acceptance.sh native-controls
       - name: Scan resolved runtime and generate SBOM
-        run: |
-          mkdir -p .ci-evidence
-          cp docker/native-components.json .ci-evidence/
-          TRIVY_IMAGE=aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" -v "$PWD/.ci-evidence:/results" "$TRIVY_IMAGE" image --scanners vuln,secret,misconfig --image-config-scanners misconfig,secret --format json --output /results/runtime-scan.json pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" -v "$PWD/.ci-evidence:/results" "$TRIVY_IMAGE" image --format cyclonedx --output /results/sbom.json pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners secret --exit-code 1 pcap-hunter:candidate
+        run: sh scripts/ci_native_acceptance.sh trivy-scan
       - name: Require complete release evidence
-        run: |
-          for file in runner.txt tested-commit.txt runtime-image.txt native-runtime.json native-controls.json runtime-scan.json sbom.json native-components.json; do
-            test -s ".ci-evidence/$file"
-          done
+        run: sh scripts/ci_native_acceptance.sh require-evidence
       - name: Retain complete scan results including unfixed advisories
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -197,21 +278,90 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Preserve the required check name while requiring both native platform jobs
-  # (and the quick checks, which cover paths the image does not lint).
-  test:
-    needs: [quick, platform-test]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  corpus-ratchet:
+    name: Corpus detection ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Require every platform gate
-        env:
-          QUICK_RESULT: ${{ needs.quick.result }}
-          PLATFORM_RESULT: ${{ needs.platform-test.result }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.13
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Cache uv wheel archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-py313-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements-test.lock', 'requirements-build.lock') }}
+      - name: Install lock-pinned Python test environment
         run: |
-          test "$QUICK_RESULT" = success
-          test "$PLATFORM_RESULT" = success
+          awk '/^uv==/{found=1} found{print} found && !/\\$/{exit}' requirements-build.lock > "$RUNNER_TEMP/uv.lock"
+          grep -q '^uv==' "$RUNNER_TEMP/uv.lock"
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/uv-venv/bin/uv" pip install --python "$RUNNER_TEMP/test-venv/bin/python" \
+            --no-deps --require-hashes -r requirements-build.lock
+          "$RUNNER_TEMP/uv-venv/bin/uv" pip install --python "$RUNNER_TEMP/test-venv/bin/python" \
+            --no-deps --no-build-isolation --require-hashes -r requirements-test.lock
+      - name: Run known-answer corpus ratchet and report
+        run: |
+          PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" -m pytest tests/test_corpus_detection.py -v
+          PYTHONPATH=. "$RUNNER_TEMP/test-venv/bin/python" scripts/corpus_report.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+  benchmark:
+    name: Pipeline benchmark
+    needs: [platform-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up native Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Size the Zeek source build to the runner
+        id: build-jobs
+        run: echo "zeek=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Compute content-addressed native build cache keys
+        id: cache-keys
+        env:
+          ARCH: amd64
+          ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
+        run: sh scripts/ci_native_acceptance.sh native-cache-keys
+      - name: Load cached canonical test image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          target: test
+          tags: pcap-hunter:test
+          load: true
+          build-args: |
+            ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
+          cache-from: |
+            type=gha,scope=pcap-hunter-zeek-amd64-${{ steps.cache-keys.outputs.zeek }}
+            type=gha,scope=pcap-hunter-tshark-amd64-${{ steps.cache-keys.outputs.tshark }}
+            type=gha,scope=pcap-hunter-amd64
+      - name: Run offline benchmark contract tests and 10 MiB capture profile
+        run: |
+          install -d -m 0777 .ci-benchmark
+          docker run --rm --init --network none --no-healthcheck \
+            -v "$PWD/.ci-benchmark:/bench-out:rw" \
+            --entrypoint sh pcap-hunter:test -c \
+            'python -m pytest tests/test_bench_harness.py -v && python scripts/bench_pipeline.py --size 10MB --runs 1 --cache-dir /tmp/bench-cache --out /bench-out/bench-10mb.json' \
+            | tee .ci-benchmark/summary.txt
+          cat .ci-benchmark/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pipeline-benchmark-amd64
+          path: .ci-benchmark/
+          if-no-files-found: error
+          retention-days: 14
 
   # Browser smokes against the FastAPI-served production bundle. This job is
   # intentionally absent from test.needs: a browser flake must not block the

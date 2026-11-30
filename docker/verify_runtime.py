@@ -30,8 +30,18 @@ MINIMUMS = {
     "libacl": "2.4.0",
     "tiff": "4.7.2",
 }
-REQUIRED = {"libxml2", "libpcap", "c-ares", "cups-libs", "libx11", "libxrender", "libmount"}
-FORBIDDEN = ("libxml2-2.13", "libsndfile", "xdg-utils", "perl")
+REQUIRED = {"libxml2", "libpcap", "c-ares"}
+FORBIDDEN = ("libxml2-2.13", "libsndfile", "xdg-utils", "perl", "chromium", "google-chrome", "chrome")
+BROWSER_BINARIES = (
+    "chrome",
+    "chrome-headless-shell",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+)
 
 
 def require(condition, message):
@@ -85,9 +95,13 @@ def verify():
         version = tuple(map(int, re.search(r"\b(\d+)\.(\d+)\.(\d+)", text).groups()))
         require(version >= minimum, f"Old {name}: {version}")
         tools[name] = ".".join(map(str, version))
-    browser = os.environ["BROWSER_PATH"]
-    text = version_output(browser)
-    require("156.0.8078.73" in text, "Browser differs from the reviewed, pinned stable bundle")
+    require(importlib.util.find_spec("kaleido") is None, "Kaleido must not be installed in runtime")
+    require(
+        "BROWSER_PATH" not in os.environ
+        and not Path("/opt/chrome").exists()
+        and all(shutil.which(name) is None for name in BROWSER_BINARIES),
+        "Chrome or Chromium must not be installed in runtime",
+    )
     linked = subprocess.check_output(
         [shutil.which("tshark")], env=dict(os.environ, LD_TRACE_LOADED_OBJECTS="1"), text=True
     )
@@ -106,7 +120,7 @@ def verify():
     return {
         "schema_version": 1,
         "tools": tools,
-        "browser": text.strip(),
+        "chart_renderer": "inline SVG",
         "pillow_libtiff": tiff,
         "packages": {name: packages[name] for name in MINIMUMS if name in packages},
         "removed_component_families": list(FORBIDDEN),

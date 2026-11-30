@@ -19,6 +19,7 @@ from app.database.analysis_store import (
 )
 from app.database.case_store import CaseStore
 from app.database.connection import connect_sqlite
+from app.database.finding_store import FindingStore
 from app.database.job_store import JobStore
 from app.database.migrations import migrate_cases_db, migrate_combined_db
 
@@ -28,7 +29,7 @@ _OSINT_REDACTION_VERSION = 1
 _OSINT_REDACTION_BATCH_SIZE = 200
 
 
-class CaseRepository(CaseStore, AnalysisStore, JobStore):
+class CaseRepository(CaseStore, AnalysisStore, JobStore, FindingStore):
     """Repository for case management CRUD operations."""
 
     def __init__(self, db_path: str | None = None):

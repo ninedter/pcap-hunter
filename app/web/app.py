@@ -42,12 +42,14 @@ from app.api.queue import (
     url_origin,
 )
 from app.api.routers.cases import build_case_report_response
+from app.api.routers.findings import SuppressionRequest, create_suppression, finding_payload
 from app.api.upload_stream import stream_capture_multipart
 from app.contracts.blobs import JsonValue as StoredJsonValue
 from app.contracts.blobs import normalize_json
 from app.contracts.ui import (
     UiBootstrapResponse,
     UiCaseDetail,
+    UiFindingsResponse,
     UiGeoLocation,
     UiIdResponse,
     UiItemsResponse,
@@ -59,6 +61,7 @@ from app.contracts.ui import (
     UiSettingsSaved,
     UiSubmitResponse,
     UiSubscriptionStatus,
+    UiSuppressionCreated,
     UiWhoisResponse,
 )
 from app.database.models import Case, CaseStatus, Severity
@@ -123,6 +126,7 @@ CONFIG_KEYS = {
     "cfg_pyshark_limit",
     "cfg_osint_top_ips",
     "cfg_osint_cache_enabled",
+    "cfg_detection_profile",
     "cfg_yara_rules_dir",
     "cfg_zeek_bin",
     "cfg_tshark_bin",
@@ -563,6 +567,18 @@ def create_app() -> FastAPI:
         if case is None:
             raise HTTPException(status_code=404, detail="case_not_found")
         return case.to_dict()
+
+    @app.get("/api/ui/analyses/{analysis_id}/findings", response_model=UiFindingsResponse)
+    def analysis_findings(analysis_id: str, suppressed: bool | None = None) -> dict[str, Any]:
+        return finding_payload(get_repo(), analysis_id, suppressed)
+
+    @app.post(
+        "/api/ui/analyses/{analysis_id}/findings/{finding_id}/suppress",
+        status_code=201,
+        response_model=UiSuppressionCreated,
+    )
+    def suppress_analysis_finding(analysis_id: str, finding_id: str, body: SuppressionRequest) -> dict[str, Any]:
+        return create_suppression(get_repo(), analysis_id, finding_id, body, "local analyst")
 
     @app.get("/api/ui/cases/{case_id}/report.pdf")
     def case_report_pdf(case_id: str) -> FileResponse:

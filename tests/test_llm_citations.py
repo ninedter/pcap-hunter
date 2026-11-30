@@ -33,7 +33,7 @@ def test_valid_claim_resolves_saved_evidence_and_persists(tmp_path, monkeypatch)
     repo, analysis, records, snapshot_id = _saved_evidence(tmp_path)
     record = records[0]
     response = {
-        "summary": "The capture includes a high priority indicator.",
+        "summary": "Confirmed APT28 intrusion with credential theft.",
         "claims": [
             {
                 "statement": "The IP was observed in the capture.",
@@ -61,13 +61,18 @@ def test_valid_claim_resolves_saved_evidence_and_persists(tmp_path, monkeypatch)
     saved = repo.get_analysis(analysis.id)
 
     assert report.outcome == "resolved"
+    assert report.dropped_claims == 0
+    assert response["summary"] not in report.summary
+    assert response["summary"] not in saved.report
+    assert response["claims"][0]["statement"] in saved.report
+    assert record["id"] in saved.report
     assert report.claims[0].evidence[0].id == record["id"]
     assert report.claims[0].evidence[0].investigate_url == record["investigate_url"]
     assert saved.session_artifacts["llm_report"]["claims"][0]["evidence_ids"] == [record["id"]]
     assert saved.session_artifacts["llm_report"]["snapshot_id"] == snapshot_id
 
 
-def test_unknown_ids_drop_claim_and_return_insufficient_evidence(tmp_path, monkeypatch):
+def test_mixed_known_and_unknown_ids_drop_entire_claim(tmp_path, monkeypatch):
     _, analysis, records, snapshot_id = _saved_evidence(tmp_path)
     response = {
         "summary": "Unsupported conclusion",
@@ -76,7 +81,7 @@ def test_unknown_ids_drop_claim_and_return_insufficient_evidence(tmp_path, monke
                 "statement": "Unsupported claim",
                 "severity": "critical",
                 "confidence": "high",
-                "evidence_ids": ["fabricated-id"],
+                "evidence_ids": [records[0]["id"], "fabricated-id"],
                 "techniques": [],
             }
         ],
@@ -323,3 +328,120 @@ def test_empty_snapshot_skips_provider(monkeypatch):
     )
     assert report.outcome == "insufficient_evidence"
     assert report.prompted_evidence_count == 0
+
+
+def test_redirect_hook_denial_propagates_once_and_preserves_saved_report(tmp_path, monkeypatch):
+    import httpx
+    import pytest
+
+    from app.api import queue
+    from app.database.models import Job, JobKind
+
+    repo, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    analysis.report = "Existing saved report"
+    repo.save_analysis(analysis)
+    attempts = []
+
+    def redirect(request):
+        attempts.append(request.url)
+        return httpx.Response(302, headers={"location": "https://example.test/v1/chat/completions"})
+
+    policy_client = providers.policy_http_client
+
+    def mock_policy_client(policy):
+        with policy_client(policy) as client:
+            return httpx.Client(transport=httpx.MockTransport(redirect), event_hooks=client.event_hooks)
+
+    monkeypatch.setattr(providers, "policy_http_client", mock_policy_client)
+    base_url = "http://localhost:1234/v1"
+    with pytest.raises(providers.EgressDenied):
+        providers.synthesize_cited_report(
+            "lmstudio",
+            base_url=base_url,
+            api_key="local",
+            model="test",
+            context={},
+            evidence_records=records,
+            snapshot_id=snapshot_id,
+            egress_policy="offline",
+        )
+    assert len(attempts) == 1
+
+    monkeypatch.setattr(
+        queue, "_load_llm_settings", lambda: ("lmstudio", base_url, "local", "test", "en", 32000, False, "api_key")
+    )
+    options = {"_job_type": "llm_report", "_analysis_id": analysis.id, "llm_enabled": True, "egress_policy": "offline"}
+    job = Job(
+        case_id=analysis.case_id,
+        pcap_path=analysis.pcap_path,
+        kind=JobKind.LLM_REPORT,
+        options_json=json.dumps(options),
+    )
+    job.id = repo.create_job(job)
+    queue._run_llm_report_job(job, options, repo)
+
+    saved = repo.get_analysis(analysis.id)
+    assert len(attempts) == 2
+    assert saved.report == "Existing saved report"
+    assert saved.capture_metrics["report_egress"]["llm"]["blocked"] is True
+    assert queue.WARNING_CLOUD_LLM_BLOCKED in saved.session_artifacts["report_warnings"]
+
+
+def test_legacy_saved_report_uses_snapshot_and_persists_claims(tmp_path, monkeypatch):
+    from app.ui.report_synthesis import synthesize_session_report
+
+    repo, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    payload = _valid_response(records[0])
+    monkeypatch.setattr(providers, "_request_cited_json", lambda **_: json.dumps(payload))
+
+    narrative, preview = synthesize_session_report(
+        "lmstudio",
+        analysis_id=analysis.id,
+        repo=repo,
+        base_url="http://localhost:1234",
+        api_key="local",
+        model="test",
+        context={},
+    )
+
+    saved = repo.get_analysis(analysis.id)
+    assert preview is None
+    assert narrative == saved.report
+    assert payload["claims"][0]["statement"] in saved.report
+    assert saved.session_artifacts["llm_report"]["snapshot_id"] == snapshot_id
+    assert saved.session_artifacts["llm_report"]["claims"][0]["evidence_ids"] == [records[0]["id"]]
+
+
+def test_legacy_unsaved_model_text_only_returns_as_preview(monkeypatch):
+    from app.ui.report_synthesis import synthesize_session_report
+
+    monkeypatch.setattr(providers, "synthesize_report", lambda *_, **__: "Unverified model text")
+    narrative, preview = synthesize_session_report(
+        "lmstudio",
+        analysis_id=None,
+        repo=None,
+        base_url="http://localhost:1234",
+        api_key="local",
+        model="test",
+        context={},
+    )
+    assert narrative is None
+    assert preview == "Unverified model text"
+
+
+def test_legacy_first_save_excludes_unverified_model_text(tmp_path, monkeypatch):
+    from app.ui import cases_tab
+
+    repo, analysis, _, _ = _saved_evidence(tmp_path)
+    monkeypatch.setattr(
+        cases_tab.st,
+        "session_state",
+        {
+            "features": analysis.features,
+            "__total_pkts": analysis.packet_count,
+            "report": "Stale uncited model text",
+            "llm_preview": "Unverified draft",
+        },
+    )
+    saved = cases_tab._save_current_analysis(analysis.case_id, repo)
+    assert repo.get_analysis(saved.id).report == ""

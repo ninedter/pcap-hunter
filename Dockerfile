@@ -94,8 +94,8 @@ COPY --from=web-builder /web/dist/client/ ./app/web/static/
 RUN ln -sf /opt/wireshark/bin/tshark /usr/bin/tshark \
  && if ! id runner >/dev/null 2>&1; then addgroup -g 1000 runner && adduser -D -u 1000 -G runner -h /home/runner runner; fi \
  && test "$(id -u runner)" = 1000 && test "$(id -g runner)" = 1000 \
- && mkdir -p /data /app/data /agent-inbox /agent-results \
- && chown -R runner:runner /app /data /agent-inbox /agent-results \
+ && mkdir -p /data /app/data /agent-inbox /agent-results /home/runner/.pcap-hunter-keys \
+ && chown -R runner:runner /app /data /agent-inbox /agent-results /home/runner/.pcap-hunter-keys \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} +
 RUN python /usr/share/pcap-hunter/verify_runtime.py
 USER runner

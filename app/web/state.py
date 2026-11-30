@@ -916,7 +916,11 @@ def public_config() -> dict[str, Any]:
         "cfg_openai_cloud_key",
         "cfg_anthropic_key",
     }
-    result = {key: value for key, value in config.items() if key not in sensitive}
+    result = {
+        key: value
+        for key, value in config.items()
+        if key not in sensitive and key not in {"cfg_zeek_bin", "cfg_tshark_bin"}
+    }
     result["configured_providers"] = {key: bool(config.get(key)) for key in sensitive}
     return result
 

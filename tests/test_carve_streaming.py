@@ -124,7 +124,8 @@ class TestCarveStreaming:
 
         assert popen_mock.called
         cmd = popen_mock.call_args[0][0]
-        assert cmd[0] == "/usr/bin/tshark"
+        assert cmd[cmd.index("--") + 1] == "/usr/bin/tshark"
+        assert popen_mock.call_args.kwargs.get("env", {}).get("HOME")
         assert popen_mock.call_args.kwargs.get("stdout") == subprocess.PIPE
         assert popen_mock.call_args.kwargs.get("text") is True
 

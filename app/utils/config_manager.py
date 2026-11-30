@@ -77,6 +77,7 @@ class ConfigManager:
         self.config_path = Path(config_path or Path.home() / ".pcap_hunter_config.json")
         self.config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.key_path = Path(os.getenv("PCAP_HUNTER_CONFIG_KEY_FILE") or str(self.config_path) + ".key")
+        self.legacy_key_path = Path(str(self.config_path) + ".key")
         self._file_lock: FileLock | None = None
         self._file_lock_pid = -1
         self.defaults = DEFAULT_CONFIG.copy()
@@ -104,27 +105,50 @@ class ConfigManager:
             key = injected.encode("ascii")
             Fernet(key)  # Validate without logging its value.
             return key
-        self.key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with FileLock(str(self.key_path) + ".lock", timeout=30, mode=0o600):
-            return self._file_master_key()
+        try:
+            self.key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with FileLock(str(self.key_path) + ".lock", timeout=30, mode=0o600):
+                return self._file_master_key()
+        except OSError as exc:
+            raise OSError(f"Configuration encryption key location is inaccessible: {self.key_path}") from exc
 
     def _file_master_key(self) -> bytes:
+        saved = self._read_saved()
         if not self.key_path.exists():
-            raw = self._read_saved()
-            if any(isinstance(v, str) and v.startswith("ENC2[") for v in raw.values()):
-                raise ValueError("Saved configuration encryption key is missing; restore the key backup.")
-            self.key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                fd = os.open(self.key_path, flags, 0o600)
-            except FileExistsError:
-                pass
+            if self.key_path != self.legacy_key_path and self.legacy_key_path.exists():
+                key = self._read_key_file(self.legacy_key_path)
+                self._validate_key_for_saved(key, saved)
+                fd, name = tempfile.mkstemp(prefix=".pcap-key-", dir=self.key_path.parent)
+                try:
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(key)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(name, self.key_path)
+                finally:
+                    Path(name).unlink(missing_ok=True)
             else:
-                with os.fdopen(fd, "wb") as output:
-                    output.write(Fernet.generate_key())
-                    output.flush()
-                    os.fsync(output.fileno())
-        fd = os.open(self.key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                if any(isinstance(v, str) and v.startswith("ENC2[") for v in saved.values()):
+                    raise ValueError("Saved configuration encryption key is missing; restore the key backup.")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(self.key_path, flags, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(Fernet.generate_key())
+                        output.flush()
+                        os.fsync(output.fileno())
+        key = self._read_key_file(self.key_path)
+        self._validate_key_for_saved(key, saved)
+        if self.key_path != self.legacy_key_path and self.legacy_key_path.exists():
+            self.legacy_key_path.unlink()
+        return key
+
+    @staticmethod
+    def _read_key_file(path: Path) -> bytes:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and info.st_mode & 0o077):
@@ -132,6 +156,19 @@ class ConfigManager:
             key = source.read(128).strip()
         Fernet(key)
         return key
+
+    @staticmethod
+    def _validate_key_for_saved(key: bytes, saved: dict[str, Any]) -> None:
+        fernet = Fernet(key)
+        for name in SENSITIVE_KEYS:
+            value = saved.get(name)
+            if isinstance(value, str) and value.startswith("ENC2["):
+                try:
+                    fernet.decrypt(value[5:-1].encode())
+                except Exception as exc:
+                    raise ValueError(
+                        "Saved credentials cannot be decrypted; restore the configuration and key backup."
+                    ) from exc
 
     def _read_saved(self) -> dict[str, Any]:
         try:

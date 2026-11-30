@@ -11,11 +11,13 @@ services:
       LM_BASE_URL: "${LM_BASE_URL:-http://host.docker.internal:1234/v1}"
       PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
       PCAP_HUNTER_PRESERVE_SAVED_DATA: "1"
+      PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
       PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL: "${PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL:-http://host.docker.internal:28765}"
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
       - pcap-hunter-home:/home/runner
+      - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
     read_only: true
     tmpfs: ["/tmp:rw,nosuid,nodev,size=1g,mode=1777"]
     cap_drop: [ALL]
@@ -42,10 +44,12 @@ services:
       LM_BASE_URL: "${LM_BASE_URL:-http://host.docker.internal:1234/v1}"
       PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
       PCAP_HUNTER_PRESERVE_SAVED_DATA: "1"
+      PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
       - pcap-hunter-home:/home/runner
+      - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
       - pcap-hunter-agent-input:/agent-inbox
       - pcap-hunter-agent-output:/agent-results:ro
     read_only: true
@@ -97,6 +101,7 @@ services:
 
 volumes:
   pcap-hunter-home:
+  pcap-hunter-config-keys:
   pcap-hunter-agent-input:
   pcap-hunter-agent-output:
     driver: local

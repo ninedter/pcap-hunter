@@ -23,6 +23,7 @@ import pandas as pd
 
 from app import config as C
 from app.pipeline.state import PhaseHandle
+from app.security.parser_exec import parser_command
 from app.utils.common import find_bin
 
 # Optional: Use cryptography library for robust certificate parsing
@@ -329,7 +330,8 @@ def extract_certificates_tshark(
         # Stream stdout line by line: each line can carry hex-encoded DER
         # certificates, so buffering the full output is the largest allocation
         # in the pipeline on TLS-heavy captures.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        argv, env = parser_command(cmd)
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except Exception as e:
         logger.error("Failed to run tshark: %s", e)
         return []
@@ -542,8 +544,10 @@ def _parse_cert_with_openssl_fallback(cert_der: bytes) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
     try:
+        argv, env = parser_command(["openssl", "x509", "-inform", "DER", "-noout", "-text"])
         proc = subprocess.run(
-            ["openssl", "x509", "-inform", "DER", "-noout", "-text"],
+            argv,
+            env=env,
             input=cert_der,
             capture_output=True,
             timeout=10,

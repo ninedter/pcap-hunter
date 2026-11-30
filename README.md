@@ -382,9 +382,14 @@ Compose notes:
   the case database live on the host. Put YARA rules under `./data/yara_rules`.
   Set `PCAP_HUNTER_DATA_BIND` to use a different host data directory.
 - API keys saved in the UI persist in the `pcap-hunter-home` volume, encrypted
-  with a random key file stored in the same volume. The compose file still pins
-  `hostname:` only so that configs written by older releases (whose key was
-  derived from the hostname) can be migrated on first start.
+  with a random key in the separate `pcap-hunter-config-keys` volume. On first
+  start after upgrading, the application copies an existing key from the home
+  volume, verifies it can decrypt saved credentials, then removes the old copy.
+  The pinned `hostname:` still supports migration of older machine-derived
+  ciphertext. Back up **both named volumes together** while the UI and API are
+  stopped; restore both before starting either service. Restoring the config
+  without its matching key makes saved API credentials unreadable. Also back up
+  `./data` for cases and captures.
 - LM Studio running on the host is reachable from the container —
   `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
 - Subscription mode reaches a helper on the host at `http://host.docker.internal:28765`;
@@ -525,10 +530,15 @@ Use **Settings → Data & retention** to independently manage PCAP data, OSINT c
 
 - Defaults in `app/config.py` (thresholds, paths, URLs)
 - Persistent config in `~/.pcap_hunter_config.json` (managed by `ConfigManager`)
-- API keys encrypted at rest with machine-derived PBKDF2 key
+- API keys encrypted at rest with a random key file; set
+  `PCAP_HUNTER_CONFIG_KEY_FILE` to place it outside the config directory, and
+  back up the config and key together
 - Environment-variable overrides: `OTX_KEY`, `VT_KEY`, `SHODAN_KEY`, etc.
 - LLM defaults: LM Studio at `http://localhost:1234/v1`
 - YARA rules: leave the directory blank to use `data/yara_rules/` when present
+- The v3 settings API rejects `cfg_zeek_bin` and `cfg_tshark_bin` with HTTP 422;
+  parser binaries are discovered by the runtime. The legacy Streamlit UI still
+  supports those local path settings.
 
 ### LLM subscription mode
 

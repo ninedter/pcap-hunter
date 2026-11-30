@@ -30,6 +30,7 @@ def carve_http_payloads(pcap_path: str, out_dir: str, phase=None) -> list[dict]:
     import threading
 
     from app import config as C
+    from app.security.parser_exec import parser_command
     from app.utils.common import find_bin
 
     logger = logging.getLogger(__name__)
@@ -84,7 +85,8 @@ def carve_http_payloads(pcap_path: str, out_dir: str, phase=None) -> list[dict]:
         # RAM at once — this is a full-file tshark pass with no upfront size cap.
         # stderr is never read here: DEVNULL it so a chatty tshark can't fill the
         # OS pipe buffer and deadlock the stage.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        argv, env = parser_command(cmd)
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except Exception as e:
         if phase:
             phase.done("tshark failed.")

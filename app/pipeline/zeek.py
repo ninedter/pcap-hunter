@@ -9,6 +9,7 @@ import pandas as pd
 
 from app import config as C
 from app.pipeline.progress import PhaseHandle
+from app.security.parser_exec import parser_command
 from app.utils.common import ensure_dir, find_bin
 from app.utils.logger import log_runtime_error
 
@@ -45,8 +46,10 @@ def run_zeek(pcap_path: str, out_dir: str, phase: PhaseHandle | None = None) -> 
     if phase:
         phase.set(5, "Launching Zeek (JSON logs)…")
     try:
+        argv, env = parser_command(cmd_json)
         subprocess.run(
-            cmd_json,
+            argv,
+            env=env,
             cwd=out_dir,
             check=True,
             stdout=subprocess.PIPE,
@@ -61,8 +64,10 @@ def run_zeek(pcap_path: str, out_dir: str, phase: PhaseHandle | None = None) -> 
         if phase:
             phase.set(20, "Retrying Zeek with ASCII logs…")
         try:
+            argv, env = parser_command(cmd_ascii)
             subprocess.run(
-                cmd_ascii,
+                argv,
+                env=env,
                 cwd=out_dir,
                 check=True,
                 stdout=subprocess.PIPE,

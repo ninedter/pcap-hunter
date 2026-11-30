@@ -7,6 +7,7 @@ from typing import Any
 
 from app import config as C
 from app.pipeline.progress import PhaseHandle
+from app.security.parser_exec import parser_command
 from app.utils.common import find_bin, uniq_sorted
 from app.utils.logger import log_runtime_error
 
@@ -114,7 +115,8 @@ def parse_pcap_pyshark(
 
     try:
         # Use Popen to stream output line by line
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=65536)
+        argv, env = parser_command(cmd)
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=65536)
     except Exception as e:
         log_runtime_error(f"Tshark parsing loop failed: {e}")
         stats["error"] = f"tshark exec failed: {e}"[:300]

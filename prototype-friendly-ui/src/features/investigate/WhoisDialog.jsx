@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { GlobeHemisphereWest, WarningCircle, X } from "@phosphor-icons/react";
 import { ModalDialog } from "../../components/ModalDialog.jsx";
+import { Notice } from "../../components/Notice.jsx";
 
 function firstWhoisValue(value) {
   if (Array.isArray(value)) return value.filter(Boolean).join(", ") || "Not available";
@@ -65,6 +66,9 @@ export function WhoisDialog({ indicator, lookupWhois, onClose }) {
       )}
       {result && (
         <>
+          {record.registrar_lookup_status === "failed" && (
+            <Notice tone="warning">Registrar lookup failed. Showing the registry record.</Notice>
+          )}
           <div className="whois-grid">
             {fields.map(([label, value]) => (
               <div key={String(label)}>

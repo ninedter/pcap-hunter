@@ -1869,7 +1869,32 @@ def _get_translations() -> dict:
     }
 
 
-def test_connection(base_url: str, api_key: str, model: str, *, local_compatible: bool = False) -> str:
+def _probe_error_message(error: Exception) -> str:
+    """Describe a provider failure without using its URL, payload, or exception text."""
+    denied = egress_denial(error)
+    if denied is not None:
+        return str(denied)
+
+    status = getattr(error, "status_code", None)
+    if status in (401, 403):
+        return "Authentication failed. Check the provider API key."
+    if status == 429:
+        return "Rate limited. Check the provider quota and try again."
+    if status in (400, 404, 422):
+        return "The provider rejected the request. Check the endpoint and model."
+    if isinstance(status, int) and 300 <= status < 400:
+        return "The provider redirected the request. Check the configured endpoint."
+    return "Could not complete the provider request. Check the connection and try again."
+
+
+def test_connection(
+    base_url: str,
+    api_key: str,
+    model: str,
+    *,
+    local_compatible: bool = False,
+    egress_policy: EgressPolicy = EgressPolicy.FULL,
+) -> str:
     """
     Test connectivity to the LLM endpoint by performing a minimal API call.
     Returns an empty string on success, or an error message on failure.
@@ -1878,22 +1903,30 @@ def test_connection(base_url: str, api_key: str, model: str, *, local_compatible
         return "Missing Base URL."
 
     try:
-        client = OpenAI(
-            base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
-            api_key=api_key or "lm-studio",
-            timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
-        )
-        client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
-        )
+        with policy_http_client(egress_policy) as transport:
+            client = OpenAI(
+                base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
+                api_key=api_key or "lm-studio",
+                timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
+                http_client=transport,
+            )
+            client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+            )
         return ""
     except Exception as e:
-        return str(e)
+        return _probe_error_message(e)
 
 
-def fetch_models(base_url: str, api_key: str, *, local_compatible: bool = False) -> list[str]:
+def fetch_models(
+    base_url: str,
+    api_key: str,
+    *,
+    local_compatible: bool = False,
+    egress_policy: EgressPolicy = EgressPolicy.FULL,
+) -> list[str]:
     """
     Fetch available models from the LLM endpoint.
     Returns a list of model IDs. Returns an empty list on failure.
@@ -1902,13 +1935,18 @@ def fetch_models(base_url: str, api_key: str, *, local_compatible: bool = False)
         return []
 
     try:
-        client = OpenAI(
-            base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
-            api_key=api_key or "lm-studio",
-            timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
-        )
-        models = client.models.list()
-        return [m.id for m in models]
+        with policy_http_client(egress_policy) as transport:
+            client = OpenAI(
+                base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
+                api_key=api_key or "lm-studio",
+                timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
+                http_client=transport,
+            )
+            models = client.models.list()
+            return [m.id for m in models]
     except Exception as e:
-        logger.warning("failed to fetch models from %s: %s", base_url, e)
+        denied = egress_denial(e)
+        if denied is not None:
+            raise denied from None
+        logger.warning("Could not load the model list. %s", _probe_error_message(e))
         return []

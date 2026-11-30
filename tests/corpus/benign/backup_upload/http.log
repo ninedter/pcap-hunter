@@ -1,1 +1,1 @@
-{"host": "backup.service.test", "id.orig_h": "10.17.0.5", "id.orig_p": 40100, "id.resp_h": "93.184.216.34", "id.resp_p": 80, "method": "POST", "status_code": 200, "ts": 1700000000.0, "uid": "C0000000", "uri": "/archive", "user_agent": "SyntheticBackup/1.0"}
+{"host": "backup.service.test", "id.orig_h": "10.17.0.5", "id.orig_p": 40100, "id.resp_h": "93.184.216.34", "id.resp_p": 80, "method": "POST", "request_body_len": 47500000, "status_code": 200, "ts": 1700000000.0, "uid": "C0000000", "uri": "/archive", "user_agent": "SyntheticBackup/1.0"}

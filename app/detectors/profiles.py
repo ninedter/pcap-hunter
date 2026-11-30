@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -74,8 +75,10 @@ def load_detection_profile(name: str = "default", *, path: Path | None = None) -
         raise ValueError(f"Cannot load detection profile {name}: {exc}") from exc
     if not isinstance(loaded, dict) or loaded.get("schema_version") != 1:
         raise ValueError("Detection profile schema_version must be 1")
-    if set(loaded) != {"schema_version", "name", "thresholds"} or not isinstance(loaded["name"], str):
-        raise ValueError("Detection profile must contain only schema_version, name, thresholds")
+    if set(loaded) - {"approved_uploads"} != {"schema_version", "name", "thresholds"} or not isinstance(
+        loaded["name"], str
+    ):
+        raise ValueError("Detection profile requires schema_version, name, thresholds and allows approved_uploads")
     if named_profile and loaded["name"] != name:
         raise ValueError(f"Detection profile name must match {name}")
     thresholds = loaded["thresholds"]
@@ -111,7 +114,26 @@ def load_detection_profile(name: str = "default", *, path: Path | None = None) -
     missing = set(_FIELDS) - thresholds.keys()
     if missing:
         raise ValueError(f"Missing detection threshold: {min(missing)}")
+    # Read legacy profile files without changing their digest. Upload policy
+    # now lives in audited analyst suppressions, outside detector scoring.
+    endpoints = loaded.get("approved_uploads", {})
+    if not isinstance(endpoints, dict):
+        raise ValueError("approved_uploads must map exact DNS hostnames to IP addresses")
+    for host, addresses in endpoints.items():
+        if (
+            not isinstance(host, str)
+            or len(host) > 253
+            or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", host)
+        ):
+            raise ValueError("approved_uploads requires lowercase DNS hostnames without ports or wildcards")
+        if not isinstance(addresses, list) or not addresses or any(not isinstance(ip, str) for ip in addresses):
+            raise ValueError("approved_uploads requires a nonempty list of IP address strings per hostname")
+        for address in addresses:
+            ipaddress.ip_address(address)
     canonical = json.dumps(loaded, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return DetectionProfile(
-        name=loaded["name"], thresholds=thresholds, sha256=hashlib.sha256(canonical).hexdigest(), path=path
+        name=loaded["name"],
+        thresholds=thresholds,
+        sha256=hashlib.sha256(canonical).hexdigest(),
+        path=path,
     )

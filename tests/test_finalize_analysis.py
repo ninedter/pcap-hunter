@@ -165,7 +165,7 @@ def test_finalization_persists_findings_even_without_an_llm(tmp_path):
     assert saved.iocs
 
 
-def _finalize(tmp_path, name: str, flows: list[dict], features: dict):
+def _finalize(tmp_path, name: str, flows: list[dict], features: dict, *, profile: str = "default"):
     from app.contracts.analysis import FinalizationInput, Ja3Evidence
     from app.database.models import Case
     from app.database.repository import CaseRepository
@@ -194,6 +194,7 @@ def _finalize(tmp_path, name: str, flows: list[dict], features: dict):
         report="",
         provenance=None,
         rdns_map={},
+        detection_profile=profile,
     )
     analysis = finalize_analysis(source, repo=repo)
     return repo.get_analysis(analysis.id)
@@ -209,34 +210,69 @@ def _asymmetry(saved, destination: str) -> list[dict]:
     ]
 
 
-def test_saved_named_upload_discount_does_not_hide_a_large_theft(tmp_path):
-    """The corpus harness is not the saved path. Finalization has to see the HTTP rows."""
+def test_saved_exfil_scores_ignore_legacy_upload_approval(tmp_path, monkeypatch):
+    """Legacy HTTP rows cannot suppress a flow when its TCP tuple was reused."""
+    from app.detectors import profiles
+
+    default = profiles.load_detection_profile().path.read_text()
+    approved = default.replace("name: default", "name: corpus")
+    approved += "approved_uploads:\n  backup.service.test: [93.184.216.34]\n"
+    (tmp_path / "default.yaml").write_text(default)
+    (tmp_path / "corpus.yaml").write_text(approved)
+    monkeypatch.setattr(profiles, "_ROOT", tmp_path)
+
     client = "10.17.0.5"
     backup = "93.184.216.34"
     theft = "93.184.216.36"
 
-    def pair(dst: str, outbound: int) -> list[dict]:
+    def pair(dst: str, outbound: int, *, sport: int = 40100, inbound: int = 10_000) -> list[dict]:
+        start = 1_700_000_000.0
+        bounds = {"proto": "tcp", "first_ts": start, "last_ts": start + 1}
         return [
-            {"src": client, "dst": dst, "count": 3, "bytes": outbound, "pkt_lens": [120, 120, 120]},
-            {"src": dst, "dst": client, "count": 2, "bytes": 10_000, "pkt_lens": [80, 80]},
+            dict(bounds, src=client, dst=dst, sport=str(sport), dport="80", count=3, bytes=outbound),
+            dict(bounds, src=dst, dst=client, sport="80", dport=str(sport), count=2, bytes=inbound),
         ]
 
     named = {
+        "uid": "CBackup",
+        "ts": 1_700_000_000.5,
         "id.orig_h": client,
+        "id.orig_p": 40100,
         "id.resp_h": backup,
+        "id.resp_p": 80,
         "method": "POST",
         "host": "backup.service.test",
         "status_code": 200,
         "uri": "/archive",
+        "request_body_len": 48_000_000,
     }
     huge = dict(named, **{"id.resp_h": theft, "host": "drop.unknown.test", "uri": "/put"})
-    artifacts = {"artifacts": {"ips": [backup, theft], "domains": []}}
+    artifacts = {
+        "artifacts": {"ips": [backup, theft], "domains": []},
+        "parse_stats": {"limit_reached": True},
+    }
 
-    saved_backup = _finalize(tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]})
-    assert _asymmetry(saved_backup, backup) == []
+    saved_backup = _finalize(
+        tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]}, profile="corpus"
+    )
+    # Legacy HTTP approval metadata must never reduce new exfiltration scores.
+    assert len(_asymmetry(saved_backup, backup)) == 1
+    assert "http_exfil_rows" not in saved_backup.features
+
+    saved_mixed = _finalize(
+        tmp_path,
+        "mixed",
+        pair(backup, 800, inbound=600) + pair(backup, 48_000_000, sport=40101),
+        artifacts | {"http_exfil_rows": [dict(named, request_body_len=64)]},
+        profile="corpus",
+    )
+    mixed_signals = _asymmetry(saved_mixed, backup)
+    assert len(mixed_signals) == 1
+    assert mixed_signals[0]["score"] > 0.3
 
     saved_raw = _finalize(tmp_path, "raw", pair(backup, 48_000_000), dict(artifacts))
     raw_signals = _asymmetry(saved_raw, backup)
+    assert _asymmetry(saved_backup, backup) == raw_signals
     assert len(raw_signals) == 1
     assert raw_signals[0]["score"] > 0.3
 
@@ -244,6 +280,11 @@ def test_saved_named_upload_discount_does_not_hide_a_large_theft(tmp_path):
     theft_signals = _asymmetry(saved_theft, theft)
     assert len(theft_signals) == 1
     assert theft_signals[0]["score"] > 0.5
+
+    mid_size_theft = _finalize(
+        tmp_path, "mid-size-theft", pair(theft, 48_000_000), artifacts | {"http_exfil_rows": [huge]}, profile="corpus"
+    )
+    assert len(_asymmetry(mid_size_theft, theft)) == 1
 
 
 def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
@@ -345,6 +386,7 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     from app.api import queue as queue_mod
     from app.api.routers.cases import build_case_report_response
     from app.pipeline import runner as runner_mod
+    from app.pipeline.zeek import WARNING_ZEEK_LOG_SCRUB_FAILED, scrub_password_logs
     from app.reports import pdf_generator
     from app.ui import cases_tab
     from app.web import app as web_app
@@ -366,7 +408,9 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         def load(self):
             return {}
 
-    ja3_coverage = "unavailable" if partial_ja3 else "complete"
+    ja3_coverage = "not_run" if partial_ja3 else "complete"
+    expected_ja3_records = [] if partial_ja3 else production_capture.ja3.records
+    expected_ja3_summary = {} if partial_ja3 else production_capture.ja3.summary
     if partial_ja3:
         with production_capture.ssl_log.open("a", encoding="utf-8") as log:
             log.write("{broken json\n")
@@ -374,11 +418,21 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     monkeypatch.setattr(queue_mod, "ProcessPoolExecutor", FakeExecutor)
     monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
     monkeypatch.setattr(web_app, "get_config_manager", lambda: Config())
-    monkeypatch.setattr(
-        runner_mod,
-        "run_pipeline",
-        lambda pcap_path, case_id, options, progress, **_kwargs: production_capture.pipeline_result(case_id),
-    )
+
+    def run_pipeline(pcap_path, case_id, options, progress, **_kwargs):
+        result = production_capture.pipeline_result(case_id)
+        # Each adapter has its own raw log path. A scrub failure in one run
+        # deletes only that run's file.
+        log = tmp_path / f"{case_id}-ssl.log"
+        log.write_bytes(production_capture.ssl_log.read_bytes())
+        result.zeek_log_paths = {"ssl.log": str(log)}
+        if scrub_password_logs(result.zeek_log_paths):
+            result.warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
+            result.zeek_log_paths.clear()
+        return result
+
+    legacy_result = run_pipeline(None, "legacy", None, None)
+    monkeypatch.setattr(runner_mod, "run_pipeline", run_pipeline)
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
@@ -433,12 +487,12 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
                 "beacon_df": pd.DataFrame.from_records(production_capture.beacon_records),
                 "__pcap_path": str(production_capture.path),
                 "__total_pkts": production_capture.packet_count,
-                "zeek_log_paths": {"ssl.log": str(production_capture.ssl_log)},
-                "ja3_df": pd.DataFrame.from_records(production_capture.ja3.records),
-                "ja3_analysis": production_capture.ja3.summary,
+                "zeek_log_paths": legacy_result.zeek_log_paths,
+                "ja3_df": pd.DataFrame.from_records(expected_ja3_records),
+                "ja3_analysis": expected_ja3_summary,
                 "ja3_coverage": ja3_coverage,
                 "pipeline_stages": ["pcap_count", "pyshark_pass", "zeek", "beacon"],
-                "pipeline_warnings": [],
+                "pipeline_warnings": legacy_result.warnings,
             }
         )
         with patch("app.ui.cases_tab.st.rerun"):
@@ -489,7 +543,8 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         assert baseline.features["beacon_records"] == production_capture.beacon_records
         assert baseline.correlations and baseline.attack_timeline
         assert baseline.session_artifacts["ja3_coverage"] == ja3_coverage
-        assert baseline.session_artifacts["ja3_records"] == production_capture.ja3.records
+        assert baseline.session_artifacts["ja3_records"] == expected_ja3_records
+        assert (WARNING_ZEEK_LOG_SCRUB_FAILED in baseline.session_artifacts["pipeline_warnings"]) == partial_ja3
         if populated_osint:
             assert baseline.capture_metrics["perf"]["stages"]["osint"]["partial"] is False
         for analysis in analyses[1:]:
@@ -664,3 +719,30 @@ def test_legacy_single_capture_respects_saved_and_requested_ceiling(
         assert result.osint["ips"]["8.8.8.8"]["ptr"] == "dns.google"
     else:
         assert result.rdns_map == {}
+
+
+def test_saved_case_and_snapshot_agree_with_exported_zeek_hash_provenance(tmp_path):
+    from app.pipeline.zeek_files import extract_file_hashes
+    from app.utils.ioc_export import IOCExporter
+
+    md5, sha1, shared, carved = "a" * 32, "b" * 40, "c" * 64, "d" * 64
+    files = pd.DataFrame.from_records(
+        [{"fuid": "F1", "md5": md5, "sha1": sha1, "sha256": shared, "conn_uids": ["C1"], "tx_hosts": ["10.0.0.1"]}]
+    )
+    features = {
+        "artifacts": {"hashes": [md5, sha1, shared, carved]},
+        "zeek_file_hashes": extract_file_hashes(files)["files"],
+    }
+    saved = _finalize(tmp_path, "hashes", [], features)
+    assert {row.value for row in saved.iocs if row.ioc_type.value == "hash"} == {md5, sha1, shared, carved}
+    contexts = {row.value: row.context for row in saved.iocs if row.ioc_type.value == "hash"}
+    exported = {row.value: row.context for row in IOCExporter(features).extract_iocs() if row.ioc_type == "hash"}
+    assert contexts == exported
+    assert all(contexts[value].startswith("Zeek files.log fuid=F1 conn_uids=C1") for value in (md5, sha1, shared))
+    assert contexts[carved] == "Carved file"
+    repo = CaseRepository(str(tmp_path / "hashes.db"))
+    with repo._get_conn() as conn:
+        records = conn.execute("SELECT record FROM evidence_records WHERE analysis_id=?", (saved.id,)).fetchall()
+    assert {
+        row["value"]: row["context"] for (record,) in records if (row := json.loads(record))["type"] == "hash"
+    } == contexts

@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 from app.contracts.ja3 import ja3_artifact_contexts
+from app.utils.ioc_export import file_hash_contexts
 
 _FLOW_FIELDS = ("src", "dst", "sport", "dport", "proto", "count", "bytes", "first_ts", "last_ts")
-_ARTIFACT_TYPES = {"ips": "ip", "domains": "domain", "hashes": "hash", "urls": "url", "macs": "mac"}
+_ARTIFACT_TYPES = {"ips": "ip", "domains": "domain", "urls": "url", "macs": "mac"}
 _DETECTOR_PART_BYTES = 128 * 1024
 
 
@@ -119,6 +120,9 @@ class EvidenceStore:
                         }
                     )
                     seen.add((kind, str(value)))
+        for value, context in file_hash_contexts(features).items():
+            if ("hash", value) not in seen:
+                evidence.append({"type": "hash", "value": value, "context": context, "severity": "observed"})
         for value, context in ja3_artifact_contexts(features.get("artifacts") or {}).items():
             if ("ja3", value) not in seen:
                 evidence.append({"type": "ja3", "value": value, "context": context, "severity": "observed"})

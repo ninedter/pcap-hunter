@@ -697,6 +697,11 @@ New runs default to **Offline**. The run setup and Settings also offer **Intel o
 LLM endpoint. The saved analysis records the effective policy and outbound
 request counts.
 
+WHOIS/RDAP lookups, model discovery, and subscription checks use the saved
+egress policy, falling back to `PCAP_HUNTER_EGRESS_POLICY` and then **Offline**.
+**Intel only** permits WHOIS/RDAP and local model discovery. Cloud model discovery
+and subscription checks require **Full**.
+
 Every TShark parser invocation uses `-n`, and every parser child receives
 `ZEEK_DNS_FAKE=1`, which Zeek documents as disabling DNS lookups. These controls
 prevent parser name resolution; the hard network boundary for parsers is the

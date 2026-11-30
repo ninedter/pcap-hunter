@@ -12,7 +12,7 @@ from typing import Any
 
 from app.contracts.tls import certificate_alerts_from_analysis
 from app.pipeline.http_analysis import host_is_ip_literal
-from app.pipeline.zeek_notice import notice_role
+from app.pipeline.zeek_notice import notice_subject
 from app.utils.network_utils import is_public_ip
 
 logger = logging.getLogger(__name__)
@@ -476,8 +476,8 @@ def _http_domain_signals(domain_norm: str, indexes: dict[str, dict]) -> list[Cor
 def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
     """Map each attributed public endpoint to its scored notices.
 
-    Actor notices score ``src`` only. Victim notices score ``dst`` only.
-    Contextual notices stay on the finding and add no threat score.
+    Use current notice types when re-reading saved rows, including those
+    produced before exact attribution was available.
     """
     by_ip: dict[str, list[tuple[str, float]]] = {}
     seen: dict[str, set[str]] = {}
@@ -488,13 +488,10 @@ def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
         score = _NOTICE_SCORES.get(str(row.get("severity") or ""), 0.0)
         if not note or score <= 0:
             continue
-        role = str(row.get("role") or "") or notice_role(note)
-        if role == "actor":
-            ip = str(row.get("src") or "")
-        elif role == "victim":
-            ip = str(row.get("dst") or "")
-        else:
+        subject = notice_subject(note)
+        if not subject:
             continue
+        ip = str(row.get(subject) or "")
         if not ip or note in seen.setdefault(ip, set()):
             continue
         seen[ip].add(note)

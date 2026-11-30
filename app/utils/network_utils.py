@@ -11,6 +11,11 @@ import urllib.parse
 
 logger = logging.getLogger(__name__)
 
+# HTTPS regional registries from the IANA RDAP bootstrap data.
+_RDAP_REGISTRIES = frozenset(
+    {"rdap.afrinic.net", "rdap.apnic.net", "rdap.arin.net", "rdap.db.ripe.net", "rdap.lacnic.net"}
+)
+
 # Default timeout for individual rDNS lookups (seconds)
 _RDNS_TIMEOUT = 2.0
 
@@ -159,22 +164,68 @@ def _validate_domain(domain: str) -> bool:
     return True
 
 
+def _lookup_rdap(url: str):
+    """Follow at most three referrals between trusted HTTPS registries."""
+    from app.security.opsec import hardened_session
+
+    with hardened_session(timeout=10) as session:
+        for _ in range(4):
+            response = session.get(url, allow_redirects=False)
+            if not response.is_redirect:
+                return response
+            url = urllib.parse.urljoin(url, response.headers["Location"])
+            referral = urllib.parse.urlsplit(url)
+            if referral.scheme != "https" or referral.netloc.lower().removesuffix(":443") not in _RDAP_REGISTRIES:
+                raise ValueError("untrusted RDAP referral")
+    raise ValueError("too many RDAP referrals")
+
+
+def _lookup_domain_whois(target: str) -> dict:
+    """Reuse python-whois registry selection and parsing with direct sockets."""
+    from whois import NICClient, WhoisEntry, extract_domain
+
+    class DirectWhoisClient(NICClient):
+        @staticmethod
+        def get_socket():
+            return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+    domain = extract_domain(target).encode("idna").decode("ascii")
+    client = DirectWhoisClient()
+    lookup_options = {"quiet": True, "ignore_socket_errors": False, "timeout": 10}
+    registry_host = client.choose_server(domain)
+    if not registry_host:
+        raise ValueError("WHOIS server returned no record")
+    registry_text = client.whois(domain, registry_host, 0, **lookup_options)
+    if not registry_text:
+        raise ValueError("WHOIS server returned no record")
+
+    registrar_host = client.findwhois_server(registry_text, registry_host, domain)
+    registrar_text = ""
+    if registrar_host:
+        try:
+            registrar_text = client.whois(domain, registrar_host, 0, **lookup_options)
+        except OSError:
+            # A registrar outage should leave the registry response available.
+            pass
+
+    record = WhoisEntry.load(domain, registry_text + registrar_text)
+    if registrar_host and not registrar_text:
+        record["registrar_lookup_status"] = "failed"
+    return record
+
+
 def get_whois_info(target: str) -> dict | str:
     """
     Retrieve WHOIS information for a domain or IP.
     For IPs, uses RDAP (Registration Data Access Protocol).
     For domains, uses whois library.
     """
-    import whois
-
-    from app.security.opsec import hardened_session
-
     try:
         if is_public_ip(target):
             # RDAP Lookup for IPs — URL-encode the target to prevent injection
             safe_target = urllib.parse.quote(target, safe="")
             url = f"https://rdap.arin.net/registry/ip/{safe_target}"
-            r = hardened_session(timeout=10).get(url)
+            r = _lookup_rdap(url)
             if r.status_code == 200:
                 data = r.json()
                 # Map RDAP fields to common schema
@@ -217,10 +268,7 @@ def get_whois_info(target: str) -> dict | str:
         if not _validate_domain(target):
             return {"error": f"Invalid domain name: {target}"}
 
-        w = whois.whois(target)
-        if hasattr(w, "text"):
-            return w
-        return dict(w)
+        return _lookup_domain_whois(target)
     except Exception as e:
         return f"WHOIS lookup failed for {target}: {e}"
 

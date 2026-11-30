@@ -803,8 +803,6 @@ class TestRunnerTimeoutWarnings:
 
     @pytest.mark.skipif(not tls_mod.HAS_CRYPTOGRAPHY, reason="cryptography not installed")
     def test_runner_surfaces_tls_and_carve_timeout_warnings_and_keeps_results(self, tmp_path, monkeypatch):
-        import pandas as pd
-
         from app import config as C
         from app.pipeline import runner as R
         from app.pipeline.progress import CallbackProgress
@@ -837,8 +835,9 @@ class TestRunnerTimeoutWarnings:
                 return _TimeoutPopen(cert_line)
             return _TimeoutPopen(carve_line)
 
-        monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(tmp_path / "dns.log")})
-        monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.example"]}))
+        dns_log = tmp_path / "dns.log"
+        dns_log.write_text('{"query":"a.example"}\n', encoding="utf-8")
+        monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(dns_log)})
         monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
 
         with (

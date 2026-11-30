@@ -349,31 +349,10 @@ _EGRESS_RANK = {EgressPolicy.OFFLINE: 0, EgressPolicy.INTEL_ONLY: 1, EgressPolic
 
 def _trusted_egress_ceiling() -> EgressPolicy:
     """Read the current saved policy independently of a queued job's options."""
+    from app.services.settings import read_trusted_egress_policy
     from app.utils.config_manager import get_config_manager
 
-    try:
-        manager = get_config_manager()
-        read_one = getattr(manager, "load_saved_value", None)
-        if callable(read_one):
-            value = read_one("cfg_egress_policy")
-        elif callable(read_saved := getattr(manager, "load_saved", None)):
-            value = (read_saved() or {}).get("cfg_egress_policy")
-        else:
-            # Support older config adapters that expose merged values plus
-            # explicit_keys(), without treating a filled default as saved.
-            value = manager.load().get("cfg_egress_policy") if "cfg_egress_policy" in manager.explicit_keys() else None
-    except Exception:
-        logger.warning("trusted_egress_config_unreadable: blocking external job calls")
-        return EgressPolicy.OFFLINE
-    if value is None:
-        value = os.environ.get("PCAP_HUNTER_EGRESS_POLICY")
-    if value is None:
-        return EgressPolicy.FULL
-    try:
-        return EgressPolicy(value)
-    except ValueError:
-        logger.warning("Invalid trusted egress policy; blocking external job calls")
-        return EgressPolicy.OFFLINE
+    return read_trusted_egress_policy(get_config_manager, default=EgressPolicy.FULL)
 
 
 def _effective_egress_policy(opts: dict) -> EgressPolicy:
@@ -877,7 +856,7 @@ def _run_llm_stage(
     # Streamlit path. Without these rows, background reports received no
     # correlations, flow anomalies, or final OSINT/YARA-aware ATT&CK mapping.
     from app.analysis.correlation import correlate_indicators
-    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
+    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
     from app.analysis.visibility import build_capture_metrics
     from app.detectors.profiles import load_detection_profile
     from app.threat_intel.attack_mapping import ATTACKMapper
@@ -888,9 +867,7 @@ def _run_llm_stage(
     try:
         if flows:
             profile = load_detection_profile(str(opts.get("detection_profile") or "default"))
-            flow_asymmetry = detect_flow_asymmetry(
-                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables), profile=profile
-            )
+            flow_asymmetry = detect_flow_asymmetry(flows, profile=profile)
             port_anomalies = detect_port_anomalies(flows, profile=profile)
     except Exception:
         logger.exception("Job %s: flow post-analysis for LLM context failed", job_id)

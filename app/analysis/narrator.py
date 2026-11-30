@@ -159,12 +159,10 @@ def build_saved_findings(
         import pandas as pd
 
         from app.analysis.correlation import correlate_indicators
-        from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
+        from app.analysis.flow_analysis import detect_flow_asymmetry
 
         flows = features.get("flows") or []
-        asymmetry = (
-            detect_flow_asymmetry(flows, http_rows=http_rows_for_asymmetry(features), profile=profile) if flows else []
-        )
+        asymmetry = detect_flow_asymmetry(flows, profile=profile) if flows else []
         correlations = [
             result.to_dict()
             for result in correlate_indicators(

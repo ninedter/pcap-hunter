@@ -15,6 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- The pool is recycled across more responses than it has addresses, so the stable-pool
-  penalty applies. A single pass that introduces a fixed set and then stops is not
-  suppressed. The penalty does not use a CDN name list.
+- The original low-TTL rotation is paired with a consistent synthetic CDN CNAME. Address
+  reuse without the corroborating CNAME does not clear a strong alert.

@@ -464,6 +464,8 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 開啟 **Reports → AI threat report** 可檢視已保存的威脅敘事、證據涵蓋率摘要與對外連線收據。**Refresh** 會從後端重新載入已保存的狀態——並**不會**啟動新的 LLM 工作。若要改用不同的 LLM 供應商、模型、報告語言或對外連線政策產生報告，請先在 **Settings → LLM & reports** 更新並儲存設定，再提交新的分析工作。即使不使用 LLM，確定性證據、PDF 與結構化匯出依然可用。
 
+WHOIS／RDAP 查詢、載入模型清單及檢查訂閱會使用已保存的對外連線政策。若未保存，則依序使用 `PCAP_HUNTER_EGRESS_POLICY` 及 **Offline**。**Intel only** 允許 WHOIS／RDAP 查詢與載入本機模型清單。載入雲端模型清單或檢查訂閱需要 **Full**。
+
 ### 資料管理
 
 **Settings → Data & retention** 會顯示保留中的案件、分析與 IOC 筆數以及資料保留狀態；瀏覽器工作台刻意不提供破壞性刪除操作。若需主動刪除案件，請使用整合 API 上需驗證的 `DELETE /api/v1/cases/{case_id}` 端點（需具備 `full` 權限的金鑰）。

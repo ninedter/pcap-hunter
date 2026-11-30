@@ -12,11 +12,16 @@ import { Notice } from "../../components/Notice.jsx";
 import { Toggle } from "../../components/Toggle.jsx";
 import { FieldFeedback, SettingsHeader } from "./SettingsShared.jsx";
 
+/** @param {unknown} error */
+function policyErrorMessage(error) {
+  return error instanceof Error && "status" in error && error.status === 403 ? error.message : "";
+}
+
 export function LlmSettings({ config, onChange, discoverModels, checkSubscription, discoveryReset }) {
   const provider = config.cfg_llm_provider || "lmstudio";
   const providerLabel = { lmstudio: "LM Studio", openai: "OpenAI", anthropic: "Anthropic" }[provider] || "LM Studio";
   const unlimited = Boolean(config.cfg_llm_unlimited_context);
-  const [discovery, setDiscovery] = useState(/** @type {{ status: string, models: string[] }} */ ({ status: "idle", models: [] }));
+  const [discovery, setDiscovery] = useState(/** @type {{ status: string, models: string[], message?: string }} */ ({ status: "idle", models: [] }));
   const [customModelMode, setCustomModelMode] = useState(false);
   const discoveryRequest = useRef(0);
   const { authMode, usesSubscription, endpointKey, modelKey, secretKey } = getLlmFieldKeys(config);
@@ -43,7 +48,12 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
     subscriptionRequest.current = requestId;
     setSubscription({ status: "loading", payload: null });
     let payload = null;
-    try { payload = await checkSubscription(provider); } catch { payload = null; }
+    try {
+      payload = await checkSubscription(provider);
+    } catch (error) {
+      const message = policyErrorMessage(error);
+      if (message) payload = { message };
+    }
     if (requestId !== subscriptionRequest.current) return;
     setSubscription({ status: "done", payload });
   };
@@ -60,9 +70,9 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
       const models = await discoverModels({ provider, baseUrl, apiKey });
       if (!acceptsLlmDiscoveryResponse(requestId, discoveryRequest.current)) return;
       setDiscovery({ status: models.length ? "success" : "empty", models });
-    } catch {
+    } catch (error) {
       if (!acceptsLlmDiscoveryResponse(requestId, discoveryRequest.current)) return;
-      setDiscovery({ status: "error", models: [] });
+      setDiscovery({ status: "error", models: [], message: policyErrorMessage(error) });
     }
   };
 
@@ -246,7 +256,7 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
               {discovery.status === "error" && (
                 <div className="error-notice">
                   <WarningCircle size={18} />
-                  <span>Could not load the provider model list. Check the endpoint and credentials, then try again.</span>
+                  <span>{discovery.message || "Could not load the provider model list. Check the endpoint and credentials, then try again."}</span>
                 </div>
               )}
             </div>

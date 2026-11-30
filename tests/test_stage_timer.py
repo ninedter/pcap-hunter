@@ -348,8 +348,9 @@ def test_run_pipeline_persists_partial_stage_samples(monkeypatch: pytest.MonkeyP
     pcap.write_bytes(b"0123456789abcdef")
     dns_log = tmp_path / "dns.log"
     http_log = tmp_path / "http.log"
-    dns_log.write_bytes(b"12345678")
-    http_log.write_bytes(b"1234")
+    dns_log.write_bytes(b'{"query":"a.example"}\n')
+    http_log.write_bytes(b'{"host":"a.example"}\n')
+    zeek_bytes = dns_log.stat().st_size + http_log.stat().st_size
     features = {
         "flows": [
             {
@@ -409,7 +410,7 @@ def test_run_pipeline_persists_partial_stage_samples(monkeypatch: pytest.MonkeyP
     assert stages["pyshark_pass"]["bytes_read"] is None
     assert stages["zeek"]["partial"] is True
     assert stages["zeek"]["bytes_read"] == 16
-    assert stages["zeek"]["bytes_written"] == 12
+    assert stages["zeek"]["bytes_written"] == zeek_bytes
     assert stages["dns_analysis"]["partial"] is True
     assert stages["tls_certs"]["partial"] is True
     assert stages["tls_certs"]["bytes_read"] is None

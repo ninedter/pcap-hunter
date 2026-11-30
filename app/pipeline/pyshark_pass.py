@@ -7,6 +7,7 @@ from typing import Any
 
 from app import config as C
 from app.pipeline.progress import PhaseHandle
+from app.security.parser_exec import parser_command
 from app.utils.common import find_bin, uniq_sorted
 from app.utils.logger import log_runtime_error
 
@@ -114,7 +115,8 @@ def parse_pcap_pyshark(
 
     try:
         # Use Popen to stream output line by line
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=65536)
+        argv, env = parser_command(cmd)
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=65536)
     except Exception as e:
         log_runtime_error(f"Tshark parsing loop failed: {e}")
         stats["error"] = f"tshark exec failed: {e}"[:300]
@@ -300,7 +302,11 @@ def parse_pcap_pyshark(
         # We neither killed it nor stopped reading, so this is tshark's own failure
         # (commonly rc=2 for a capture that was cut short — output is still usable).
         stderr_text = "".join(stderr_lines).strip()[-_STDERR_TAIL_CHARS:]
-        stats["error"] = f"tshark exited with code {proc.returncode}"
+        stats["error"] = (
+            "tshark exec failed (rc=127)"
+            if proc.returncode == 127 and not flows and not any(artifacts.values())
+            else f"tshark exited with code {proc.returncode}"
+        )
         log_runtime_error(f"Tshark failed (rc={proc.returncode}): {stderr_text or 'no stderr output'}")
 
     if skipped:
@@ -311,6 +317,8 @@ def parse_pcap_pyshark(
             phase.done("Parsing skipped.")
         elif stats["timed_out"]:
             phase.done("Tshark parsing timed out (partial results).")
+        elif stats["error"] and not flows and not any(artifacts.values()):
+            phase.done("Tshark parsing failed.")
         else:
             phase.done("Tshark parsing complete.")
 

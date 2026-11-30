@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 
 from app import config as C
+from app.security.parser_exec import parser_command
 from app.utils.common import find_bin
 from app.utils.logger import log_runtime_error
 
@@ -13,8 +14,10 @@ def count_packets_fast(pcap_path: str) -> int | None:
     if capinfos:
         try:
             # -T: Table output, -r: Headerless, -c: Count
+            argv, env = parser_command([capinfos, "-T", "-r", "-c", pcap_path])
             proc = subprocess.run(
-                [capinfos, "-T", "-r", "-c", pcap_path],
+                argv,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -35,8 +38,10 @@ def count_packets_fast(pcap_path: str) -> int | None:
         try:
             # tshark -r file -T fields -e frame.number | wc -l
             # We'll just count lines in python to avoid shell pipe issues
+            argv, env = parser_command([tshark, "-r", pcap_path, "-T", "fields", "-e", "frame.number"])
             proc = subprocess.run(
-                [tshark, "-r", pcap_path, "-T", "fields", "-e", "frame.number"],
+                argv,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

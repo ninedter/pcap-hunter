@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.agents.registry import digest
 from app.security.egress import EgressPolicy, new_egress_receipt
+from app.security.parser_exec import parser_command
 
 RECEIPT_OPTIONS = frozenset(
     {
@@ -44,7 +45,8 @@ def capture_provenance(job, options):
         binary = shutil.which(name)
         if binary:
             try:
-                result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5, check=True)
+                argv, env = parser_command([binary, "--version"])
+                result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=5, check=True)
                 versions[name] = (result.stdout or result.stderr).splitlines()[0][:200]
             except (subprocess.SubprocessError, OSError, IndexError):
                 versions[name] = "unavailable"

@@ -63,7 +63,6 @@ def _seed(manager, **values):
         ("cfg_egress_policy", "allow-all", "one of"),
         ("cfg_llm_model", ["a"], "text"),
         ("cfg_yara_rules_dir", "x" * 5000, "at most"),
-        ("cfg_zeek_bin", "zeek\n--evil", "control characters"),
         ("cfg_vt_key", {"k": "v"}, "text"),
         ("cfg_openai_base_url", "file:///etc/passwd", "http(s)"),
         ("cfg_openai_base_url", "https://user:pw@api.example/v1", "http(s)"),
@@ -268,7 +267,7 @@ def test_concurrent_saves_do_not_lose_each_others_fields(client, manager):
 
     threads = [
         threading.Thread(target=put, args=({"cfg_llm_language": "Deutsch"},)),
-        threading.Thread(target=put, args=({"cfg_zeek_bin": "/opt/zeek/bin/zeek"},)),
+        threading.Thread(target=put, args=({"cfg_osint_top_ips": 75},)),
     ]
     for thread in threads:
         thread.start()
@@ -278,7 +277,20 @@ def test_concurrent_saves_do_not_lose_each_others_fields(client, manager):
 
     assert results == [200, 200]
     saved = manager.load()
-    assert (saved["cfg_llm_language"], saved["cfg_zeek_bin"]) == ("Deutsch", "/opt/zeek/bin/zeek")
+    assert (saved["cfg_llm_language"], saved["cfg_osint_top_ips"]) == ("Deutsch", 75)
+
+
+@pytest.mark.parametrize("key", ["cfg_zeek_bin", "cfg_tshark_bin"])
+def test_v3_rejects_legacy_binary_path_settings(client, manager, key):
+    _seed(manager, **{key: "/opt/legacy/parser"})
+    before = manager.load()
+
+    response = client.put("/api/ui/settings", json={key: "/tmp/analyst-supplied-parser", "cfg_llm_language": "Deutsch"})
+
+    assert response.status_code == 422
+    assert response.json()["errors"] == [{"field": key, "message": "not supported by the v3 workbench"}]
+    assert manager.load() == before
+    assert key not in client.get("/api/ui/settings").json()
 
 
 # ── GET settings / jobs ──────────────────────────────────────────────────────

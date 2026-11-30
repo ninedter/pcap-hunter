@@ -179,7 +179,8 @@ class TestCarveStreaming:
 
         assert popen_mock.called
         cmd = popen_mock.call_args[0][0]
-        assert cmd[0] == "/usr/bin/tshark"
+        assert cmd[cmd.index("--") + 1] == "/usr/bin/tshark"
+        assert popen_mock.call_args.kwargs.get("env", {}).get("HOME")
         assert popen_mock.call_args.kwargs.get("stdout") == subprocess.PIPE
         assert popen_mock.call_args.kwargs.get("text") is True
 
@@ -394,6 +395,22 @@ class TestCarveStreaming:
         ):
             with pytest.raises(CarveError, match="tshark exec failed"):
                 carve_http_payloads("dummy.pcap", str(tmp_path))
+
+    def test_carve_nonzero_exit_without_payloads_fails_but_keeps_valid_partial_payloads(self, tmp_path):
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen([], exit_code=2)),
+        ):
+            with pytest.raises(CarveError, match="tshark exited with code 2"):
+                carve_http_payloads("dummy.pcap", str(tmp_path / "empty"))
+
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=FakePopen([CARVE_LINE], exit_code=2)),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path / "partial"))
+        assert len(results) == 1
+        assert results[0]["tcp_stream"] == "3"
 
     def test_carve_early_exit_kills_process(self, tmp_path):
         # should_skip: False at the pre-flight check, True on the first loop iteration.

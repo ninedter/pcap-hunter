@@ -6,7 +6,6 @@ approved prototype can become the real product without browser-side API keys.
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import json
 import logging
@@ -36,8 +35,6 @@ from app.api.queue import (
     JobSubmission,
     QueueFullError,
     default_llm_base_url,
-    job_sweep_loop,
-    recover_jobs_at_boot,
     resolve_llm_api_key,
     url_origin,
 )
@@ -75,6 +72,7 @@ from app.llm.subscription_cli import (
     validate_model,
 )
 from app.security.egress import EgressPolicy
+from app.services.jobs import jobs_lifespan
 from app.services.paths import DataPaths
 from app.services.settings import RunSettings, effective_option_snapshot
 from app.utils.config_manager import (
@@ -443,14 +441,8 @@ def _discover_llm_models(provider: str, *, base_url: str, api_key: str) -> list[
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if app.state.generated_ui_token:
         logger.warning("Workbench launch URL: http://localhost:8501/?token=%s", app.state.generated_ui_token)
-    # Fails this service's jobs from a previous boot, re-dispatches its orphaned
-    # queued jobs, and leaves the API process's live jobs alone.
-    recover_jobs_at_boot(get_repo(), get_queue, role="web")
-    sweep_task = asyncio.create_task(job_sweep_loop(get_repo()))
-    yield
-    sweep_task.cancel()
-    if get_queue.cache_info().currsize:
-        get_queue().shutdown(wait=False)
+    async with jobs_lifespan(get_repo(), get_settings().workers):
+        yield
 
 
 def _uploads_dir() -> pathlib.Path:

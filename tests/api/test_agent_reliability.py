@@ -56,8 +56,6 @@ def environment(tmp_path, monkeypatch):
     with TestClient(create_app()) as client:
         yield client, repo, registry, tmp_path
     for getter in (get_repo, get_queue, get_settings, get_key_repo):
-        if getter is get_queue and getter.cache_info().currsize:
-            getter().shutdown()
         getter.cache_clear()
 
 

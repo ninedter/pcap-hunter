@@ -17,6 +17,7 @@ from app import config as C
 from app.analysis.flow_aggregates import compute_flow_aggregates
 from app.analysis.visibility import build_capture_metrics
 from app.api.queue import _effective_egress_policy
+from app.detectors.profiles import load_detection_profile
 from app.llm import providers as llm_providers
 from app.pipeline.batch import BatchProcessor, PCAPResult
 from app.pipeline.geoip import GeoIP
@@ -149,6 +150,7 @@ def _run_single_pcap_pipeline(
     do_carve: bool,
     pre_count: bool,
     do_yara: bool,
+    detection_profile: str = "default",
 ) -> PCAPResult:
     """Run stages 1-9 for a single PCAP file and return a PCAPResult.
 
@@ -171,6 +173,7 @@ def _run_single_pcap_pipeline(
         pre_count=pre_count,
         pyshark_packet_limit=limit_packets,
         osint_top_n=osint_top_n,
+        detection_profile=detection_profile,
     )
 
     progress = StreamlitProgressAdapter(tracker)
@@ -638,6 +641,10 @@ with tab_progress:
             "SHODAN_KEY": st.session_state.get("cfg_shodan", ""),
         }
         st.session_state["osint_keys"] = osint_keys
+        profile = load_detection_profile(
+            str(cfg_get("cfg_detection_profile", "PCAP_HUNTER_DETECTION_PROFILE", "default"))
+        )
+        st.session_state["__detection_profile"] = profile.name
 
         phases = [
             ("Packet counting (tshark)", pre_count and do_pyshark),
@@ -680,6 +687,7 @@ with tab_progress:
                     do_carve=do_carve,
                     pre_count=pre_count,
                     do_yara=do_yara,
+                    detection_profile=profile.name,
                 )
                 processor.add_result(result)
                 batch_tracker.finish_file()
@@ -818,8 +826,9 @@ with tab_progress:
                     st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
                         features["flows"],
                         http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables")),
+                        profile=profile,
                     )
-                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
+                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"], profile=profile)
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
 
@@ -845,6 +854,7 @@ with tab_progress:
                 do_carve=do_carve,
                 pre_count=pre_count,
                 do_yara=do_yara,
+                detection_profile=profile.name,
             )
 
             # Store results in session state
@@ -910,8 +920,9 @@ with tab_progress:
                     st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
                         features["flows"],
                         http_rows=http_rows_for_asymmetry(features, zeek_tables),
+                        profile=profile,
                     )
-                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
+                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"], profile=profile)
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
 

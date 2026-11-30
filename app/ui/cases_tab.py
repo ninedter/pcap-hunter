@@ -13,6 +13,7 @@ import streamlit as st
 from app.analysis.flow_aggregates import compute_flow_aggregates
 from app.analysis.visibility import build_capture_metrics
 from app.database import Analysis, Case, CaseRepository, CaseStatus, IOCType, Severity
+from app.detectors.profiles import load_detection_profile
 from app.pipeline.batch import BatchProcessor, PCAPResult
 from app.ui.colors import severity_color
 from app.ui.mitre_page import build_attack_mapping
@@ -69,6 +70,7 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
     """
     features = analysis.features or {}
     st.session_state["features"] = features
+    st.session_state["__detection_profile"] = (analysis.session_artifacts or {}).get("detection_profile") or "default"
     st.session_state["__total_pkts"] = analysis.packet_count
     # Must match the dashboard fast path: top_n=10, weight="flows"
     # (see _precompute_dash_aggregates in app.main).
@@ -228,11 +230,12 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
         from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
 
         flows = features.get("flows") or []
+        profile = load_detection_profile(str(st.session_state.get("__detection_profile") or "default"))
         if flows:
             st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
-                flows, http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables"))
+                flows, http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables")), profile=profile
             )
-            st.session_state["port_anomalies"] = detect_port_anomalies(flows)
+            st.session_state["port_anomalies"] = detect_port_anomalies(flows, profile=profile)
         rebuilt = []
         for analysis in analyses:
             if analysis.correlations is not None:
@@ -247,6 +250,7 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
                     detect_flow_asymmetry(
                         analysis_flows,
                         http_rows=http_rows_for_asymmetry(analysis_features, artifacts.get("zeek_tables")),
+                        profile=load_detection_profile(str(artifacts.get("detection_profile") or "default")),
                     )
                     if analysis_flows
                     else []
@@ -337,6 +341,9 @@ def restore_analyses_to_session(analyses: list[Analysis]) -> None:
     if len(analyses) == 1:
         _restore_analysis_to_session(analyses[0])
         return
+
+    names = {(analysis.session_artifacts or {}).get("detection_profile") or "default" for analysis in analyses}
+    st.session_state["__detection_profile"] = next(iter(names)) if len(names) == 1 else "default"
 
     processor = BatchProcessor([])
     for analysis in analyses:
@@ -975,5 +982,6 @@ def _save_current_analysis(case_id: str, repo: CaseRepository) -> Analysis:
         report="",
         provenance=None,
         rdns_map=artifacts["rdns_map"],
+        detection_profile=str(st.session_state.get("__detection_profile") or "default"),
     )
     return finalize_analysis(source, repo=repo)

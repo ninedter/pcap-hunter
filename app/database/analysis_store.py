@@ -21,7 +21,7 @@ from app.contracts.blobs import (
     redact_stored_osint,
 )
 from app.contracts.findings import Finding
-from app.contracts.ja3 import ja3_artifact_contexts
+from app.contracts.ja3 import ja3_artifact_contexts, ja3_artifact_servers, with_ja3_artifacts
 from app.database.evidence_store import EvidenceStore
 from app.database.models import (
     IOC,
@@ -372,6 +372,9 @@ class AnalysisStore:
 
         # Decompress JSON fields
         features = decode_blob("features", row.get("features_json")) or {}
+        artifacts = features.get("artifacts") or {}
+        if any(isinstance(item, dict) for item in artifacts.get("ja3") or []):
+            features["artifacts"] = with_ja3_artifacts(artifacts, ja3_artifact_servers(artifacts))
         osint = redact_stored_osint(decode_blob("osint", row.get("osint_json")) or {})
         yara_results = decode_blob("yara", row.get("yara_json"))
         dns_analysis = decode_blob("dns", row.get("dns_json"))

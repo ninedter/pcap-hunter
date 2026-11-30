@@ -31,7 +31,7 @@ class EvidenceRef:
     def from_dict(cls, value: dict[str, Any]) -> EvidenceRef:
         if not isinstance(value, dict) or not isinstance(value.get("source"), str):
             raise ValueError("Invalid finding evidence reference")
-        frames = value.get("frames") or []
+        frames = value.get("frames", [])
         if not isinstance(frames, list) or any(type(frame) is not int or frame < 1 for frame in frames):
             raise ValueError("Invalid finding evidence frames")
         return cls(

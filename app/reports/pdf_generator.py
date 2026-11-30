@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     import pandas as pd
 
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.reports.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.logger import get_logger
 
@@ -681,8 +682,11 @@ class PDFReportGenerator:
             rows.append(f"<tr><td>Hash (SHA256)</td><td class='hash'>{self._escape(h)}</td><td></td></tr>")
 
         # JA3
-        for ja3 in artifacts.get("ja3", [])[:10]:
-            rows.append(f"<tr><td>JA3 Fingerprint</td><td class='hash'>{self._escape(ja3)}</td><td></td></tr>")
+        for ja3, context in list(ja3_artifact_contexts(artifacts).items())[:10]:
+            rows.append(
+                f"<tr><td>JA3 Fingerprint</td><td class='hash'>{self._escape(ja3)}</td>"
+                f"<td>{self._escape(context)}</td></tr>"
+            )
 
         table_rows = "\n".join(rows) if rows else "<tr><td colspan='3'>No IOCs extracted</td></tr>"
 

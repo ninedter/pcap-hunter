@@ -142,7 +142,14 @@ def dispatch(job):
         temporary = inbox / (".capture-" + uuid.uuid4().hex)
         shutil.copyfile(source, temporary)
         os.replace(temporary, destination)
-        atomic_json(inbox / "request.json", {"job_id": job.id, "case_id": job.case_id})
+        atomic_json(
+            inbox / "request.json",
+            {
+                "job_id": job.id,
+                "case_id": job.case_id,
+                "detection_profile": job_options(job).get("detection_profile") or "default",
+            },
+        )
 
 
 def discard_input(job_id):

@@ -165,19 +165,19 @@ def test_large_detector_collections_remain_completely_pageable(environment):
 
 
 def test_analysis_and_evidence_persistence_are_atomic(environment, monkeypatch):
-    from app.agents.evidence import EvidenceService
+    from app.database.evidence_store import EvidenceStore
 
     _, repo, registry, _ = environment
     before = repo.get_analysis("analysis-a")
     with registry.connection() as conn:
         snapshots = conn.execute("SELECT count(*) FROM evidence_snapshots").fetchone()[0]
-    original = EvidenceService.capture
+    original = EvidenceStore.capture
 
     def capture_then_fail(self, analysis, **kwargs):
         original(self, analysis, **kwargs)
         raise RuntimeError("simulated snapshot persistence failure")
 
-    monkeypatch.setattr(EvidenceService, "capture", capture_then_fail)
+    monkeypatch.setattr(EvidenceStore, "capture", capture_then_fail)
     before.packet_count += 1
     before.iocs.append(IOC(ioc_type=IOCType.DOMAIN, value="rollback.invalid"))
     with pytest.raises(RuntimeError, match="snapshot persistence"):

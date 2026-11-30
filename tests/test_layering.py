@@ -17,7 +17,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("app.agents.submission", "app.api.deps"): "Agent submission still resolves API repository and queue dependencies.",
     ("app.agents.submission", "app.api.routers.pcaps"): "Agent submission reuses the API upload path helper.",
     ("app.agents.submission", "app.api.validation"): "Agent submission reuses the API capture validator.",
-    ("app.database.repository", "app.agents.evidence"): "Repository still asks agent evidence code for provenance.",
     ("app.reports.pdf_generator", "app.ui.charts"): "PDF renderer still imports legacy UI chart functions.",
     ("app.reports.pdf_generator", "app.ui.colors"): "PDF renderer still imports the legacy UI color palette.",
 }
@@ -104,3 +103,30 @@ def test_app_imports_respect_target_layers():
     assert not unreviewed, f"New upward imports: {sorted(unreviewed)}"
     assert not stale, f"Remove obsolete layering exceptions: {sorted(stale)}"
     assert all(reason.strip() for reason in ALLOWLIST.values())
+
+
+def test_tls_consumers_use_contract_instead_of_pipeline():
+    graph = _import_graph(APP_DIR)
+    for source in ("app.analysis.correlation", "app.analysis.narrator", "app.threat_intel.attack_mapping"):
+        assert (source, "app.pipeline.tls_certs") not in graph
+        assert (source, "app.contracts.tls") in graph
+
+
+def test_contracts_and_database_stores_do_not_import_pipeline_or_numpy():
+    for area in ("contracts", "database"):
+        for path in (APP_DIR / area).glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imported = {
+                name
+                for node in ast.walk(tree)
+                for name in (
+                    [alias.name for alias in node.names]
+                    if isinstance(node, ast.Import)
+                    else [node.module or ""]
+                    if isinstance(node, ast.ImportFrom)
+                    else []
+                )
+            }
+            assert not {name for name in imported if name.split(".")[0] in {"numpy", "pandas"}}, path
+            if area == "database":
+                assert not {name for name in imported if name.startswith("app.pipeline.")}, path

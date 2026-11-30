@@ -89,7 +89,7 @@ def test_schema_setup_runs_once_per_database_file_and_is_thread_safe(tmp_path):
         services = list(pool.map(lambda _: EvidenceService(first), range(32)))
     assert len(keys) == 1 and len(services) == 32
     creates = [sql for sql in TracingRepository.statements if "CREATE TABLE IF NOT EXISTS agent_keys" in sql]
-    assert len(creates) == 1
+    assert len(creates) == 0  # CaseRepository migration owns agent DDL.
     TracingRepository.statements.clear()
     AgentRegistry(first), EvidenceService(first)
     assert schema_statements(TracingRepository.statements) == []

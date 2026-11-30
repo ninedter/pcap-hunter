@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.pipeline.tls_certs import certificate_alerts_from_analysis
+from app.contracts.tls import certificate_alerts_from_analysis
 from app.utils.network_utils import is_public_ip
 
 logger = logging.getLogger(__name__)

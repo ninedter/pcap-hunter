@@ -134,6 +134,73 @@
         "tp": 0
       }
     },
+    "benign/heldout_monitoring_http": {
+      "beacon": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dga": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dns_tunnel": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "exfil": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "fast_flux": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_basic_auth": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 1
+      },
+      "http_ip_host": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 1
+      },
+      "http_periodic_post": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 1
+      },
+      "http_suspicious_ua": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 1
+      },
+      "ja3_malware": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "tls_cert_alerts": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_file_hash": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_notice": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      }
+    },
     "benign/heldout_named_upload": {
       "beacon": {
         "fn": 0,
@@ -938,6 +1005,73 @@
         "tp": 0
       }
     },
+    "malicious/heldout_fixed_pool": {
+      "beacon": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dga": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dns_tunnel": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "exfil": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "fast_flux": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 1
+      },
+      "http_basic_auth": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_ip_host": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_periodic_post": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_suspicious_ua": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "ja3_malware": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "tls_cert_alerts": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_file_hash": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_notice": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      }
+    },
     "malicious/heldout_growing_flux": {
       "beacon": {
         "fn": 0,
@@ -1025,6 +1159,73 @@
         "fn": 0,
         "fp": 0,
         "tp": 0
+      },
+      "fast_flux": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_basic_auth": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_ip_host": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_periodic_post": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "http_suspicious_ua": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "ja3_malware": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "tls_cert_alerts": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_file_hash": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "zeek_notice": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      }
+    },
+    "malicious/heldout_named_theft": {
+      "beacon": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dga": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "dns_tunnel": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 0
+      },
+      "exfil": {
+        "fn": 0,
+        "fp": 0,
+        "tp": 1
       },
       "fast_flux": {
         "fn": 0,
@@ -1612,6 +1813,7 @@
   "cases": [
     "benign/backup_upload",
     "benign/downloaded_file",
+    "benign/heldout_monitoring_http",
     "benign/heldout_named_upload",
     "benign/heldout_stable_dns_pool",
     "benign/ipv6_traffic",
@@ -1624,8 +1826,10 @@
     "malicious/dga_burst",
     "malicious/dns_tunnel",
     "malicious/fast_flux",
+    "malicious/heldout_fixed_pool",
     "malicious/heldout_growing_flux",
     "malicious/heldout_hourly_beacon",
+    "malicious/heldout_named_theft",
     "malicious/heldout_raw_upload",
     "malicious/high_volume_exfil",
     "malicious/http_cleartext_c2",
@@ -1635,7 +1839,7 @@
     "malicious/malware_upload",
     "malicious/zeek_port_scan"
   ],
-  "fixture_sha256": "9c4c7133156becb2c32350b9b297c082a15d870d60113c8576b755cc675f74dd",
+  "fixture_sha256": "e52291790519c7af7bf342306da6e062b98bda29e34ccfeb392cb28df9fa3f6a",
   "metrics": {
     "beacon": {
       "benign_fp": 2,
@@ -1667,7 +1871,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "tp": 2
+      "tp": 3
     },
     "fast_flux": {
       "benign_fp": 0,
@@ -1675,7 +1879,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "tp": 2
+      "tp": 3
     },
     "http_basic_auth": {
       "benign_fp": 0,
@@ -1683,7 +1887,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "tp": 1
+      "tp": 2
     },
     "http_ip_host": {
       "benign_fp": 0,
@@ -1691,7 +1895,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "tp": 2
+      "tp": 3
     },
     "http_periodic_post": {
       "benign_fp": 0,
@@ -1699,7 +1903,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "tp": 1
+      "tp": 2
     },
     "http_suspicious_ua": {
       "benign_fp": 0,
@@ -1707,7 +1911,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "tp": 2
+      "tp": 3
     },
     "ja3_malware": {
       "benign_fp": 0,
@@ -1775,6 +1979,45 @@
           "b14c3d7a4b1f3e861a3c348513e323619a2cdcf622e1c8144c8114684ac0fa6c"
         ]
       ],
+      "zeek_notice": []
+    },
+    "benign/heldout_monitoring_http": {
+      "beacon": [],
+      "dga": [],
+      "dns_tunnel": [],
+      "exfil": [],
+      "fast_flux": [],
+      "http_basic_auth": [
+        [
+          "10.17.0.5",
+          "151.101.1.70",
+          "151.101.1.70"
+        ]
+      ],
+      "http_ip_host": [
+        [
+          "10.17.0.5",
+          "151.101.1.70",
+          "151.101.1.70"
+        ]
+      ],
+      "http_periodic_post": [
+        [
+          "10.17.0.5",
+          "151.101.1.70",
+          "/health"
+        ]
+      ],
+      "http_suspicious_ua": [
+        [
+          "10.17.0.5",
+          "151.101.1.70",
+          "curl/8.5.0"
+        ]
+      ],
+      "ja3_malware": [],
+      "tls_cert_alerts": [],
+      "zeek_file_hash": [],
       "zeek_notice": []
     },
     "benign/heldout_named_upload": {
@@ -2029,6 +2272,25 @@
       "zeek_file_hash": [],
       "zeek_notice": []
     },
+    "malicious/heldout_fixed_pool": {
+      "beacon": [],
+      "dga": [],
+      "dns_tunnel": [],
+      "exfil": [],
+      "fast_flux": [
+        [
+          "pool.fixed.test"
+        ]
+      ],
+      "http_basic_auth": [],
+      "http_ip_host": [],
+      "http_periodic_post": [],
+      "http_suspicious_ua": [],
+      "ja3_malware": [],
+      "tls_cert_alerts": [],
+      "zeek_file_hash": [],
+      "zeek_notice": []
+    },
     "malicious/heldout_growing_flux": {
       "beacon": [],
       "dga": [],
@@ -2059,6 +2321,26 @@
       "dga": [],
       "dns_tunnel": [],
       "exfil": [],
+      "fast_flux": [],
+      "http_basic_auth": [],
+      "http_ip_host": [],
+      "http_periodic_post": [],
+      "http_suspicious_ua": [],
+      "ja3_malware": [],
+      "tls_cert_alerts": [],
+      "zeek_file_hash": [],
+      "zeek_notice": []
+    },
+    "malicious/heldout_named_theft": {
+      "beacon": [],
+      "dga": [],
+      "dns_tunnel": [],
+      "exfil": [
+        [
+          "10.17.0.5",
+          "93.184.216.36"
+        ]
+      ],
       "fast_flux": [],
       "http_basic_auth": [],
       "http_ip_host": [],

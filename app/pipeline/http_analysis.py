@@ -131,9 +131,12 @@ def _username_present(value: Any) -> bool:
         return False
     if isinstance(value, float) and math.isnan(value):
         return False
-    if isinstance(value, str) and value.strip() in {"-", "(empty)"}:
+    if not isinstance(value, str):
         return False
-    return isinstance(value, str)
+    # Zeek TSV uses "-" for an unset optional field. "(empty)" is a present
+    # empty string, which is what an empty Basic username looks like in ASCII
+    # logs. A missing JSON key never reaches this function.
+    return value.strip() != "-"
 
 
 def _ua_reason(user_agent: str, *, rare: bool) -> str:
@@ -283,8 +286,6 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
         score = max(float(stats["score"]), float(jitter["jitter_score"]))
         if score <= POST_PERIOD_THRESHOLD:
             continue
-        if len(periodic) >= MAX_HTTP_FINDINGS:
-            break
         periodic.append(
             {
                 "src": src,
@@ -298,6 +299,7 @@ def analyze_http(http_log: pd.DataFrame | None) -> dict[str, Any]:
             }
         )
     periodic.sort(key=lambda item: item["score"], reverse=True)
+    del periodic[MAX_HTTP_FINDINGS:]
 
     return {
         "ip_literal_hosts": ip_hosts,

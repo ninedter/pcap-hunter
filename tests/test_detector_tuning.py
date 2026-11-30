@@ -62,11 +62,13 @@ def test_perfect_web_timer_stays_above_the_attack_gate():
 
 
 def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
-    """A bounded pool is context. It suppresses flux only with a non-flux TTL.
+    """Late novelty is context. The penalty also requires the pool to be reused.
 
     The malicious shape was fixed before the penalty change: 16 addresses
     introduced in the first half, TTL 30, about 28 address changes per minute.
-    The benign shape is the six-address TTL 120 rotation, not that series.
+    That series shows each address once, so it stays fast flux. The benign
+    shapes are a six-address TTL 120 rotation and a 16-address pool repeated
+    across 40 answers. Neither uses a CDN name.
     """
 
     def records(domain: str, rows: list[tuple[float, list[str], int]]) -> list[DNSRecord]:
@@ -88,7 +90,12 @@ def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
     stable_rows = [(float(i * 2), [f"198.51.100.{(i % 6) + 1}"], 120) for i in range(24)]
     stable = detect_fast_flux(records("edge.cdn.test", stable_rows), "edge.cdn.test")
     assert stable.is_fast_flux is False
-    assert "ttl outside the fast-flux band" in stable.reason
+    assert "address pool reused" in stable.reason
+
+    cdn_rows = [(float(i), [f"198.51.100.{(i % 16) + 1}"], 30) for i in range(40)]
+    cdn = detect_fast_flux(records("assets.cdn.test", cdn_rows), "assets.cdn.test")
+    assert cdn.is_fast_flux is False
+    assert "address pool reused" in cdn.reason
 
 
 def _pair(dst: str, outbound: int) -> list[dict]:

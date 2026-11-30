@@ -171,18 +171,18 @@ TUNNELING_CONFIRMED_THRESHOLD = 0.5
 TUNNELING_MIN_SUBDOMAINS = 5
 FAST_FLUX_SCORE_THRESHOLD = 0.2
 FAST_FLUX_CONFIRMED_THRESHOLD = 0.5
-# A bounded pool is not proof of a CDN. Malware rotates a fixed proxy set and
-# then stops introducing addresses. Late novelty is recorded as context on
-# every such series. The score is discounted only when that pattern also has
-# a TTL outside the fast-flux band (the same 60s cutoff as the low-TTL term).
-# Eight responses put four in the second half, so "no new addresses" is not a
-# one-response fluke. 0.25 pulls a mild 0.55 score under the 0.5 gate. A
-# low-TTL pool keeps its full score. The name whitelist still multiplies on
-# its own when it matches.
+# A quiet second half is not proof of a CDN. Malware can introduce a fixed
+# proxy set and then stop. Late novelty is recorded as context on every such
+# series. The score is discounted only when that quiet half also shows reuse:
+# unique addresses are at most half the responses, so the pool was visited
+# again rather than enumerated once. Eight responses put four in the second
+# half, so "no new addresses" is not a one-response fluke. 0.25 pulls a mild
+# 0.55 score under the 0.5 gate. A single pass keeps its full score, including
+# a low-TTL pass. The name whitelist still multiplies on its own when it matches.
 STABLE_POOL_MIN_RESPONSES = 8
 STABLE_POOL_LATE_NOVELTY = 0.25
 STABLE_POOL_PENALTY = 0.25
-STABLE_POOL_BENIGN_TTL_SECONDS = 60
+STABLE_POOL_REUSE_RATIO = 0.5
 FAST_FLUX_TOP_DOMAINS = 50
 NXDOMAIN_RATIO_THRESHOLD = 0.3
 QUERY_VELOCITY_THRESHOLD = 50  # queries per second
@@ -813,15 +813,16 @@ def detect_fast_flux(
         elif changes_per_minute > 0.5:
             score += 0.1
 
-    # Late novelty is context. It discounts the score only together with a TTL
-    # that is already outside the fast-flux band — pool size alone is not
-    # independent evidence that the domain is benign.
+    # Late novelty is context. Reuse is the benign evidence: a round-robin
+    # that revisits its pool, not a set that was introduced once and then
+    # repeated. TTL is not that evidence — a CDN and a fixed proxy can share it.
     late_novelty = _late_address_novelty(response_sets)
+    reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
     if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
         reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
-        if min_ttl >= STABLE_POOL_BENIGN_TTL_SECONDS:
+        if reused:
             score *= STABLE_POOL_PENALTY
-            reasons.append("ttl outside the fast-flux band")
+            reasons.append("address pool reused")
 
     # CDNs and cloud load balancers rotate large low-TTL pools by design
     if is_whitelisted_domain(domain):

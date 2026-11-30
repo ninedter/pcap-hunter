@@ -15,6 +15,6 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- The pool is recycled, so late responses introduce no new addresses. The penalty
-  does not use a CDN name list; flux that stops revealing addresses after the first
-  half is the accepted miss.
+- The pool is recycled across more responses than it has addresses, so the stable-pool
+  penalty applies. A single pass that introduces a fixed set and then stops is not
+  suppressed. The penalty does not use a CDN name list.

@@ -503,9 +503,7 @@ def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
 
 
 def _notice_ip_signals(ip: str, indexed: dict[str, list[tuple[str, float]]]) -> list[CorrelationSignal]:
-    return [
-        CorrelationSignal("zeek_notice", note, score, "zeek_notice") for note, score in indexed.get(ip, ())
-    ]
+    return [CorrelationSignal("zeek_notice", note, score, "zeek_notice") for note, score in indexed.get(ip, ())]
 
 
 def correlate_indicators(

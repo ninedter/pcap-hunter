@@ -15,4 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- TTL 120 still earns the mild low-TTL term. The stable pool is what drops the score.
+- Six addresses across twenty-four answers is reuse, which is what drops the score.
+  TTL 120 is outside the fast-flux TTL band and is not the suppressor.

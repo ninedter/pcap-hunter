@@ -67,17 +67,63 @@ def _union(existing: list[str], extra: list[str]) -> None:
             existing.append(item)
 
 
+def _flag(value: Any) -> bool | None:
+    """Read a Zeek bool that may be JSON true/false or TSV T/F."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and math.isnan(value):
+            return None
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    text = _text(value).lower()
+    if text in {"t", "true"}:
+        return True
+    if text in {"f", "false"}:
+        return False
+    return None
+
+
+def _connection_provenance(row: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """Connection ids and transfer hosts from either files.log shape.
+
+    Older logs and the corpus use ``conn_uids``, ``tx_hosts``, and ``rx_hosts``.
+    Zeek 9.0.1 writes one ``uid`` plus ``id.orig_h`` / ``id.resp_h`` and
+    ``is_orig`` (true when the originator sent the file).
+    """
+    conn_uids = _as_list(row.get("conn_uids"))
+    uid = _text(row.get("uid"))
+    if uid and uid not in conn_uids:
+        conn_uids.append(uid)
+    tx_hosts = _as_list(row.get("tx_hosts"))
+    rx_hosts = _as_list(row.get("rx_hosts"))
+    if tx_hosts or rx_hosts:
+        return conn_uids, tx_hosts, rx_hosts
+    orig = _text(row.get("id.orig_h")) or _text(row.get("id_orig_h"))
+    resp = _text(row.get("id.resp_h")) or _text(row.get("id_resp_h"))
+    sent_by_originator = _flag(row.get("is_orig"))
+    if sent_by_originator is True:
+        return conn_uids, ([orig] if orig else []), ([resp] if resp else [])
+    if sent_by_originator is False:
+        return conn_uids, ([resp] if resp else []), ([orig] if orig else [])
+    return conn_uids, tx_hosts, rx_hosts
+
+
 def _blank_record(row: dict[str, Any], hashes: dict[str, str]) -> dict[str, Any]:
     fuid = _text(row.get("fuid"))
+    conn_uids, tx_hosts, rx_hosts = _connection_provenance(row)
     record = {
         "fuid": fuid,
         "fuids": [fuid] if fuid else [],
         "md5": hashes["md5"],
         "sha1": hashes["sha1"],
         "sha256": hashes["sha256"],
-        "conn_uids": _as_list(row.get("conn_uids")),
-        "tx_hosts": _as_list(row.get("tx_hosts")),
-        "rx_hosts": _as_list(row.get("rx_hosts")),
+        "conn_uids": conn_uids,
+        "tx_hosts": tx_hosts,
+        "rx_hosts": rx_hosts,
         "mime_type": _text(row.get("mime_type")),
         "filename": _text(row.get("filename")),
         "source": _text(row.get("source")),

@@ -70,6 +70,58 @@ def test_repeated_transfer_merges_provenance_for_the_same_digest():
     assert files[0]["hash"] == "ab" * 32
 
 
+def test_zeek9_json_download_maps_uid_and_is_orig_onto_endpoints():
+    """Zeek 9.0.1 files.log has one uid and is_orig, not conn_uids/tx_hosts/rx_hosts."""
+    frame = pd.DataFrame(
+        [
+            {
+                "fuid": "FHCYUh2snna0XJu7wj",
+                "uid": "Cdownload",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "192.0.2.10",
+                "is_orig": False,
+                "md5": "3ce0fa526d24250587a28cd7b2279b26",
+                "sha1": "5009fa89283534ee78f3a6589cf6bb87b89a289a",
+                "sha256": "27206540eb6bc28e60db01df79aec5acac28f820ac6c140fcb95e88d54a1b18c",
+                "source": "HTTP",
+            }
+        ]
+    )
+    row = extract_file_hashes(frame)["files"][0]
+    assert row["conn_uids"] == ["Cdownload"]
+    assert row["tx_hosts"] == ["192.0.2.10"]
+    assert row["rx_hosts"] == ["10.0.0.5"]
+    assert row["sha256"] == "27206540eb6bc28e60db01df79aec5acac28f820ac6c140fcb95e88d54a1b18c"
+
+
+def test_tsv_is_orig_false_is_a_download_and_true_is_an_upload():
+    frame = pd.DataFrame(
+        [
+            {
+                "fuid": "Fdown",
+                "uid": "Ctsv",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "192.0.2.10",
+                "is_orig": "F",
+                "sha256": "ab" * 32,
+            },
+            {
+                "fuid": "Fup",
+                "uid": "Cup",
+                "id.orig_h": "10.0.0.8",
+                "id.resp_h": "198.51.100.10",
+                "is_orig": "T",
+                "sha1": "cd" * 20,
+            },
+        ]
+    )
+    files = {row["fuid"]: row for row in extract_file_hashes(frame)["files"]}
+    assert files["Fdown"]["tx_hosts"] == ["192.0.2.10"]
+    assert files["Fdown"]["rx_hosts"] == ["10.0.0.5"]
+    assert files["Fup"]["tx_hosts"] == ["10.0.0.8"]
+    assert files["Fup"]["rx_hosts"] == ["198.51.100.10"]
+
+
 def test_missing_log_is_empty():
     assert extract_file_hashes(None)["files"] == []
     assert extract_file_hashes(pd.DataFrame())["files"] == []

@@ -768,7 +768,11 @@ with tab_progress:
             beacon_df = get_df_state("beacon_df")
             try:
                 from app.analysis.correlation import correlate_indicators
-                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
+                from app.analysis.flow_analysis import (
+                    detect_flow_asymmetry,
+                    detect_port_anomalies,
+                    http_rows_for_asymmetry,
+                )
 
                 correlations = correlate_indicators(
                     features=features,
@@ -849,7 +853,11 @@ with tab_progress:
             # Post-analysis
             try:
                 from app.analysis.correlation import correlate_indicators
-                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
+                from app.analysis.flow_analysis import (
+                    detect_flow_asymmetry,
+                    detect_port_anomalies,
+                    http_rows_for_asymmetry,
+                )
 
                 correlations = correlate_indicators(
                     features=features,

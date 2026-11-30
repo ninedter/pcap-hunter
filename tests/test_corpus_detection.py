@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from app import config as C
 from app.pipeline.zeek import extract_ja3_from_zeek_tables
 from scripts.make_corpus import DEFAULT_SEED, FLOW_SAMPLE_CAP, generate
@@ -87,6 +89,9 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
         "heldout_growing_flux",
         "heldout_named_upload",
         "heldout_raw_upload",
+        "heldout_fixed_pool",
+        "heldout_named_theft",
+        "heldout_monitoring_http",
     } <= cases
     late = CORPUS_ROOT / "malicious" / "late_critical_ioc"
     dns_rows = [json.loads(line) for line in (late / "dns.log").read_text(encoding="utf-8").splitlines()]
@@ -108,6 +113,29 @@ def test_shared_windows_ja3_with_ordinary_ja3s_is_benign():
     result = evaluate_case(case / "labels.yaml")
     assert result.kind == "benign"
     assert result.expected["ja3_malware"] == result.observed["ja3_malware"] == frozenset()
+
+
+def test_monitoring_http_case_stays_below_a_high_verdict():
+    """The labelled HTTP findings are real. One scripted stream must not become a high verdict."""
+    from app.analysis.correlation import correlate_indicators
+    from app.pipeline.http_analysis import analyze_http
+    from app.pipeline.zeek import load_zeek_any
+
+    case = CORPUS_ROOT / "benign" / "heldout_monitoring_http"
+    http = analyze_http(load_zeek_any(str(case / "http.log")))
+    found = {
+        item.indicator: item
+        for item in correlate_indicators(features={"artifacts": {"ips": [], "domains": []}}, http_analysis=http)
+    }
+    ip = found["151.101.1.70"]
+    assert {signal.name for signal in ip.signals} >= {
+        "http_ip_host",
+        "http_suspicious_ua",
+        "http_periodic_post",
+        "http_basic_auth",
+    }
+    assert ip.verdict == "medium"
+    assert ip.composite_score == pytest.approx(0.35, abs=1e-9)
 
 
 def test_corpus_detector_names_match_generator():

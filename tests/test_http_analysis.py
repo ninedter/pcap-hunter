@@ -125,6 +125,45 @@ def test_irregular_posts_stay_under_the_period_gate():
     assert analyze_http(pd.DataFrame(rows))["periodic_posts"] == []
 
 
+def test_periodic_posts_do_not_merge_distinct_hosts_or_a_missing_host():
+    """Eight alternating 60s POSTs to /sync are two short series, not one stream of eight."""
+    epoch = 1_700_000_000.0
+    alternating = []
+    for index in range(8):
+        host = "a.sync.test" if index % 2 == 0 else "b.sync.test"
+        alternating.append(_row(ts=epoch + index * 60, uid=f"A{index}", method="POST", host=host, uri="/sync"))
+    assert analyze_http(pd.DataFrame(alternating))["periodic_posts"] == []
+
+    longer = []
+    for index in range(12):
+        host = "a.sync.test" if index % 2 == 0 else "b.sync.test"
+        longer.append(_row(ts=epoch + index * 60, uid=f"L{index}", method="POST", host=host, uri="/sync"))
+    posts = analyze_http(pd.DataFrame(longer))["periodic_posts"]
+    assert sorted((row["host"], row["count"]) for row in posts) == [("a.sync.test", 6), ("b.sync.test", 6)]
+    assert all(row["uri"] == "/sync" for row in posts)
+
+    mixed = []
+    for index in range(8):
+        host = "-" if index % 2 == 0 else "sync.test"
+        mixed.append(_row(ts=epoch + index * 60, uid=f"M{index}", method="POST", host=host, uri="/sync"))
+    assert analyze_http(pd.DataFrame(mixed))["periodic_posts"] == []
+
+    missing = [_row(ts=epoch + index * 60, uid=f"E{index}", method="POST", host="-", uri="/sync") for index in range(8)]
+    empty_host = analyze_http(pd.DataFrame(missing))["periodic_posts"]
+    assert len(empty_host) == 1
+    assert empty_host[0]["host"] == ""
+    assert empty_host[0]["count"] == 8
+
+    folded = []
+    for index in range(8):
+        host = "Sync.TEST" if index % 2 == 0 else "sync.test"
+        folded.append(_row(ts=epoch + index * 60, uid=f"F{index}", method="POST", host=host, uri="/sync"))
+    folded_posts = analyze_http(pd.DataFrame(folded))["periodic_posts"]
+    assert len(folded_posts) == 1
+    assert folded_posts[0]["count"] == 8
+    assert folded_posts[0]["host"].lower() == "sync.test"
+
+
 def test_missing_log_is_empty():
     result = analyze_http(None)
     assert result["alerts"] == {

@@ -69,6 +69,43 @@ def test_zeek_hash_stix_patterns_keep_length_based_types():
     assert valid, errors
 
 
+def test_repeated_transfer_exports_every_fuid_and_connection():
+    import pandas as pd
+
+    from app.pipeline.zeek_files import extract_file_hashes
+
+    digest = "ab" * 32
+    frame = pd.DataFrame(
+        [
+            {
+                "fuid": "F1",
+                "sha256": digest,
+                "uid": "C1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "192.0.2.10",
+                "is_orig": False,
+            },
+            {
+                "fuid": "F2",
+                "sha256": digest,
+                "uid": "C2",
+                "id.orig_h": "10.0.0.8",
+                "id.resp_h": "192.0.2.10",
+                "is_orig": False,
+            },
+        ]
+    )
+    features = {
+        "artifacts": {"ips": [], "domains": [], "hashes": [], "ja3": []},
+        "zeek_file_hashes": extract_file_hashes(frame)["files"],
+    }
+    context = next(item.context for item in IOCExporter(features).extract_iocs() if item.value == digest)
+    assert "fuid=F1,F2" in context
+    assert "conn_uids=C1,C2" in context
+    assert "tx_hosts=192.0.2.10" in context
+    assert "rx_hosts=10.0.0.5,10.0.0.8" in context
+
+
 def test_carved_only_fixture_is_unchanged_without_zeek_records():
     features = {
         "artifacts": {

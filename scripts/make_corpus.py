@@ -41,6 +41,11 @@ DETECTORS = (
     "http_basic_auth",
 )
 HELD_OUT_IP = "93.184.216.35"
+THEFT_IP = "93.184.216.36"
+# Documentation ranges are not public indicators, so correlation would never
+# score them. This address is a routable neighbor of the Fastly example already
+# used as BENIGN_IP, which lets the monitoring case exercise the HTTP verdict.
+MONITOR_IP = "151.101.1.70"
 
 
 def _dns(query: str, index: int, *, qtype: str = "A", answers: list[str] | None = None, ttl: int = 300) -> dict:
@@ -364,9 +369,9 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                 }
             ],
             limitations=[
-                "Suppressed because it is one successful POST to a hostname. That is a shape "
-                "check, not an authorization decision; one-shot theft with the same shape is not "
-                "distinguished. No password is stored in the fixture."
+                "Suppressed because it is one successful POST to a hostname at 48MB, under the "
+                "100MB large-volume tier. The hostname is not authorization. A one-shot upload "
+                "above that tier stays suspicious. No password is stored in the fixture."
             ],
         )
     )
@@ -379,9 +384,9 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             "Authorized CDN pool rotating answers with low TTL",
             dns=cdn_dns,
             limitations=[
-                "The pool is recycled, so late responses introduce no new addresses. The penalty "
-                "does not use a CDN name list; flux that stops revealing addresses after the first "
-                "half is the accepted miss."
+                "The pool is recycled across more responses than it has addresses, so the "
+                "stable-pool penalty applies. A single pass that introduces a fixed set and then "
+                "stops is not suppressed. The penalty does not use a CDN name list."
             ],
         )
     )
@@ -704,7 +709,10 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             "heldout_stable_dns_pool",
             "Twenty-four answers rotating through six addresses at TTL 120",
             dns=[_dns("edge.cdn.test", i * 2, answers=[f"198.51.100.{(i % 6) + 1}"], ttl=120) for i in range(24)],
-            limitations=["TTL 120 still earns the mild low-TTL term. The stable pool is what drops the score."],
+            limitations=[
+                "Six addresses across twenty-four answers is reuse, which is what drops the score. "
+                "TTL 120 is outside the fast-flux TTL band and is not the suppressor."
+            ],
         )
     )
     cases.append(
@@ -739,7 +747,10 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     ts=EPOCH,
                 )
             ],
-            limitations=["Different port, size, method, and host from backup_upload. Still one named-host upload."],
+            limitations=[
+                "Different port, size, method, and host from backup_upload. Still one named-host "
+                "upload under the 100MB tier."
+            ],
         )
     )
     cases.append(
@@ -753,6 +764,93 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
             ],
             expected={"exfil": [{"src": CLIENT, "dst": HELD_OUT_IP}]},
             limitations=["8 MB is under the 10 MB volume bonus. The extreme ratio alone is the finding."],
+        )
+    )
+    fixed_pool = [f"203.0.113.{i + 1}" for i in range(16)]
+    fixed_dns = [_dns("pool.fixed.test", i, answers=fixed_pool[i * 2 : i * 2 + 2], ttl=30) for i in range(8)] + [
+        _dns("pool.fixed.test", 8 + i, answers=fixed_pool[i * 2 : i * 2 + 2], ttl=30) for i in range(8)
+    ]
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_fixed_pool",
+            "Sixteen addresses introduced in the first half and then repeated, at TTL 30",
+            dns=fixed_dns,
+            expected={"fast_flux": ["pool.fixed.test"]},
+            limitations=[
+                "Late novelty is zero and the TTL is inside the fast-flux band. The series stays "
+                "positive because each address is seen about once, not reused across the responses."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "malicious",
+            "heldout_named_theft",
+            "One successful 180MB POST to a hostname, above the named-upload tier",
+            flows=[
+                _flow(
+                    CLIENT,
+                    THEFT_IP,
+                    45020,
+                    443,
+                    _bursty_times(rng, EPOCH, FLOW_SAMPLE_CAP),
+                    lengths=[1500] * FLOW_SAMPLE_CAP,
+                    count=120_000,
+                    total_bytes=180_000_000,
+                    last_ts=EPOCH + 20000,
+                ),
+                _flow(THEFT_IP, CLIENT, 443, 45020, _bursty_times(rng, EPOCH, 80), total_bytes=10_000),
+            ],
+            http=[
+                _http(
+                    0,
+                    THEFT_IP,
+                    method="POST",
+                    host="drop.unknown.test",
+                    uri="/put",
+                    status_code=200,
+                    sport=45020,
+                )
+            ],
+            expected={"exfil": [{"src": CLIENT, "dst": THEFT_IP}]},
+            limitations=[
+                "The hostname would clear a 48MB backup. It does not clear a transfer in the "
+                "large-volume tier. The name is not an authorization list."
+            ],
+        )
+    )
+    cases.append(
+        _case(
+            "benign",
+            "heldout_monitoring_http",
+            "Scheduled cleartext health checks: IP Host, curl, periodic POSTs, empty-user Basic",
+            http=[
+                _http(
+                    i,
+                    MONITOR_IP,
+                    method="POST",
+                    host=MONITOR_IP,
+                    uri="/health",
+                    user_agent="curl/8.5.0",
+                    username="",
+                    ts=EPOCH + i * 60,
+                    sport=47000,
+                )
+                for i in range(20)
+            ],
+            expected={
+                "http_ip_host": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP}],
+                "http_suspicious_ua": [{"src": CLIENT, "dst": MONITOR_IP, "user_agent": "curl/8.5.0"}],
+                "http_periodic_post": [{"src": CLIENT, "dst": MONITOR_IP, "uri": "/health"}],
+                "http_basic_auth": [{"src": CLIENT, "dst": MONITOR_IP, "host": MONITOR_IP}],
+            },
+            limitations=[
+                "The four HTTP observations are real and are labelled. They share one request "
+                "stream, so correlation must not call the host high without an independent signal. "
+                "The Basic username is empty. The password field is omitted. The destination is a "
+                "routable address because documentation ranges are not correlation candidates."
+            ],
         )
     )
 

@@ -15,6 +15,6 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- Suppressed because it is one successful POST to a hostname. That is a shape check,
-  not an authorization decision; one-shot theft with the same shape is not distinguished.
-  No password is stored in the fixture.
+- Suppressed because it is one successful POST to a hostname at 48MB, under the 100MB
+  large-volume tier. The hostname is not authorization. A one-shot upload above that
+  tier stays suspicious. No password is stored in the fixture.

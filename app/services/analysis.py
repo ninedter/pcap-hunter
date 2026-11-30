@@ -9,10 +9,10 @@ import pandas as pd
 
 from app.analysis.correlation import correlate_indicators
 from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
-from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.analysis.narrator import AttackNarrator
 from app.analysis.visibility import build_capture_metrics
 from app.database.models import Analysis
+from app.pipeline.zeek import redact_zeek_tables, scrub_password_logs
 from app.threat_intel.attack_mapping import ATTACKMapper
 
 if TYPE_CHECKING:

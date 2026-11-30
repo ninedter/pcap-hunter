@@ -949,7 +949,11 @@ def public_config() -> dict[str, Any]:
     copy here would ship any newly added credential to the browser in clear text.
     """
     config = get_config_manager().load()
-    result = {key: value for key, value in config.items() if key not in SENSITIVE_KEYS}
+    result = {
+        key: value
+        for key, value in config.items()
+        if key not in SENSITIVE_KEYS and key not in {"cfg_zeek_bin", "cfg_tshark_bin"}
+    }
     result["configured_providers"] = {key: bool(config.get(key)) for key in SENSITIVE_KEYS}
     return result
 

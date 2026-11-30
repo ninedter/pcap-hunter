@@ -77,6 +77,7 @@ def carve_http_payloads(
     import subprocess
     import threading
 
+    from app.security.parser_exec import parser_command
     from app.utils.common import find_bin
 
     logger = logging.getLogger(__name__)
@@ -222,7 +223,8 @@ def carve_http_payloads(
         # RAM at once — this is a full-file tshark pass with no upfront size cap.
         # stderr is never read here: DEVNULL it so a chatty tshark can't fill the
         # OS pipe buffer and deadlock the stage.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        argv, env = parser_command(cmd)
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except subprocess.TimeoutExpired as exc:
         timed_out.set()
         _consume_timeout_output(exc)
@@ -306,6 +308,13 @@ def carve_http_payloads(
                 else f"tshark carve timed out (kept {len(results)} bodies)."
             )
         return CarveResults(results, timed_out=True, deadline_hit=deadline_hit)
+
+    if proc is not None and not skipped_early and proc.returncode not in (0, None) and not results:
+        if phase:
+            phase.done("tshark failed.")
+        if proc.returncode == 127:
+            raise CarveError("tshark exec failed: parser launcher could not start tshark (rc=127)")
+        raise CarveError(f"tshark exited with code {proc.returncode} without carved payloads")
 
     if phase:
         if deadline_hit:

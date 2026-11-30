@@ -106,6 +106,7 @@ _LLM_PROVIDER_LABELS = {
 _LLM_MODEL_LIMIT = 100
 _AUTH_MODE_SETTINGS = {"cfg_openai_auth_mode", "cfg_anthropic_auth_mode"}
 _SUBSCRIPTION_MODEL_SETTINGS = {"cfg_openai_subscription_model", "cfg_anthropic_subscription_model"}
+_LEGACY_BINARY_SETTINGS = {"cfg_zeek_bin", "cfg_tshark_bin"}
 
 
 def _draft_value(payload: dict[str, Any], key: str, saved_value: Any) -> str:
@@ -308,6 +309,9 @@ def _apply_settings_update(current: dict[str, Any], payload: dict[str, Any]) -> 
     errors: dict[str, str] = {}
     updates: dict[str, Any] = {}
     for key, value in payload.items():
+        if key in _LEGACY_BINARY_SETTINGS:
+            errors[key] = "not supported by the v3 workbench"
+            continue
         if key not in CONFIG_KEYS or value is None:
             continue
         if key in SENSITIVE_KEYS:

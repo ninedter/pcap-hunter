@@ -84,3 +84,85 @@ def test_plaintext_legacy_key_migrates_without_creating_weak_backup(tmp_path):
     path.write_text(json.dumps({"cfg_vt_key": "legacy-dummy"}))
     assert ConfigManager(path).load()["cfg_vt_key"] == "legacy-dummy"
     assert all("legacy-dummy" not in f.read_text() for f in tmp_path.iterdir() if f.is_file())
+
+
+def test_configured_key_location_is_used_for_fresh_install(tmp_path, monkeypatch):
+    path = tmp_path / "home" / "settings.json"
+    key_path = tmp_path / "private-keys" / "config.key"
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY_FILE", str(key_path))
+
+    manager = ConfigManager(path)
+    manager.save({"cfg_vt_key": "dummy"})
+
+    assert manager.key_path == key_path
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert not (path.parent / "settings.json.key").exists()
+    assert ConfigManager(path).load()["cfg_vt_key"] == "dummy"
+
+
+def test_existing_home_key_is_migrated_to_configured_location(tmp_path, monkeypatch):
+    path = tmp_path / "home" / "settings.json"
+    old_manager = ConfigManager(path)
+    old_manager.save({"cfg_vt_key": "dummy"})
+    old_key = old_manager.key_path
+    original_key = old_key.read_bytes()
+    key_path = tmp_path / "private-keys" / "config.key"
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY_FILE", str(key_path))
+
+    migrated = ConfigManager(path)
+
+    assert migrated.load()["cfg_vt_key"] == "dummy"
+    assert key_path.read_bytes() == original_key
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert not old_key.exists()
+
+
+def test_existing_new_key_is_not_overwritten_by_legacy_key(tmp_path, monkeypatch):
+    path = tmp_path / "home" / "settings.json"
+    key_path = tmp_path / "private-keys" / "config.key"
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY_FILE", str(key_path))
+    ConfigManager(path).save({"cfg_vt_key": "dummy"})
+    new_key = key_path.read_bytes()
+    legacy_path = path.with_name(path.name + ".key")
+    legacy_path.write_bytes(Fernet.generate_key())
+    legacy_path.chmod(0o600)
+
+    assert ConfigManager(path).load()["cfg_vt_key"] == "dummy"
+    assert key_path.read_bytes() == new_key
+    assert not legacy_path.exists()
+
+
+def test_unwritable_new_key_location_fails_closed_without_losing_old_key(tmp_path, monkeypatch):
+    path = tmp_path / "home" / "settings.json"
+    old_manager = ConfigManager(path)
+    old_manager.save({"cfg_vt_key": "dummy"})
+    old_key = old_manager.key_path
+    before = path.read_bytes()
+    inaccessible_parent = tmp_path / "not-a-directory"
+    inaccessible_parent.write_text("occupied")
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY_FILE", str(inaccessible_parent / "config.key"))
+
+    with pytest.raises((OSError, ValueError), match="(?i)(key|directory)"):
+        ConfigManager(path)
+
+    assert old_key.exists()
+    assert path.read_bytes() == before
+
+
+def test_wrong_existing_new_key_keeps_old_key_and_ciphertext(tmp_path, monkeypatch):
+    path = tmp_path / "home" / "settings.json"
+    old_manager = ConfigManager(path)
+    old_manager.save({"cfg_vt_key": "dummy"})
+    old_key = old_manager.key_path
+    before = path.read_bytes()
+    key_path = tmp_path / "private-keys" / "config.key"
+    key_path.parent.mkdir()
+    key_path.write_bytes(Fernet.generate_key())
+    key_path.chmod(0o600)
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY_FILE", str(key_path))
+
+    with pytest.raises(ValueError, match="cannot be decrypted"):
+        ConfigManager(path)
+
+    assert old_key.exists()
+    assert path.read_bytes() == before

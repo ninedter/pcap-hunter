@@ -115,6 +115,12 @@ CARVE_TIMEOUT_SECONDS = 300
 TLS_EXTRACT_TIMEOUT_SECONDS = 300
 LLM_PROBE_TIMEOUT_SECONDS = 15.0  # test_connection / fetch_models quick probes
 
+# Parser subprocess limits. Docker services have a 4 GiB memory cap; leave
+# headroom for the Python worker while bounding each native parser separately.
+PARSER_RLIMIT_AS_BYTES = int(os.getenv("PCAP_HUNTER_PARSER_AS_BYTES", str(3 * 1024**3)))
+PARSER_RLIMIT_FSIZE_BYTES = int(os.getenv("PCAP_HUNTER_PARSER_FSIZE_BYTES", str(2 * 1024**3)))
+PARSER_RLIMIT_NOFILE = int(os.getenv("PCAP_HUNTER_PARSER_NOFILE", "1024"))
+
 # Kaleido headless-Chrome chart rendering timeouts (seconds).
 KALEIDO_BATCH_TIMEOUT_SECONDS = 60.0  # Total wall-clock budget for one PDF's chart worker process
 KALEIDO_RENDER_TIMEOUT_SECONDS = 30.0  # Per-figure timeout passed to Kaleido(timeout=...)

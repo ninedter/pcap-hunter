@@ -171,6 +171,15 @@ TUNNELING_CONFIRMED_THRESHOLD = 0.5
 TUNNELING_MIN_SUBDOMAINS = 5
 FAST_FLUX_SCORE_THRESHOLD = 0.2
 FAST_FLUX_CONFIRMED_THRESHOLD = 0.5
+# A CDN or load balancer recycles a bounded address pool. That is visible
+# without an ASN or a name list: once the pool has been seen, later responses
+# stop introducing addresses. Fast flux keeps revealing unseen ones. Eight
+# responses put four in the second half, so "no new addresses" is not a
+# one-response fluke. 0.25 pulls a full 0.8 score to 0.2, under the 0.5 gate.
+# The name whitelist still multiplies on its own when it matches.
+STABLE_POOL_MIN_RESPONSES = 8
+STABLE_POOL_LATE_NOVELTY = 0.25
+STABLE_POOL_PENALTY = 0.25
 FAST_FLUX_TOP_DOMAINS = 50
 NXDOMAIN_RATIO_THRESHOLD = 0.3
 QUERY_VELOCITY_THRESHOLD = 50  # queries per second
@@ -674,6 +683,31 @@ def detect_tunneling(
     )
 
 
+def _late_address_novelty(response_sets: list[frozenset[str]]) -> float | None:
+    """Fraction of second-half responses that introduce an address not seen yet.
+
+    Args:
+        response_sets: Address sets in time order, one per response that had IPs.
+
+    Returns:
+        None when there are fewer than ``STABLE_POOL_MIN_RESPONSES`` responses.
+        Otherwise a value in ``[0, 1]``.
+    """
+    if len(response_sets) < STABLE_POOL_MIN_RESPONSES:
+        return None
+    midpoint = len(response_sets) // 2
+    seen: set[str] = set()
+    for addresses in response_sets[:midpoint]:
+        seen |= addresses
+    late = response_sets[midpoint:]
+    novel = 0
+    for addresses in late:
+        if not addresses <= seen:
+            novel += 1
+        seen |= addresses
+    return novel / len(late)
+
+
 def detect_fast_flux(
     dns_records: list[DNSRecord],
     domain: str,
@@ -775,6 +809,12 @@ def detect_fast_flux(
             reasons.append(f"frequent IP changes ({changes_per_minute:.1f}/min)")
         elif changes_per_minute > 0.5:
             score += 0.1
+
+    # Applied to the raw score, independent of the name whitelist below.
+    late_novelty = _late_address_novelty(response_sets)
+    if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
+        score *= STABLE_POOL_PENALTY
+        reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
 
     # CDNs and cloud load balancers rotate large low-TTL pools by design
     if is_whitelisted_domain(domain):

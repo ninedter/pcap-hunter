@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
+
+from app.pipeline.http_analysis import host_is_ip_literal
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,12 @@ C2_COMMON_PORTS = {4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337}
 # Thresholds
 ASYMMETRY_MIN_BYTES = 1_000_000  # 1 MB minimum to flag
 ASYMMETRY_RATIO_THRESHOLD = 10.0  # 10:1 outbound:inbound
+# A single successful POST or PUT to one DNS hostname is the shape of a backup
+# or sync, not of a repeated or raw transfer. 0.25 pulls both a ratio-only hit
+# (0.5) and a ratio-plus-volume hit (0.65–0.8) under the 0.4 suspicious gate
+# (0.8 × 0.25 = 0.2). This is a shape check, not an authorization decision:
+# one-shot theft via a single POST to a domain has the same shape and is missed.
+NAMED_UPLOAD_PENALTY = 0.25
 HIGH_PORT_THRESHOLD = 10000
 
 # Transfer directions, by address scope of the two endpoints
@@ -150,7 +159,60 @@ class PortAnomalyResult:
         }
 
 
-def detect_flow_asymmetry(flows: list[dict[str, Any]]) -> list[FlowAsymmetryResult]:
+def _http_missing(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return value is None
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    return False
+
+
+def _http_endpoint(row: dict[str, Any], key: str) -> str:
+    value = row.get(key)
+    if _http_missing(value) or str(value).strip() in {"", "-"}:
+        value = row.get(key.replace(".", "_"))
+    if _http_missing(value):
+        return ""
+    return str(value).strip()
+
+
+def _single_named_host_upload(src: str, dst: str, http_rows: list[dict[str, Any]] | None) -> bool:
+    """True when this pair is exactly one successful POST/PUT to a DNS hostname.
+
+    Repeated transactions, an IP-literal Host, a non-2xx status, or no HTTP
+    row are not this shape. The User-Agent and URI are not consulted.
+    """
+    if not http_rows:
+        return False
+    matches = [
+        row
+        for row in http_rows
+        if isinstance(row, dict) and _http_endpoint(row, "id.orig_h") == src and _http_endpoint(row, "id.resp_h") == dst
+    ]
+    if len(matches) != 1:
+        return False
+    row = matches[0]
+    method = str(row.get("method") or "").strip().upper()
+    if method not in {"POST", "PUT"}:
+        return False
+    status = row.get("status_code")
+    if _http_missing(status):
+        return False
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return False
+    if not 200 <= code < 300:
+        return False
+    host = "" if _http_missing(row.get("host")) else str(row.get("host") or "").strip()
+    if not host or host in {"-", "(empty)"}:
+        return False
+    return not host_is_ip_literal(host)
+
+
+def detect_flow_asymmetry(
+    flows: list[dict[str, Any]], http_rows: list[dict[str, Any]] | None = None
+) -> list[FlowAsymmetryResult]:
     """
     Detect potential data exfiltration via upload/download byte ratio analysis.
 
@@ -163,6 +225,9 @@ def detect_flow_asymmetry(flows: list[dict[str, Any]]) -> list[FlowAsymmetryResu
 
     Args:
         flows: List of flow dicts from pyshark_pass
+        http_rows: Optional http.log records. A pair that is exactly one
+            successful POST or PUT to a non-IP hostname is scaled by
+            ``NAMED_UPLOAD_PENALTY`` before the suspicious gate.
 
     Returns:
         List of FlowAsymmetryResult sorted by score descending
@@ -238,6 +303,9 @@ def detect_flow_asymmetry(flows: list[dict[str, Any]]) -> list[FlowAsymmetryResu
             reasons.append(f"notable volume ({outbound / 1_000_000:.1f} MB)")
 
         score = min(score, 1.0)
+        if _single_named_host_upload(src, dst, http_rows):
+            score *= NAMED_UPLOAD_PENALTY
+            reasons.append("single named-host upload")
         is_suspicious = score >= 0.4
 
         results.append(

@@ -8,5 +8,13 @@ expected:
   tls_cert_alerts: []
   ja3_malware: []
   exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
 limitations:
-- Authorization context is absent from flow asymmetry analysis.
+- Suppressed because it is one successful POST to a hostname. That is a shape check,
+  not an authorization decision; one-shot theft with the same shape is not distinguished.
+  No password is stored in the fixture.

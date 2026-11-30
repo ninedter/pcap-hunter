@@ -76,6 +76,17 @@ def test_corpus_covers_required_scenarios_and_late_evidence():
         "bad_cert_c2",
         "high_volume_exfil",
         "late_critical_ioc",
+        "notice_capture_loss",
+        "zeek_port_scan",
+        "downloaded_file",
+        "malware_upload",
+        "web_browsing",
+        "http_cleartext_c2",
+        "heldout_hourly_beacon",
+        "heldout_stable_dns_pool",
+        "heldout_growing_flux",
+        "heldout_named_upload",
+        "heldout_raw_upload",
     } <= cases
     late = CORPUS_ROOT / "malicious" / "late_critical_ioc"
     dns_rows = [json.loads(line) for line in (late / "dns.log").read_text(encoding="utf-8").splitlines()]
@@ -97,6 +108,13 @@ def test_shared_windows_ja3_with_ordinary_ja3s_is_benign():
     result = evaluate_case(case / "labels.yaml")
     assert result.kind == "benign"
     assert result.expected["ja3_malware"] == result.observed["ja3_malware"] == frozenset()
+
+
+def test_corpus_detector_names_match_generator():
+    """The harness and the generator must name the same detectors in the same order."""
+    from scripts.make_corpus import DETECTORS as generated
+
+    assert generated == DETECTORS
 
 
 def test_detector_precision_recall_and_benign_fp_do_not_regress():

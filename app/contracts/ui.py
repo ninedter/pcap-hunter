@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, field_validator, model_validator
 
+from app.contracts.llm import CitedReport
+
 
 class UiModel(BaseModel):
     """Reject accidental fields at every documented object boundary."""
@@ -395,6 +397,7 @@ class UiDashboard(UiModel):
     network: list[UiNetworkNode]
     attack_timeline: list[UiTimelineChartRow]
     report: str
+    llm_report: CitedReport | None
     egress: UiEgressReceipt | None
     report_egress: UiEgressReceipt | None
     stages: list[str]

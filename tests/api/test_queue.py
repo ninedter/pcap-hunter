@@ -667,6 +667,65 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     assert "pipeline_warnings" in captured_llm_context
 
 
+def test_worker_cites_saved_snapshot_before_model_call(tmp_path, monkeypatch):
+    """The model sees record IDs from the immutable snapshot it will cite."""
+    import app.llm.providers as provider_mod
+    import app.pipeline.runner as runner_mod
+    from app.contracts.llm import CitedReport, Citation, ResolvedClaim
+    from app.pipeline.runner import PipelineResult
+
+    def fake_run_pipeline(pcap_path, case_id, options, progress, heartbeat=None):
+        return PipelineResult(
+            case_id=case_id,
+            packet_count=2,
+            features={"flows": [], "artifacts": {"ips": ["198.51.100.7"], "domains": []}},
+        )
+
+    monkeypatch.setattr(runner_mod, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "test-model", "US English", 32_000, False, "api_key"),
+    )
+
+    def fake_cited_report(*args, **kwargs):
+        record = next(row for row in kwargs["evidence_records"] if row.get("value") == "198.51.100.7")
+        assert record["snapshot_id"] == kwargs["snapshot_id"]
+        assert repo.get_analysis(record["analysis_id"]) is not None
+        return CitedReport(
+            outcome="resolved",
+            summary="Observed indicator in the capture.",
+            claims=[
+                ResolvedClaim(
+                    statement="The indicator was observed.",
+                    severity="medium",
+                    confidence="high",
+                    evidence_ids=[record["id"]],
+                    techniques=[],
+                    evidence=[Citation(id=record["id"], type="ip", value=record["value"], investigate_url=record["investigate_url"])],
+                )
+            ],
+            snapshot_id=kwargs["snapshot_id"],
+            prompted_evidence_count=len(kwargs["evidence_records"]),
+        )
+
+    monkeypatch.setattr(provider_mod, "synthesize_cited_report", fake_cited_report)
+    fake_pcap = tmp_path / "fake.pcap"
+    fake_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="cited", status=CaseStatus.IN_PROGRESS))
+    opts = {"osint_enabled": False, "llm_enabled": True, "do_yara": False}
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(fake_pcap), options_json=json.dumps(opts)))
+
+    _worker_run(job_id, db, str(fake_pcap), opts)
+
+    result = json.loads(repo.get_job(job_id).result_json)
+    saved = repo.get_analysis(result["analysis_id"])
+    assert saved.session_artifacts["llm_report"]["outcome"] == "resolved"
+    assert saved.session_artifacts["llm_report"]["claims"][0]["evidence_ids"]
+
+
 def test_report_only_job_updates_existing_analysis(tmp_path, monkeypatch):
     import app.llm.providers as provider_mod
 

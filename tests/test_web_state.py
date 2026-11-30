@@ -104,6 +104,37 @@ def test_analysis_view_exposes_effective_egress_receipt(tmp_path):
     assert state["dashboard"]["egress"]["rdns"]["lookups"] == 2
 
 
+def test_saved_cited_claims_reach_typed_workbench_dashboard(tmp_path):
+    from app.contracts.llm import CitedReport, Citation, ResolvedClaim
+    from app.contracts.ui import UiDashboard
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="cited report"))
+    report = CitedReport(
+        outcome="resolved",
+        summary="Observed indicator.",
+        claims=[
+            ResolvedClaim(
+                statement="An indicator was observed.",
+                severity="medium",
+                confidence="high",
+                evidence_ids=["abc123"],
+                techniques=[],
+                evidence=[Citation(id="abc123", type="ip", value="198.51.100.7", investigate_url="/investigate")],
+            )
+        ],
+        snapshot_id="saved-snapshot",
+        prompted_evidence_count=1,
+    )
+    repo.save_analysis(Analysis(case_id=case_id, session_artifacts={"llm_report": report.model_dump(mode="json")}))
+
+    state = build_workbench_state(repo)
+    validated = UiDashboard.model_validate(state["dashboard"])
+
+    assert validated.llm_report.claims[0].evidence_ids == ["abc123"]
+    assert validated.llm_report.claims[0].evidence[0].investigate_url == "/investigate"
+
+
 def test_workbench_maps_saved_analysis_to_prototype_views(tmp_path):
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     case = Case(

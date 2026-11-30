@@ -13,7 +13,7 @@ ZEEK_DIR = DATA_DIR / "zeek"
 # Each pipeline run writes Zeek logs and carved payloads into its own subdirectory
 # (CARVE_DIR/<run_id>, ZEEK_DIR/<run_id>) so concurrent jobs never clobber each other.
 # Zeek run dirs use this window when saved data is not preserved. Carved run
-# dirs use CARVED_TTL_DAYS_DEFAULT / PCAP_HUNTER_CARVED_TTL_DAYS instead.
+# dirs use the shared carved TTL (new variable, then legacy API artifact TTL).
 RUN_DIR_RETENTION_SECONDS = 7 * 24 * 3600  # 7 days
 
 # Hourly API garbage collection. Saved cases default to unlimited retention;

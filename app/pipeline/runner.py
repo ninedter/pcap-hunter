@@ -56,6 +56,7 @@ from app.pipeline.zeek import (
     run_zeek,
 )
 from app.threat_intel.attack_mapping import ATTACKMapper
+from app.utils.retention import carved_ttl_days
 from app.utils.string_utils import uniq_sorted
 
 logger = logging.getLogger(__name__)
@@ -114,15 +115,7 @@ def _prune_stale_run_dirs(base_dir: pathlib.Path, max_age_seconds: float) -> Non
 
 def _carved_run_retention_seconds() -> int:
     """Resolve carved run-dir expiry with the same zero/invalid semantics as API GC."""
-    raw = os.getenv("PCAP_HUNTER_CARVED_TTL_DAYS", str(C.CARVED_TTL_DAYS_DEFAULT))
-    try:
-        days = int(raw)
-    except ValueError:
-        days = -1
-    if days < 0:
-        logger.warning("Invalid PCAP_HUNTER_CARVED_TTL_DAYS; preserving carved run directories")
-        return 0
-    return days * 24 * 3600
+    return carved_ttl_days() * 24 * 3600
 
 
 @dataclass

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -84,3 +86,119 @@ def test_unreadable_legacy_osint_rolls_back_migration(tmp_path):
     with repo._get_conn() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
         assert conn.execute("SELECT osint_json FROM analyses WHERE id='legacy-analysis'").fetchone()[0] == original
+
+
+def test_completed_migration_does_not_wait_for_another_writer(tmp_path, monkeypatch):
+    db_path = tmp_path / "cases.db"
+    repo = CaseRepository(db_path=str(db_path))
+    writer = repo._get_conn()
+    writer.execute("BEGIN IMMEDIATE")
+    original_get_conn = CaseRepository._get_conn
+
+    def short_timeout_connection(self):
+        conn = sqlite3.connect(str(self._db_path), timeout=0.1)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=100")
+        return conn
+
+    monkeypatch.setattr(CaseRepository, "_get_conn", short_timeout_connection)
+    try:
+        CaseRepository(db_path=str(db_path))
+    finally:
+        writer.rollback()
+        writer.close()
+        monkeypatch.setattr(CaseRepository, "_get_conn", original_get_conn)
+
+
+def test_legacy_redaction_commits_bounded_batches_and_resumes(tmp_path):
+    db_path = tmp_path / "cases.db"
+    repo = CaseRepository(db_path=str(db_path))
+    repo.create_case(Case(id="large-legacy", title="large legacy table"))
+    leaked = repo._compress_json({"_error": _LEAKED_ERROR})
+    with repo._get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO analyses (id, case_id, pcap_path, osint_json) VALUES (?,?,?,?)",
+            [(f"legacy-{index:04}", "large-legacy", "capture.pcap", leaked) for index in range(450)],
+        )
+        conn.execute("UPDATE analyses SET osint_json=? WHERE id='legacy-0400'", (b"invalid-json",))
+        conn.execute("PRAGMA user_version=0")
+
+    with pytest.raises(ValueError, match="Stored OSINT data is unreadable"):
+        CaseRepository(db_path=str(db_path))
+
+    with repo._get_conn() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert conn.execute("SELECT last_rowid FROM osint_redaction_progress").fetchone()[0] == 400
+        first = repo._decompress_json(
+            conn.execute("SELECT osint_json FROM analyses WHERE id='legacy-0000'").fetchone()[0]
+        )
+        assert "SECRET" not in first["_error"]
+        conn.execute("UPDATE analyses SET osint_json=? WHERE id='legacy-0400'", (leaked,))
+
+    CaseRepository(db_path=str(db_path))
+    with repo._get_conn() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT last_rowid FROM osint_redaction_progress").fetchone()[0] == 450
+        rows = conn.execute("SELECT osint_json FROM analyses").fetchall()
+    assert len(rows) == 450
+    assert all("SECRET" not in repo._decompress_json(row[0])["_error"] for row in rows)
+
+
+def test_legacy_redaction_allows_writer_while_processing_blob(tmp_path, monkeypatch):
+    from app.database import repository
+
+    db_path = tmp_path / "cases.db"
+    repo = CaseRepository(db_path=str(db_path))
+    _seed_legacy_row(repo)
+    with repo._get_conn() as conn:
+        conn.execute("PRAGMA user_version=0")
+
+    original_redact = repository._redact_stored_osint
+    wrote = False
+
+    def redact_with_writer(value):
+        nonlocal wrote
+        if not wrote:
+            wrote = True
+            with sqlite3.connect(str(db_path), timeout=0.1) as writer:
+                writer.execute("UPDATE cases SET title='concurrent writer' WHERE id='legacy-osint'")
+        return original_redact(value)
+
+    monkeypatch.setattr(repository, "_redact_stored_osint", redact_with_writer)
+    CaseRepository(db_path=str(db_path))
+    assert wrote
+    assert repo.get_case("legacy-osint").title == "concurrent writer"
+
+
+def test_legacy_redaction_retries_blob_changed_during_processing(tmp_path, monkeypatch):
+    from app.database import repository
+
+    db_path = tmp_path / "cases.db"
+    repo = CaseRepository(db_path=str(db_path))
+    repo.create_case(Case(id="race", title="changed osint"))
+    repo.save_analysis(Analysis(id="race-analysis", case_id="race", pcap_path="capture.pcap", osint={"_error": "safe"}))
+    with repo._get_conn() as conn:
+        conn.execute("PRAGMA user_version=0")
+
+    original_redact = repository._redact_stored_osint
+    replaced = False
+
+    def replace_blob_while_processing(value):
+        nonlocal replaced
+        if not replaced:
+            replaced = True
+            with sqlite3.connect(str(db_path), timeout=0.1) as writer:
+                writer.execute(
+                    "UPDATE analyses SET osint_json=? WHERE id='race-analysis'",
+                    (repo._compress_json({"_error": _LEAKED_ERROR}),),
+                )
+        return original_redact(value)
+
+    monkeypatch.setattr(repository, "_redact_stored_osint", replace_blob_while_processing)
+    CaseRepository(db_path=str(db_path))
+    with repo._get_conn() as conn:
+        stored = repo._decompress_json(
+            conn.execute("SELECT osint_json FROM analyses WHERE id='race-analysis'").fetchone()[0]
+        )
+    assert replaced
+    assert "SECRET" not in stored["_error"]

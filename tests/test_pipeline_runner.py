@@ -616,6 +616,32 @@ def test_run_pipeline_carved_run_dirs_follow_carved_ttl(monkeypatch, tmp_path):
     assert forever.exists()
 
 
+def test_run_pipeline_carved_run_dirs_use_legacy_artifact_ttl(monkeypatch, tmp_path):
+    """Existing API artifact TTL installs control carve pruning without the new variable."""
+    import os
+    import time
+
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    _stub_stage_dirs(monkeypatch, tmp_path)
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"")
+    carved = tmp_path / "carved" / "old_run"
+    carved.mkdir()
+    old = time.time() - 31 * 24 * 3600
+    os.utime(carved, (old, old))
+    monkeypatch.delenv("PCAP_HUNTER_CARVED_TTL_DAYS", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "0")
+
+    run_pipeline(str(pcap), "keep_legacy", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert carved.exists()
+
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "7")
+    run_pipeline(str(pcap), "prune_legacy", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert not carved.exists()
+
+
 def test_run_pipeline_parallel_pyshark_zeek():
     """When both PyShark and Zeek are enabled, they run concurrently via ThreadPoolExecutor.
 

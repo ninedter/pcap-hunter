@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -112,7 +113,7 @@ def test_gc_deletes_old_job_rows(tmp_path):
     assert repo.get_job(job_id) is None
 
 
-def test_gc_removes_old_run_dirs_keeps_fresh(tmp_path):
+def test_gc_removes_old_run_dirs_keeps_fresh(tmp_path, monkeypatch):
     """Carve output lives in per-run subdirs (data/carved/<run_id>/) — GC must
     remove expired top-level directories, not only loose files."""
     artifacts = tmp_path / "artifacts"
@@ -130,6 +131,7 @@ def test_gc_removes_old_run_dirs_keeps_fresh(tmp_path):
 
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     settings = _settings(tmp_path)
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "2")
 
     stats = gc_sweep(repo=repo, settings=settings, uploads_dir=tmp_path / "uploads", artifacts_dir=artifacts)
     assert stats["artifacts_deleted"] == 1
@@ -413,6 +415,163 @@ def test_gc_compares_recent_utc_analysis_against_utc_cutoff(tmp_path, monkeypatc
 
     assert stats["cases_deleted"] == 0
     assert repo.get_case(case_id) is not None
+
+
+def test_gc_keeps_case_after_report_rewrite(tmp_path, monkeypatch):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    case_id = repo.create_case(Case(title="rewritten report"))
+    old = datetime.now(timezone.utc) - timedelta(days=10)
+    analysis = Analysis(id="report-rewrite", case_id=case_id, pcap_path="capture.pcap", analyzed_at=old, report="old")
+    repo.save_analysis(analysis)
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old.isoformat(), case_id))
+    repo.save_analysis(replace(analysis, report="rewritten today"))
+    with repo._get_conn() as conn:
+        assert conn.execute("SELECT report_updated_at FROM analyses WHERE id=?", (analysis.id,)).fetchone()[0]
+    monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "1")
+
+    stats = gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", tmp_path / "carved")
+
+    assert stats["cases_deleted"] == 0
+    assert repo.get_case(case_id) is not None
+
+
+@pytest.mark.parametrize("fresh_activity", ["case", "analysis", "note", "report", "job"])
+def test_gc_rechecks_case_after_second_connection_writes(tmp_path, monkeypatch, fresh_activity):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    case_id = repo.create_case(Case(title="concurrent work"))
+    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old, case_id))
+        if fresh_activity == "report":
+            conn.execute(
+                "INSERT INTO analyses (id, case_id, pcap_path, analyzed_at) VALUES (?,?,?,?)",
+                ("old-analysis", case_id, "capture.pcap", old),
+            )
+
+    original_get_conn = repo._get_conn
+    interleaved = False
+
+    class CandidateConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def close(self):
+            self.conn.close()
+            writer = original_get_conn()
+            try:
+                if fresh_activity == "case":
+                    writer.execute("UPDATE cases SET updated_at=? WHERE id=?", (now, case_id))
+                elif fresh_activity == "analysis":
+                    writer.execute(
+                        "INSERT INTO analyses (id, case_id, pcap_path, analyzed_at) VALUES (?,?,?,?)",
+                        ("new-analysis", case_id, "capture.pcap", now),
+                    )
+                elif fresh_activity == "note":
+                    writer.execute(
+                        "INSERT INTO notes (case_id, content, created_at) VALUES (?,?,?)", (case_id, "new", now)
+                    )
+                elif fresh_activity == "report":
+                    writer.execute("UPDATE analyses SET report_updated_at=? WHERE id='old-analysis'", (now,))
+                else:
+                    writer.execute(
+                        "INSERT INTO jobs (id, case_id, pcap_path, status) VALUES (?,?,?,?)",
+                        ("active", case_id, "capture.pcap", "queued"),
+                    )
+                writer.commit()
+            finally:
+                writer.close()
+
+    def interleaving_get_conn():
+        nonlocal interleaved
+        conn = original_get_conn()
+        if not interleaved:
+            interleaved = True
+            return CandidateConnection(conn)
+        return conn
+
+    monkeypatch.setattr(repo, "_get_conn", interleaving_get_conn)
+    assert gc._gc_old_cases(repo, 1) == 0
+    assert repo.get_case(case_id) is not None
+
+
+def test_gc_checks_and_deletes_under_one_writer_lock(tmp_path, monkeypatch):
+    db_path = tmp_path / "t.db"
+    repo = CaseRepository(db_path=str(db_path))
+    case_id = repo.create_case(Case(title="expired"))
+    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old, case_id))
+    original_delete_rows = repo._delete_case_rows
+    lock_observed = False
+
+    def delete_with_competing_writer(conn, selected_id):
+        nonlocal lock_observed
+        with sqlite3.connect(str(db_path), timeout=0.1) as writer:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                writer.execute("UPDATE cases SET title='late edit' WHERE id=?", (selected_id,))
+            lock_observed = True
+        return original_delete_rows(conn, selected_id)
+
+    monkeypatch.setattr(repo, "_delete_case_rows", delete_with_competing_writer)
+    assert gc._gc_old_cases(repo, 1) == 1
+    assert lock_observed
+    assert repo.get_case(case_id) is None
+
+
+def test_gc_normalizes_utc_report_rewrite_on_utc_plus_eight_host(tmp_path, monkeypatch):
+    utc_now = datetime.now(timezone.utc)
+
+    class UTCPlusEightClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return (utc_now + timedelta(hours=8)).replace(tzinfo=None)
+            return utc_now.astimezone(tz)
+
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    case_id = repo.create_case(Case(title="recent UTC report"))
+    old = utc_now - timedelta(days=3)
+    analysis_id = repo.save_analysis(Analysis(case_id=case_id, pcap_path="capture.pcap", analyzed_at=old))
+    old_local = (old + timedelta(hours=8)).replace(tzinfo=None)
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old_local.isoformat(), case_id))
+        conn.execute(
+            "UPDATE analyses SET report_updated_at=? WHERE id=?",
+            ((utc_now - timedelta(hours=19)).isoformat(), analysis_id),
+        )
+    monkeypatch.setattr(gc, "datetime", UTCPlusEightClock)
+    assert gc._gc_old_cases(repo, 1) == 0
+    assert repo.get_case(case_id) is not None
+
+
+def test_gc_legacy_artifact_ttl_matches_runner_pruning(tmp_path, monkeypatch):
+    from app.pipeline.runner import _carved_run_retention_seconds, _prune_stale_run_dirs
+
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    carved = tmp_path / "carved"
+    carved.mkdir()
+    old_run = carved / "old-run"
+    old_run.mkdir()
+    old = (datetime.now(timezone.utc) - timedelta(days=31)).timestamp()
+    os.utime(old_run, (old, old))
+    monkeypatch.delenv("PCAP_HUNTER_CARVED_TTL_DAYS", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "0")
+
+    stats = gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", carved)
+    if _carved_run_retention_seconds():
+        _prune_stale_run_dirs(carved, _carved_run_retention_seconds())
+    assert stats["artifacts_deleted"] == 0
+    assert old_run.exists()
+
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "7")
+    stats = gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", carved)
+    assert stats["artifacts_deleted"] == 1
+    assert not old_run.exists()
 
 
 def test_api_gc_loop_still_sweeps_raw_files_when_cases_are_preserved(tmp_path, monkeypatch):

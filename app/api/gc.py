@@ -13,6 +13,7 @@ from app import config as C
 from app.api.feed import parse_feed_timestamp
 from app.api.settings import APISettings
 from app.database.repository import CaseRepository
+from app.utils.retention import carved_ttl_days
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +34,7 @@ def gc_sweep(
     capture_ttl = _retention_days(
         "PCAP_HUNTER_CAPTURE_TTL_DAYS", getattr(settings, "pcap_ttl_days", C.CAPTURE_TTL_DAYS_DEFAULT)
     )
-    carved_ttl = _retention_days(
-        "PCAP_HUNTER_CARVED_TTL_DAYS", getattr(settings, "artifact_ttl_days", C.CARVED_TTL_DAYS_DEFAULT)
-    )
+    carved_ttl = carved_ttl_days()
     cases_deleted = 0 if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1" else _gc_old_cases(repo, case_ttl)
     protected_uploads = _active_capture_entries(repo, uploads_dir) if capture_ttl else None
     pcaps_deleted = _gc_files(uploads_dir, capture_ttl, protected=protected_uploads)
@@ -72,6 +71,19 @@ def _retention_days(env_name: str, default: int) -> int:
     return days
 
 
+_CASE_EXPIRY_PREDICATE = """ph_gc_epoch(c.updated_at) < ?
+    AND NOT EXISTS (SELECT 1 FROM analyses a WHERE a.case_id=c.id
+                    AND (ph_gc_epoch(a.analyzed_at) IS NULL OR ph_gc_epoch(a.analyzed_at) >= ?
+                         OR (a.report_updated_at IS NOT NULL
+                             AND (ph_gc_epoch(a.report_updated_at) IS NULL
+                                  OR ph_gc_epoch(a.report_updated_at) >= ?))))
+    AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.case_id=c.id
+                    AND (ph_gc_epoch(COALESCE(n.updated_at,n.created_at)) IS NULL
+                         OR ph_gc_epoch(COALESCE(n.updated_at,n.created_at)) >= ?))
+    AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.case_id=c.id
+                    AND j.status IN ('queued','running'))"""
+
+
 def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
     """Delete expired saved cases after excluding recently active work."""
     if ttl_days == 0:
@@ -81,20 +93,38 @@ def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
     try:
         conn.create_function("ph_gc_epoch", 1, _stored_epoch, deterministic=True)
         rows = conn.execute(
-            """SELECT c.id FROM cases c
-               WHERE ph_gc_epoch(c.updated_at) < ?
-                 AND NOT EXISTS (SELECT 1 FROM analyses a WHERE a.case_id=c.id
-                                 AND (ph_gc_epoch(a.analyzed_at) IS NULL OR ph_gc_epoch(a.analyzed_at) >= ?))
-                 AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.case_id=c.id
-                                 AND (ph_gc_epoch(COALESCE(n.updated_at,n.created_at)) IS NULL
-                                      OR ph_gc_epoch(COALESCE(n.updated_at,n.created_at)) >= ?))
-                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.case_id=c.id
-                                 AND j.status IN ('queued','running'))""",
-            (cutoff, cutoff, cutoff),
+            f"SELECT c.id FROM cases c WHERE {_CASE_EXPIRY_PREDICATE}",
+            (cutoff, cutoff, cutoff, cutoff),
         ).fetchall()
     finally:
         conn.close()
-    return sum(bool(repo.delete_case(row["id"])) for row in rows)
+    if not rows:
+        return 0
+    # Initialize evidence tables before taking a per-case writer lock. The
+    # candidate scan is only an optimization; every decision is rechecked in
+    # the same transaction that removes the case and its related rows.
+    from app.agents.evidence import EvidenceService
+
+    EvidenceService(repo)
+    deleted = 0
+    for row in rows:
+        conn = repo._get_conn()
+        try:
+            conn.create_function("ph_gc_epoch", 1, _stored_epoch, deterministic=True)
+            conn.execute("BEGIN IMMEDIATE")
+            eligible = conn.execute(
+                f"SELECT 1 FROM cases c WHERE c.id=? AND {_CASE_EXPIRY_PREDICATE}",
+                (row["id"], cutoff, cutoff, cutoff, cutoff),
+            ).fetchone()
+            if eligible:
+                deleted += bool(repo._delete_case_rows(conn, row["id"]))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            logger.exception("gc: failed to delete expired case %s", row["id"])
+        finally:
+            conn.close()
+    return deleted
 
 
 def _stored_epoch(value: str | None) -> float | None:

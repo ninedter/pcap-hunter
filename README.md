@@ -560,7 +560,9 @@ category forever. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` keeps saved cases even if
 a case TTL is configured; capture and carved-file cleanup continues. Existing
 `PCAP_HUNTER_API_PCAP_TTL_DAYS` and `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` remain
 fallbacks when the corresponding new variable is unset. Cached PDFs and
-finished jobs retain their existing 30-day defaults.
+finished jobs retain their existing 30-day defaults. The same carved TTL also
+controls pruning when the next carve run starts, including the legacy fallback
+and `0` (no pruning).
 
 ---
 
@@ -638,7 +640,7 @@ Check each provider's terms before use:
 | C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly match list |
 | TShark field-parse limit | 200,000 packets | Deep-parse cap |
 | Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
-| Carved run-dir retention | 30 days | Expired `data/carved/` run dirs are pruned on the next carve run; configurable with `PCAP_HUNTER_CARVED_TTL_DAYS` (`0` keeps them) |
+| Carved run-dir retention | 30 days | Expired `data/carved/` run dirs are pruned on the next carve run; `PCAP_HUNTER_CARVED_TTL_DAYS` overrides legacy `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` (`0` keeps them) |
 | Zeek run-dir retention | 7 days | Expired `data/zeek/` run dirs are pruned on the next Zeek run only without saved-case preservation |
 | Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
 

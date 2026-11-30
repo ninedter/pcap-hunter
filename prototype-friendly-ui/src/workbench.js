@@ -7,6 +7,13 @@ import { parseSettingsSaveResult } from "./settingsFeedback.js";
 
 export { getLlmAuthMode, getLlmFieldKeys };
 
+export function buildSettingsSavePayload(settings) {
+  const payload = { ...settings };
+  delete payload.cfg_zeek_bin;
+  delete payload.cfg_tshark_bin;
+  return payload;
+}
+
 const emptyDashboard = {
   risk: "N/A",
   packets: 0,
@@ -390,7 +397,7 @@ export function useWorkbench() {
       await fetch("/api/ui/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(settings),
+        body: JSON.stringify(buildSettingsSavePayload(settings)),
       }),
     );
     await refresh();

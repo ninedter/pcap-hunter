@@ -5,6 +5,7 @@ import signal
 import subprocess
 import time
 
+from app.security.parser_exec import parser_command
 from app.utils.common import find_bin
 from app.utils.logger import log_runtime_error
 
@@ -54,8 +55,10 @@ class LiveCapture:
         ]
 
         try:
+            argv, env = parser_command(cmd)
             self.process = subprocess.Popen(
-                cmd,
+                argv,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -101,7 +104,8 @@ def list_interfaces() -> list[str]:
         return []
 
     try:
-        result = subprocess.run([tshark_path, "-D"], capture_output=True, text=True, check=True)
+        argv, env = parser_command([tshark_path, "-D"])
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, check=True)
         interfaces = []
         for line in result.stdout.splitlines():
             # Format: 1. en0 (Wi-Fi)

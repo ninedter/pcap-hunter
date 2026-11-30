@@ -336,7 +336,7 @@ Compose 注意事項：
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - UI 與 API 會把大型 multipart 上傳檔暫存到磁碟型具名 volume `pcap-hunter-upload-tmp`，掛載位置為 `/app/upload-tmp`。映像檔先建立僅供 uid 1000 使用的目錄；此 volume 與 `./data` 綁定掛載目錄分開。上傳期間須預留暫存檔及正式儲存檔所需空間。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
 - Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存擷取檔與案件資料的自動清理。已儲存的分析與重新產生的報告仍需讀取 Zeek 的 `ssl.log` 來重建 JA3，因此此設定也會保留每次執行產生的 Zeek log。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 7 天的執行目錄；即使啟用此設定也會清除。未啟用此設定時，過期的 Zeek 目錄也會於下次執行 Zeek 時清除。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。Phase 2 持久化衍生 JA3 資料後，才會恢復清理 Zeek 目錄。
-- 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以存放在同一個 volume 的隨機金鑰檔加密。compose 檔仍固定 `hostname:`，只是為了讓舊版寫入的設定（其金鑰由主機名稱衍生）能在首次啟動時完成轉換。
+- 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
@@ -447,10 +447,11 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 - 預設值位於 `app/config.py`（門檻值、路徑、URL）
 - 持久化設定位於 `~/.pcap_hunter_config.json`（由 `ConfigManager` 管理）
-- API 金鑰以機器衍生的 PBKDF2 金鑰加密儲存
+- API 金鑰以隨機金鑰檔加密儲存；可設定 `PCAP_HUNTER_CONFIG_KEY_FILE` 將金鑰移出設定目錄，並一起備份設定與金鑰
 - 環境變數覆寫：`OTX_KEY`、`VT_KEY`、`SHODAN_KEY` 等
 - LLM 預設值：LM Studio 位於 `http://localhost:1234/v1`
 - YARA 規則：目錄留空時，若 `data/yara_rules/` 存在則自動使用
+- v3 設定 API 會以 HTTP 422 拒絕 `cfg_zeek_bin` 與 `cfg_tshark_bin`；解析器由執行環境自行尋找。舊版 Streamlit 介面仍支援這兩項本機路徑設定。
 
 ### LLM 訂閱模式
 

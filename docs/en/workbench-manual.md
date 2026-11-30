@@ -13,7 +13,7 @@ make docker-up
 # Open http://localhost:8501
 ```
 
-Docker Compose binds the workbench and the separate Integrations API (`http://localhost:8000`) to local loopback. It mounts `./data` at `/app/data`; set `PCAP_HUNTER_DATA_BIND` before starting if you use another host data directory. Saved configuration and its encryption key live together in the `pcap-hunter-home` volume. Keep both when backing up or restoring settings. `make docker-down` stops the services.
+Docker Compose binds the workbench and the separate Integrations API (`http://localhost:8000`) to local loopback. It mounts `./data` at `/app/data`; set `PCAP_HUNTER_DATA_BIND` before starting if you use another host data directory. Saved configuration lives in `pcap-hunter-home`; its encryption key lives in the separate `pcap-hunter-config-keys` volume. Stop both services and preserve both volumes when backing up or restoring settings. `make docker-down` stops the services.
 
 For host development with Python 3.13, the application dependencies, Node.js/npm, and native tools installed, use `make run-web`. It builds and serves the same React workbench at `127.0.0.1:8501`. `make run` starts the older Streamlit UI. See the [README installation guide](../../README.md#installation) for setup details.
 
@@ -99,7 +99,7 @@ For OpenAI or Anthropic, **Subscription** uses your own signed-in `codex` or `cl
 
 ### OSINT and YARA
 
-In **Settings → Threat intelligence**, enter keys for any of VirusTotal, AbuseIPDB, GreyNoise, OTX, or Shodan, and choose how many top public IPs to enrich (default 50; `0` means all). Cache can reuse recent results. Save settings before a new run; enrichment can contact external services, and missing provider coverage is distinct from a clean provider result. **Settings → Tools & YARA** shows Zeek/TShark detection, accepts binary-path overrides, and sets a directory scanned recursively for `.yar`/`.yara` rules. A rule match needs a carved file and applicable rules.
+In **Settings → Threat intelligence**, enter keys for any of VirusTotal, AbuseIPDB, GreyNoise, OTX, or Shodan, and choose how many top public IPs to enrich (default 50; `0` means all). Cache can reuse recent results. Save settings before a new run; enrichment can contact external services, and missing provider coverage is distinct from a clean provider result. **Settings → Tools & YARA** shows Zeek/TShark detection and sets a directory scanned recursively for `.yar`/`.yara` rules. A rule match needs a carved file and applicable rules.
 
 ## API keys and agent access
 
@@ -111,7 +111,7 @@ In **Settings → Threat intelligence**, enter keys for any of VirusTotal, Abuse
 
 | Symptom | Check and action |
 | --- | --- |
-| Tool check needed; packet or Zeek stage missing | Open **Settings → Tools & YARA**. Use `make doctor` for a host installation, or the supported Docker image with bundled tools. Confirm the configured binary paths. Review **Coverage & gaps** before interpreting findings. |
+| Tool check needed; packet or Zeek stage missing | Open **Settings → Tools & YARA**. Use `make doctor` for a host installation, or the supported Docker image with bundled tools. Review **Coverage & gaps** before interpreting findings. |
 | Upload rejected | Confirm `.pcap`/`.pcapng`, a nonempty valid capture, browser limits, and free space under the mounted data directory. For a path submission, use an allowed path visible **inside** the container. |
 | Run fails or disk fills | Read the per-file reason in **Analyze → Run queue** and check free space for `./data` (or `PCAP_HUNTER_DATA_BIND`) and Docker storage. Export needed case data before any manual cleanup. |
 | LLM unavailable | Turn off the optional AI report for a deterministic run. For LM Studio, start its server and verify the Docker host URL; for a cloud key check endpoint/model/key; for subscription mode start the host bridge and use **Check subscription**. |

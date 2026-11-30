@@ -13,7 +13,7 @@ make docker-up
 # 開啟 http://localhost:8501
 ```
 
-Docker Compose 將工作台及獨立的整合 API（`http://localhost:8000`）繫結在本機 loopback 位址。主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。保存的設定及其加密金鑰一起存放在 `pcap-hunter-home` volume，備份或還原時必須一併保留。`make docker-down` 會停止服務。
+Docker Compose 將工作台及獨立的整合 API（`http://localhost:8000`）繫結在本機 loopback 位址。主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。保存的設定存放於 `pcap-hunter-home` volume，加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume。備份或還原前須先停止兩個服務，並保留這兩個 volume。`make docker-down` 會停止服務。
 
 若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台。`make run` 啟動的是舊版 Streamlit 介面。安裝細節請參閱 [README](../../README.md#installation)。
 
@@ -99,7 +99,7 @@ OpenAI 與 Anthropic 的 **Subscription** 模式使用您已登入的 `codex` �
 
 ### OSINT 與 YARA
 
-在 **Settings → Threat intelligence**，可填入 VirusTotal、AbuseIPDB、GreyNoise、OTX 或 Shodan 的金鑰，並設定要查詢的熱門公開 IP 數量（預設 50；`0` 代表全部）。快取可以重用近期結果。新分析開始前請先保存設定；情資查詢可能連線到外部服務，缺少供應商涵蓋範圍不等於供應商回報無異常。**Settings → Tools & YARA** 顯示 Zeek／TShark 偵測狀態，可覆寫執行檔路徑，也可指定遞迴掃描 `.yar`／`.yara` 規則的目錄。規則比對需要擷取出的檔案及適用規則。
+在 **Settings → Threat intelligence**，可填入 VirusTotal、AbuseIPDB、GreyNoise、OTX 或 Shodan 的金鑰，並設定要查詢的熱門公開 IP 數量（預設 50；`0` 代表全部）。快取可以重用近期結果。新分析開始前請先保存設定；情資查詢可能連線到外部服務，缺少供應商涵蓋範圍不等於供應商回報無異常。**Settings → Tools & YARA** 顯示 Zeek／TShark 偵測狀態，也可指定遞迴掃描 `.yar`／`.yara` 規則的目錄。規則比對需要擷取出的檔案及適用規則。
 
 ## API 金鑰與代理程式存取
 
@@ -111,7 +111,7 @@ OpenAI 與 Anthropic 的 **Subscription** 模式使用您已登入的 `codex` �
 
 | 現象 | 檢查與處理方式 |
 | --- | --- |
-| 顯示 Tool check needed，或缺少封包／Zeek 階段 | 開啟 **Settings → Tools & YARA**。主機安裝可執行 `make doctor`，或使用內含工具的受支援 Docker 映像檔。確認執行檔路徑，並在解讀結果前檢查 **Coverage & gaps**。 |
+| 顯示 Tool check needed，或缺少封包／Zeek 階段 | 開啟 **Settings → Tools & YARA**。主機安裝可執行 `make doctor`，或使用內含工具的受支援 Docker 映像檔。解讀結果前請檢查 **Coverage & gaps**。 |
 | 上傳遭到拒絕 | 確認副檔名為 `.pcap`／`.pcapng`、檔案非空且格式有效、未超過瀏覽器限制，並確認掛載資料目錄有可用空間。使用路徑提交時，必須是容器**內部**可見且允許的路徑。 |
 | 工作失敗或磁碟空間不足 | 查看 **Analyze → Run queue** 的個別失敗原因，並檢查 `./data`（或 `PCAP_HUNTER_DATA_BIND`）與 Docker 儲存空間。手動清理前，先匯出需要保留的案件資料。 |
 | 無法連接 LLM | 可先關閉選用的 AI 報告，執行確定性的分析。LM Studio 須啟動伺服器並核對 Docker 主機 URL；雲端服務須核對端點、模型與金鑰；訂閱模式須啟動主機橋接程式並使用 **Check subscription**。 |

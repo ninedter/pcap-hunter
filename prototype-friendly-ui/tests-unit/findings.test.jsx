@@ -8,6 +8,7 @@ describe("findings verdict", () => {
   it("states the high-risk verdict and the stages an offline run skipped", async () => {
     const { user } = await renderWorkbench(completedAnalysis());
     await user.click(screen.getByRole("button", { name: "Findings" }));
+    await screen.findByRole("heading", { level: 1, name: "Findings" }, { timeout: 5_000 });
 
     const heading = await screen.findByRole("heading", {
       level: 2,

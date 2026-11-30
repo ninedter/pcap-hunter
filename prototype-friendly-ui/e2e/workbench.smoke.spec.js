@@ -18,7 +18,7 @@ test.describe("workbench smokes", () => {
     await expect(page.getByRole("heading", { level: 1, name: "Analyze" })).toBeVisible();
     await expect(page.getByText("Ready to analyze")).toBeVisible();
     await expect(page.getByRole("navigation", { name: "Primary navigation" })).toBeVisible();
-    await expectNoSeriousAxeViolations(page, "bootstrap");
+    await expectNoSeriousAxeViolations(page, "analyze");
   });
 
   test("uploading tiny.pcap reaches a completed analysis", async ({ page }) => {
@@ -94,15 +94,13 @@ async function expectSavedEvidence(page, response) {
   const raw = await response.text();
   expect(response.ok(), raw).toBeTruthy();
   const body = JSON.parse(raw);
+  // tiny.pcap has parsed traffic and produces saved evidence with or without Zeek.
+  expect(body.total_matching, "tiny.pcap must have saved evidence").toBeGreaterThan(0);
+  expect(body.items.length, "tiny.pcap must return a nonempty evidence page").toBeGreaterThan(0);
   const label = await page.evaluate(({ total, count }) => {
-    const shown = Number(total ?? 0);
-    return `${shown.toLocaleString()} matching records · ${count} on this page`;
-  }, { total: body.total_matching, count: Array.isArray(body.items) ? body.items.length : 0 });
+    return `${total.toLocaleString()} matching records · ${count} on this page`;
+  }, { total: body.total_matching, count: body.items.length });
   await expect(page.getByText(label)).toBeVisible();
-  if (!body.items?.length) {
-    await expect(page.getByText("No matching saved records.")).toBeVisible();
-    return;
-  }
   const value = String(body.items[0].value);
   await expect(page.getByRole("button", { name: new RegExp(escapeRegExp(value)) }).first()).toBeVisible();
 }
@@ -113,12 +111,15 @@ function escapeRegExp(value) {
 
 async function expectNoSeriousAxeViolations(page, label) {
   const results = await new AxeBuilder({ page }).analyze();
-  const blocking = results.violations.flatMap((violation) => {
-    const serious = violation.impact === "serious" || violation.impact === "critical";
-    if (!serious) return [];
-    const nodes = violation.nodes.filter((node) => !allowlistedContrastNode(violation, node));
-    return nodes.length ? [{ ...violation, nodes }] : [];
-  });
+  const blocking = [];
+  for (const violation of results.violations) {
+    if (violation.impact !== "serious" && violation.impact !== "critical") continue;
+    const nodes = [];
+    for (const node of violation.nodes) {
+      if (!await allowlistedContrastNode(violation, node, label, page)) nodes.push(node);
+    }
+    if (nodes.length) blocking.push({ ...violation, nodes });
+  }
   const detail = blocking.map((violation) => {
     const nodes = violation.nodes.slice(0, 8).map((node) => {
       const fingerprint = contrastFingerprint(node);

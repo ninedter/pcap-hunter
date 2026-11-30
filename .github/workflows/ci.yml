@@ -373,6 +373,12 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Set up Node 22 with npm cache
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: prototype-friendly-ui/package-lock.json
       - name: Build the workbench bundle
         working-directory: prototype-friendly-ui
         run: |
@@ -411,5 +417,6 @@ jobs:
         with:
           name: web-e2e-report
           path: prototype-friendly-ui/e2e/.output/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14

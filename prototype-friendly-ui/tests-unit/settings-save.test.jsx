@@ -34,8 +34,19 @@ describe("settings save", () => {
           errors: [{ field: "cfg_osint_top_ips", message: "must be between 0 and 1000" }],
         }, 422);
       }
-      const hostChanged = originOf(body.cfg_llm_endpoint) !== originOf(SAVED_ENDPOINT);
-      if (hostChanged && bootstrap.config.configured_providers.cfg_openai_key) {
+      const { config } = bootstrap;
+      const hostChanged = originOf(body.cfg_llm_endpoint) !== originOf(config.cfg_llm_endpoint);
+      const keyCleared = hostChanged && config.configured_providers.cfg_openai_key;
+      bootstrap.config = {
+        ...config,
+        cfg_llm_endpoint: body.cfg_llm_endpoint,
+        cfg_osint_top_ips: topIps,
+        configured_providers: {
+          ...config.configured_providers,
+          cfg_openai_key: keyCleared ? false : config.configured_providers.cfg_openai_key,
+        },
+      };
+      if (keyCleared) {
         return jsonResponse({ saved: true, cleared_keys: ["cfg_openai_key"], notice: CLEARED_NOTICE });
       }
       return jsonResponse({ saved: true, cleared_keys: [], notice: "" });
@@ -44,6 +55,7 @@ describe("settings save", () => {
     await user.click(screen.getByRole("button", { name: "Open settings" }));
     await screen.findByRole("heading", { name: "Settings" });
     expect(screen.getByRole("heading", { name: "LLM & reports" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Configured · enter a new value to replace")).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: /Threat intelligence/ }));
     const topIps = screen.getByRole("spinbutton", { name: /Top public IPs to enrich/ });
@@ -71,6 +83,11 @@ describe("settings save", () => {
     expect(screen.getByText(CLEARED_NOTICE)).toBeVisible();
     expect(screen.getByText(CLEARED_KEY_MESSAGE)).toBeVisible();
     expect(screen.getByRole("heading", { name: "LLM & reports" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Paste API key")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Load saved" }));
+    expect(screen.getByRole("textbox", { name: "OpenAI-compatible base URL" })).toHaveValue(NEW_ENDPOINT);
+    await user.click(screen.getByRole("button", { name: /Threat intelligence/ }));
+    expect(screen.getByRole("spinbutton", { name: /Top public IPs to enrich/ })).toHaveValue(CORRECTED_TOP_IPS);
 
     expect(bodies).toHaveLength(2);
     expect(bodies[0].cfg_osint_top_ips).toBe(INVALID_TOP_IPS);

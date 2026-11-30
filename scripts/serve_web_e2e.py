@@ -1,11 +1,8 @@
 """Serve the production workbench for Playwright from an isolated copy.
 
-The runner owns ``PCAP_HUNTER_E2E_ROOT`` and deletes it when the run ends.
-This process copies ``app`` into that root, serves the built bundle from the
-copy, and clears every storage override named in ``DataPaths`` before FastAPI
-is imported. A developer shell that points ``PCAP_HUNTER_API_DB_PATH`` (or an
-upload, artifact, or report directory) at a real deployment cannot be reused
-by the smoke.
+The server creates a fresh runtime under the runner's scratch directory and
+serves the built bundle from an isolated copy of the app. It clears inherited
+storage and config key overrides before importing FastAPI.
 
 ``app.config`` resolves data paths at import time and caches them, so the
 environment and working directory are set before that import. The queue starts
@@ -19,11 +16,15 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sys
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
+from types import FrameType
 
 _ENV_KEY = re.compile(r"PCAP_HUNTER_[A-Z0-9_]+\Z")
+_CONFIG_KEY_OVERRIDES = ("PCAP_HUNTER_CONFIG_KEY", "PCAP_HUNTER_CONFIG_KEY_FILE")
 
 logger = logging.getLogger("pcap_hunter.serve_web_e2e")
 
@@ -59,13 +60,13 @@ def isolated_environment(
     source: str,
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Copy ``base_env`` with every DataPaths storage override removed.
+    """Copy ``base_env`` with storage and configuration key overrides removed.
 
     ``PCAP_HUNTER_DATA_DIR`` is then set to ``runtime_root / data``. Home and
     the egress policy are pinned so the smoke cannot use the parent shell.
 
     Args:
-        runtime_root: Directory the runner created and will delete.
+        runtime_root: Fresh directory used by this server.
         source: Text of ``app/services/paths.py``.
         base_env: Environment to copy. Defaults to the current process.
 
@@ -73,10 +74,12 @@ def isolated_environment(
         Environment mapping safe to apply before importing the application.
     """
     env = dict(os.environ if base_env is None else base_env)
-    for key in storage_override_keys(source):
+    for key in (*storage_override_keys(source), *_CONFIG_KEY_OVERRIDES):
         env.pop(key, None)
     env["PCAP_HUNTER_DATA_DIR"] = str(runtime_root / "data")
     env["HOME"] = str(runtime_root / "home")
+    if os.name == "nt":
+        env["USERPROFILE"] = env["HOME"]
     env["PCAP_HUNTER_EGRESS_POLICY"] = "offline"
     env["PCAP_HUNTER_API_WORKERS"] = "1"
     return env
@@ -86,7 +89,7 @@ def apply_isolated_environment(runtime_root: Path, source: str | None = None) ->
     """Apply :func:`isolated_environment` to this process.
 
     Args:
-        runtime_root: Directory the runner created and will delete.
+        runtime_root: Fresh directory used by this server.
         source: DataPaths source. Defaults to the worktree file.
 
     Returns:
@@ -94,29 +97,31 @@ def apply_isolated_environment(runtime_root: Path, source: str | None = None) ->
     """
     text = source if source is not None else _PATHS_SOURCE.read_text(encoding="utf-8")
     env = isolated_environment(runtime_root, text)
-    for key in storage_override_keys(text):
+    for key in os.environ.keys() - env.keys():
         os.environ.pop(key, None)
     for key in ("PCAP_HUNTER_DATA_DIR", "HOME", "PCAP_HUNTER_EGRESS_POLICY", "PCAP_HUNTER_API_WORKERS"):
         os.environ[key] = env[key]
+    if os.name == "nt":
+        os.environ["USERPROFILE"] = env["USERPROFILE"]
     (runtime_root / "data").mkdir(parents=True, exist_ok=True)
     (runtime_root / "home").mkdir(parents=True, exist_ok=True)
     return env
 
 
 def install_isolated_app(repo_root: Path, runtime_root: Path, dist_index: Path | None = None) -> None:
-    """Copy the application into ``runtime_root`` and overlay the built bundle.
+    """Copy the application and built bundle into an empty runtime.
 
     The copy does not include the worktree ``data`` directory. It does include
     ``config/detection-profiles``, which the isolated application loads from
-    its own tree, and it replaces ``app/web/static`` so a developer's currently
-    served files stay untouched.
+    its own tree. Only the newly built bundle is installed in ``app/web/static``.
 
     Args:
         repo_root: Checkout that contains ``app`` and the frontend bundle.
-        runtime_root: Empty directory owned by the test runner.
+        runtime_root: Fresh directory used by this server.
         dist_index: Built ``index.html``. Defaults to this checkout's bundle.
 
     Raises:
+        FileExistsError: The runtime is already populated.
         SystemExit: The production bundle has not been built.
     """
     index = (
@@ -128,47 +133,23 @@ def install_isolated_app(repo_root: Path, runtime_root: Path, dist_index: Path |
             index,
         )
         raise SystemExit(1)
+    if any(runtime_root.iterdir()):
+        raise FileExistsError(f"Smoke runtime must be empty: {runtime_root}")
+
+    source_app = repo_root / "app"
     target_app = runtime_root / "app"
-    if target_app.exists():
-        shutil.rmtree(target_app)
-    shutil.copytree(
-        repo_root / "app",
-        target_app,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        symlinks=False,
-    )
-    static_dir = target_app / "web" / "static"
-    if static_dir.exists():
-        shutil.rmtree(static_dir)
-    shutil.copytree(index.parent, static_dir)
-    _install_detection_profiles(repo_root, runtime_root)
-    nested_data = runtime_root / "data"
-    if nested_data.exists():
-        for child in nested_data.iterdir():
-            if child.is_symlink() or child.is_file():
-                child.unlink()
-            else:
-                shutil.rmtree(child)
+    ignore_caches = shutil.ignore_patterns("__pycache__", "*.pyc")
 
+    def ignore_app_files(directory: str, names: list[str]) -> set[str]:
+        ignored = ignore_caches(directory, names)
+        if Path(directory) == source_app / "web":
+            ignored.add("static")
+        return ignored
 
-def _install_detection_profiles(repo_root: Path, runtime_root: Path) -> None:
-    """Copy detector profiles next to the isolated application.
-
-    ``load_detection_profile`` reads ``<app parent>/config/detection-profiles``.
-    The parent of the copied package is the runtime root, so the worktree file
-    is not visible after the server changes directory.
-
-    Args:
-        repo_root: Checkout that contains ``config/detection-profiles``.
-        runtime_root: Directory that will contain the copied ``app`` package.
-    """
-    source = repo_root / "config" / "detection-profiles"
-    target = runtime_root / "config" / "detection-profiles"
-    if target.exists():
-        shutil.rmtree(target)
-    if not source.is_dir():
-        return
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), symlinks=False)
+    shutil.copytree(source_app, target_app, ignore=ignore_app_files)
+    shutil.copytree(index.parent, target_app / "web" / "static")
+    profiles = Path("config/detection-profiles")
+    shutil.copytree(repo_root / profiles, runtime_root / profiles)
 
 
 def assert_loaded_paths_are_isolated(runtime_root: Path) -> None:
@@ -223,18 +204,20 @@ def free_loopback_port() -> int:
 def main() -> None:
     """Start the loopback workbench used by ``npm run test:e2e``."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    raw_root = os.environ.get("PCAP_HUNTER_E2E_ROOT")
-    if not raw_root:
-        logger.error("PCAP_HUNTER_E2E_ROOT is not set. The Playwright runner must own the temporary directory.")
-        raise SystemExit(1)
-    runtime_root = Path(raw_root).resolve()
-    if not runtime_root.is_dir():
-        logger.error("PCAP_HUNTER_E2E_ROOT does not exist: %s", runtime_root)
-        raise SystemExit(1)
-    source = _PATHS_SOURCE.read_text(encoding="utf-8")
-    apply_isolated_environment(runtime_root, source)
+    parent = os.environ.get("PCAP_HUNTER_E2E_ROOT")
+    original_cwd = Path.cwd()
+    with tempfile.TemporaryDirectory(prefix="pcap-hunter-web-", dir=parent) as runtime:
+        try:
+            serve_workbench(Path(runtime).resolve())
+        finally:
+            os.chdir(original_cwd)
+
+
+def serve_workbench(runtime_root: Path) -> None:
+    """Set up and serve a workbench in the fresh scratch directory."""
     logger.info("Using isolated runtime %s", runtime_root)
     install_isolated_app(_REPO_ROOT, runtime_root, _DIST_INDEX)
+    apply_isolated_environment(runtime_root)
     profile = runtime_root / "config" / "detection-profiles" / "default.yaml"
     if not profile.is_file():
         logger.error("Detection profile is missing at %s", profile)
@@ -250,5 +233,12 @@ def main() -> None:
     uvicorn.run("app.web.app:create_app", factory=True, host="127.0.0.1", port=port, log_level="info")
 
 
+def _exit_on_term(signum: int, _frame: FrameType | None) -> None:
+    # Uvicorn re-raises SIGTERM after graceful shutdown. Unwind the temporary
+    # directory context when that happens, including when the helper runs alone.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _exit_on_term)
     main()

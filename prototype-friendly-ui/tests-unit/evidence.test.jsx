@@ -25,7 +25,6 @@ describe("evidence pagination and export", () => {
     URL.revokeObjectURL = () => {};
     HTMLAnchorElement.prototype.click = function recordDownload() {
       if (this.download) downloads.push(this.download);
-      return originalClick.apply(this, arguments);
     };
 
     try {

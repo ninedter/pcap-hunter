@@ -1,13 +1,13 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-
-/** State file lives beside the Playwright output, not inside the cleared results dir. */
-export const STATE_FILE = path.join(here, ".output", "runner-state.json");
+const require = createRequire(import.meta.url);
 
 /**
  * Bind an unused loopback port and release it for the server to claim.
@@ -19,7 +19,9 @@ export const STATE_FILE = path.join(here, ".output", "runner-state.json");
 export async function allocateLoopbackPort(preferred) {
   if (preferred !== undefined && preferred !== null && String(preferred) !== "") {
     const candidate = Number(preferred);
-    if (Number.isInteger(candidate) && candidate > 0 && (await canBind(candidate))) return String(candidate);
+    if (Number.isInteger(candidate) && candidate > 0 && candidate <= 65535 && (await canBind(candidate))) {
+      return String(candidate);
+    }
   }
   const server = net.createServer();
   await new Promise((resolve, reject) => {
@@ -48,51 +50,49 @@ function canBind(port) {
 }
 
 /**
- * Choose the port and temporary root for one Playwright run.
- * An explicit port and root from the environment are not deleted afterwards.
+ * Allocate a runtime owned by this invocation. Only the returned cleanup
+ * function can remove it, and no runtime path is read from the caller.
  *
- * @param {{ env?: NodeJS.ProcessEnv, stateFile?: string }} [options]
+ * @param {string|number|undefined} preferredPort
  */
-export async function prepareRunner(options = {}) {
-  const env = options.env || process.env;
-  const stateFile = options.stateFile || STATE_FILE;
-  if (env.PCAP_HUNTER_E2E_PORT && env.PCAP_HUNTER_E2E_ROOT) {
-    return { port: String(env.PCAP_HUNTER_E2E_PORT), root: env.PCAP_HUNTER_E2E_ROOT, owned: false };
-  }
-  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+export async function prepareRunner(preferredPort) {
+  const port = await allocateLoopbackPort(preferredPort);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pcap-hunter-e2e-"));
+  return { port, root, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+async function main() {
+  const { port, root, cleanup } = await prepareRunner(process.env.PCAP_HUNTER_E2E_PORT);
   try {
-    const fd = fs.openSync(stateFile, "wx");
+    const cli = require.resolve("@playwright/test/cli");
+    const playwright = spawn(process.execPath, [cli, "test", ...process.argv.slice(2)], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      detached: process.platform !== "win32",
+      stdio: "inherit",
+      env: { ...process.env, PCAP_HUNTER_E2E_PORT: port, PCAP_HUNTER_E2E_ROOT: root },
+    });
+    let interruptedBy;
+    // Playwright handles SIGINT by tearing down its web server. Forward TERM
+    // through that same path so the server stops before scratch is removed.
+    const interrupt = (signal) => {
+      interruptedBy ??= signal;
+      playwright.kill("SIGINT");
+    };
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", interrupt);
     try {
-      const port = await allocateLoopbackPort();
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pcap-hunter-e2e-"));
-      const state = { port, root, owned: true };
-      fs.writeFileSync(fd, JSON.stringify(state));
-      return state;
+      const [code, signal] = await once(playwright, "exit");
+      const exitSignal = interruptedBy || signal;
+      process.exitCode = exitSignal ? 128 + os.constants.signals[exitSignal] : code;
     } finally {
-      fs.closeSync(fd);
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", interrupt);
     }
-  } catch (error) {
-    if (error?.code !== "EEXIST") throw error;
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  } finally {
+    cleanup();
   }
 }
 
-/**
- * Delete a runner-owned root. A root supplied by the caller is left in place.
- *
- * @param {{ root?: string, owned?: boolean } | undefined} state
- */
-export function releaseRunner(state) {
-  if (!state?.owned || !state.root) return;
-  fs.rmSync(state.root, { recursive: true, force: true });
-}
-
-/**
- * Read the state file written by {@link prepareRunner}.
- *
- * @param {string} [stateFile]
- */
-export function readRunnerState(stateFile = STATE_FILE) {
-  if (!fs.existsSync(stateFile)) return null;
-  return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }

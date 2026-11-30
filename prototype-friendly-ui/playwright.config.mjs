@@ -1,12 +1,14 @@
+import path from "node:path";
 import { defineConfig } from "@playwright/test";
 
-import { prepareRunner, releaseRunner } from "./e2e/runner.mjs";
-
+const { PCAP_HUNTER_E2E_PORT: port, PCAP_HUNTER_E2E_ROOT: root } = process.env;
 const python = process.env.PCAP_HUNTER_PYTHON || "python3";
-const runner = await prepareRunner();
-if (runner.owned && process.env.TEST_WORKER_INDEX === undefined) {
-  process.once("exit", () => releaseRunner(runner));
+const runId = root ? path.basename(root) : "";
+if (!port || !/^pcap-hunter-e2e-[a-zA-Z0-9]{6}$/.test(runId)) {
+  throw new Error("Use npm run test:e2e to start Playwright with an isolated runtime.");
 }
+const baseURL = `http://127.0.0.1:${port}`;
+const output = `e2e/.output/${runId}`;
 
 export default defineConfig({
   testDir: "e2e",
@@ -14,14 +16,13 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   forbidOnly: Boolean(process.env.CI),
-  outputDir: "e2e/.output/results",
-  globalTeardown: "./e2e/global-teardown.mjs",
+  outputDir: `${output}/results`,
   reporter: [
     ["list"],
-    ["html", { outputFolder: "e2e/.output/html-report", open: "never" }],
+    ["html", { outputFolder: `${output}/html-report`, open: "never" }],
   ],
   use: {
-    baseURL: `http://127.0.0.1:${runner.port}`,
+    baseURL,
     // The app CSP is script-src 'self', which blocks axe from injecting.
     // This is a test-runner setting, not an application change.
     bypassCSP: true,
@@ -30,16 +31,14 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: `${JSON.stringify(python)} scripts/serve_web_e2e.py`,
+    command: process.platform === "win32"
+      ? '"%PCAP_HUNTER_PYTHON%" scripts/serve_web_e2e.py'
+      : 'exec "$PCAP_HUNTER_PYTHON" scripts/serve_web_e2e.py',
     cwd: "..",
     timeout: 120000,
     reuseExistingServer: false,
-    url: `http://127.0.0.1:${runner.port}/healthz`,
+    url: `${baseURL}/healthz`,
     gracefulShutdown: { signal: "SIGTERM", timeout: 5_000 },
-    env: {
-      ...process.env,
-      PCAP_HUNTER_E2E_PORT: runner.port,
-      PCAP_HUNTER_E2E_ROOT: runner.root,
-    },
+    env: { PCAP_HUNTER_PYTHON: python },
   },
 });

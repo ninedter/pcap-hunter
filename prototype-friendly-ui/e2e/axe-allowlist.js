@@ -1,19 +1,9 @@
 /**
- * Serious color-contrast nodes already present in the production UI.
- * A node is ignored only when its axe target and contrast fingerprint both
- * match an entry. Any other serious or critical node fails the smoke.
- *
- * @type {Array<{
- *   id: string,
- *   target: string[],
- *   fgColor: string,
- *   bgColor: string,
- *   contrastRatio: number,
- *   fontSize: string,
- *   fontWeight: string,
- *   reason: string,
- * }>}
+ * Known serious contrast failures in the production UI. An exception requires
+ * the scanned screen, a specific DOM element and the recorded contrast values.
  */
+const SMOKE_SCREENS = ["analyze", "findings", "investigate"];
+
 const MUTED_ON_WHITE = {
   fgColor: "#8b96aa",
   bgColor: "#ffffff",
@@ -22,161 +12,112 @@ const MUTED_ON_WHITE = {
   fontWeight: "normal",
 };
 
-/** Existing --subtle caption. Recorded from the bootstrap axe run. */
-function mutedCaption(target, reason) {
-  return { id: "color-contrast", target, ...MUTED_ON_WHITE, reason };
-}
+const CHART_CAPTION = { ...MUTED_ON_WHITE, fontSize: "9.0pt (12px)" };
 
-export const AXE_ALLOWLIST = [
+const AXE_ALLOWLIST = [
   {
-    id: "color-contrast",
-    target: ['button[aria-current="page"] > span'],
+    screens: SMOKE_SCREENS,
+    selector: 'aside.sidebar nav[aria-label="Primary navigation"] > button[aria-current="page"] > span',
+    texts: ["Analyze", "Findings", "Investigate"],
     fgColor: "#ff2d35",
     bgColor: "#fff7f7",
     contrastRatio: 3.5,
     fontSize: "11.3pt (15px)",
     fontWeight: "normal",
-    reason: "Active navigation label uses the existing --red token on the tinted active background.",
+    reason: "Active navigation label uses the existing red token on the tinted background.",
   },
-  mutedCaption(
-    ["div > small"],
-    "Sidebar version line uses the existing --subtle token on white.",
-  ),
   {
-    id: "color-contrast",
-    target: [".drop-zone > small"],
+    screens: SMOKE_SCREENS,
+    selector: "aside.sidebar > .sidebar-foot > .system-health > div > small",
+    ...MUTED_ON_WHITE,
+    reason: "Sidebar version line uses the existing subtle token on white.",
+  },
+  {
+    screens: ["analyze"],
+    selector: ".analyze-layout > .upload-panel > .drop-zone > small",
     fgColor: "#8b96aa",
     bgColor: "#f9fbfd",
     contrastRatio: 2.87,
     fontSize: "8.3pt (11px)",
     fontWeight: "normal",
-    reason: "Drop-zone size hint uses the existing --subtle token on the drop surface.",
+    reason: "Drop-zone limit hint uses the existing subtle token on the drop surface.",
   },
-  mutedCaption(
-    [".setup-summary > div:nth-child(1) > span"],
-    "Analyze setup caption Profile uses the existing --subtle token on white.",
-  ),
-  mutedCaption(
-    [".setup-summary > div:nth-child(2) > span"],
-    "Analyze setup caption Network policy uses the existing --subtle token on white.",
-  ),
-  mutedCaption(
-    ["div:nth-child(3) > span"],
-    "Analyze setup caption Pipeline uses the existing --subtle token on white.",
-  ),
-  mutedCaption(
-    [".setup-summary > div:nth-child(4) > span"],
-    "Analyze setup caption OSINT uses the existing --subtle token on white.",
-  ),
-  mutedCaption(
-    ["div:nth-child(5) > span"],
-    "Analyze setup caption rDNS uses the existing --subtle token on white.",
-  ),
-  mutedCaption(
-    [".setup-summary > div:nth-child(6) > span"],
-    "Analyze setup caption AI report uses the existing --subtle token on white.",
-  ),
-  mutedCaption(
-    ["div:nth-child(7) > span"],
-    "Analyze setup caption Output uses the existing --subtle token on white.",
-  ),
   {
-    id: "color-contrast",
-    target: [".active > span"],
-    fgColor: "#ff2d35",
-    bgColor: "#fff7f7",
-    contrastRatio: 3.5,
-    fontSize: "11.3pt (15px)",
-    fontWeight: "normal",
-    reason: "Active navigation label on Findings uses the existing --red token on the tinted active background.",
+    screens: ["analyze"],
+    selector: ".analysis-setup > .panel > .panel-title + .setup-summary > div > span",
+    texts: ["Profile", "Network policy", "Pipeline", "OSINT", "rDNS", "AI report", "Output"],
+    ...MUTED_ON_WHITE,
+    reason: "Run setup summary captions use the existing subtle token on white.",
   },
-  mutedCaption(
-    ["small"],
-    "Sidebar version line on Findings uses the existing --subtle token on white.",
-  ),
   {
-    id: "color-contrast",
-    target: [".coverage-badge"],
+    screens: ["findings"],
+    selector: ".findings-screen > .risk-summary > .coverage-badge",
     fgColor: "#12934b",
     bgColor: "#ecf8f1",
     contrastRatio: 3.63,
     fontSize: "8.3pt (11px)",
     fontWeight: "bold",
-    reason: "Findings coverage badge uses the existing --green token on --green-soft.",
+    reason: "Findings coverage badge uses the existing green token on the green-tinted background.",
   },
   {
-    id: "color-contrast",
-    target: [".primary"],
+    screens: ["findings"],
+    selector: ".findings-screen .recommended-list > .recommended-row:first-child > button.primary",
+    texts: ["Review coverage"],
     fgColor: "#ffffff",
     bgColor: "#ff2d35",
     contrastRatio: 3.69,
     fontSize: "9.8pt (13px)",
     fontWeight: "bold",
-    reason: "Primary button label uses white on the existing --red token.",
+    reason: "The Findings Review coverage button uses white text on the red background.",
   },
   {
-    id: "color-contrast",
-    target: [".chart-panel:nth-child(2) > .chart-heading > span"],
-    fgColor: "#8b96aa",
-    bgColor: "#ffffff",
-    contrastRatio: 2.98,
-    fontSize: "9.0pt (12px)",
-    fontWeight: "normal",
-    reason: "Findings chart caption uses the existing --subtle token on white.",
+    screens: ["findings"],
+    selector: ".findings-screen .traffic-card > .chart-panel:nth-child(2) > .chart-heading > span",
+    texts: ["By total bytes"],
+    ...CHART_CAPTION,
+    reason: "Top talkers caption uses the existing subtle token on white.",
   },
   {
-    id: "color-contrast",
-    target: [".timeline-panel > .chart-heading > span"],
-    fgColor: "#8b96aa",
-    bgColor: "#ffffff",
-    contrastRatio: 2.98,
-    fontSize: "9.0pt (12px)",
-    fontWeight: "normal",
-    reason: "Findings timeline caption uses the existing --subtle token on white.",
+    screens: ["findings"],
+    selector: ".findings-screen .traffic-card > .timeline-panel > .chart-heading > span",
+    texts: ["Flows per minute"],
+    ...CHART_CAPTION,
+    reason: "Traffic over time caption uses the existing subtle token on white.",
   },
 ];
 
-/**
- * @param {{ id: string, nodes: Array<{ target: string[], any?: Array<{data?: object}>, all?: Array<{data?: object}>, none?: Array<{data?: object}> }> }} violation
- * @param {{ target: string[], any?: Array<{data?: object}>, all?: Array<{data?: object}>, none?: Array<{data?: object}> }} node
- */
-export function allowlistedContrastNode(violation, node) {
+export async function allowlistedContrastNode(violation, node, screen, page) {
+  if (violation.id !== "color-contrast" || violation.impact !== "serious") return false;
+  const [target] = node.target;
+  if (node.target.length !== 1 || typeof target !== "string") return false;
+
   const fingerprint = contrastFingerprint(node);
-  return AXE_ALLOWLIST.some((entry) => (
-    entry.id === violation.id
-    && sameTarget(entry.target, node.target)
-    && entry.fgColor === fingerprint.fgColor
-    && entry.bgColor === fingerprint.bgColor
-    && entry.contrastRatio === fingerprint.contrastRatio
-    && entry.fontSize === fingerprint.fontSize
-    && entry.fontWeight === fingerprint.fontWeight
-  ));
+  const scopes = AXE_ALLOWLIST
+    .filter((entry) => entry.screens.includes(screen)
+      && Object.entries(fingerprint).every(([key, value]) => entry[key] === value))
+    .map(({ selector, texts }) => ({ selector, texts }));
+  if (!scopes.length) return false;
+
+  // Axe can report compact targets such as ".primary". Resolve the actual
+  // element and require it to be the known element in its component.
+  return page.evaluate(({ target, scopes }) => {
+    const matches = document.querySelectorAll(target);
+    if (matches.length !== 1) return false;
+    const [element] = matches;
+    return scopes.some(({ selector, texts }) => element.matches(selector)
+      && (!texts || texts.includes(element.textContent.trim())));
+  }, { target, scopes });
 }
 
-/**
- * @param {string[] | undefined} expected
- * @param {string[] | undefined} actual
- */
-function sameTarget(expected, actual) {
-  return JSON.stringify(expected || []) === JSON.stringify(actual || []);
-}
-
-/**
- * @param {{ any?: Array<{data?: object}>, all?: Array<{data?: object}>, none?: Array<{data?: object}> }} node
- */
 export function contrastFingerprint(node) {
   const checks = [...(node.any || []), ...(node.all || []), ...(node.none || [])];
   const data = checks.map((check) => check.data || {}).find((item) => item.fgColor || item.contrastRatio) || {};
+  const ratio = Number(data.contrastRatio);
   return {
     fgColor: data.fgColor || "",
     bgColor: data.bgColor || "",
-    contrastRatio: roundRatio(data.contrastRatio),
+    contrastRatio: Number.isFinite(ratio) ? Math.round(ratio * 100) / 100 : null,
     fontSize: data.fontSize || "",
     fontWeight: data.fontWeight || "",
   };
-}
-
-function roundRatio(value) {
-  const number = Number(value);
-  return Number.isFinite(number) ? Math.round(number * 100) / 100 : null;
 }

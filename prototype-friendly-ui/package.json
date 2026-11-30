@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "test:ui": "node --test tests/*.test.mjs",
     "test:unit": "vitest run",
-    "test:e2e": "playwright test",
+    "test:e2e": "node e2e/runner.mjs",
     "test:sites": "node --test tests/sites-worker.test.mjs"
   },
   "dependencies": {

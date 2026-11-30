@@ -83,7 +83,7 @@ def test_apply_removes_the_parent_database_override(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACTS_DIR", str(tmp_path / "real-carved"))
     monkeypatch.setenv("PCAP_HUNTER_API_REPORTS_DIR", str(tmp_path / "real-reports"))
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "legacy-reports"))
-    pinned = ("PCAP_HUNTER_DATA_DIR", "HOME", "PCAP_HUNTER_EGRESS_POLICY", "PCAP_HUNTER_API_WORKERS")
+    pinned = ("PCAP_HUNTER_DATA_DIR", "HOME", "USERPROFILE", "PCAP_HUNTER_EGRESS_POLICY", "PCAP_HUNTER_API_WORKERS")
     previous = {key: os.environ.get(key) for key in pinned}
 
     try:
@@ -107,6 +107,87 @@ def test_apply_removes_the_parent_database_override(tmp_path: Path, monkeypatch:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def test_config_manager_uses_a_fresh_key_inside_the_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.utils.config_manager import ConfigManager
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    real_key = tmp_path / "deployment" / "config.key"
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY_FILE", str(real_key))
+    monkeypatch.setenv("PCAP_HUNTER_CONFIG_KEY", "deliberately-invalid-deployment-key")
+
+    isolated = serve.isolated_environment(runtime, _PATHS_SOURCE)
+    assert "PCAP_HUNTER_CONFIG_KEY_FILE" not in isolated
+    assert "PCAP_HUNTER_CONFIG_KEY" not in isolated
+
+    # Preserve the test process environment even if applying the smoke environment fails.
+    with pytest.MonkeyPatch.context() as restore:
+        changed_keys = set(serve.storage_override_keys(_PATHS_SOURCE)) | {
+            "HOME",
+            "PCAP_HUNTER_API_WORKERS",
+            "PCAP_HUNTER_CONFIG_KEY",
+            "PCAP_HUNTER_CONFIG_KEY_FILE",
+            "PCAP_HUNTER_EGRESS_POLICY",
+            "USERPROFILE",
+        }
+        for key in changed_keys:
+            if key in os.environ:
+                restore.setenv(key, os.environ[key])
+            else:
+                restore.setenv(key, "value to restore")
+                restore.delenv(key)
+        serve.apply_isolated_environment(runtime, _PATHS_SOURCE)
+
+        manager = ConfigManager()
+        assert manager.key_path.is_relative_to(runtime / "home")
+        assert manager.key_path.is_file()
+        assert not real_key.parent.exists()
+
+
+def test_startup_failure_cleans_only_the_fresh_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    deployment = tmp_path / "deployment"
+    evidence = deployment / "data" / "cases.db"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text("keep existing case", encoding="utf-8")
+    monkeypatch.setenv("PCAP_HUNTER_E2E_ROOT", str(deployment))
+    monkeypatch.setattr(serve, "apply_isolated_environment", lambda *_: None)
+    runtimes: list[Path] = []
+
+    def fail_after_copy(_repo: Path, runtime: Path, _index: Path) -> None:
+        runtimes.append(runtime)
+        assert runtime.parent == deployment.resolve()
+        assert list(runtime.iterdir()) == []
+        (runtime / "partial").touch()
+        raise RuntimeError("copy failed")
+
+    monkeypatch.setattr(serve, "install_isolated_app", fail_after_copy)
+    with pytest.raises(RuntimeError, match="copy failed"):
+        serve.main()
+
+    assert len(runtimes) == 1
+    assert not runtimes[0].exists()
+    assert list(deployment.iterdir()) == [evidence.parent]
+    assert evidence.read_text(encoding="utf-8") == "keep existing case"
+
+
+def test_install_rejects_a_populated_runtime_without_removing_anything(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    index = repo / "dist" / "index.html"
+    index.parent.mkdir()
+    index.write_text("<html>bundle</html>", encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    existing_files = [runtime / "app" / "developer.py", runtime / "data" / "cases.db"]
+    for existing in existing_files:
+        existing.parent.mkdir(parents=True)
+        existing.write_text("preserve", encoding="utf-8")
+
+    with pytest.raises(FileExistsError, match="empty"):
+        serve.install_isolated_app(repo, runtime, index)
+
+    assert all(existing.read_text(encoding="utf-8") == "preserve" for existing in existing_files)
 
 
 def test_isolated_copy_does_not_use_or_replace_worktree_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

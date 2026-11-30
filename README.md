@@ -125,8 +125,8 @@ score, enrichment state, and WHOIS access.
 
 Flow, DNS, TLS, JA3/JA3S, Zeek, carved payload metadata, and YARA datasets remain
 available with exact timestamps, capture lineage, protocol details, packet counts,
-and byte counts. Raw Zeek logs and carved files in per-run directories expire after
-7 days as described in the Compose notes below.
+and byte counts. With saved-case preservation enabled, raw Zeek logs remain for JA3
+reconstruction while per-run carved files become eligible for pruning after 7 days.
 
 ![Raw data workspace in PCAP Hunter v3](docs/images/workbench-v3/08-raw-data.png)
 
@@ -201,7 +201,7 @@ secrets stay write-only and are encrypted at rest.
 ### Concurrent Pipeline Execution
 - **TShark field parsing + Zeek in parallel** — the two heaviest stages run concurrently via ThreadPoolExecutor.
 - **Four-way analysis fan-out** — after the parse join, DNS, TLS, beaconing, and HTTP carving all run concurrently.
-- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other; expired run dirs are pruned on the next run of that stage, even when saved-case preservation is enabled.
+- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other. Expired carved run dirs are pruned on the next carve run; Zeek run dirs are pruned on the next Zeek run only when saved-case preservation is off.
 - **Bounded subprocesses** — every external tool call (zeek, tshark counting/carving/TLS extraction) runs under an explicit timeout.
 - **Tshark `-c` optimization** — packet limit enforced at the tshark level for zero-waste I/O.
 
@@ -357,8 +357,9 @@ prototype-friendly-ui/
 Stages 2–3 (TShark field parsing, Zeek) run in parallel; after that parse join, stages 4–7
 (DNS, TLS, beaconing, carving) run concurrently. Zeek and carve write into
 per-run output directories (`data/zeek|carved/<case>_<uuid8>/`) so concurrent
-runs never clobber each other. Directories older than 7 days are pruned when
-the corresponding stage next runs, including when saved cases are preserved.
+runs never clobber each other. Carved directories older than 7 days are pruned
+when carving next runs. Zeek directories follow the same rule only when
+`PCAP_HUNTER_PRESERVE_SAVED_DATA` is not set to `1`.
 
 ---
 
@@ -383,17 +384,20 @@ Compose notes:
 - `./data` is mounted into the container, so PCAPs, carved files, Zeek logs, and
   the case database live on the host. Put YARA rules under `./data/yara_rules`.
   Set `PCAP_HUNTER_DATA_BIND` to use a different host data directory.
-- The UI and API spool multipart uploads in `./data/upload-tmp`, a disk-backed
-  directory created by the runtime user at startup. Allow space for the upload
-  and its saved copy during intake. The workbench accepts up to 2 GiB per file
-  by default, 5 GiB per batch, and 50 files.
+- The UI and API spool large multipart uploads in the disk-backed named volume
+  `pcap-hunter-upload-tmp`, mounted at `/app/upload-tmp`. The image creates this
+  private directory for uid 1000; the volume is independent of the `./data` bind
+  mount. Allow space for both the upload and its saved copy during intake. The
+  workbench accepts up to 2 GiB per file by default, 5 GiB per batch, and 50 files.
 - Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable the API's automatic
-  cleanup of saved captures and case data. It does not preserve derived Zeek
-  and carved run directories. Raw carved files can contain malware and accumulate
-  in `./data/carved` until an analysis with carving enabled prunes directories
-  older than 7 days. Legacy loose files in that directory are not pruned by this
-  run-directory cleanup. Saved analysis metadata remains in SQLite, but paths to
-  removed raw files no longer resolve.
+  cleanup of saved captures and case data. It also preserves per-run Zeek logs
+  because reopened analyses and refreshed reports still read `ssl.log` for JA3.
+  Raw carved files can contain malware and accumulate in `./data/carved` until
+  the next carve run prunes directories older than 7 days, even with this flag
+  enabled. Without the flag, old Zeek run directories are pruned on the next
+  Zeek run too. Legacy loose files are outside run-directory pruning. Saved
+  analysis metadata remains in SQLite, but paths to removed carved files no
+  longer resolve. Zeek pruning will return once Phase 2 persists derived JA3.
 - API keys saved in the UI persist in the `pcap-hunter-home` volume, encrypted
   with a random key file stored in the same volume. The compose file still pins
   `hostname:` only so that configs written by older releases (whose key was
@@ -603,7 +607,7 @@ Check each provider's terms before use:
 | C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly match list |
 | TShark field-parse limit | 200,000 packets | Deep-parse cap |
 | Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
-| Run-dir retention | 7 days | Expired `data/zeek/` and `data/carved/` run directories pruned on the next run of that stage, regardless of saved-case preservation |
+| Run-dir retention | 7 days | Expired `data/carved/` run dirs are pruned on the next carve run; `data/zeek/` run dirs are pruned on the next Zeek run only without saved-case preservation |
 | Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
 
 ---

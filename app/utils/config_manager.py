@@ -61,6 +61,7 @@ DEFAULT_CONFIG = {
     "cfg_pyshark_limit": 200000,
     "cfg_osint_top_ips": 50,
     "cfg_osint_cache_enabled": False,  # Enable/disable OSINT response caching
+    "cfg_detection_profile": "default",
     "cfg_yara_rules_dir": "",  # User-configured YARA rules directory
     "cfg_vt_key": "",
     "cfg_greynoise_key": "",
@@ -164,8 +165,8 @@ class ConfigManager:
             raise OSError(f"Configuration encryption key location is inaccessible: {self.key_path}") from exc
 
     def _file_master_key(self) -> bytes:
-        saved = self._read_saved()
         if not self.key_path.exists():
+            saved = self._read_saved()
             if self.key_path != self.legacy_key_path and self.legacy_key_path.exists():
                 key = self._read_key_file(self.legacy_key_path)
                 self._validate_key_for_saved(key, saved)
@@ -192,8 +193,8 @@ class ConfigManager:
                         output.flush()
                         os.fsync(output.fileno())
         key = self._read_key_file(self.key_path)
-        self._validate_key_for_saved(key, saved)
         if self.key_path != self.legacy_key_path and self.legacy_key_path.exists():
+            self._validate_key_for_saved(key, self._read_saved())
             self.legacy_key_path.unlink()
         return key
 
@@ -221,7 +222,7 @@ class ConfigManager:
                         "Saved credentials cannot be decrypted; restore the configuration and key backup."
                     ) from exc
 
-    def _read_saved(self) -> dict[str, Any]:
+    def _read_saved(self, *, strict: bool = False) -> dict[str, Any]:
         try:
             raw = self.config_path.read_bytes()
         except FileNotFoundError:
@@ -231,6 +232,8 @@ class ConfigManager:
         except UnsupportedBlobVersion:
             raise
         except (TypeError, ValueError):
+            if strict:
+                raise
             return {}
 
     def _legacy_fernet(self, saved: dict) -> Fernet:
@@ -287,7 +290,7 @@ class ConfigManager:
                 self._save_locked(config, explicit)
             return config
 
-    def _explicit_from_raw(self, raw: dict[str, Any]) -> set[str]:
+    def _explicit_from_raw(self, raw: dict[str, Any], *, skip_unreadable: bool = False) -> set[str]:
         """Keys the user set, from the on-disk record or a legacy file.
 
         A file written by this version lists them in ``_explicit_keys``. A legacy
@@ -309,7 +312,13 @@ class ConfigManager:
         explicit: set[str] = set()
         for key in present:
             value = raw[key]
-            decoded = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+            try:
+                decoded = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+            except ValueError:
+                if not skip_unreadable:
+                    raise
+                logger.warning("saved_credential_unreadable: skipping %s", key)
+                continue
             default = DEFAULT_CONFIG.get(key, _MISSING)
             if default is _MISSING or not _values_match(decoded, default):
                 explicit.add(key)
@@ -321,6 +330,7 @@ class ConfigManager:
         Unlike :meth:`load`, built-in defaults are not merged in, and defaults
         that a writer materialized into the file are omitted. A key listed in
         ``_explicit_keys`` is returned even when its value equals the default.
+        Unreadable credentials are logged and omitted; other settings remain usable.
 
         Returns:
             The decoded explicit configuration, without ``DEFAULT_CONFIG`` fillers.
@@ -328,12 +338,50 @@ class ConfigManager:
         with self._lock:
             raw = self._read_saved()
             saved: dict[str, Any] = {}
-            for key in self._explicit_from_raw(raw):
+            for key in self._explicit_from_raw(raw, skip_unreadable=True):
                 if key not in raw:
                     continue
                 value = raw[key]
-                saved[key] = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+                try:
+                    saved[key] = self._decode(value, raw) if key in SENSITIVE_KEYS else value
+                except ValueError:
+                    logger.warning("saved_credential_unreadable: skipping %s", key)
             return saved
+
+    def load_saved_value(self, key: str) -> Any | None:
+        """Read one explicit setting without decrypting unrelated credentials.
+
+        Args:
+            key: Configuration key to read.
+
+        Returns:
+            The saved value, or ``None`` when the key was not explicitly saved.
+        """
+        if not isinstance(key, str) or not key or key.startswith("_"):
+            raise ValueError("Invalid saved setting name")
+        with self._lock:
+            raw = self._read_saved(strict=True)
+            recorded = raw.get(_EXPLICIT_RECORD)
+            if _EXPLICIT_RECORD in raw and (
+                not isinstance(recorded, list) or any(not isinstance(name, str) for name in recorded)
+            ):
+                raise ValueError("Invalid explicit settings record")
+            if key not in raw:
+                if isinstance(recorded, list) and key in recorded:
+                    raise ValueError("Explicit setting has no saved value")
+                return None
+            if isinstance(recorded, list):
+                if key not in recorded:
+                    return None
+            elif sum(1 for name in DEFAULT_CONFIG if name in raw) * 2 > len(DEFAULT_CONFIG):
+                default = DEFAULT_CONFIG.get(key, _MISSING)
+                value = self._decode(raw[key], raw) if key in SENSITIVE_KEYS else raw[key]
+                if default is not _MISSING and _values_match(value, default):
+                    return None
+            value = raw[key]
+            if key == "cfg_egress_policy" and value is None:
+                raise ValueError("Saved egress policy is null")
+            return self._decode(value, raw) if key in SENSITIVE_KEYS else value
 
     def explicit_keys(self) -> set[str]:
         """Return keys the user saved, excluding defaults filled in by :meth:`load`.

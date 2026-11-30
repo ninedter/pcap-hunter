@@ -6,7 +6,7 @@
 
 ## 啟動工作台
 
-請在儲存庫根目錄使用 Docker，這是受支援的安裝方式。映像檔內含經測試的 Zeek、TShark、Python、Chrome Headless Shell 與 PDF 相依套件。若要直接下載已發布的多架構預建映像檔而不在本機編譯，請參閱[安裝預先建置的映像檔](install-prebuilt-image.md)。
+請在儲存庫根目錄使用 Docker，這是受支援的安裝方式。映像檔內含經測試的 Zeek、TShark、Python 與 PDF 相依套件。若要直接下載已發布的多架構預建映像檔而不在本機編譯，請參閱[安裝預先建置的映像檔](install-prebuilt-image.md)。
 
 ```bash
 make docker-up
@@ -171,4 +171,4 @@ OpenAI 與 Anthropic 的 **Subscription** 模式使用您已登入的 `codex` �
 | 工作失敗或磁碟空間不足 | 查看 **Analyze → Run queue** 的個別失敗原因，並檢查 `./data`（或 `PCAP_HUNTER_DATA_BIND`）、Docker 儲存空間及 `pcap-hunter-upload-tmp`（工具暫存空間）。手動清理前，先匯出需要保留的案件資料。 |
 | 還原後已保存的 API 金鑰無法讀取 | 請確認在停止 UI 與 API 服務的狀態下，同時備份並還原了 `pcap-hunter-home` 與 `pcap-hunter-config-keys` 兩個 volume。 |
 | 無法連接 LLM | 可先關閉選用的 AI 報告，執行確定性的分析。LM Studio 須啟動伺服器並核對 Docker 主機 URL；雲端金鑰須核對端點、模型、金鑰，並將對外連線政策設為 **Full**；訂閱模式須啟動主機橋接程式、設為 **Full** 政策，並使用 **Check subscription**。 |
-| 無法下載 PDF 或圖表被省略 | 使用內含 PDF 函式庫與 Chrome Headless Shell 的 Docker 執行環境，或檢查主機的 WeasyPrint／Pango 與 Chrome／Chromium 安裝。若有圖表無法繪製，PDF 仍會產生並附上省略數量與原因。案件必須有已完成且保存的分析。 |
+| 無法下載 PDF 或圖表被省略 | 使用內含 PDF 函式庫的 Docker 執行環境，或檢查主機的 WeasyPrint／Pango 安裝。若有 SVG 圖表轉譯失敗，視覺化總覽會顯示省略數量。案件必須有已完成且保存的分析。 |

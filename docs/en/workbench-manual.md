@@ -6,7 +6,7 @@ The v3 workbench is the React interface served on port 8501. Its main areas are 
 
 ## Start the workbench
 
-From the repository root, use Docker for the supported installation. It includes the tested Zeek, TShark, Python, Chrome Headless Shell, and PDF dependencies. To pull a published multi-arch image without building locally, follow [Install the prebuilt image](../install-prebuilt-image.md).
+From the repository root, use Docker for the supported installation. It includes the tested Zeek, TShark, Python, and PDF dependencies. To pull a published multi-arch image without building locally, follow [Install the prebuilt image](../install-prebuilt-image.md).
 
 ```bash
 make docker-up
@@ -171,4 +171,4 @@ In **Settings → Threat intelligence**, enter keys for any of VirusTotal, Abuse
 | Run fails or disk fills | Read the per-file reason in **Analyze → Run queue** and check free space on `./data` (or `PCAP_HUNTER_DATA_BIND`), Docker storage, and `pcap-hunter-upload-tmp` (tool scratch). Export needed case data before any manual cleanup. |
 | Saved API keys unreadable after restore | Ensure both `pcap-hunter-home` and `pcap-hunter-config-keys` were backed up and restored together while UI and API were stopped. |
 | LLM unavailable | Turn off the optional AI report for a deterministic run. For LM Studio, start its server and verify the Docker host URL; for a cloud key check endpoint/model/key and set egress policy to **Full**; for subscription mode start the host bridge, set **Full** egress, and use **Check subscription**. |
-| PDF unavailable or charts omitted | Use the Docker runtime with its PDF libraries and Chrome Headless Shell, or check the host's WeasyPrint/Pango and Chrome/Chromium installation. A PDF with missing charts includes an omission note explaining the count and reason. A case needs a completed saved analysis. |
+| PDF unavailable or charts omitted | Use the Docker runtime with its PDF libraries, or check the host's WeasyPrint/Pango installation. The visual overview reports any SVG rendering failures. A case needs a completed saved analysis. |

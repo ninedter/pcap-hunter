@@ -14,6 +14,7 @@ end-to-end assertion here. When adding new PDF sections, extend the
 from __future__ import annotations
 
 import re
+import subprocess
 from datetime import datetime
 
 import pandas as pd
@@ -43,7 +44,9 @@ def realistic_features() -> dict:
                 "proto": "TCP",
                 "count": 245,
                 "bytes": 32_768,
-                "ts": 1_700_000_000,
+                "pkt_times": [1_700_000_000, 1_700_000_000 + 2],
+                "first_ts": 1_700_000_000,
+                "last_ts": 1_700_000_000 + 2,
             },
             {
                 "src": "10.0.0.5",
@@ -53,7 +56,9 @@ def realistic_features() -> dict:
                 "proto": "UDP",
                 "count": 40,
                 "bytes": 2_048,
-                "ts": 1_700_000_060,
+                "pkt_times": [1_700_000_060, 1_700_000_060 + 2],
+                "first_ts": 1_700_000_060,
+                "last_ts": 1_700_000_060 + 2,
             },
             {
                 "src": "10.0.0.5",
@@ -63,7 +68,9 @@ def realistic_features() -> dict:
                 "proto": "TCP",
                 "count": 1_200,
                 "bytes": 524_288,
-                "ts": 1_700_000_120,
+                "pkt_times": [1_700_000_120, 1_700_000_120 + 2],
+                "first_ts": 1_700_000_120,
+                "last_ts": 1_700_000_120 + 2,
             },
             {
                 "src": "10.0.0.6",
@@ -73,7 +80,9 @@ def realistic_features() -> dict:
                 "proto": "TCP",
                 "count": 85,
                 "bytes": 12_345,
-                "ts": 1_700_000_180,
+                "pkt_times": [1_700_000_180, 1_700_000_180 + 2],
+                "first_ts": 1_700_000_180,
+                "last_ts": 1_700_000_180 + 2,
             },
         ],
         "artifacts": {
@@ -321,11 +330,11 @@ class TestFullPDFGeneration:
     ):
         """Verify section IDs and key tokens appear in the generated HTML."""
         gen = PDFReportGenerator(ReportConfig(title="Section Coverage Test"))
-        monkeypatch.setattr("app.reports.chart_images.charts_available", lambda: True)
-        monkeypatch.setattr(
-            "app.reports.chart_images.figure_to_img_tag",
-            lambda fig, **kwargs: f'<img alt="{kwargs["alt"]}">',
-        )
+
+        def reject_subprocess(*args, **kwargs):
+            pytest.fail("PDF chart rendering attempted to start a subprocess")
+
+        monkeypatch.setattr(subprocess, "Popen", reject_subprocess)
         timeline = [
             TimelineEvent(
                 timestamp=datetime(2026, 1, 1),
@@ -381,6 +390,24 @@ class TestFullPDFGeneration:
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
         assert "<script>alert(1)</script>" not in html
         assert 'id="charts"' in html
+        charts = html.split('<section id="charts">', 1)[1].split("</section>", 1)[0]
+        assert "data:image/png" not in charts
+        blocks = re.findall(r'<div class="chart-block"><h3>([^<]+)</h3>(.*?)</div>', charts, re.S)
+        assert [title for title, _ in blocks] == [
+            "Protocol Distribution",
+            "Top Source IPs",
+            "Top Destination IPs",
+            "Top Destination Ports",
+            "Flow Timeline",
+            "Network Graph",
+            "Geographic Distribution",
+            "Attack Timeline",
+        ]
+        for _, svg in blocks:
+            assert "<svg " in svg
+            assert 'role="img"' in svg
+            assert 'aria-label="' in svg
+
         assert 'id="correlations"' in html
         assert 'id="iocs"' in html
         assert 'id="osint"' in html
@@ -406,31 +433,6 @@ class TestFullPDFGeneration:
 
         # YARA match rendering
         assert "CobaltStrike_Beacon" in html
-
-    def test_pdf_with_charts_embeds_png_data_uris(
-        self,
-        realistic_features,
-        realistic_geoip_data,
-    ):
-        """The Visual Overview section must embed at least one chart as PNG."""
-        pytest.importorskip("kaleido")
-        gen = PDFReportGenerator(ReportConfig(include_charts=True))
-        html = gen._build_html(
-            report_md="# T",
-            features=realistic_features,
-            osint=None,
-            yara_results=None,
-            dns_analysis=None,
-            tls_analysis=None,
-            case_info=None,
-            beacon_df=None,
-            correlations=None,
-            geoip_data=realistic_geoip_data,
-        )
-        count = html.count("data:image/png;base64,")
-        assert count >= 5, (
-            f"Expected at least 5 embedded charts in Visual Overview, got {count}. Chart rendering may have regressed."
-        )
 
     def test_pdf_without_charts_still_works(self, realistic_features):
         """include_charts=False skips the section cleanly."""

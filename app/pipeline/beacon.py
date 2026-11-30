@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
+
+if TYPE_CHECKING:
+    from app.detectors.profiles import DetectionProfile
 
 # Well-known infrastructure IPs that generate periodic traffic by design.
 # Beacon scores for flows to these destinations are heavily penalised.
@@ -212,7 +216,9 @@ def _volume_scale(count: int, span: float, cv: float | None) -> float:
     return min(count / 20.0, 1.0) * 0.7 + 0.3
 
 
-def _apply_fp_penalties(score: float, src: str, dst: str, proto: str, dport: str) -> float:
+def _apply_fp_penalties(
+    score: float, src: str, dst: str, proto: str, dport: str, *, profile: DetectionProfile | None = None
+) -> float:
     """Apply the multiplicative false-positive priors shared by both aggregation levels.
 
     A fixed 20s–5min timer on port 80/443 is not penalised further. That series
@@ -232,7 +238,10 @@ def _apply_fp_penalties(score: float, src: str, dst: str, proto: str, dport: str
     """
     # 1. Service-port prior (strong for inherently periodic services, mild for web)
     if dport in BENIGN_SERVICE_PORTS:
-        score *= BENIGN_SERVICE_PORTS[dport]
+        prior = (
+            profile.get("beacon_web_port_prior") if profile and dport in {"80", "443"} else BENIGN_SERVICE_PORTS[dport]
+        )
+        score *= prior
 
     # 2. Well-known infrastructure IPs (DNS resolvers, NTP servers)
     if dst in INFRA_ALLOWLIST or src in INFRA_ALLOWLIST:
@@ -280,7 +289,9 @@ def _flow_start(flow: dict[str, object]) -> float | None:
     return float(min(pkt_times)) if pkt_times else None
 
 
-def _connection_series_rows(flows: list[dict[str, object]]) -> list[dict[str, object]]:
+def _connection_series_rows(
+    flows: list[dict[str, object]], *, profile: DetectionProfile | None = None
+) -> list[dict[str, object]]:
     """Score connection-to-connection intervals per ``(src, dst, dport)``.
 
     Flows are keyed by the full 5-tuple upstream, so a beacon that opens a new
@@ -304,20 +315,28 @@ def _connection_series_rows(flows: list[dict[str, object]]) -> list[dict[str, ob
 
     rows: list[dict[str, object]] = []
     for (src, dst, dport), members in groups.items():
-        if len(members) < MIN_BEACON_SAMPLES:
+        minimum = profile.get("beacon_min_samples") if profile else MIN_BEACON_SAMPLES
+        if len(members) < minimum:
             continue
         starts = sorted(t for t in (_flow_start(m) for m in members) if t is not None)
-        if len(starts) < MIN_BEACON_SAMPLES:
+        if len(starts) < minimum:
             continue
 
         stats = periodicity_score(starts)
         mean_gap = stats["mean_gap"]
-        if mean_gap is None or mean_gap < MIN_CONNECTION_INTERVAL_SECONDS:
+        if mean_gap is None or mean_gap < (
+            profile.get("beacon_min_interval_seconds") if profile else MIN_CONNECTION_INTERVAL_SECONDS
+        ):
             continue
         jitter = jitter_score(starts)
         proto = members[0].get("proto")
         final_score = _apply_fp_penalties(
-            max(stats["score"], jitter["jitter_score"]), str(src), str(dst), str(proto or "").lower(), dport
+            max(stats["score"], jitter["jitter_score"]),
+            str(src),
+            str(dst),
+            str(proto or "").lower(),
+            dport,
+            profile=profile,
         )
 
         last_seen = [m.get("last_ts") for m in members if isinstance(m.get("last_ts"), (int, float))]
@@ -347,7 +366,9 @@ def _connection_series_rows(flows: list[dict[str, object]]) -> list[dict[str, ob
     return rows
 
 
-def rank_beaconing(flows: list[dict[str, object]], top_n: int = 20) -> pd.DataFrame:
+def rank_beaconing(
+    flows: list[dict[str, object]], top_n: int = 20, *, profile: DetectionProfile | None = None
+) -> pd.DataFrame:
     """Rank network flows by beaconing likelihood.
 
     Scores two views of the same flows and ranks them together:
@@ -375,7 +396,7 @@ def rank_beaconing(flows: list[dict[str, object]], top_n: int = 20) -> pd.DataFr
 
         # Minimum packet guard: single-digit packet counts to any destination
         # should not generate actionable beacon alerts.
-        if len(ts) < MIN_BEACON_SAMPLES:
+        if len(ts) < (profile.get("beacon_min_samples") if profile else MIN_BEACON_SAMPLES):
             continue
 
         stats = periodicity_score(ts)
@@ -391,7 +412,7 @@ def rank_beaconing(flows: list[dict[str, object]], top_n: int = 20) -> pd.DataFr
         # False-positive priors (multiplicative, stack). Applied BEFORE any
         # threshold checks so that benign traffic is scored down before it can
         # appear as a candidate.
-        final_score = _apply_fp_penalties(final_score, src, dst, proto, dport)
+        final_score = _apply_fp_penalties(final_score, src, dst, proto, dport, profile=profile)
 
         # 4. High-volume large-payload flows (streaming/downloads, not C2)
         #    Real C2 beacons are small, infrequent packets.
@@ -427,7 +448,7 @@ def rank_beaconing(flows: list[dict[str, object]], top_n: int = 20) -> pd.DataFr
             row["evidence"] = evidence
         rows.append(row)
 
-    rows.extend(_connection_series_rows(flows))
+    rows.extend(_connection_series_rows(flows, profile=profile))
     df = pd.DataFrame(rows)
     if df.empty:
         return df

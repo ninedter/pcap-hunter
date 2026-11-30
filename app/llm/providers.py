@@ -282,11 +282,11 @@ def synthesize_cited_report(
                 egress_policy=egress_policy,
             )
             parsed = ModelCitedReport.model_validate_json(raw)
+        except EgressDenied:
+            raise
         except (ValidationError, ValueError):
             logger.warning("Invalid cited report JSON from %s (attempt %s)", provider, attempt + 1)
             continue
-        except EgressDenied:
-            raise
         except Exception:
             logger.exception("Cited report request failed for %s", provider)
             break

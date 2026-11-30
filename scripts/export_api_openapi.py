@@ -20,6 +20,7 @@ _METHOD_ORDER = ("get", "post", "put", "patch", "delete", "head", "options")
 _TAG_ORDER = (
     "health",
     "ingress",
+    "findings",
     "egress",
     "admin",
     "agent administration",
@@ -28,6 +29,7 @@ _TAG_ORDER = (
 _TAG_LABELS = {
     "health": "Health",
     "ingress": "Ingress (PCAPs, Jobs & Cases)",
+    "findings": "Findings & Suppressions",
     "egress": "Egress (IOC Feeds)",
     "admin": "Admin (API Keys)",
     "agent administration": "Agent Administration",
@@ -36,6 +38,7 @@ _TAG_LABELS = {
 _TAG_AUTH = {
     "health": "none",
     "ingress": "`full`",
+    "findings": "`full`",
     "egress": "`feed` or `full`",
     "admin": "`full`",
     "agent administration": "`full`",

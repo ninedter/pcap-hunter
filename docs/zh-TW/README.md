@@ -226,7 +226,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 - 多頁 PDF 報告，包含執行摘要、關鍵發現、技術分析與建議事項。
 - **自我一致的章節登錄** — 章節編號與目錄由同一份登錄產生，因此永遠一致；LLM 撰寫的標題會降階至章節層級之下。
 - **風險矩陣與 IOC 摘要** — 在 PDF 中以真正的表格呈現，而非散文。
-- **內嵌儀表板圖表** — 協定分佈、流量大戶、流量時間軸、網路圖、世界地圖 — 透過 kaleido 轉為 PNG，便於靜態交付。
+- **內嵌儀表板圖表** — 協定分佈、流量大戶、流量時間軸、網路圖、世界地圖 — 直接嵌入 SVG，便於靜態交付。
 - **具時區資訊的時間戳記**，外加可設定的 TLP 分級與分析師中繼資料。
 
 ### 匯出格式
@@ -279,7 +279,7 @@ app/
 │   ├── rdns_cache.py    # SQLite 反向 DNS 快取層（前 N 名上限與逾時斷路器）
 │   ├── tls_certs.py # 憑證驗證
 │   └── yara_scan.py # YARA 規則掃描（具時間預算上限）
-├── reports/         # PDF 報告產生（WeasyPrint + kaleido 圖表、charts.py 與 colors.py）
+├── reports/         # PDF 報告產生（WeasyPrint + SVG 圖表、charts.py 與 colors.py）
 ├── security/        # 網路對外連線政策、解析器環境與 rlimit 隔離、OPSEC 強化與資料清理
 ├── services/        # 應用程式服務（finalize_analysis、RunSettings、DataPaths、lineage）
 ├── threat_intel/    # MITRE ATT&CK 對應
@@ -317,7 +317,7 @@ prototype-friendly-ui/
 
 ### 方案 A — Docker（建議）
 
-這是標準的建置與驗證路徑。映像檔已內建 tshark、zeek、WeasyPrint 函式庫、Chrome Headless Shell 與所有 Python 執行階段相依套件——主機上只需要安裝 Docker。
+這是標準的建置與驗證路徑。映像檔已內建 tshark、zeek、WeasyPrint 函式庫與所有 Python 執行階段相依套件——主機上只需要安裝 Docker。
 
 **想略過在本機編譯 Zeek 與 TShark？** 可直接從 GHCR 拉取已簽署的多架構（`linux/amd64` + `linux/arm64`）發佈映像檔，附帶 SLSA 來源證明與 CycloneDX SBOM 認證：請見 **[預先建置映像檔安裝指南](install-prebuilt-image.md)**。
 
@@ -369,9 +369,9 @@ make run              # 舊版 Streamlit 介面 → http://localhost:8501
 
 接著它會以 pip 安裝 `requirements.txt`，並執行相依性檢查。
 
-PDF 圖表影像由 `kaleido>=1.5,<2` 產生，這個版本**不再內建瀏覽器**——它需要主機上已有 Chrome 或 Chromium。安裝程式會試著產生一張測試圖表，找不到瀏覽器時會顯示警告。解決方式有兩種：執行 `plotly_get_chrome`（隨 Plotly 安裝，會下載一份專用的 Chrome）；或自行安裝 Chrome/Chromium，若未被自動偵測到，再將 `BROWSER_PATH` 設為其執行檔路徑。沒有瀏覽器時，除了 PDF 報告中的圖表影像之外，其餘功能都能正常運作。（Docker 映像檔已內建經校驗碼固定的 Chrome Headless Shell，因此這只影響獨立安裝。）
+PDF 報告直接嵌入 SVG 向量圖表，並使用 WeasyPrint 離線轉譯。
 
-必要的 Python 執行階段套件會逐一驗證（pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`streamlit`（僅在執行選用 `legacy` 套件組／`make run` 介面時需要）、`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
+必要的 Python 執行階段套件會逐一驗證（pandas、numpy、openai、anthropic、requests、cryptography、plotly、markdown、jinja2、fastapi、uvicorn）；`streamlit`（僅在執行選用 `legacy` 套件組／`make run` 介面時需要）、`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
 
 偏好平台慣用的工作流程？以下包裝指令全都委派給同一個 `install.py`：
 
@@ -523,7 +523,7 @@ make verify     # 格式檢查 + lint + 完整測試套件
 
 ### 容器安全維護
 
-執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node／瀏覽器建置階段，這些作業系統不會被複製進執行階段。TShark 4.6.9 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。離線圖表匯出使用以校驗碼固定的 Chrome Headless Shell 套件。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
+執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node 建置階段，這些作業系統不會被複製進執行階段。TShark 4.6.9 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
 
 映像檔建置時會以 `docker/verify_runtime.py` 檢查 TShark 是否連結至已修補的系統 XML 函式庫、元件最低版本，以及已移除的套件家族。執行階段的 Python／測試／建置相依套件各有獨立的雜湊鎖定檔。編譯器與測試相依套件不會進入執行階段。
 

@@ -303,9 +303,9 @@ def backfill_saved_ja3(repo: CaseRepository, analysis_id: str) -> bool:
         analysis_id: Analysis selected by an analyst.
 
     Returns:
-        Whether complete derived rows were saved. Case opening never calls this.
+        Whether derived rows or verified empty evidence were saved. Case opening never calls this.
     """
-    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
 
     analysis = repo.get_analysis(analysis_id)
     if analysis is None:
@@ -314,8 +314,11 @@ def backfill_saved_ja3(repo: CaseRepository, analysis_id: str) -> bool:
     if "ja3_coverage" in artifacts:
         return False
     evidence = derive_ja3_evidence(artifacts.get("zeek_log_paths") or {})
-    if evidence.coverage != "complete":
+    if evidence.coverage != "complete" and not evidence.records:
         return False
+    if evidence.coverage == "unavailable":
+        warnings = artifacts.get("pipeline_warnings") or []
+        artifacts["pipeline_warnings"] = list(dict.fromkeys([*warnings, WARNING_JA3_UNAVAILABLE]))
     artifacts.update(
         ja3_records=evidence.records,
         ja3_analysis=evidence.summary,
@@ -679,7 +682,7 @@ def _render_case_analyses(case: Case, repo: CaseRepository):
                         st.success("JA3 evidence saved. This analysis can now be reopened without the Zeek log.")
                         st.rerun()
                     else:
-                        st.warning("The Zeek ssl.log is no longer available; JA3 evidence remains unavailable.")
+                        st.warning("No JA3 evidence could be recovered from the retained Zeek log.")
 
             if st.session_state.get("restored_analysis_id") == analysis.id:
                 st.caption("Loaded — the Dashboard and Results tabs show this analysis.")
@@ -969,7 +972,7 @@ def _save_current_analysis(case_id: str, repo: CaseRepository) -> Analysis:
         stages_run=artifacts["pipeline_stages"],
         warnings=artifacts["pipeline_warnings"],
         duration_seconds=artifacts.get("duration_seconds"),
-        report=st.session_state.get("report") or "",
+        report="",
         provenance=None,
         rdns_map=artifacts["rdns_map"],
     )

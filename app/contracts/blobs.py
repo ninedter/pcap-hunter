@@ -23,6 +23,8 @@ BlobKind: TypeAlias = Literal[
     "capture_metrics",
     "session_artifacts",
     "correlations",
+    "findings",
+    "detector_versions",
     "attack_timeline",
     "job_options",
     "job_result",
@@ -60,10 +62,11 @@ _LARGE_KINDS = frozenset(
 )
 _EVIDENCE_KINDS = frozenset({"evidence_manifest", "evidence_record"})
 _FLAT = frozenset({"job_options", "job_result", "evidence_manifest", "evidence_record", "agent_retry", "saved_config"})
-_LIST = frozenset({"correlations", "attack_timeline", "agent_permissions", "agent_cases"})
+_LIST = frozenset({"correlations", "findings", "attack_timeline", "agent_permissions", "agent_cases"})
 _DICT = frozenset(
     {
         "features",
+        "detector_versions",
         "osint",
         "yara",
         "dns",

@@ -409,12 +409,15 @@ def _worker_ja3_evidence(data):
         or coverage not in {"complete", "not_run", "unavailable"}
     ):
         raise ValueError("invalid JA3 evidence")
-    if coverage != "complete" and (records or summary):
-        raise ValueError("incomplete JA3 evidence cannot carry clean rows or summary")
-    if coverage == "complete" and not {"total_tls_sessions", "unique_ja3", "malware_detected"} <= summary.keys():
-        raise ValueError("incomplete JA3 summary")
-    if coverage == "complete" and summary["total_tls_sessions"] != len(records):
-        raise ValueError("JA3 summary does not cover every record")
+    if coverage == "not_run" and (records or summary):
+        raise ValueError("JA3 evidence cannot exist for a stage that did not run")
+    if coverage == "unavailable" and not records and summary:
+        raise ValueError("Unavailable JA3 summary has no records")
+    if coverage == "complete" or records:
+        if not {"total_tls_sessions", "unique_ja3", "malware_detected"} <= summary.keys():
+            raise ValueError("incomplete JA3 summary")
+        if summary["total_tls_sessions"] != len(records):
+            raise ValueError("JA3 summary does not cover every record")
     return Ja3Evidence(records=records, summary=summary, coverage=coverage)
 
 
@@ -563,6 +566,7 @@ def collect(repo, now=None):
                 duration_seconds=data.get("duration_seconds"),
                 provenance=provenance,
                 rdns_map={},
+                detection_profile=str(opts.get("detection_profile") or "default"),
             )
             try:
                 analysis = finalize_analysis(source, repo=repo)

@@ -16,6 +16,7 @@ import streamlit as st
 from app import config as C
 from app.analysis.flow_aggregates import compute_flow_aggregates
 from app.analysis.visibility import build_capture_metrics
+from app.api.queue import _effective_egress_policy
 from app.llm import providers as llm_providers
 from app.pipeline.batch import BatchProcessor, PCAPResult
 from app.pipeline.geoip import GeoIP
@@ -26,6 +27,7 @@ from app.pipeline.state import (
     end_run,
     is_run_active,
 )
+from app.security.egress import EgressKind, EgressPolicy, allows
 from app.ui.background_analysis import (
     BACKGROUND_RUN_KEY,
     find_recoverable_background_run,
@@ -81,6 +83,7 @@ from app.ui.layout import (
     render_zeek,
 )
 from app.ui.mitre_page import build_attack_mapping, render_mitre_page
+from app.ui.report_synthesis import synthesize_session_report
 from app.ui.upload import UploadValidationError, save_uploaded_pcaps
 from app.utils.common import ensure_dir, find_bin, is_public_ipv4, make_slug, uniq_sorted
 from app.utils.network_utils import is_public_ip, pick_top_public_ips
@@ -122,6 +125,12 @@ def _precompute_dash_aggregates(flows: list | None) -> None:
     dashboard behaviour.
     """
     st.session_state["dash_aggregates"] = compute_flow_aggregates(flows, top_n=10, weight="flows")
+
+
+def _legacy_egress_policy() -> EgressPolicy:
+    return _effective_egress_policy(
+        {"_origin": "streamlit", "egress_policy": st.session_state.get("cfg_egress_policy")}
+    )
 
 
 def cfg_get(name: str, env_key: str, default):
@@ -203,15 +212,25 @@ def _run_single_pcap_pipeline(
         arts["ips"] = [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
         if osint_top_n > 0:
             arts["ips"] = pick_top_public_ips(feats, osint_top_n)
-        osint_data = osint_enrich(arts, osint_keys, phase=p, dns_analysis=result.dns_analysis or None)
-        osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
-        p.done("OSINT complete.")
+        if allows(_legacy_egress_policy(), EgressKind.OSINT):
+            enriched = osint_enrich(
+                arts, osint_keys, phase=p, dns_analysis=result.dns_analysis or None, resolve_ptr=False
+            )
+            if isinstance(enriched, dict):
+                osint_data = enriched
+            p.done("OSINT complete.")
+        else:
+            p.done("OSINT blocked by egress policy.")
 
         # Bulk rDNS for all public IPs (cached, fast)
         from app.utils.network_utils import bulk_resolve_ips
 
         all_public = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
-        rdns_map = bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS)
+        rdns_map = (
+            bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS)
+            if allows(_legacy_egress_policy(), EgressKind.RDNS)
+            else {}
+        )
         for ip, hostname in rdns_map.items():
             if ip in osint_data.get("ips", {}) and "ptr" not in osint_data["ips"][ip]:
                 osint_data["ips"][ip]["ptr"] = hostname
@@ -728,19 +747,30 @@ with tab_progress:
             _precompute_dash_aggregates((st.session_state.get("features") or {}).get("flows"))
             # a fresh run supersedes any restored case
             st.session_state.pop("restored_analysis_id", None)
+            st.session_state.pop("restored_analysis_ids", None)
+            st.session_state.pop("llm_preview", None)
 
             # rDNS for merged IPs
             from app.utils.network_utils import bulk_resolve_ips
 
             merged_feats = st.session_state.get("features") or {}
             _pub = [ip for ip in merged_feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
-            st.session_state["rdns_map"] = bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
+            st.session_state["rdns_map"] = (
+                bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
+                if allows(_legacy_egress_policy(), EgressKind.RDNS)
+                else {}
+            )
 
             # Materialize every run's complete JA3 rows before retention can
             # remove its Zeek directory; the batch summary uses deduplicated rows.
-            from app.pipeline.ja3 import analyze_ja3_results, derive_ja3_evidence
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, analyze_ja3_results, derive_ja3_evidence
 
             ja3_sources = [derive_ja3_evidence(r.zeek_log_paths) for r in batch_result.pcap_results if not r.error]
+            if any(source.coverage == "unavailable" for source in ja3_sources):
+                warnings = list(st.session_state.get("pipeline_warnings") or [])
+                if WARNING_JA3_UNAVAILABLE not in warnings:
+                    warnings.append(WARNING_JA3_UNAVAILABLE)
+                st.session_state["pipeline_warnings"] = warnings
             ja3_frames = [pd.DataFrame.from_records(source.records) for source in ja3_sources if source.records]
             ja3_df = (
                 pd.concat(ja3_frames, ignore_index=True).drop_duplicates().reset_index(drop=True)
@@ -837,15 +867,22 @@ with tab_progress:
             _precompute_dash_aggregates(features.get("flows"))
             # a fresh run supersedes any restored case
             st.session_state.pop("restored_analysis_id", None)
+            st.session_state.pop("restored_analysis_ids", None)
+            st.session_state.pop("llm_preview", None)
 
             # rDNS map for dashboard hostname display — already resolved once
             # inside the pipeline; reuse it instead of re-resolving.
             st.session_state["rdns_map"] = result.rdns_map
 
             # Save complete derived rows while this run's Zeek log still exists.
-            from app.pipeline.ja3 import derive_ja3_evidence
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
 
             ja3_evidence = derive_ja3_evidence(result.zeek_log_paths)
+            if ja3_evidence.coverage == "unavailable":
+                warnings = list(st.session_state.get("pipeline_warnings") or [])
+                if WARNING_JA3_UNAVAILABLE not in warnings:
+                    warnings.append(WARNING_JA3_UNAVAILABLE)
+                st.session_state["pipeline_warnings"] = warnings
             st.session_state["ja3_df"] = pd.DataFrame.from_records(ja3_evidence.records)
             st.session_state["ja3_analysis"] = ja3_evidence.summary
             st.session_state["ja3_coverage"] = ja3_evidence.coverage
@@ -911,7 +948,7 @@ with tab_progress:
         zeek_tables = st.session_state.get("zeek_tables") or {}
         beacon_df = get_df_state("beacon_df")
         osint_data = st.session_state.get("osint") or {"ips": {}, "domains": {}, "ja3": {}}
-        report_md = st.session_state.get("report")
+        report_md = st.session_state.get("report") if st.session_state.get("restored_analysis_id") else None
 
         llm_tracker = PhaseTracker(1, progress_container=progress_panel)
         # Keep the phase KEY "LLM report" (stable slug / skip-state) but show a
@@ -923,6 +960,7 @@ with tab_progress:
         llm_skip = st.session_state.get(f"skip_{llm_slug}", False)
 
         if not llm_done:
+            st.session_state.pop("llm_preview", None)
             if not llm_skip:
                 with st.spinner(f"Generating LLM report via {provider_label}\u2026"):
                     from app.pipeline.zeek import redact_zeek_tables
@@ -981,8 +1019,10 @@ with tab_progress:
                         logger.debug("Generating report via provider='%s' language='%s'", llm_provider, current_lang)
                         st.toast(f"Generating report in {current_lang}...", icon="\U0001f4dd")
 
-                        report_md = llm_providers.synthesize_report(
+                        report_md, preview = synthesize_session_report(
                             llm_provider,
+                            analysis_id=st.session_state.get("restored_analysis_id"),
+                            repo=st.session_state.get("case_repo"),
                             base_url=base_url,
                             api_key=api_key,
                             model=model,
@@ -990,10 +1030,11 @@ with tab_progress:
                             language=current_lang,
                             context_window_tokens=llm_context_window,
                             unlimited_context=llm_unlimited_context,
+                            egress_policy=_legacy_egress_policy(),
                         )
+                        st.session_state["llm_preview"] = preview
                     except Exception as e:
                         st.error(f"LLM call failed: {e}")
-                        report_md = "_LLM generation failed. Check server/model settings._"
             else:
                 # Skipping the optional narrative must not replace the
                 # deterministic evidence with a placeholder report.
@@ -1002,9 +1043,13 @@ with tab_progress:
             if not llm_skip and report_md:
                 st.session_state["llm_status"] = "generated"
             p.done(
-                "LLM report generated."
-                if not st.session_state.get(f"skip_{make_slug('LLM report')}", False)
-                else "LLM skipped."
+                "LLM skipped."
+                if llm_skip
+                else "LLM preview generated."
+                if st.session_state.get("llm_preview")
+                else "LLM report generated."
+                if report_md
+                else "LLM report unavailable."
             )
         st.session_state["report"] = report_md
 
@@ -1575,6 +1620,9 @@ with tab_llm:
         st.session_state.get("report"),
         status=st.session_state.get("llm_status"),
     )
+    if st.session_state.get("llm_preview") and not st.session_state.get("restored_analysis_id"):
+        with st.expander("Unsaved AI preview (not evidence-checked)"):
+            st.text(st.session_state["llm_preview"])
     if not st.session_state.get("report") and analysis_has_run():
         render_analysis_snapshot(st.container(), st.session_state)
 
@@ -1619,7 +1667,7 @@ with tab_llm:
                     )
                 else:
                     # Pre-compute GeoIP data for the world map in the PDF.
-                    # We only geo-locate public IPs and cap the list so kaleido
+                    # We only geo-locate public IPs and cap the list so rendering
                     # renders quickly even on very large captures.
                     _geoip_data: list = []
                     try:

@@ -32,14 +32,12 @@ import {
   Play,
   Plus,
   Pulse,
-  Queue,
   ShareNetwork,
   ShieldCheck,
   ShieldWarning,
   SlidersHorizontal,
   Sparkle,
   Target,
-  UploadSimple,
   Warning,
   WarningCircle,
   Waveform,
@@ -71,9 +69,8 @@ import {
 import worldGeography from "world-atlas/countries-110m.json";
 const ReportMarkdown = lazy(() => import("./ReportMarkdown.jsx"));
 
-import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, jobOutcomeMessage, normalizeJobProgress, summarizeRunQueue, summarizeStageCoverage } from "./progress.js";
-import { formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "./uploads.js";
-import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
+import { PIPELINE_STAGES as pipelineStages, STAGE_COVERAGE_LABELS, buildStageCoverage, summarizeStageCoverage } from "./progress.js";
+import { COVERAGE_STATUS_LABELS, buildEvidenceCoverage, deriveFindingsVerdict, describeEgressSkippedStages, describeMappedDestinations, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "./verdict.js";
 import { aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLabel, getMapAggregationLevel, getNextMapZoom } from "./mapAggregation.js";
 import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, isCurrentRoute } from "./dashboardFilters.js";
 import { mapSettingsErrors, settingsFieldFeedback } from "./settingsFeedback.js";
@@ -96,6 +93,7 @@ import { ExportCards } from "./components/ExportCards.jsx";
 import { CaptureMetricCards, CaptureScope, EndpointRanking } from "./components/CaptureMetrics.jsx";
 import { ProtocolByteDistribution } from "./components/ProtocolByteDistribution.jsx";
 import { TrafficOverview } from "./components/TrafficOverview.jsx";
+import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 
 const investigateTabs = [
   { id: "evidence", label: "Evidence", icon: MagnifyingGlass },
@@ -118,141 +116,6 @@ const settingsNavigation = [
 ];
 
 const verdictIcons = { high: ShieldWarning, medium: Warning, low: CheckCircle, neutral: Pulse, error: WarningCircle };
-
-function Analyze({ onNavigate, workbench }) {
-  const inputRef = useRef(null);
-  const [view, setView] = useState(() => new URLSearchParams(window.location.search).get("view") === "runs" ? "runs" : "upload");
-  const [includeLlm, setIncludeLlm] = useState(true);
-  const [selectedEgressPolicy, setSelectedEgressPolicy] = useState(null);
-  const egressPolicy = normalizeEgressPolicy(selectedEgressPolicy ?? workbench.config?.cfg_egress_policy);
-  const [path, setPath] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState("");
-  const [files, setFiles] = useState([]);
-  const [paths, setPaths] = useState([]);
-  const [dragActive, setDragActive] = useState(false);
-  const uploadLimits = resolveCaptureLimits(workbench.upload_limits);
-  const queueCount = files.length + paths.length;
-  const runSetup = describeRunSetup(workbench.config, { includeLlm, totalStages: pipelineStages.length, egressPolicy });
-
-  const changeView = (nextView) => {
-    setView(nextView);
-    const url = new URL(window.location.href);
-    if (nextView === "runs") url.searchParams.set("view", "runs");
-    else url.searchParams.delete("view");
-    window.history.replaceState({ ...window.history.state, analyzeView: nextView }, "", `${url.pathname}${url.search}${url.hash}`);
-  };
-
-  const addFiles = (selected) => {
-    const { accepted, message } = validateCaptureFiles(selected, files.map((row) => row.file), uploadLimits);
-    setSubmitError(message);
-    const rows = accepted.map((file) => ({ file, name: file.name, size: formatFileSize(file.size), state: "Ready" }));
-    if (rows.length) setFiles((current) => [...current, ...rows].slice(0, uploadLimits.maxFiles));
-  };
-
-  // Without these handlers the browser navigates to a dropped file and the workbench is lost.
-  const dropHandlers = {
-    onDragEnter: (event) => { event.preventDefault(); setDragActive(true); },
-    onDragOver: (event) => { event.preventDefault(); if (event.dataTransfer) event.dataTransfer.dropEffect = "copy"; },
-    onDragLeave: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDragActive(false); },
-    onDrop: (event) => { event.preventDefault(); setDragActive(false); addFiles(event.dataTransfer?.files); },
-  };
-
-  const startRun = async () => {
-    if (!queueCount) {
-      setSubmitError("Add at least one capture first.");
-      return;
-    }
-    if (files.length && paths.length) {
-      setSubmitError("Run uploaded files and container paths as separate batches so their source lineage stays clear.");
-      return;
-    }
-    setSubmitting(true);
-    setSubmitError("");
-    try {
-      if (files.length) await workbench.submitCaptures(files.map((row) => row.file), includeLlm, egressPolicy);
-      else await workbench.submitPaths(paths, includeLlm, egressPolicy);
-      setFiles([]);
-      setPaths([]);
-      setPath("");
-      changeView("runs");
-    } catch (error) {
-      setSubmitError(error.message);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <div className="screen">
-      <PageHeading title="Analyze" description="Load one capture or a batch, choose what should run, and keep an eye on progress." actions={<button className="button secondary" onClick={() => changeView(view === "upload" ? "runs" : "upload")}><Queue size={18} /> {view === "upload" ? "Run queue" : "New analysis"}</button>} />
-      <SegmentedTabs items={[{ id: "upload", label: "Upload & configure", icon: UploadSimple }, { id: "runs", label: "Run queue", icon: Queue }]} active={view} onChange={changeView} label="Analyze workflow" />
-
-      {view === "upload" ? (
-        <div className="analyze-layout">
-          <section className="panel upload-panel" {...dropHandlers}>
-            <div className="panel-title"><div><span className="eyebrow">Step 1</span><h2>Add PCAP files</h2><p>Batch mode turns on automatically when more than one capture is added.</p></div><span className="count-pill">{queueCount} files</span></div>
-            <button type="button" className={`drop-zone ${dragActive ? "drag-active" : ""}`} onClick={() => inputRef.current?.click()}>
-              <span className="upload-icon"><UploadSimple size={31} weight="duotone" /></span>
-              <strong>{dragActive ? "Release to add these captures" : "Drop PCAP or PCAPNG files here"}</strong>
-              <span>or choose multiple files from your computer</span>
-              <small>Up to {uploadLimits.maxFiles} files · {formatFileSize(uploadLimits.maxFileBytes)} each · {formatFileSize(uploadLimits.maxTotalBytes)} total</small>
-            </button>
-            <input className="visually-hidden" ref={inputRef} type="file" multiple accept=".pcap,.pcapng" onChange={(event) => { addFiles(event.target.files); event.target.value = ""; }} />
-            <div className="path-input"><File size={19} /><input value={path} onChange={(event) => setPath(event.target.value)} placeholder="Or enter an allowed container path, e.g. /data/capture.pcap" /><button className="button secondary" disabled={!path.trim()} onClick={() => { const next = path.trim(); if (next && !paths.includes(next)) setPaths((current) => [...current, next].slice(0, 50)); setPath(""); }}>Add path</button></div>
-            {submitError && <div className="error-notice" role="alert"><WarningCircle size={19} /><span>{submitError}</span></div>}
-            <div className="file-queue">
-              {files.map((file, index) => <div className="file-row" key={`${file.name}-${index}`}><span className="file-kind"><File size={19} /></span><div><strong>{file.name}</strong><small>{file.size}</small></div><span className="ready-state"><CheckCircle size={16} weight="fill" /> {file.state}</span><button aria-label={`Remove ${file.name}`} onClick={() => setFiles(files.filter((_, rowIndex) => rowIndex !== index))}><X size={17} /></button></div>)}
-              {paths.map((capturePath) => <div className="file-row" key={capturePath}><span className="file-kind"><HardDrives size={19} /></span><div><strong>{capturePath.split("/").pop()}</strong><small>{capturePath}</small></div><span className="ready-state"><CheckCircle size={16} weight="fill" /> Allowed path</span><button aria-label={`Remove ${capturePath}`} onClick={() => setPaths(paths.filter((item) => item !== capturePath))}><X size={17} /></button></div>)}
-            </div>
-          </section>
-
-          <aside className="analysis-setup">
-            <section className="panel">
-              <div className="panel-title compact"><div><span className="eyebrow">Step 2</span><h2>Run setup</h2></div><button className="text-button" onClick={() => onNavigate("settings")}>Edit settings</button></div>
-              <div className="setup-summary">{runSetup.rows.map(({ label, value }) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
-              <EgressPolicyControl value={egressPolicy} onChange={setSelectedEgressPolicy} name="run-egress-policy" legend="Network egress for this run" />
-              <div className="stage-chips">{pipelineStages.filter((stage) => (runSetup.osintAllowed || stage !== "OSINT enrichment") && (runSetup.llmAllowed || stage !== "LLM report")).map((stage) => <span key={stage}><Check size={12} weight="bold" /> {stage}</span>)}</div>
-              <Toggle checked={includeLlm} onChange={setIncludeLlm} label={includeLlm && !runSetup.llmAllowed ? "Request AI report (will be skipped)" : "Generate AI threat report"} hint={runSetup.llmHint} />
-              <div className="privacy-note"><ShieldCheck size={21} weight="duotone" /><span><strong>Durable background run</strong><small>Analysis survives a page reload and completed evidence is autosaved.</small></span></div>
-              <button className="button primary full" disabled={submitting || !queueCount} onClick={startRun}><Play size={18} weight="fill" /> {submitting ? "Submitting…" : `Analyze ${queueCount > 1 ? `${queueCount} captures` : "capture"}`}</button>
-            </section>
-          </aside>
-        </div>
-      ) : (
-        <RunQueue jobs={workbench.jobs} onNavigate={onNavigate} onRefresh={workbench.refresh} />
-      )}
-    </div>
-  );
-}
-
-function RunQueue({ jobs, onNavigate, onRefresh }) {
-  const latestCaseId = jobs[0]?.case_id;
-  const visibleJobs = jobs.filter((job) => job.case_id === latestCaseId).slice(0, 50);
-  const progressRows = visibleJobs.map((job) => ({ job, ...normalizeJobProgress(job) }));
-  const queue = summarizeRunQueue(visibleJobs);
-  const done = queue.state === "complete";
-  const hasResults = queue.counts.done > 0 && queue.counts.active === 0;
-  const stateClass = { complete: "complete", failed: "failed", partial: "failed", cancelled: "cancelled" }[queue.state] || "running";
-  const progress = progressRows.length ? Math.floor(progressRows.reduce((sum, row) => sum + row.overallProgress, 0) / progressRows.length) : 0;
-  return (
-    <div className="run-layout">
-      {done && <Notice>Analysis completed and was autosaved to its case.</Notice>}
-      <section className="panel run-overview">
-        <div className="run-head"><div><span className={`run-state ${stateClass}`}>{queue.label}</span><h2>{visibleJobs.length || "No"}-capture threat hunting run</h2><p>{visibleJobs.length ? `Latest case ${visibleJobs[0].case_id}` : "Submit captures from Upload & configure"}</p></div><strong>{progress}%</strong></div>
-        <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
-        <p className="run-caption">{queue.caption}</p>
-        <div className="run-actions">{hasResults && <button className="button primary" onClick={() => onNavigate("findings")}>Review findings <ArrowRight size={17} /></button>}{!done && <button className="button secondary" onClick={onRefresh}>Refresh status</button>}</div>
-      </section>
-      <div className="run-files">
-        {progressRows.map(({ job: file, activeStageIndex, completedStages, displayStage, overallProgress, stageProgress }, index) => {
-          const outcome = jobOutcomeMessage(file);
-          return <section className={`panel run-file ${outcome ? file.status : ""}`} key={file.id}><div className="run-file-head"><div><File size={20} /><span><strong>{index + 1}/{visibleJobs.length} — {file.name}</strong><small>{displayStage}</small></span></div><b>{overallProgress}%</b></div><div className="progress-track small"><span style={{ width: `${overallProgress}%` }} /></div>{outcome && <div className={`run-file-outcome ${file.status}`}><WarningCircle size={17} aria-hidden="true" /><span><strong>{file.status === "failed" ? "Analysis failed" : "Analysis cancelled"}</strong>{outcome}</span></div>}{file.status === "running" && <div className="active-stage-progress"><div><span><strong>{displayStage || "Preparing analysis"}</strong><small>{file.stage_message || "Processing this stage"}</small></span><b>{stageProgress}%</b></div><div className="stage-progress-track"><span style={{ width: `${stageProgress}%` }} /></div></div>}<div className="mini-stage-list">{pipelineStages.map((stage, stageIndex) => { const isDone = file.status === "done" || stageIndex < completedStages; const isActive = file.status === "running" && stageIndex === (activeStageIndex >= 0 ? activeStageIndex : completedStages); return <span className={isDone ? "done" : isActive ? "active" : ""} key={stage}><i>{isDone ? <Check size={12} /> : stageIndex + 1}</i><em>{stage}</em></span>; })}</div></section>;
-        })}
-      </div>
-    </div>
-  );
-}
 
 function SearchPanel({ query, setQuery, evidenceType, setEvidenceType, items = [], totalCount = 0, onResult }) {
   const scope = summarizeIndicatorCount(items, totalCount);
@@ -1022,7 +885,7 @@ export function App() {
     setScreen("dashboard");
   };
   const renderScreen = () => {
-    if (screen === "analyze") return <Analyze onNavigate={navigate} workbench={workbench} />;
+    if (screen === "analyze") return <AnalyzeScreen onNavigate={navigate} workbench={workbench} />;
     if (screen === "dashboard") return <Dashboard onNavigate={navigate} workbench={workbench} />;
     if (screen === "investigate") return <Investigate workbench={workbench} onOpenTrafficView={openTrafficView} />;
     if (screen === "reports") return <Reports workbench={workbench} />;

@@ -44,7 +44,7 @@ export function CaptureScope({ summary = {}, replay = {} }) {
 }
 
 /** @param {{ summary?: Record<string, any>, fallback?: Record<string, any>, replayScope?: Record<string, any> }} props */
-export function CaptureMetricCards({ summary = {}, fallback = {}, replayScope }) {
+export function CaptureMetricCards({ summary = {}, fallback = {}, replayScope = undefined }) {
   const scoped = replayScope && typeof replayScope === "object";
   const metrics = [
     { label: scoped ? "Replay sample events" : "Packets", value: Number(scoped ? replayScope.event_count : (summary.packet_count ?? fallback.packets ?? 0)).toLocaleString(), icon: Copy },

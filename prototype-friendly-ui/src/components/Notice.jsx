@@ -1,7 +1,7 @@
 // @ts-check
 import { CheckCircle, Warning, X } from "@phosphor-icons/react";
 
-export function Notice({ children, onClose, tone = "success" }) {
+export function Notice({ children, onClose = undefined, tone = "success" }) {
   const warning = tone === "warning";
   return (
     <div className={warning ? "notice warning" : "notice"} role={warning ? "alert" : "status"}>

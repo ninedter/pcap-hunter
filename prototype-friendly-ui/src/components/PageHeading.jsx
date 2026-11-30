@@ -1,6 +1,6 @@
 // @ts-check
 
-export function PageHeading({ title, description, actions }) {
+export function PageHeading({ title, description, actions = undefined }) {
   return (
     <div className="page-heading">
       <div>

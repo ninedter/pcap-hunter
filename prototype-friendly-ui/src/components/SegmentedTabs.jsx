@@ -6,7 +6,7 @@ import { getNextTabIndex } from "../lib/tabs.js";
  * Keyboard-operable tablist with roving tabindex, Arrow/Home/End navigation,
  * and aria-selected state.
  */
-export function SegmentedTabs({ items, active, onChange, label = "View", idPrefix }) {
+export function SegmentedTabs({ items, active, onChange, label = "View", idPrefix = undefined }) {
   const tabRefs = useRef(/** @type {Array<HTMLButtonElement | null>} */ ([]));
   const activeIndex = items.findIndex((item) => item.id === active);
 

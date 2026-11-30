@@ -1,0 +1,325 @@
+{
+  "benchmarks": {
+    "100MB": {
+      "detection_digest": "sha256:a6ad853effa313e14855ab04fb21f748bf8950cd1efa24d6e8b69e56fa495114",
+      "input": {
+        "bytes": 104857600,
+        "flows": 813,
+        "flows_scope": "parsed packets within effective limit",
+        "packet_limit": 200000,
+        "packets": 98047,
+        "parse_limit_reached": false,
+        "path": "/Users/ninedter/.cache/pcap-hunter-bench/bench-v1-100MB-seed20261130.pcap",
+        "sha256": "8e4fb1a9ffc28c7801aa888bfce22fca56e5a728c13426891d481a98456146c2"
+      },
+      "profile": "offline_pipeline_no_osint_llm_yara",
+      "runs": [
+        {
+          "child_cpu_seconds": 5.47931,
+          "detection_digest": "sha256:a6ad853effa313e14855ab04fb21f748bf8950cd1efa24d6e8b69e56fa495114",
+          "parsed_flows": 813,
+          "parsed_packets": 98047,
+          "peak_rss_bytes": 135872512,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.076062,
+            "DNS Analysis": 0.002821,
+            "HTTP carving (tshark)": 1.26786,
+            "Packet counting (tshark)": 1.135382,
+            "Parsing Packets": 2.013396,
+            "TLS Certificate Analysis": 1.296211,
+            "Zeek processing": 0.597919
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 352475,
+          "subprocess_count": 6,
+          "wall_seconds": 4.452652,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 4.818707,
+          "detection_digest": "sha256:a6ad853effa313e14855ab04fb21f748bf8950cd1efa24d6e8b69e56fa495114",
+          "parsed_flows": 813,
+          "parsed_packets": 98047,
+          "peak_rss_bytes": 143097856,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.050375,
+            "DNS Analysis": 0.00234,
+            "HTTP carving (tshark)": 1.185439,
+            "Packet counting (tshark)": 0.972818,
+            "Parsing Packets": 1.522273,
+            "TLS Certificate Analysis": 1.244217,
+            "Zeek processing": 0.365719
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 352502,
+          "subprocess_count": 6,
+          "wall_seconds": 3.749402,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 4.936955,
+          "detection_digest": "sha256:a6ad853effa313e14855ab04fb21f748bf8950cd1efa24d6e8b69e56fa495114",
+          "parsed_flows": 813,
+          "parsed_packets": 98047,
+          "peak_rss_bytes": 144343040,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.050383,
+            "DNS Analysis": 0.002314,
+            "HTTP carving (tshark)": 1.094624,
+            "Packet counting (tshark)": 1.00346,
+            "Parsing Packets": 1.63399,
+            "TLS Certificate Analysis": 1.146427,
+            "Zeek processing": 0.37797
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 352515,
+          "subprocess_count": 6,
+          "wall_seconds": 3.791074,
+          "warnings": []
+        }
+      ],
+      "summary": {
+        "peak_rss_max_bytes": 144343040,
+        "stage_wall_median_seconds": {
+          "Beaconing ranking": 0.050383,
+          "DNS Analysis": 0.00234,
+          "HTTP carving (tshark)": 1.185439,
+          "Packet counting (tshark)": 1.00346,
+          "Parsing Packets": 1.63399,
+          "TLS Certificate Analysis": 1.244217,
+          "Zeek processing": 0.37797
+        },
+        "stored_evidence_median_bytes": 352502,
+        "wall_max_seconds": 4.452652,
+        "wall_median_seconds": 3.791074,
+        "wall_min_seconds": 3.749402
+      }
+    },
+    "10MB": {
+      "detection_digest": "sha256:016a324408100d585c34b8b0c293dc75b20eaf85b53ee3804717950cf7dafef2",
+      "input": {
+        "bytes": 10485760,
+        "flows": 813,
+        "flows_scope": "parsed packets within effective limit",
+        "packet_limit": 200000,
+        "packets": 10827,
+        "parse_limit_reached": false,
+        "path": "/Users/ninedter/.cache/pcap-hunter-bench/bench-v1-10MB-seed20261130.pcap",
+        "sha256": "dfdb00c144a4ad2b1c281f59ef27a6413fa33bb8bb332c72403af6d6360ed9c7"
+      },
+      "profile": "offline_pipeline_no_osint_llm_yara",
+      "runs": [
+        {
+          "child_cpu_seconds": 1.251068,
+          "detection_digest": "sha256:016a324408100d585c34b8b0c293dc75b20eaf85b53ee3804717950cf7dafef2",
+          "parsed_flows": 813,
+          "parsed_packets": 10827,
+          "peak_rss_bytes": 115933184,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.04697,
+            "DNS Analysis": 0.043229,
+            "HTTP carving (tshark)": 0.241469,
+            "Packet counting (tshark)": 0.412473,
+            "Parsing Packets": 0.289883,
+            "TLS Certificate Analysis": 0.249757,
+            "Zeek processing": 0.357156
+          },
+          "stages_run": [
+            "pcap_count",
+            "pyshark_pass",
+            "zeek",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 78960,
+          "subprocess_count": 6,
+          "wall_seconds": 1.034287,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 1.278845,
+          "detection_digest": "sha256:016a324408100d585c34b8b0c293dc75b20eaf85b53ee3804717950cf7dafef2",
+          "parsed_flows": 813,
+          "parsed_packets": 10827,
+          "peak_rss_bytes": 118489088,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.036557,
+            "DNS Analysis": 0.00248,
+            "HTTP carving (tshark)": 0.232503,
+            "Packet counting (tshark)": 0.373592,
+            "Parsing Packets": 0.289597,
+            "TLS Certificate Analysis": 0.2377,
+            "Zeek processing": 0.38268
+          },
+          "stages_run": [
+            "pcap_count",
+            "pyshark_pass",
+            "zeek",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 78999,
+          "subprocess_count": 6,
+          "wall_seconds": 1.007687,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 1.403798,
+          "detection_digest": "sha256:016a324408100d585c34b8b0c293dc75b20eaf85b53ee3804717950cf7dafef2",
+          "parsed_flows": 813,
+          "parsed_packets": 10827,
+          "peak_rss_bytes": 119373824,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.067038,
+            "DNS Analysis": 0.003412,
+            "HTTP carving (tshark)": 0.256825,
+            "Packet counting (tshark)": 0.361467,
+            "Parsing Packets": 0.420928,
+            "TLS Certificate Analysis": 0.249478,
+            "Zeek processing": 0.540997
+          },
+          "stages_run": [
+            "pcap_count",
+            "pyshark_pass",
+            "zeek",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 78990,
+          "subprocess_count": 6,
+          "wall_seconds": 1.180245,
+          "warnings": []
+        }
+      ],
+      "summary": {
+        "peak_rss_max_bytes": 119373824,
+        "stage_wall_median_seconds": {
+          "Beaconing ranking": 0.04697,
+          "DNS Analysis": 0.003412,
+          "HTTP carving (tshark)": 0.241469,
+          "Packet counting (tshark)": 0.373592,
+          "Parsing Packets": 0.289883,
+          "TLS Certificate Analysis": 0.249478,
+          "Zeek processing": 0.38268
+        },
+        "stored_evidence_median_bytes": 78990,
+        "wall_max_seconds": 1.180245,
+        "wall_median_seconds": 1.034287,
+        "wall_min_seconds": 1.007687
+      }
+    },
+    "1GB": {
+      "detection_digest": "sha256:a6ad853effa313e14855ab04fb21f748bf8950cd1efa24d6e8b69e56fa495114",
+      "input": {
+        "bytes": 1073741824,
+        "flows": 813,
+        "flows_scope": "parsed packets within effective limit",
+        "packet_limit": 200000,
+        "packets": 993504,
+        "parse_limit_reached": true,
+        "path": "/Users/ninedter/.cache/pcap-hunter-bench/bench-v1-1GB-seed20261130.pcap",
+        "sha256": "cb7ab440eab868bb92b3beb82530a1779dc69976c26ae419c228b6d19a77fd81"
+      },
+      "profile": "offline_pipeline_no_osint_llm_yara",
+      "runs": [
+        {
+          "child_cpu_seconds": 30.465307,
+          "detection_digest": "sha256:a6ad853effa313e14855ab04fb21f748bf8950cd1efa24d6e8b69e56fa495114",
+          "parsed_flows": 813,
+          "parsed_packets": 200000,
+          "peak_rss_bytes": 214892544,
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.057797,
+            "DNS Analysis": 0.002558,
+            "HTTP carving (tshark)": 9.154226,
+            "Packet counting (tshark)": 8.872588,
+            "Parsing Packets": 3.024943,
+            "TLS Certificate Analysis": 9.668133,
+            "Zeek processing": 1.302855
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve"
+          ],
+          "stored_evidence_bytes": 637367,
+          "subprocess_count": 6,
+          "wall_seconds": 21.572225,
+          "warnings": []
+        }
+      ],
+      "summary": {
+        "peak_rss_max_bytes": 214892544,
+        "stage_wall_median_seconds": {
+          "Beaconing ranking": 0.057797,
+          "DNS Analysis": 0.002558,
+          "HTTP carving (tshark)": 9.154226,
+          "Packet counting (tshark)": 8.872588,
+          "Parsing Packets": 3.024943,
+          "TLS Certificate Analysis": 9.668133,
+          "Zeek processing": 1.302855
+        },
+        "stored_evidence_median_bytes": 637367,
+        "wall_max_seconds": 21.572225,
+        "wall_median_seconds": 21.572225,
+        "wall_min_seconds": 21.572225
+      }
+    }
+  },
+  "created_at": "2026-11-30T06:01:03.884375+00:00",
+  "generator_seed": 20261130,
+  "hardware": {
+    "logical_cpus": 16,
+    "memory_bytes": 68719476736,
+    "model": "Mac15,8",
+    "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+    "python": "3.13.0"
+  },
+  "schema_version": 1,
+  "tools": {
+    "capinfos": "Capinfos (Wireshark) 4.6.8 (Git commit e677bf052328).",
+    "tshark": "TShark (Wireshark) 4.6.8 (Git commit e677bf052328).",
+    "zeek": "zeek version 8.2.2"
+  }
+}

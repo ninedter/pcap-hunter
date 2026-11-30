@@ -44,6 +44,14 @@ jobs:
       - name: Ruff lint
         run: |
           "$RUNNER_TEMP/ruff-venv/bin/ruff" check .
+      - name: Install lock-pinned uv and check dependency locks
+        run: |
+          awk '/^uv==/{found=1} found{print} found && !/\\$/{exit}' requirements-build.lock > "$RUNNER_TEMP/uv.lock"
+          grep -q '^uv==' "$RUNNER_TEMP/uv.lock"
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/uv.lock"
+          "$RUNNER_TEMP/uv-venv/bin/uv" --version
+          make lock-check UV="$RUNNER_TEMP/uv-venv/bin/uv"
       - name: Frontend build and unit tests
         working-directory: prototype-friendly-ui
         run: |

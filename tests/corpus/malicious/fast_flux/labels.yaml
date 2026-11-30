@@ -1,0 +1,12 @@
+schema: 1
+description: Sixteen novel short-TTL answers for one domain in one minute
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux:
+  - relay.flux.test
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+limitations: []

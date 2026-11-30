@@ -19,7 +19,12 @@ import streamlit as st
 
 from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
-from app.ui.cases_tab import _render_case_detail, _restore_analysis_to_session
+from app.ui.cases_tab import (
+    _quick_save_analysis,
+    _render_case_detail,
+    _restore_analysis_to_session,
+    restore_analyses_to_session,
+)
 
 
 def _make_analysis(**overrides) -> Analysis:
@@ -81,6 +86,73 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["yara_results"] == {"matches": [{"rule": "apt_beacon", "file": "carved_1.bin"}]}
         assert st.session_state["report"] == "# Threat Report\n\nSuspicious beaconing observed."
 
+    def test_persisted_findings_restored(self):
+        correlation = {"indicator": "8.8.8.8", "signals": [{"name": "beacon_score"}]}
+        event = {"event_type": "c2_beacon", "timestamp": "2026-01-01T00:00:00+00:00"}
+        _restore_analysis_to_session(_make_analysis(correlations=[correlation], attack_timeline=[event]))
+        assert st.session_state["correlations"] == [correlation]
+        assert st.session_state["attack_timeline"] == [event]
+
+    def test_saved_asymmetry_correlation_survives_restore_with_session_artifacts(self):
+        from app.analysis.narrator import build_saved_findings
+
+        flow = {
+            "src": "10.0.0.1",
+            "dst": "8.8.8.8",
+            "sport": "55000",
+            "dport": "443",
+            "proto": "tcp",
+            "count": 100,
+            "bytes": 2_000_000,
+            "first_ts": 1_700_000_000,
+            "last_ts": 1_700_000_100,
+        }
+        features = {"flows": [flow], "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"]}}
+        saved, _ = build_saved_findings(features=features)
+        assert saved and saved[0]["signals"][0]["name"] == "flow_asymmetry"
+        analysis = _make_analysis(
+            features=features,
+            correlations=saved,
+            session_artifacts={"pipeline_stages": ["pyshark_pass"]},
+            osint={},
+            dns_analysis={},
+            tls_analysis={},
+            yara_results={},
+        )
+
+        with patch("app.analysis.correlation.correlate_indicators") as correlate_mock:
+            _restore_analysis_to_session(analysis)
+
+        assert st.session_state["correlations"] == saved
+        assert st.session_state["flow_asymmetry"][0].dst == "8.8.8.8"
+        correlate_mock.assert_not_called()
+
+    def test_legacy_findings_recompute_with_asymmetry_results(self):
+        flow = {
+            "src": "10.0.0.1",
+            "dst": "8.8.8.8",
+            "sport": "55000",
+            "dport": "443",
+            "proto": "tcp",
+            "count": 100,
+            "bytes": 2_000_000,
+            "first_ts": 1_700_000_000,
+            "last_ts": 1_700_000_100,
+        }
+        _restore_analysis_to_session(
+            _make_analysis(
+                features={"flows": [flow], "artifacts": {"ips": ["8.8.8.8"]}},
+                correlations=[],
+                session_artifacts={"pipeline_stages": ["pyshark_pass"]},
+                osint={},
+                dns_analysis={},
+                tls_analysis={},
+                yara_results={},
+            )
+        )
+
+        assert any(signal.name == "flow_asymmetry" for signal in st.session_state["correlations"][0].signals)
+
     def test_empty_report_normalized_to_none(self):
         """Model default is "" but the app's no-report sentinel is None."""
         _restore_analysis_to_session(_make_analysis(report=""))
@@ -95,8 +167,7 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["beacon_df"].empty
 
     def test_stale_non_persisted_keys_reset(self):
-        """Keys with no column on Analysis must not leak data from the previous
-        live run into a restored case."""
+        """An analysis with no saved findings must not reuse a prior run's values."""
         st.session_state["ja3_df"] = pd.DataFrame([{"ja3": "abc"}])
         st.session_state["ja3_analysis"] = {"suspicious": ["abc"]}
         st.session_state["zeek_tables"] = {"dns.log": pd.DataFrame([{"query": "old.example"}])}
@@ -110,8 +181,7 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["ja3_analysis"] == {}
         assert st.session_state["zeek_tables"] == {}
         assert st.session_state["carved"] == []
-        # None (not []) so the dashboard's empty states report "not available"
-        # instead of a false "ran clean" for results that weren't persisted.
+        # Empty saved correlations keep the existing "not available" UI state.
         assert st.session_state["correlations"] is None
         assert st.session_state["flow_asymmetry"] is None
         assert st.session_state["port_anomalies"] is None
@@ -178,6 +248,50 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["tls_analysis"] is None
 
 
+def test_batch_restore_replaces_prior_timeline_with_bounded_chronological_events():
+    from datetime import timedelta, timezone
+
+    from app.analysis.narrator import MAX_TIMELINE_EVENTS, TimelineEvent
+
+    st.session_state.clear()
+    st.session_state["attack_timeline"] = [
+        TimelineEvent(datetime(2025, 1, 1, tzinfo=timezone.utc), "old_case", "Old case", "critical").to_dict()
+    ]
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def analysis_with_events(analysis_id: str, offset: int) -> Analysis:
+        return _make_analysis(
+            id=analysis_id,
+            pcap_path=f"/tmp/{analysis_id}.pcap",
+            features={"flows": [], "artifacts": {"ips": [], "domains": [], "ja3": []}},
+            osint={},
+            dns_analysis={},
+            tls_analysis={},
+            yara_results={},
+            attack_timeline=[
+                TimelineEvent(start + timedelta(minutes=offset + minute), "c2_beacon", analysis_id, "high").to_dict()
+                for minute in range(30)
+            ],
+        )
+
+    # Input order differs from event chronology, as it can for a restored batch.
+    restore_analyses_to_session([analysis_with_events("later", 60), analysis_with_events("earlier", 0)])
+
+    timeline = st.session_state["attack_timeline"]
+    assert len(timeline) == MAX_TIMELINE_EVENTS
+    assert [event["timestamp"] for event in timeline] == sorted(event["timestamp"] for event in timeline)
+    assert timeline[0]["description"] == "earlier"
+    assert timeline[-1]["description"] == "later"
+    assert all(event["event_type"] != "old_case" for event in timeline)
+
+    empty_one = analysis_with_events("empty-one", 0)
+    empty_two = analysis_with_events("empty-two", 0)
+    empty_one.attack_timeline = []
+    empty_two.attack_timeline = []
+    restore_analyses_to_session([empty_one, empty_two])
+    assert st.session_state["attack_timeline"] == []
+
+
 class TestDetailViewAutoRestoreGuard:
     """The case-detail auto-restore must be a one-shot keyed on restored_analysis_id.
 
@@ -222,3 +336,30 @@ class TestDetailViewAutoRestoreGuard:
             _render_case_detail(case_id)
         restore_mock.assert_called_once()
         assert restore_mock.call_args[0][0].id == analysis_id
+
+
+def test_legacy_quick_save_persists_live_correlations_and_timeline(tmp_path):
+    from app.analysis.correlation import CorrelationResult, CorrelationSignal
+
+    st.session_state.clear()
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    st.session_state["case_repo"] = repo
+    st.session_state["features"] = {"flows": [], "artifacts": {"ips": ["8.8.8.8"]}}
+    st.session_state["beacon_df"] = pd.DataFrame.from_records(
+        [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9, "first_ts": 1700000000}]
+    )
+    st.session_state["correlations"] = [
+        CorrelationResult(
+            indicator="8.8.8.8",
+            indicator_type="ip",
+            composite_score=0.9,
+            verdict="critical",
+            signals=[CorrelationSignal("beacon_score", 0.9, 0.9, "beacon")],
+        )
+    ]
+    with patch("app.ui.cases_tab.st.rerun"):
+        _quick_save_analysis()
+    saved = repo.get_case(st.session_state["selected_case_id"]).analyses[0]
+    assert saved.correlations[0]["signals"][0]["name"] == "beacon_score"
+    assert saved.attack_timeline[0]["event_type"] == "c2_beacon"
+    st.session_state.clear()

@@ -41,14 +41,13 @@ RUN curl -fsSL https://www.wireshark.org/download/src/all-versions/wireshark-4.6
  && cmake --install /tmp/wireshark-build
 
 FROM native-base AS python-builder
-RUN apk add --no-cache py3.13-pip libxslt-dev
+RUN apk add --no-cache py3.13-pip
 WORKDIR /w
 COPY requirements.lock requirements-test.lock requirements-build.lock ./
 RUN python3.13 -m venv --without-pip /opt/venv \
  && python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r requirements-build.lock \
- && python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes --no-build-isolation --no-binary=lxml -r requirements.lock \
- && python3.13 -m pip --python /opt/venv/bin/python uninstall -y setuptools wheel \
- && /opt/venv/bin/python -c 'from lxml import etree; assert etree.LIBXML_VERSION >= (2,15,4), etree.LIBXML_VERSION'
+ && python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r requirements.lock \
+ && python3.13 -m pip --python /opt/venv/bin/python uninstall -y setuptools wheel uv
 
 FROM python:3.13-slim-trixie@sha256:2d44738ebf4ce5f63b9d9ea871e9c7cfdc0426f7b0c97cac915fd88ded1d86bb AS browser-builder
 ARG TARGETARCH
@@ -94,8 +93,9 @@ COPY --from=web-builder /web/dist/client/ ./app/web/static/
 RUN ln -sf /opt/wireshark/bin/tshark /usr/bin/tshark \
  && if ! id runner >/dev/null 2>&1; then addgroup -g 1000 runner && adduser -D -u 1000 -G runner -h /home/runner runner; fi \
  && test "$(id -u runner)" = 1000 && test "$(id -g runner)" = 1000 \
- && mkdir -p /data /app/data /agent-inbox /agent-results \
+ && mkdir -p /data /app/data /app/upload-tmp /agent-inbox /agent-results \
  && chown -R runner:runner /app /data /agent-inbox /agent-results \
+ && chmod 0700 /app/upload-tmp \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} +
 RUN python /usr/share/pcap-hunter/verify_runtime.py
 USER runner
@@ -108,8 +108,8 @@ USER root
 RUN apk add --no-cache py3.13-pip
 COPY requirements-test.lock /tmp/requirements-test.lock
 RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-test.lock
-COPY --chown=runner:runner pyproject.toml Makefile ./
+COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject.toml Makefile ./
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 USER runner
-CMD ["sh", "-c", "ruff format --check app tests docker && ruff check app tests docker && python -m pytest tests/ -q"]
+CMD ["sh", "-c", "ruff format --check app tests docker && ruff check app tests docker && python -m pytest tests/ -q --cov=app --cov-fail-under=66"]

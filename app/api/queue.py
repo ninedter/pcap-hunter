@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import multiprocessing
 import os
 import socket
+import sys
 import threading
 import uuid
 from abc import ABC, abstractmethod
@@ -635,6 +637,7 @@ def _persist_analysis(
     """
     # Mirrors app/ui/cases_tab.py:_quick_save_analysis. Persistence failures
     # must not lose the pipeline result -> warn, keep analysis_id None.
+    from app.analysis.narrator import build_saved_findings
     from app.analysis.visibility import build_capture_metrics
     from app.database.models import Analysis
     from app.threat_intel.attack_mapping import ATTACKMapper
@@ -664,6 +667,14 @@ def _persist_analysis(
         )
         from app.agents.provenance import capture_provenance
 
+        correlations, attack_timeline = build_saved_findings(
+            features=result.features,
+            osint=osint_data,
+            beacon_records=result.beacon_df_records,
+            dns_analysis=result.dns_analysis,
+            tls_analysis=result.tls_analysis,
+            yara_results=yara_results,
+        )
         analysis = Analysis(
             case_id=job.case_id,
             pcap_path=pcap_path,
@@ -677,6 +688,8 @@ def _persist_analysis(
             tls_analysis=result.tls_analysis or None,
             attack_mapping=result.attack_mapping,
             capture_metrics=result.capture_metrics,
+            correlations=correlations,
+            attack_timeline=attack_timeline,
             session_artifacts={
                 "evidence_provenance": capture_provenance(job, json.loads(job.options_json or "{}")),
                 "zeek_tables": {name: _json_safe_records(table) for name, table in (result.zeek_tables or {}).items()},
@@ -867,6 +880,20 @@ def _worker_run(
                 logger.warning("Job %s failed after it was already closed; keeping the earlier outcome", job_id)
 
 
+def _mp_context(platform: str | None = None) -> multiprocessing.context.BaseContext:
+    """Return an explicit multiprocessing context for worker pools.
+
+    Uses ``forkserver`` on Linux (avoids forking a multi-threaded uvicorn
+    process and matches Python 3.14's default) and ``spawn`` elsewhere.
+    """
+    target = sys.platform if platform is None else platform
+    method = "forkserver" if target.startswith("linux") else "spawn"
+    try:
+        return multiprocessing.get_context(method)
+    except ValueError:  # pragma: no cover - platform without forkserver
+        return multiprocessing.get_context("spawn")
+
+
 class InProcessJobQueue(JobQueue):
     """ProcessPoolExecutor-backed queue using SQLite for state."""
 
@@ -874,7 +901,7 @@ class InProcessJobQueue(JobQueue):
         self._repo = repo
         self._queue_depth = queue_depth
         self._max_workers = max_workers
-        self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._executor = ProcessPoolExecutor(max_workers=max_workers, mp_context=_mp_context())
         self._executor_lock = threading.Lock()
         self._redispatching = False
 
@@ -926,7 +953,7 @@ class InProcessJobQueue(JobQueue):
                 # pool; without a rebuild every later submission would fail.
                 logger.warning("Worker pool was broken; rebuilding it before dispatching job %s", job_id)
                 self._executor.shutdown(wait=False)
-                self._executor = ProcessPoolExecutor(max_workers=self._max_workers)
+                self._executor = ProcessPoolExecutor(max_workers=self._max_workers, mp_context=_mp_context())
                 self._executor.submit(*args)
                 return True
 

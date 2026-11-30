@@ -9,7 +9,7 @@
 
 **PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它讓 SOC 分析師與威脅獵捕人員能夠從原始 PCAP 檔案中快速攝取、分析並提取可執行的情資。
 
-透過結合業界標準的網路分析工具（**Zeek**、**Tshark**、**PyShark**）與**大型語言模型（LLM）**及 **OSINT** API，PCAP Hunter 將封包分析中繁瑣的部分——解析、關聯與情資豐富化——自動化，讓分析師能專注於偵測與回應。
+透過結合業界標準的網路分析工具（**Zeek**、**TShark**）與**大型語言模型（LLM）**及 **OSINT** API，PCAP Hunter 將封包分析中繁瑣的部分——解析、關聯與情資豐富化——自動化，讓分析師能專注於偵測與回應。
 
 ![PCAP Hunter v3 儀表板，使用隱私安全的目的地標籤](../images/workbench-v3/02-dashboard.png)
 
@@ -101,7 +101,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 8. Raw data — 檢視底層證據
 
-流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。
+流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。啟用已儲存資料保留時，原始 Zeek log 會繼續保留以重建 JA3；每次執行產生的提取檔則依下方說明，在超過 7 天後清除。
 
 ![PCAP Hunter v3 的 Raw data 工作區](../images/workbench-v3/08-raw-data.png)
 
@@ -162,20 +162,20 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 多 PCAP 批次處理
 - **多檔案上傳** — 同時上傳並分析多個 PCAP 檔案。
-- **經驗證的串流攝取** — `.pcap` 與 `.pcapng` 以有限區塊寫入，檢查檔案/批次上限與 Magic Bytes，任何失敗都會回復整批暫存檔。
+- **經驗證的檔案上傳** — Starlette 會先暫存 multipart 上傳內容，較大的檔案會寫入磁碟；工作台再以有限區塊儲存 `.pcap` 與 `.pcapng`，檢查單檔與批次上限及 Magic Bytes，批次失敗時會移除已儲存的檔案。
 - **跨檔案關聯** — 偵測跨檔案共用的 IP、網域與 JA3 指紋。
 - **合併儀表板** — 彙整結果，附逐檔案詳細資訊卡與批次摘要。
-- **資源限制** — 可設定的限制：每檔案 1 GB、最多 50 個檔案、總計 5 GB。
+- **資源限制** — 每檔預設 2 GiB（可用 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 調整）、每批最多 50 個檔案且總計 5 GiB；瀏覽器會讀取伺服器提供的上限。
 
 ### 並行管道執行
-- **PyShark + Zeek 平行執行** — 兩個最重的階段透過 ThreadPoolExecutor 同時執行。
+- **TShark 欄位解析 + Zeek 平行執行** — 兩個最重的階段透過 ThreadPoolExecutor 同時執行。
 - **四路分析扇出** — 解析合流後，DNS、TLS、信標偵測與 HTTP 酬載提取全部同時執行。
-- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析絕不互相覆寫；過期的執行目錄會在 7 天後自動清除。
+- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 7 天的提取目錄會在下次執行提取時清除；Zeek 目錄只在未啟用已儲存案件保留時，於下次執行 Zeek 時清除。
 - **子行程逾時保護** — 每個外部工具呼叫（zeek、tshark 計數/提取/TLS 萃取）都有明確的逾時上限。
 - **Tshark `-c` 最佳化** — 封包上限直接在 tshark 層強制執行，I/O 零浪費。
 
 ### 深度封包檢測與流量分析
-- **多引擎管道**：PyShark 進行細顆粒檢測，Tshark 進行高速統計。
+- **多引擎管道**：TShark 欄位解析提供細部封包資料，Zeek 提供協定日誌。
 - **協定解析**：自動提取 HTTP、DNS、TLS/SSL、SMB 協定的中繼資料。
 
 ### Zeek 整合
@@ -313,7 +313,7 @@ prototype-friendly-ui/
 9. **OSINT 豐富化** — 多供應商信譽查詢
 10. **LLM 報告產生** — AI 驅動的威脅綜整
 
-階段 2–3（PyShark、Zeek）平行執行；解析合流後，階段 4–7（DNS、TLS、信標偵測、酬載提取）同時執行。Zeek 與酬載提取會寫入每次執行專屬的輸出目錄（`data/zeek|carved/<case>_<uuid8>/`），因此同時執行的分析絕不互相覆寫；過期的執行目錄會在 7 天後清除。
+階段 2–3（TShark 欄位解析、Zeek）平行執行；解析合流後，階段 4–7（DNS、TLS、信標偵測、酬載提取）同時執行。Zeek 與酬載提取會寫入每次執行專屬的輸出目錄（`data/zeek|carved/<case>_<uuid8>/`），因此同時執行的分析不會互相覆寫。超過 7 天的提取目錄會在下次提取時清除；未設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時，Zeek 目錄也會在下次執行 Zeek 時清除。
 
 ---
 
@@ -334,6 +334,8 @@ make docker-down      # 停止 compose 服務
 Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
+- UI 與 API 會把大型 multipart 上傳檔暫存到磁碟型具名 volume `pcap-hunter-upload-tmp`，掛載位置為 `/app/upload-tmp`。映像檔先建立僅供 uid 1000 使用的目錄；此 volume 與 `./data` 綁定掛載目錄分開。上傳期間須預留暫存檔及正式儲存檔所需空間。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
+- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存擷取檔與案件資料的自動清理。已儲存的分析與重新產生的報告仍需讀取 Zeek 的 `ssl.log` 來重建 JA3，因此此設定也會保留每次執行產生的 Zeek log。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 7 天的執行目錄；即使啟用此設定也會清除。未啟用此設定時，過期的 Zeek 目錄也會於下次執行 Zeek 時清除。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。Phase 2 持久化衍生 JA3 資料後，才會恢復清理 Zeek 目錄。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以存放在同一個 volume 的隨機金鑰檔加密。compose 檔仍固定 `hostname:`，只是為了讓舊版寫入的設定（其金鑰由主機名稱衍生）能在首次啟動時完成轉換。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
@@ -366,7 +368,7 @@ make run              # 舊版 Streamlit 介面 → http://localhost:8501
 
 PDF 圖表影像由 `kaleido>=1.5,<2` 產生，這個版本**不再內建瀏覽器**——它需要主機上已有 Chrome 或 Chromium。安裝程式會試著產生一張測試圖表，找不到瀏覽器時會顯示警告。解決方式有兩種：執行 `plotly_get_chrome`（隨 Plotly 安裝，會下載一份專用的 Chrome）；或自行安裝 Chrome/Chromium，若未被自動偵測到，再將 `BROWSER_PATH` 設為其執行檔路徑。沒有瀏覽器時，除了 PDF 報告中的圖表影像之外，其餘功能都能正常運作。（Docker 映像檔已內建經校驗碼固定的 Chrome Headless Shell，因此這只影響獨立安裝。）
 
-必要的 Python 套件會逐一驗證（streamlit、pandas、numpy、pyshark、scapy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
+必要的 Python 套件會逐一驗證（streamlit、pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
 
 偏好平台慣用的工作流程？以下包裝指令全都委派給同一個 `install.py`：
 
@@ -487,9 +489,9 @@ pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀�
 | Fast Flux | 10 個以上 IP | 每個網域的最少相異 IP 數 |
 | 流量不對稱 | 10:1 且 ≥1 MB | 資料外洩候選門檻 |
 | C2 常見 Port | 4444、5555、6666、7777、8888、9999、1337、31337 | Port 異常比對清單 |
-| PyShark 上限 | 200,000 個封包 | 深度解析上限 |
+| TShark 欄位解析上限 | 200,000 個封包 | 深度解析上限 |
 | 流量取樣上限 | 每條流量 5,000 筆 | 取樣的時間戳記/封包長度（真實總計維持精確） |
-| 執行目錄保留 | 7 天 | 每次執行的 `data/zeek\|carved/` 目錄於下次執行時清除 |
+| 執行目錄保留 | 7 天 | `data/carved/` 的逾期目錄於下次提取時清除；`data/zeek/` 的逾期目錄僅在未啟用已儲存案件保留時，於下次執行 Zeek 時清除 |
 | 子行程逾時 | zeek 600 秒；計數 120 秒；酬載提取 / TLS 萃取 300 秒 | 外部工具呼叫皆有逾時上限 |
 
 ---
@@ -508,7 +510,7 @@ make verify     # 格式檢查 + lint + 完整測試套件
 
 執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node／瀏覽器建置階段，這些作業系統不會被複製進執行階段。TShark 4.6.9 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。離線圖表匯出使用以校驗碼固定的 Chrome Headless Shell 套件。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
 
-`lxml` 是針對已修補的系統 XML 函式庫編譯；上游的二進位 wheel 會內嵌另一份較舊的 XML 函式庫。映像檔建置時會以 `docker/verify_runtime.py` 檢查 Python 與 TShark 的連結、元件最低版本，以及已移除的套件家族。執行階段的 Python／測試／建置相依套件各有獨立的雜湊鎖定檔。編譯器與測試相依套件不會進入執行階段。
+映像檔建置時會以 `docker/verify_runtime.py` 檢查 TShark 是否連結至已修補的系統 XML 函式庫、元件最低版本，以及已移除的套件家族。執行階段的 Python／測試／建置相依套件各有獨立的雜湊鎖定檔。編譯器與測試相依套件不會進入執行階段。
 
 CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原生元件清單。**所有 HIGH 與 CRITICAL 的比對結果（包含尚無修補的項目）都會讓檢查失敗**；沒有設定任何概括性的發行版例外。Wolfi 是滾動式更新的容器發行版，因此每次發佈前都要重新建置並重新掃描。掃描通過只代表涵蓋其資料來源中的已知公告，不代表不存在任何漏洞。第一次原生建置可能需要數十分鐘；BuildKit 會在建置中斷後保留 Zeek 的目的檔。本機 Docker 操作說明與代理程式的信任邊界請見[代理程式操作說明](AGENT_USAGE.md)。代理程式提交的擷取檔會在全新、受限、無網路的容器中處理，容器只掛載該工作自己的唯讀輸入。Docker socket 由另一個受信任的啟動器獨佔；封包解析器、UI 與 API 都不會取得它。容器仍共用主機核心，而啟動器本身仍具有 Docker 管理權限。
 
@@ -546,7 +548,7 @@ CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原
 |--------|----------|--------|
 | `requirements.lock` | `requirements-runtime.txt` | 執行階段映像檔 |
 | `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` | 測試映像檔、CI 快速檢查（Ruff） |
-| `requirements-build.lock` | `requirements-build.txt` | 僅建置階段（編譯 `lxml`） |
+| `requirements-build.lock` | `requirements-build.txt` | 建置工具與 CI 鎖定檔檢查所用的雜湊固定版 uv |
 
 ```bash
 make lock         # 修改 requirements-*.txt 的版本範圍後：重新編譯三個鎖定檔

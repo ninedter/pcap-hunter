@@ -45,8 +45,11 @@ def _mask_configured_secret(text: str, secret: str) -> str:
     """Replace one configured secret.
 
     Values of one or two characters match only as a whole token so ``A`` does not
-    redact ``category``. Longer values are replaced wherever they occur. The
-    secret is escaped when it is used as a regular expression.
+    redact ``category``. Settings reject provider keys shorter than 8 characters;
+    those 1-2 character boundaries remain for anything that still reaches this
+    helper. A key of three or more characters is replaced wherever it occurs,
+    including as a prefix of a longer token. The secret is escaped when it is
+    used as a regular expression.
     """
     if len(secret) <= _SHORT_SECRET:
         pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(secret)}(?![A-Za-z0-9])")

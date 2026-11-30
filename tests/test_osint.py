@@ -143,7 +143,7 @@ class TestJResponseClassification:
         assert "***" in result["_error"]
 
     def test_three_character_header_key_is_redacted_in_the_stored_result(self):
-        """Settings accept any nonempty key. A 3-character header secret must not be stored."""
+        """A stored 3-character header secret must not survive into the provider result."""
         secret = "ABC"
         exc = requests.exceptions.ConnectionError(f"upstream rejected x-apikey {secret}")
         get = MagicMock(side_effect=exc)
@@ -410,6 +410,17 @@ class TestRedactSecrets:
         assert "ABC" in redacted
         assert "token ***." in redacted
         assert redacted.startswith("*** ")
+
+    def test_keys_of_three_or_more_characters_mask_inside_longer_tokens(self):
+        """Word boundaries apply only to 1-2 character values. Longer keys are substrings."""
+        redacted = redact_secrets(
+            "upstream rejected x-apikey ABCsuffix and sevenc7tail",
+            ["ABC", "sevenc7"],
+        )
+        assert "ABC" not in redacted
+        assert "sevenc7" not in redacted
+        assert "***suffix" in redacted
+        assert "***tail" in redacted
 
     def test_provider_worker_log_does_not_contain_configured_keys(self, caplog):
         secret = "shodan-secret-value"

@@ -19,7 +19,7 @@ from app.database.repository import CaseRepository
 from app.pipeline.geoip import GeoIP
 from app.pipeline.rdns_cache import get_rdns_cache
 from app.utils.common import is_public_ipv4
-from app.utils.config_manager import get_config_manager
+from app.utils.config_manager import SENSITIVE_KEYS, get_config_manager
 
 _SERIES_COLORS = ["#2b8de0", "#7d46c8", "#2fac55", "#f3aa35", "#5f6f89"]
 _TRAFFIC_REPLAY_MAX_EVENTS = 2_000
@@ -943,20 +943,14 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
 
 
 def public_config() -> dict[str, Any]:
-    """Return saved configuration without exposing provider secrets to the browser."""
+    """Return saved configuration without exposing provider secrets to the browser.
+
+    The secret set is :data:`app.utils.config_manager.SENSITIVE_KEYS`. A second
+    copy here would ship any newly added credential to the browser in clear text.
+    """
     config = get_config_manager().load()
-    sensitive = {
-        "cfg_vt_key",
-        "cfg_greynoise_key",
-        "cfg_shodan_key",
-        "cfg_abuseipdb_key",
-        "cfg_otx_key",
-        "cfg_openai_key",
-        "cfg_openai_cloud_key",
-        "cfg_anthropic_key",
-    }
-    result = {key: value for key, value in config.items() if key not in sensitive}
-    result["configured_providers"] = {key: bool(config.get(key)) for key in sensitive}
+    result = {key: value for key, value in config.items() if key not in SENSITIVE_KEYS}
+    result["configured_providers"] = {key: bool(config.get(key)) for key in SENSITIVE_KEYS}
     return result
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -23,6 +24,101 @@ logger = logging.getLogger(__name__)
 
 # Indirection so tests can observe/skip backoff sleeps without patching time globally.
 _sleep = time.sleep
+
+# Credential query names, longest first so ``access_token`` wins over ``token``.
+# A leading segment (``x-``, ``otx-``) is allowed; the name itself must be one of
+# these words so ``monkey`` is not treated as ``key``.
+_CREDENTIAL_QUERY_RE = re.compile(
+    r"(?i)([?&](?:[A-Za-z0-9]+[-_])*"
+    r"(?:access[-_]?token|client[-_]?secret|api[-_]?key|apikey|authorization|password|secret|token|auth|key)=)"
+    r"([^&#\s\"']*)"
+)
+_CREDENTIAL_NAME_RE = re.compile(
+    r"(?i)(?:^|[-_])(?:access[-_]?token|client[-_]?secret|api[-_]?key|apikey|authorization|password|secret|token|auth|key)$"
+)
+_REDACT_FIELDS = ("_error", "_url", "_detail", "_raw")
+# A 1- or 2-character secret must not swallow unrelated letters ("A" inside "category").
+_SHORT_SECRET = 2
+
+
+def _mask_configured_secret(text: str, secret: str) -> str:
+    """Replace one configured secret.
+
+    Values of one or two characters match only as a whole token so ``A`` does not
+    redact ``category``. Settings reject provider keys shorter than 8 characters;
+    those 1-2 character boundaries remain for anything that still reaches this
+    helper. A key of three or more characters is replaced wherever it occurs,
+    including as a prefix of a longer token. The secret is escaped when it is
+    used as a regular expression.
+    """
+    if len(secret) <= _SHORT_SECRET:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(secret)}(?![A-Za-z0-9])")
+        return pattern.sub("***", text)
+    return text.replace(secret, "***")
+
+
+def redact_secrets(text: str | None, secrets: Iterable[str] | None = None) -> str:
+    """Mask credential query parameters and any nonempty configured secret.
+
+    Query names such as ``key``, ``apikey``, ``api_key``, ``token`` and
+    ``access_token`` are matched case-insensitively. ``secrets`` are removed
+    wherever they appear, including percent-encoded forms, so a provider that
+    puts the key in a header cannot leak it through ``str(exc)`` either. There
+    is no minimum length: settings accept any nonempty key.
+
+    Args:
+        text: Error, URL or log text. None is treated as empty.
+        secrets: Configured key values to erase in addition to query parameters.
+
+    Returns:
+        Text safe to store on a case or write to a log.
+    """
+    if not text:
+        return "" if text is None else text
+    redacted = _CREDENTIAL_QUERY_RE.sub(lambda match: f"{match.group(1)}***", str(text))
+    literals: list[str] = []
+    for secret in secrets or ():
+        if not isinstance(secret, str):
+            continue
+        cleaned = secret.strip()
+        if not cleaned:
+            continue
+        literals.append(cleaned)
+        encoded = quote(cleaned, safe="")
+        if encoded != cleaned:
+            literals.append(encoded)
+    for literal in sorted(set(literals), key=len, reverse=True):
+        redacted = _mask_configured_secret(redacted, literal)
+    return redacted
+
+
+def _credential_values(*sources: Mapping | None, extra: Iterable[str] | None = None) -> list[str]:
+    """Collect nonempty API-key values from request headers, query params and extras."""
+    found: list[str] = []
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for name, value in source.items():
+            if isinstance(value, str) and value.strip() and _CREDENTIAL_NAME_RE.search(str(name)):
+                found.append(value.strip())
+    for value in extra or ():
+        if isinstance(value, str) and value.strip():
+            found.append(value.strip())
+    return found
+
+
+def _redact_provider_payload(payload: Any, *sources: Mapping | None, extra: Iterable[str] | None = None) -> Any:
+    """Redact secret-bearing fields on a stored provider result."""
+    if not isinstance(payload, dict) or not any(isinstance(payload.get(field), str) for field in _REDACT_FIELDS):
+        return payload
+    secrets = _credential_values(*sources, extra=extra)
+    redacted = dict(payload)
+    for field in _REDACT_FIELDS:
+        value = redacted.get(field)
+        if isinstance(value, str):
+            redacted[field] = redact_secrets(value, secrets)
+    return redacted
+
 
 # Thread-local storage for per-thread HTTP sessions (connection pooling is
 # per-session and requests.Session is not thread-safe).
@@ -88,7 +184,7 @@ def resolve_cache_enabled(explicit: bool | None = None) -> bool:
 
         return bool(get_config_manager().get("cfg_osint_cache_enabled", False))
     except Exception as e:
-        logger.debug("OSINT cache setting unavailable from saved config: %s", e)
+        logger.debug("OSINT cache setting unavailable from saved config: %s", redact_secrets(str(e)))
         return False
 
 
@@ -188,7 +284,7 @@ class ProviderGuard:
             reason = f"{label}: {detail}" if detail else f"{streak} consecutive lookups ended {label}"
             self._open[provider] = reason
             self._open_kind[provider] = kind
-        logger.warning("OSINT provider %s disabled for the rest of this run: %s", provider, reason)
+        logger.warning("OSINT provider %s disabled for the rest of this run: %s", provider, redact_secrets(reason))
 
     def reserve_sleep(self, provider: str, delay: float, kind: str) -> bool:
         """Charge one backoff sleep to the provider's per-run budget.
@@ -358,32 +454,36 @@ def _j(url, headers=None, params=None):
         r = session.get(url, headers=headers or {}, params=params or {})
         if r.status_code == 200:
             try:
-                return r.json()
+                result = r.json()
             except Exception:
-                return {"_raw": r.text}
-        if r.status_code == 404:
+                result = {"_raw": r.text}
+        elif r.status_code == 404:
             # Normal negative result — Shodan returns 404 for IPs it has never
             # scanned, VT/OTX return 404 for unknown domains. The provider is
             # working; it simply knows nothing about this indicator.
-            return {"_nodata": True, "_url": url}
-        if r.status_code in (401, 403):
-            return {"_error": f"auth failed (HTTP {r.status_code})", "_url": url, "_status": r.status_code}
-        if r.status_code == 429:
-            return {
+            result = {"_nodata": True, "_url": url}
+        elif r.status_code in (401, 403):
+            result = {"_error": f"auth failed (HTTP {r.status_code})", "_url": url, "_status": r.status_code}
+        elif r.status_code == 429:
+            result = {
                 "_error": "rate limited",
                 "_detail": _rate_limit_detail(r),
                 "_url": url,
                 "_status": 429,
                 "_retry_after": _retry_after_seconds(r),
             }
-        return {
-            "_error": f"HTTP {r.status_code}",
-            "_url": url,
-            "_status": r.status_code,
-            "_retry_after": _retry_after_seconds(r),
-        }
+        else:
+            result = {
+                "_error": f"HTTP {r.status_code}",
+                "_url": url,
+                "_status": r.status_code,
+                "_retry_after": _retry_after_seconds(r),
+            }
     except Exception as e:
-        return {"_error": str(e), "_url": url}
+        # requests.ConnectionError includes the full URL. Shodan's key is a query
+        # parameter, so str(e) would otherwise be stored on the case as _error.
+        result = {"_error": str(e), "_url": url}
+    return _redact_provider_payload(result, headers, params)
 
 
 def _cached_query(indicator: str, provider: str, query_fn) -> dict:
@@ -641,7 +741,8 @@ def probe_providers(keys: dict[str, str], timeout: float = 12.0) -> list[dict]:
         try:
             resp = session.get(url, headers=headers or None, params=params or None, timeout=timeout)
         except Exception as e:
-            results.append({"provider": provider, "status": PROBE_RESULT_UNREACHABLE, "detail": str(e)[:300]})
+            detail = redact_secrets(str(e), _credential_values(headers, params, extra=[api_key]))[:300]
+            results.append({"provider": provider, "status": PROBE_RESULT_UNREACHABLE, "detail": detail})
             continue
 
         code = getattr(resp, "status_code", 0)
@@ -650,9 +751,11 @@ def probe_providers(keys: dict[str, str], timeout: float = 12.0) -> list[dict]:
         elif code in (401, 403):
             results.append({"provider": provider, "status": PROBE_RESULT_INVALID_KEY, "detail": f"HTTP {code}"})
         elif code == 429:
-            results.append(
-                {"provider": provider, "status": PROBE_RESULT_RATE_LIMITED, "detail": _rate_limit_detail(resp)}
+            detail = redact_secrets(
+                _rate_limit_detail(resp),
+                _credential_values(headers, params, extra=[api_key]),
             )
+            results.append({"provider": provider, "status": PROBE_RESULT_RATE_LIMITED, "detail": detail})
         else:
             results.append({"provider": provider, "status": PROBE_RESULT_UNREACHABLE, "detail": f"HTTP {code}"})
 
@@ -729,7 +832,14 @@ def _query_providers(
                         cache_hits += 1
             except Exception as e:
                 name = futures[future]
-                logger.warning("Provider %s failed for %s: %s", name, indicator, e)
+                logger.warning(
+                    "Provider %s failed for %s: %s",
+                    name,
+                    indicator,
+                    redact_secrets(
+                        str(e), _credential_values(extra=keys.values() if isinstance(keys, Mapping) else ())
+                    ),
+                )
 
     return obj, cache_hits
 
@@ -837,7 +947,7 @@ def enrich(
         cache.set_enabled(resolve_cache_enabled(cache_enabled))
     except Exception as e:
         cache = None
-        logger.warning("OSINT cache unavailable: %s", e)
+        logger.warning("OSINT cache unavailable: %s", redact_secrets(str(e)))
 
     # Invalidate cache if API keys changed since last run
     keys_str = "|".join(sorted(f"{k}={v[:8]}" for k, v in keys.items() if v))
@@ -846,7 +956,7 @@ def enrich(
         if cache is not None:
             cache.invalidate_on_key_change(keys_hash)
     except Exception as e:
-        logger.warning("Cache key-change check failed: %s", e)
+        logger.warning("Cache key-change check failed: %s", redact_secrets(str(e)))
 
     prev = previous_results or {}
     prev_ips = prev.get("ips") or {}

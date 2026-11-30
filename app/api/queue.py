@@ -26,6 +26,7 @@ from app import config as C
 from app.database.models import Job, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
+from app.utils.config_manager import usable_stored_provider_key
 from app.utils.network_utils import bulk_resolve_ips, is_public_ip, pick_top_public_ips
 
 if TYPE_CHECKING:
@@ -164,12 +165,16 @@ def _load_osint_keys() -> dict[str, str]:
     except Exception:
         logger.info("ConfigManager unavailable; falling back to env keys only")
 
+    def stored_or_env(cfg_key: str, env_name: str) -> str:
+        # A legacy 1–7 character secret is unset, so the environment can still win.
+        return usable_stored_provider_key(cfg_key, saved.get(cfg_key)) or os.getenv(env_name, "")
+
     keys = {
-        "OTX_KEY": saved.get("cfg_otx_key") or os.getenv("OTX_KEY", ""),
-        "VT_KEY": saved.get("cfg_vt_key") or os.getenv("VT_KEY", ""),
-        "ABUSEIPDB_KEY": saved.get("cfg_abuseipdb_key") or os.getenv("ABUSEIPDB_KEY", ""),
-        "GREYNOISE_KEY": saved.get("cfg_greynoise_key") or os.getenv("GREYNOISE_KEY", ""),
-        "SHODAN_KEY": saved.get("cfg_shodan_key") or os.getenv("SHODAN_KEY", ""),
+        "OTX_KEY": stored_or_env("cfg_otx_key", "OTX_KEY"),
+        "VT_KEY": stored_or_env("cfg_vt_key", "VT_KEY"),
+        "ABUSEIPDB_KEY": stored_or_env("cfg_abuseipdb_key", "ABUSEIPDB_KEY"),
+        "GREYNOISE_KEY": stored_or_env("cfg_greynoise_key", "GREYNOISE_KEY"),
+        "SHODAN_KEY": stored_or_env("cfg_shodan_key", "SHODAN_KEY"),
     }
     return {k: v for k, v in keys.items() if v}
 
@@ -399,8 +404,46 @@ def _withheld_env_key_warning(provider: str, base_url: str, api_key: str) -> str
     return resolve_llm_api_key(provider, base_url, None)[1]
 
 
+def _saved_or_env(saved: dict, explicit: set[str], key: str, env_name: str | None, default: Any) -> Any:
+    """Resolve one setting: explicit file value, then environment, then default.
+
+    ``ConfigManager.load`` merges ``DEFAULT_CONFIG``, so a truthy default such as
+    ``cfg_llm_provider="lmstudio"`` must not count as saved. Membership in
+    ``explicit`` (keys actually stored on disk) is the signal — comparing the
+    value with the default would hide a user who saved that same value.
+    A saved ``False`` or ``""`` still wins over the environment.
+    """
+    if key in explicit:
+        return saved.get(key)
+    if env_name is not None and env_name in os.environ:
+        return os.environ[env_name]
+    return default
+
+
+def _load_saved_llm_config() -> tuple[dict, set[str]]:
+    """Return ``(merged settings, keys written to the config file)``."""
+    try:
+        from app.utils.config_manager import get_config_manager
+
+        manager = get_config_manager()
+        return manager.load() or {}, set(manager.explicit_keys())
+    except Exception:
+        logger.info("ConfigManager unavailable; falling back to LLM env settings")
+        return {}, set()
+
+
+def _as_unlimited_context(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool, str]:
     """Load the active provider settings without putting credentials in a job row.
+
+    Precedence for each setting is: value explicitly saved by the user, then the
+    environment variable, then the built-in default. ``ConfigManager.load`` merges
+    defaults into the dict, so only :meth:`ConfigManager.explicit_keys` counts as saved.
 
     Returns ``(provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode)``.
     In subscription mode ``base_url`` and ``api_key`` are blank (the signed-in CLI is used) and ``model`` is
@@ -408,41 +451,48 @@ def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool, str]:
     """
     from app.llm import providers as llm_providers
 
-    saved: dict = {}
-    try:
-        from app.utils.config_manager import get_config_manager
+    saved, explicit = _load_saved_llm_config()
 
-        saved = get_config_manager().load() or {}
-    except Exception:
-        logger.info("ConfigManager unavailable; falling back to LLM env settings")
-
-    provider = saved.get("cfg_llm_provider") or os.getenv("LLM_PROVIDER", C.LLM_PROVIDER_DEFAULT)
+    provider = _saved_or_env(saved, explicit, "cfg_llm_provider", "LLM_PROVIDER", C.LLM_PROVIDER_DEFAULT)
     if provider not in llm_providers.PROVIDERS:
         provider = C.LLM_PROVIDER_DEFAULT
 
     auth_mode = llm_providers.AUTH_API_KEY
     withheld = None
     if provider in (llm_providers.PROVIDER_OPENAI, llm_providers.PROVIDER_ANTHROPIC):
-        configured_mode = saved.get(f"cfg_{provider}_auth_mode")
+        mode_key = f"cfg_{provider}_auth_mode"
+        configured_mode = saved.get(mode_key) if mode_key in explicit else None
         if configured_mode in llm_providers.AUTH_MODES:
             auth_mode = configured_mode
 
     if auth_mode == llm_providers.AUTH_SUBSCRIPTION:
         base_url = ""
         api_key = ""
-        model = saved.get(f"cfg_{provider}_subscription_model") or ""
+        model_key = f"cfg_{provider}_subscription_model"
+        model = str(saved.get(model_key) or "") if model_key in explicit else ""
     elif provider == llm_providers.PROVIDER_OPENAI:
-        base_url = saved.get("cfg_openai_base_url") or os.getenv("OPENAI_BASE_URL", "")
-        api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_openai_cloud_key"))
-        model = saved.get("cfg_openai_model") or os.getenv("OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT)
+        base_url = _saved_or_env(saved, explicit, "cfg_openai_base_url", "OPENAI_BASE_URL", "")
+        api_key, withheld = resolve_llm_api_key(
+            provider,
+            base_url,
+            usable_stored_provider_key("cfg_openai_cloud_key", saved.get("cfg_openai_cloud_key")),
+        )
+        model = _saved_or_env(saved, explicit, "cfg_openai_model", "OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT)
     elif provider == llm_providers.PROVIDER_ANTHROPIC:
         base_url = ""
-        api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_anthropic_key"))
-        model = saved.get("cfg_anthropic_model") or os.getenv("ANTHROPIC_MODEL", C.ANTHROPIC_MODEL_DEFAULT)
+        api_key, withheld = resolve_llm_api_key(
+            provider,
+            base_url,
+            usable_stored_provider_key("cfg_anthropic_key", saved.get("cfg_anthropic_key")),
+        )
+        model = _saved_or_env(saved, explicit, "cfg_anthropic_model", "ANTHROPIC_MODEL", C.ANTHROPIC_MODEL_DEFAULT)
     else:
-        base_url = saved.get("cfg_llm_endpoint") or default_llm_base_url(provider)
-        api_key, withheld = resolve_llm_api_key(provider, base_url, saved.get("cfg_openai_key"))
-        model = saved.get("cfg_llm_model") or os.getenv("LMSTUDIO_MODEL", C.LM_MODEL)
+        # default_llm_base_url already applies LMSTUDIO_BASE_URL when the endpoint was not saved.
+        base_url = _saved_or_env(saved, explicit, "cfg_llm_endpoint", None, default_llm_base_url(provider))
+        api_key, withheld = resolve_llm_api_key(
+            provider, base_url, usable_stored_provider_key("cfg_openai_key", saved.get("cfg_openai_key"))
+        )
+        model = _saved_or_env(saved, explicit, "cfg_llm_model", "LMSTUDIO_MODEL", C.LM_MODEL)
     if withheld:
         logger.warning(
             "The %s environment API key was not used: the configured base URL is not the origin it was "
@@ -450,17 +500,14 @@ def _load_llm_settings() -> tuple[str, str, str, str, str, int, bool, str]:
             provider,
         )
 
-    language = saved.get("cfg_llm_language") or os.getenv("LMSTUDIO_LANGUAGE", C.LM_LANGUAGE)
+    language = _saved_or_env(saved, explicit, "cfg_llm_language", "LMSTUDIO_LANGUAGE", C.LM_LANGUAGE)
     from app.llm.context_window import normalize_context_window
 
     context_window = normalize_context_window(
-        saved.get("cfg_llm_context_window") or os.getenv("LLM_CONTEXT_WINDOW", C.LLM_CONTEXT_WINDOW_DEFAULT)
+        _saved_or_env(saved, explicit, "cfg_llm_context_window", "LLM_CONTEXT_WINDOW", C.LLM_CONTEXT_WINDOW_DEFAULT)
     )
-    unlimited_value = saved.get("cfg_llm_unlimited_context") or os.getenv("LLM_UNLIMITED_CONTEXT", "")
-    unlimited_context = (
-        unlimited_value
-        if isinstance(unlimited_value, bool)
-        else str(unlimited_value).strip().lower() in {"1", "true", "yes", "on"}
+    unlimited_context = _as_unlimited_context(
+        _saved_or_env(saved, explicit, "cfg_llm_unlimited_context", "LLM_UNLIMITED_CONTEXT", False)
     )
     return provider, base_url, api_key, model, language, context_window, unlimited_context, auth_mode
 

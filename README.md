@@ -634,12 +634,17 @@ Docker daemon. The staging directory must exist before submitting jobs.
 On Linux, set `DOCKER_GID` to the Docker socket's group for Compose. The
 launcher requires Docker Engine API 1.47 and the default seccomp profile.
 
-Set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` on the jobs process to explicitly
-select host parsing when Docker is unavailable. For an embedded worker, set it
-on the workbench or API server. The saved egress receipt records
-`capture_execution` as `container` or `in-process`. Container failures fail the
-job. Raw Zeek logs in isolated jobs are ephemeral. Saved analyses retain the
-bounded table previews and derived JA3 evidence.
+For socket-free host development, set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`
+on the jobs process or the server that embeds it. Socket-enabled jobs services,
+including Compose, refuse to start in this mode. The saved egress receipt
+records `capture_execution` as `container` or `in-process`.
+
+Isolated jobs record the SHA-256 and byte count of the capture snapshot they
+parsed. The worker relays progress, preserves completed parsing evidence at a
+hard deadline, and reconciles abandoned containers using deployment labels.
+The result transfer limits JSON to 96 MiB and caps records, nesting, and strings.
+Raw Zeek logs are ephemeral. Saved analyses retain bounded previews and derived
+JA3 evidence.
 
 If the external service is down, submitted jobs stay in SQLite and show
 **Waiting for jobs service** until a worker claims them. On a planned migration

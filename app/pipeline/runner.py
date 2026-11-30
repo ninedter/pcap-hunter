@@ -42,6 +42,7 @@ import pandas as pd
 
 from app import config as C
 from app.analysis.visibility import build_capture_metrics
+from app.contracts.analysis import CaptureInput
 from app.contracts.perf import attach_perf
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
@@ -185,6 +186,7 @@ class PipelineResult:
     zeek_log_paths: dict[str, str] = field(default_factory=dict)
     carved_items: list[dict] = field(default_factory=list)
     deadline: JobDeadline | None = None
+    capture_input: CaptureInput | None = None
     timing: PerfCollector = field(default_factory=PerfCollector, repr=False, compare=False)
 
     @contextmanager
@@ -317,6 +319,7 @@ def run_pipeline(
     heartbeat: Callable[[], None] | None = None,
     *,
     packet_count_checkpoint: Callable[[int], None] | None = None,
+    parsing_checkpoint: Callable[[PipelineResult], None] | None = None,
 ) -> PipelineResult:
     """Run the 10-stage pipeline against ``pcap_path`` and return a structured result.
 
@@ -554,6 +557,21 @@ def run_pipeline(
         attach_conn_uids(features.get("flows") or [], zeek_log_paths.get("conn.log"))
     except Exception:
         logger.warning("conn uid lineage failed", exc_info=True)
+
+    if parsing_checkpoint is not None:
+        parsing_checkpoint(
+            PipelineResult(
+                case_id=case_id,
+                packet_count=total_pkts or 0,
+                duration_seconds=time.time() - start,
+                stages_run=list(stages_run),
+                warnings=list(warnings),
+                features=features,
+                zeek_tables=zeek_tables,
+                zeek_log_paths=zeek_log_paths,
+                capture_metrics={"perf": perf.to_block()},
+            )
+        )
 
     # --- Stages 4-7: post-parse analysis fan-out ---
     # DNS + TLS read the full Zeek tables (zeek_full); beacon reads features["flows"]; carve reads only the

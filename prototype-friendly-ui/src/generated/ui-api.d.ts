@@ -1029,6 +1029,8 @@ export interface components {
         };
         /** UiEgressReceipt */
         UiEgressReceipt: {
+            /** Capture Execution */
+            capture_execution?: ("container" | "in-process") | null;
             llm?: components["schemas"]["UiLlmReceipt"] | null;
             /** Osint Requests */
             osint_requests?: {

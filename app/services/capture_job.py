@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import signal
+import stat
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
 
 from app import config as C
-from app.contracts.analysis import Ja3Evidence
-from app.contracts.blobs import decode_blob, encode_blob, normalize_json
+from app.contracts.analysis import CaptureInput, Ja3Evidence
+from app.contracts.blobs import encode_blob
 from app.pipeline.ja3 import derive_ja3_evidence
 from app.pipeline.progress import WARNING_JOB_DEADLINE, CallbackProgress, JobDeadline, Progress
 from app.pipeline.runner import (
@@ -29,12 +32,19 @@ from app.pipeline.runner import (
     _prune_stale_run_dirs,
     run_pipeline,
 )
-from app.pipeline.yara_scan import scan_carved_files
+from app.pipeline.yara_scan import scan_carved_files, scan_was_truncated
+from app.services.capture_transfer import (
+    MAX_CAPTURE_RESULT,
+    RESULT_FIELDS,
+    ParserProgressReader,
+    ParserProgressWriter,
+    decode_result,
+    publish,
+)
 from app.services.job_container import Docker, bind_job_mounts, container_spec, job_container, read_job_result
 from app.services.paths import DataPaths
+from app.services.upload_attempts import PREFIX, UploadStaging
 
-# The stored features can exceed 32 MiB at the supported default packet limit.
-MAX_CAPTURE_RESULT = 256 * 1024**2
 PARSER_OPTIONS = (
     "do_pyshark",
     "do_zeek",
@@ -44,27 +54,7 @@ PARSER_OPTIONS = (
     "pyshark_packet_limit",
     "detection_profile",
 )
-CAPTURE_FIELDS = frozenset(
-    {
-        "packet_count",
-        "duration_seconds",
-        "stages_run",
-        "warnings",
-        "mitre_techniques",
-        "attack_mapping",
-        "dns_analysis",
-        "tls_analysis",
-        "beacon_df_records",
-        "http_analysis",
-        "notice_analysis",
-        "zeek_file_hashes",
-        "features",
-        "carved_items",
-        "zeek_tables",
-    }
-)
 POLL_SECONDS = 0.2
-STAGING_PREFIX = "pcap-hunter-capture-"
 logger = logging.getLogger(__name__)
 
 
@@ -73,7 +63,22 @@ def capture_execution() -> str:
     mode = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
     if mode not in {"container", "in-process"}:
         raise ValueError("PCAP_HUNTER_CAPTURE_EXECUTION must be container or in-process")
+    if mode == "in-process" and (
+        os.environ.get("PCAP_HUNTER_JOB_SOCKET_MOUNTED") == "1" or Path("/.dockerenv").exists()
+    ):
+        validate_socket_free_host()
     return mode
+
+
+def docker_socket_present() -> bool:
+    return os.environ.get("PCAP_HUNTER_JOB_SOCKET_MOUNTED") == "1" or any(
+        os.path.lexists(path) for path in ("/var/run/docker.sock", os.environ.get("PCAP_HUNTER_DOCKER_SOCKET")) if path
+    )
+
+
+def validate_socket_free_host() -> None:
+    if docker_socket_present():
+        raise ValueError("In-process capture parsing is disabled when a Docker socket is configured or mounted.")
 
 
 def _capture_source(path: str, roots: tuple[Path, ...]) -> Path:
@@ -87,22 +92,58 @@ def _capture_source(path: str, roots: tuple[Path, ...]) -> Path:
     return capture
 
 
+@contextmanager
+def _open_capture(source: Path):
+    """Open the approved absolute path without following a replaced component."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(source.anchor, directory_flags)
+    try:
+        for part in source.parts[1:-1]:
+            following = os.open(part, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = following
+        fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as capture:
+        if not stat.S_ISREG(os.fstat(capture.fileno()).st_mode):
+            raise ValueError("Job capture is not a regular file")
+        yield capture
+
+
+def _copy_snapshot(source: Path, target: Path, deadline: JobDeadline) -> CaptureInput | None:
+    digest = hashlib.sha256()
+    size = 0
+    with _open_capture(source) as incoming, target.open("xb") as copied:
+        while not deadline.expired():
+            block = incoming.read(1024**2)
+            if not block:
+                return CaptureInput(digest.hexdigest(), size)
+            copied.write(block)
+            digest.update(block)
+            size += len(block)
+    return None
+
+
 def _daemon_source(docker: Docker, mount: dict, staging: Path, volume: str | None) -> None:
     if volume:
         location = docker.json("GET", "/volumes/" + quote(volume, safe=""))["Mountpoint"]
         mount["Source"] = str(Path(location) / Path(mount["Source"]).relative_to(staging.resolve()))
 
 
-def _prune_abandoned_staging(staging: Path, deadline: JobDeadline) -> None:
-    # A crashed worker can leave a snapshot behind. Allow the full execution
-    # budget plus grace for cleanup, and only consider our own temp directories.
-    cutoff = time.time() - max(C.JOB_DEADLINE_SECONDS, deadline.remaining_seconds()) - 60
-    for entry in staging.glob(STAGING_PREFIX + "*"):
-        try:
-            if not entry.is_symlink() and entry.is_dir() and entry.stat().st_mtime < cutoff:
-                shutil.rmtree(entry, ignore_errors=True)
-        except FileNotFoundError:
-            continue  # Another worker cleaned it up.
+def _docker() -> Docker:
+    socket_path = os.environ.get("PCAP_HUNTER_DOCKER_SOCKET")
+    return Docker(socket_path) if socket_path else Docker()
+
+
+def _upload_staging(staging: Path) -> UploadStaging:
+    return UploadStaging(Path(os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING") or staging), staging)
+
+
+def recover_upload_containers() -> None:
+    """Reconcile previous attempts on service startup when staging is configured."""
+    if staging := os.environ.get("PCAP_HUNTER_JOB_STAGING"):
+        _upload_staging(Path(staging)).reconcile(_docker())
 
 
 def _restore_carves(items: list[dict], output: Path, paths: DataPaths) -> list[dict]:
@@ -137,23 +178,38 @@ def _restore_carves(items: list[dict], output: Path, paths: DataPaths) -> list[d
     return [dict(item, path=restored[item["sha256"]]) for item in items]
 
 
-def _stage_rules(source: Path, destination: Path) -> None:
-    """Stage only regular .yar/.yara files contained in the configured rule root."""
+def _stage_rules(source: Path, destination: Path, *, required: bool = False) -> tuple[bool, str | None]:
+    """Stage a bounded rule tree, including non-.yar include dependencies."""
     root = source.resolve()
     total = 0
-    for rule in root.rglob("*"):
-        if rule.suffix not in {".yar", ".yara"} or rule.is_symlink() or not rule.is_file():
+    hashes = {}
+    complete = root.is_dir() or (not root.exists() and not required)
+    for index, rule in enumerate(root.rglob("*")):
+        if index >= 4096:
+            complete = False
+            break
+        if rule.is_symlink():
+            complete = False
             continue
-        contents = read_job_result(rule, 4 * 1024**2)
-        if contents is None:
+        if not rule.is_file():
             continue
-        total += len(contents)
-        if total > 32 * 1024**2:
-            raise ValueError("YARA rules exceed the staging limit")
-        target = destination / rule.relative_to(root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(contents)
-        target.chmod(0o444)
+        relative = rule.relative_to(root)
+        try:
+            with _open_capture(rule) as incoming:
+                contents = incoming.read(4 * 1024**2 + 1)
+            if len(contents) > 4 * 1024**2 or total + len(contents) > 32 * 1024**2:
+                raise ValueError("YARA file exceeds the staging budget")
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(contents)
+            target.chmod(0o444)
+            total += len(contents)
+            hashes[relative.as_posix()] = hashlib.sha256(contents).hexdigest()
+        except (ValueError, OSError):
+            complete = False
+            logger.warning("Could not stage YARA input %s", relative)
+    fingerprint = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest() if hashes else None
+    return complete, fingerprint
 
 
 def _restore_yara_paths(yara: dict | None, items: list[dict]) -> dict | None:
@@ -165,6 +221,14 @@ def _restore_yara_paths(yara: dict | None, items: list[dict]) -> dict | None:
         for match in row["matches"]:
             match["file_path"] = paths.get(match.get("file_hash"), "")
     return yara
+
+
+def _read_deadline_checkpoint(output: Path, name: str, limit: int) -> bytes | None:
+    try:
+        return read_job_result(output / name, limit)
+    except (OSError, ValueError):
+        logger.warning("Ignoring an unreadable isolated parser checkpoint")
+        return None
 
 
 def run_capture_job(
@@ -190,8 +254,7 @@ def run_capture_job(
         phase.done("Skipped: job deadline reached")
         return partial
 
-    socket_path = os.environ.get("PCAP_HUNTER_DOCKER_SOCKET")
-    docker = Docker(socket_path) if socket_path else Docker()
+    docker = _docker()
     image = docker.json("GET", "/images/" + quote(os.environ["PCAP_HUNTER_JOB_IMAGE"], safe="") + "/json")
     platform = "linux/" + image["Architecture"]
     if image["Os"] != "linux" or platform not in {"linux/amd64", "linux/arm64"}:
@@ -201,34 +264,38 @@ def run_capture_job(
         raise ValueError("Docker's default seccomp policy is required")
 
     staging = staging or Path(os.environ["PCAP_HUNTER_JOB_STAGING"])
-    input_staging = Path(os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING") or staging)
+    attempts = _upload_staging(staging)
+    input_staging = attempts.input_root
     result_volume = os.environ.get("PCAP_HUNTER_JOB_STAGING_VOLUME")
     input_volume = os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME") or (
         result_volume if input_staging == staging else None
     )
-    _prune_abandoned_staging(input_staging, deadline)
-    if input_staging != staging:
-        _prune_abandoned_staging(staging, deadline)
-    with (
-        tempfile.TemporaryDirectory(prefix=STAGING_PREFIX, dir=input_staging) as input_dir,
-        tempfile.TemporaryDirectory(prefix=STAGING_PREFIX, dir=staging) as result_dir,
-    ):
-        uploads = Path(input_dir)
-        output = Path(result_dir) / "results"
+    attempts.reconcile(docker)
+    with attempts.attempt() as (attempt, uploads, result_dir):
+        output = result_dir / "results"
         output.mkdir()
         capture = uploads / ("capture" + source.suffix.lower())
-        with source.open("rb") as incoming, capture.open("wb") as copied:
-            while not deadline.expired():
-                block = incoming.read(1024**2)
-                if not block:
-                    break
-                copied.write(block)
+        identity = _copy_snapshot(source, capture, deadline)
+        partial[0].capture_input = identity
         if deadline.expired():
             phase.done("Stopped: job deadline reached")
             return partial
         capture.chmod(0o444)
+        staging_warning = None
         if options.do_carve and options.do_yara:
-            _stage_rules(Path(rules_directory) if rules_directory.strip() else paths.yara_rules, output / "rules")
+            custom = bool(rules_directory.strip())
+            try:
+                staged, rules_hash = _stage_rules(
+                    Path(rules_directory) if custom else paths.yara_rules, output / "rules", required=custom
+                )
+            except (OSError, ValueError, RuntimeError):
+                staged, rules_hash = False, None
+            if identity is not None:
+                identity = replace(identity, rules_sha256=rules_hash)
+                partial[0].capture_input = identity
+            if not staged:
+                staging_warning = "yara_rules_staging_incomplete"
+                partial[0].warnings.append(staging_warning)
         if deadline.expired():
             phase.done("Stopped: job deadline reached")
             return partial
@@ -237,6 +304,7 @@ def run_capture_job(
         mounts = bind_job_mounts(capture, uploads, output)
         _daemon_source(docker, mounts[0], input_staging, input_volume)
         _daemon_source(docker, mounts[1], staging, result_volume)
+        remaining = deadline.remaining_seconds()
         spec = container_spec(
             image["Id"],
             entrypoint=["python", "-m", "app.services.capture_job"],
@@ -244,12 +312,16 @@ def run_capture_job(
                 mounts[0]["Target"],
                 case_id,
                 json.dumps({key: getattr(options, key) for key in PARSER_OPTIONS}),
-                str(deadline.remaining_seconds()),
+                str(max(0.001, remaining - min(5.0, remaining / 10))),
                 "--custom-rules" if rules_directory.strip() else "--default-rules",
             ],
             mounts=mounts,
+            labels=attempts.labels(attempt),
         )
-        with job_container(docker, spec, name="ph-upload-" + uuid4().hex, platform=platform) as container:
+        raw = None
+        count_checkpoint = None
+        progress_reader = ParserProgressReader(progress)
+        with job_container(docker, spec, name=PREFIX + attempt, platform=platform, reconcile=True) as container:
             if not deadline.expired():
                 docker.request("POST", f"/containers/{container}/start")
             next_heartbeat = time.monotonic()
@@ -259,6 +331,7 @@ def run_capture_job(
                         raise RuntimeError("Isolated parser lost its job lease")
                     next_heartbeat = time.monotonic() + 5
                 state = docker.json("GET", f"/containers/{container}/json")["State"]
+                progress_reader.poll(output)
                 if deadline.expired():
                     break
                 if not state["Running"]:
@@ -266,11 +339,22 @@ def run_capture_job(
                         raise RuntimeError("Isolated capture parser failed")
                     break
                 time.sleep(min(POLL_SECONDS, deadline.remaining_seconds()))
-        raw = read_job_result(output / "result.json", MAX_CAPTURE_RESULT)
+            if deadline.expired():
+                raw = _read_deadline_checkpoint(output, "result.json", MAX_CAPTURE_RESULT)
+                if raw is None:
+                    raw = _read_deadline_checkpoint(output, "parsed.json", MAX_CAPTURE_RESULT)
+                if raw is None:
+                    count_checkpoint = _read_deadline_checkpoint(output, "packet-count.json", 32)
+        progress_reader.poll(output)
+        if raw is None:
+            raw = (
+                _read_deadline_checkpoint(output, "result.json", MAX_CAPTURE_RESULT)
+                if deadline.expired()
+                else read_job_result(output / "result.json", MAX_CAPTURE_RESULT)
+            )
         if raw is None and deadline.expired():
-            checkpoint = read_job_result(output / "packet-count.json", 32)
-            if checkpoint is not None:
-                count = json.loads(checkpoint)
+            if count_checkpoint is not None:
+                count = json.loads(count_checkpoint)
                 if type(count) is not int or count < 0:
                     raise ValueError("Invalid packet count checkpoint")
                 partial[0].packet_count = count
@@ -279,28 +363,24 @@ def run_capture_job(
             return partial
         if raw is None:
             raise ValueError("Isolated capture parser did not produce a result")
-        if not raw.startswith(b"{"):
-            raise ValueError("Invalid parser result encoding")
-        data = decode_blob("job_result", raw)
-        fields = data["result"]
-        if fields.keys() != CAPTURE_FIELDS:
-            raise ValueError("Invalid parser result fields")
-        result = PipelineResult(case_id=case_id, **fields)
+        fields, ja3, yara = decode_result(raw)
+        result = PipelineResult(case_id=case_id, capture_input=identity, **fields)
+        if staging_warning:
+            result.warnings.append(staging_warning)
+        if deadline.expired() and WARNING_JOB_DEADLINE not in result.warnings:
+            result.warnings.append(WARNING_JOB_DEADLINE)
         if options.do_carve and (retention := _carved_run_retention_seconds()):
             _prune_stale_run_dirs(paths.carved, retention)
         result.carved_items = _restore_carves(result.carved_items, output, paths)
-        phase.done("Offline parsing complete")
-        return result, Ja3Evidence(**data["ja3"]), _restore_yara_paths(data["yara"], result.carved_items)
+        if not progress_reader.reported:
+            phase.done("Offline parsing complete")
+        return result, ja3, _restore_yara_paths(yara, result.carved_items)
 
 
-def _publish(output: Path, name: str, raw: bytes) -> None:
-    temporary = output / (name + ".partial")
-    temporary.write_bytes(raw)
-    temporary.replace(output / name)
-
-
-def _publish_result(output: Path, result: PipelineResult, ja3: Ja3Evidence, yara: dict | None) -> None:
-    data = {key: value for key, value in result.to_dict().items() if key in CAPTURE_FIELDS}
+def _publish_result(
+    output: Path, result: PipelineResult, ja3: Ja3Evidence, yara: dict | None, *, name: str = "result.json"
+) -> None:
+    data = {key: value for key, value in result.to_dict().items() if key in RESULT_FIELDS}
     data.update(
         features=result.features,
         carved_items=[{key: value for key, value in item.items() if key != "path"} for item in result.carved_items],
@@ -309,10 +389,11 @@ def _publish_result(output: Path, result: PipelineResult, ja3: Ja3Evidence, yara
             for name, table in result.zeek_tables.items()
         },
     )
-    raw = encode_blob("job_result", normalize_json({"result": data, "ja3": asdict(ja3), "yara": yara}))
+    perf = (result.capture_metrics or {}).get("perf")
+    raw = encode_blob("job_result", {"result": data, "ja3": asdict(ja3), "yara": yara, "perf": perf})
     if len(raw) > MAX_CAPTURE_RESULT:
         raise ValueError("Complete parser result exceeds the result limit")
-    _publish(output, "result.json", raw)
+    publish(output, name, raw)
 
 
 def main() -> None:
@@ -333,12 +414,23 @@ def main() -> None:
         **json.loads(args.options), osint_enabled=False, llm_enabled=False, deadline=JobDeadline.after(args.budget)
     )
     output = Path("/job/results")
+    progress = CallbackProgress(ParserProgressWriter(output))
+
+    def save_parsed(parsed: PipelineResult) -> None:
+        try:
+            if not options.pre_count:
+                parsed.packet_count = parsed.features.get("parse_stats", {}).get("lines_read", 0)
+            _publish_result(output, parsed, derive_ja3_evidence(parsed.zeek_log_paths), None, name="parsed.json")
+        except (ValueError, OSError):
+            logger.warning("Could not publish the isolated parser checkpoint")
+
     result = run_pipeline(
         args.capture,
         args.case_id,
         options,
-        CallbackProgress(lambda event: None),
-        packet_count_checkpoint=lambda count: _publish(output, "packet-count.json", json.dumps(count).encode()),
+        progress,
+        packet_count_checkpoint=lambda count: publish(output, "packet-count.json", json.dumps(count).encode()),
+        parsing_checkpoint=save_parsed,
     )
     for item in result.carved_items:
         source = Path(item["path"])
@@ -353,7 +445,16 @@ def main() -> None:
         if not args.custom_rules:
             rule_sources.insert(0, "/app/app/data/yara")
         try:
-            yara = scan_carved_files(result.carved_items, rules_dirs=rule_sources, deadline=options.deadline)
+            with result.time_optional_stage("yara_scan") as mark_partial:
+                yara = scan_carved_files(
+                    result.carved_items,
+                    rules_dirs=rule_sources,
+                    phase=progress.start_phase("YARA Scanning"),
+                    deadline=options.deadline,
+                    isolated_rules=True,
+                )
+                if mark_partial is not None and scan_was_truncated(yara):
+                    mark_partial()
             result.warnings.extend(warning for warning in yara["warnings"] if warning not in result.warnings)
             result.stages_run.append("yara_scan")
         except Exception:
@@ -361,6 +462,7 @@ def main() -> None:
             result.warnings.append("yara_failed")
     else:
         result.stages_run.append("yara_scan_skipped")
+    result.refresh_perf()
     _publish_result(output, result, ja3, yara)
 
 

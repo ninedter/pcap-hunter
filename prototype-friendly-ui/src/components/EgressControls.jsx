@@ -11,6 +11,7 @@ export function EgressReceipt({ egress }) {
   return (
     <div className="setup-summary">
       <div><span>Effective policy</span><strong>{label}</strong></div>
+      {egress.capture_execution && <div><span>Capture parsing</span><strong>{egress.capture_execution === "container" ? "Isolated container" : "In process"}</strong></div>}
       <div><span>rDNS (PTR) lookups</span><strong>{egress.rdns?.lookups ?? 0}</strong></div>
       <div><span>OSINT requests</span><strong>{requests}</strong></div>
       <div><span>LLM attempt</span><strong>{llmDestination}</strong></div>

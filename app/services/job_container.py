@@ -215,18 +215,45 @@ def container_spec(image, *, entrypoint, mounts, command=None, environment=(), l
     }
 
 
-@contextmanager
-def job_container(docker, spec, *, name, platform):
-    """Create the container and confirm forced removal before returning a result."""
-    query = urlencode({"name": name, "platform": platform})
-    created = docker.json("POST", "/containers/create?" + query, spec)
-    container = created["Id"]
+def remove_job_container(docker, container: str) -> None:
     if not re.fullmatch(r"[a-f0-9]{64}", container):
         raise ValueError("Invalid container identity")
+    path = f"/containers/{container}"
+    try:
+        docker.request("DELETE", path + "?force=1&v=0", missing=True)
+    except DockerUnavailable:
+        # A successful removal can lose its reply. Absence resolves that ambiguity.
+        if docker.json("GET", path + "/json", missing=True) is not None:
+            raise
+
+
+@contextmanager
+def job_container(docker, spec, *, name, platform, reconcile=False):
+    """Create the container and confirm forced removal before returning a result."""
+    query = urlencode({"name": name, "platform": platform})
+    try:
+        created = docker.json("POST", "/containers/create?" + query, spec)
+        container = created["Id"]
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            raise ValueError("Invalid container identity")
+    except (DockerUnavailable, KeyError, TypeError, ValueError) as error:
+        if not reconcile:
+            raise
+        try:
+            found = docker.json("GET", f"/containers/{name}/json", missing=True)
+            if found is None or any(found["Config"]["Labels"].get(k) != v for k, v in spec["Labels"].items()):
+                raise ValueError("No matching parser container for create confirmation")
+            remove_job_container(docker, found["Id"])
+        except (DockerError, DockerUnavailable, OSError, KeyError, TypeError, ValueError) as lookup_error:
+            raise CleanupError("Unable to reconcile parser creation") from lookup_error
+        raise error
     try:
         yield container
     finally:
         try:
-            docker.request("DELETE", f"/containers/{container}?force=1&v=0")
+            if reconcile:
+                remove_job_container(docker, container)
+            else:
+                docker.request("DELETE", f"/containers/{container}?force=1&v=0")
         except (DockerError, DockerUnavailable, OSError) as error:
             raise CleanupError("Unable to confirm parser removal") from error

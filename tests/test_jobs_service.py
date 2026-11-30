@@ -179,6 +179,7 @@ def test_standalone_workbench_uses_same_jobs_service(repo, monkeypatch, tmp_path
     from app.web.app import create_app
 
     monkeypatch.delenv("PCAP_HUNTER_JOBS_MODE", raising=False)
+    monkeypatch.setattr("app.services.capture_job.docker_socket_present", lambda: False, raising=False)
     monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(repo._db_path))
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("PCAP_HUNTER_API_WORKERS", "1")
@@ -225,3 +226,21 @@ def test_container_failure_does_not_execute_in_process(repo, monkeypatch):
     assert job.error_code == "pipeline_error"
     assert "/private/capture.pcap" not in job.error_detail
     assert job.result_json is None
+
+
+def test_external_startup_refuses_in_process_with_docker_socket(monkeypatch, tmp_path):
+    socket = tmp_path / "docker.sock"
+    socket.touch()
+    monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr(jobs, "configured_worker_count", lambda: pytest.fail("worker pool must not start"))
+    with pytest.raises(ValueError, match="Docker socket"):
+        jobs.main()
+
+
+def test_container_worker_reconciles_on_startup(monkeypatch):
+    calls = []
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    monkeypatch.setattr("app.services.capture_job.recover_upload_containers", lambda: calls.append("reconcile"))
+    jobs._prepare_capture_worker()
+    assert calls == ["reconcile"]

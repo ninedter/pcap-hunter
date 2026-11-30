@@ -17,6 +17,15 @@ class Ja3Evidence:
 
 
 @dataclass(frozen=True)
+class CaptureInput:
+    """Identity computed by the trusted worker over the parser's snapshot."""
+
+    sha256: str
+    byte_count: int
+    rules_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class FinalizationInput:
     case_id: str
     pcap_path: str

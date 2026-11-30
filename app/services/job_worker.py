@@ -1075,10 +1075,23 @@ def _persist_analysis(
                     "llm_auth_mode": provenance_options["_llm_auth_mode"],
                 }
             )
-        provenance = capture_provenance(job, provenance_options)
         metrics = result.capture_metrics or {}
-        provenance["egress"] = metrics.get("egress", {})
         perf = metrics.get("perf")
+        egress = metrics.get("egress", {})
+        if egress.get("capture_execution") == "container":
+            capture = result.capture_input
+            input_hash = capture.sha256 if capture is not None else ""
+            provenance = capture_provenance(
+                job,
+                provenance_options,
+                input_bytes=capture.byte_count if capture is not None else 0,
+                staged_rules_sha256=capture.rules_sha256 if capture is not None else None,
+            )
+            provenance["input_sha256"] = input_hash or None
+        else:
+            input_hash = _sha256_file(pcap_path)
+            provenance = capture_provenance(job, provenance_options)
+        provenance["egress"] = egress
         rdns_map = {
             ip: data["ptr"]
             for ip, data in (osint_data or {}).get("ips", {}).items()
@@ -1094,7 +1107,7 @@ def _persist_analysis(
             ),
             case_id=job.case_id,
             pcap_path=pcap_path,
-            pcap_hash=_sha256_file(pcap_path),
+            pcap_hash=input_hash,
             packet_count=result.packet_count,
             features=result.features,
             osint=osint_data or {},

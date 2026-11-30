@@ -194,6 +194,7 @@ _embedded: dict[Path, tuple[threading.Thread, threading.Event, int]] = {}
 
 
 def _start_embedded(repo: CaseRepository, max_workers: int) -> Path:
+    _prepare_capture_worker()
     db_path = repo._db_path.resolve()
     with _embedded_lock:
         if db_path in _embedded:
@@ -232,11 +233,25 @@ async def jobs_lifespan(repo: CaseRepository, max_workers: int) -> AsyncIterator
         await asyncio.to_thread(_stop_embedded, db_path)
 
 
+def _prepare_capture_worker() -> None:
+    from app.services.capture_job import capture_execution, recover_upload_containers, validate_socket_free_host
+    from app.services.job_container import DockerUnavailable
+
+    if capture_execution() == "in-process":
+        validate_socket_free_host()
+    else:
+        try:
+            recover_upload_containers()
+        except DockerUnavailable:
+            logger.warning("Docker is unavailable for startup reconciliation; retrying before capture execution")
+
+
 def main() -> None:
     """Run the external service against the shared case database."""
     from app.utils.logger import get_logger
 
     get_logger("app")
+    _prepare_capture_worker()
     paths = DataPaths.resolve()
     paths.assert_safe_database_locations()
     service = JobsService(CaseRepository(str(paths.cases_db)), configured_worker_count())

@@ -81,6 +81,8 @@ services:
     environment:
       PCAP_HUNTER_JOBS_MODE: external
       PCAP_HUNTER_CAPTURE_EXECUTION: ${PCAP_HUNTER_CAPTURE_EXECUTION:-container}
+      PCAP_HUNTER_JOB_SOCKET_MOUNTED: "1"
+      PCAP_HUNTER_CAPTURE_OWNER: ${COMPOSE_PROJECT_NAME:-pcap-hunter}
       PCAP_HUNTER_JOB_IMAGE: ${PCAP_HUNTER_IMAGE:-pcap-hunter:latest}
       PCAP_HUNTER_JOB_STAGING: /job-staging
       PCAP_HUNTER_JOB_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-staging

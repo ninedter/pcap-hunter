@@ -1,5 +1,6 @@
 """Offline controls for the Docker Engine launch specification."""
 
+import hashlib
 from pathlib import Path
 from shutil import copyfile
 
@@ -106,10 +107,16 @@ def test_collect_result_is_bounded_and_rejects_symlinks(tmp_path):
 
 
 @pytest.mark.parametrize("expires_during_inspect", [False, True])
-def test_container_deadline_removes_parser_before_returning_partial(tmp_path, monkeypatch, expires_during_inspect):
+@pytest.mark.parametrize("parsed_checkpoint", [False, True])
+def test_container_deadline_removes_parser_before_returning_partial(
+    tmp_path, monkeypatch, expires_during_inspect, parsed_checkpoint
+):
+    import pandas as pd
+
+    from app.contracts.analysis import Ja3Evidence
     from app.pipeline.progress import CallbackProgress, JobDeadline
-    from app.pipeline.runner import PipelineOptions
-    from app.services.capture_job import run_capture_job
+    from app.pipeline.runner import PipelineOptions, PipelineResult
+    from app.services.capture_job import _publish_result, run_capture_job
 
     state = []
     checkpoint = None
@@ -124,6 +131,8 @@ def test_container_deadline_removes_parser_before_returning_partial(tmp_path, mo
                 return {"Id": IMAGE, "Architecture": "arm64", "Os": "linux"}
             if path == "/info":
                 return {"SecurityOptions": ["name=seccomp,profile=builtin"]}
+            if path.startswith("/containers/json?"):
+                return []
             if path.endswith("/json"):
                 assert expires_during_inspect
                 monkeypatch.setattr(JobDeadline, "expired", lambda self: True)
@@ -133,22 +142,52 @@ def test_container_deadline_removes_parser_before_returning_partial(tmp_path, mo
             checkpoint = Path(payload["HostConfig"]["Mounts"][1]["Source"]) / "packet-count.json"
             return {"Id": "b" * 64}
 
-        def request(self, method, path):
+        def request(self, method, path, **kwargs):
             if method == "POST":
                 state.append("start")
-                checkpoint.write_bytes(b"12")
+                capture.write_bytes(b"replacement")
+                if parsed_checkpoint:
+                    _publish_result(
+                        checkpoint.parent,
+                        PipelineResult(
+                            case_id="0123456789ab",
+                            packet_count=12,
+                            stages_run=["pyshark_pass", "zeek"],
+                            features={
+                                "flows": [
+                                    {
+                                        "src": "192.0.2.1",
+                                        "dst": "192.0.2.2",
+                                        "sport": "12345",
+                                        "dport": "443",
+                                        "proto": "tls",
+                                        "count": 12,
+                                        "bytes": 1000,
+                                    }
+                                ]
+                            },
+                            zeek_tables={"conn.log": pd.DataFrame([{"uid": "Ccheckpoint"}])},
+                        ),
+                        Ja3Evidence([], {}, "not_run"),
+                        None,
+                        name="parsed.json",
+                    )
+                else:
+                    checkpoint.write_bytes(b"12")
                 if not expires_during_inspect:
                     monkeypatch.setattr(JobDeadline, "expired", lambda self: True)
             else:
                 assert method == "DELETE" and path.endswith("?force=1&v=0")
                 state.append("remove")
+                for file in checkpoint.parent.iterdir():
+                    file.unlink()
 
     monkeypatch.setenv("PCAP_HUNTER_JOB_IMAGE", IMAGE)
     monkeypatch.setattr("app.services.capture_job.Docker", Engine)
     result, ja3, yara = run_capture_job(
         str(capture),
         "0123456789ab",
-        PipelineOptions(deadline=JobDeadline.after(60)),
+        PipelineOptions(deadline=JobDeadline.after(60), pre_count=not parsed_checkpoint),
         CallbackProgress(lambda event: None),
         roots=(capture.parent,),
         staging=tmp_path,
@@ -156,9 +195,14 @@ def test_container_deadline_removes_parser_before_returning_partial(tmp_path, mo
     assert state == ["create", "start", "remove"]
     assert result.case_id == "0123456789ab"
     assert result.packet_count == 12
-    assert result.stages_run == ["pcap_count"]
+    assert result.capture_input.sha256 == hashlib.sha256(CAPTURE.read_bytes()).hexdigest()
+    assert result.capture_input.byte_count == CAPTURE.stat().st_size
+    assert result.stages_run == (["pyshark_pass", "zeek"] if parsed_checkpoint else ["pcap_count"])
     assert result.warnings == ["job_deadline"]
-    assert ja3.coverage == "unavailable"
+    assert ja3.coverage == ("not_run" if parsed_checkpoint else "unavailable")
+    if parsed_checkpoint:
+        assert result.features["flows"][0]["count"] == 12
+        assert result.zeek_tables["conn.log"] == [{"uid": "Ccheckpoint"}]
     assert yara is None
 
 
@@ -180,3 +224,100 @@ def test_upload_adapter_rejects_outside_capture_before_docker(tmp_path, monkeypa
         run_capture_job(
             str(capture), "0123456789ab", PipelineOptions(), CallbackProgress(lambda event: None), roots=(uploads,)
         )
+
+
+def test_snapshot_open_rejects_replaced_parent(tmp_path):
+    from app.services.capture_job import _capture_source, _open_capture
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    parent = uploads / "subdir"
+    parent.mkdir()
+    capture = parent / "capture.pcap"
+    copyfile(CAPTURE, capture)
+    approved = _capture_source(str(capture), (uploads,))
+    other = tmp_path / "outside"
+    parent.rename(other)
+    parent.symlink_to(other, target_is_directory=True)
+    with pytest.raises(OSError), _open_capture(approved):
+        pytest.fail("A changed directory component must not be followed")
+
+
+def test_lost_create_reply_reconciles_only_matching_attempt():
+    from app.services.job_container import DockerUnavailable, job_container
+
+    class Engine:
+        def json(self, method, path, payload=None, **kwargs):
+            if method == "POST":
+                raise DockerUnavailable("create reply lost")
+            assert path == "/containers/ph-upload-test/json"
+            return {"Id": "a" * 64, "Config": {"Labels": {"attempt": "test"}}}
+
+        def request(self, method, path, **kwargs):
+            assert method == "DELETE"
+            removed.append(path)
+
+    removed = []
+    with (
+        pytest.raises(DockerUnavailable),
+        job_container(
+            Engine(), {"Labels": {"attempt": "test"}}, name="ph-upload-test", platform="linux/arm64", reconcile=True
+        ),
+    ):
+        pytest.fail("An uncertain create is never started")
+    assert removed == ["/containers/" + "a" * 64 + "?force=1&v=0"]
+
+
+def test_lost_delete_reply_keeps_staging_until_labeled_recovery(tmp_path):
+    from app.services.job_container import CleanupError, DockerUnavailable, job_container
+    from app.services.upload_attempts import PREFIX, UploadStaging
+
+    staging = UploadStaging(tmp_path, tmp_path)
+    container = "b" * 64
+    daemon_offline = True
+    removed = []
+
+    class Engine:
+        def json(self, method, path, payload=None, **kwargs):
+            if method == "POST":
+                return {"Id": container}
+            if daemon_offline:
+                raise DockerUnavailable("daemon offline")
+            assert path.startswith("/containers/json?")
+            return [{"Id": container, "Names": ["/" + PREFIX + attempt], "Labels": staging.labels(attempt)}]
+
+        def request(self, method, path, **kwargs):
+            assert method == "DELETE"
+            if daemon_offline:
+                raise DockerUnavailable("delete reply lost")
+            removed.append(path)
+
+    engine = Engine()
+    with pytest.raises(CleanupError), staging.attempt() as (attempt, inputs, results):
+        with job_container(
+            engine, {"Labels": staging.labels(attempt)}, name=PREFIX + attempt, platform="linux/arm64", reconcile=True
+        ):
+            assert inputs.is_dir() and results.is_dir()
+    assert inputs.is_dir() and results.is_dir()
+
+    daemon_offline = False
+    staging.reconcile(engine)
+    assert removed == ["/containers/" + container + "?force=1&v=0"]
+    assert not inputs.exists() and not results.exists()
+
+
+def test_reconciliation_keeps_active_attempt(tmp_path):
+    from app.services.upload_attempts import PREFIX, UploadStaging
+
+    staging = UploadStaging(tmp_path, tmp_path)
+
+    class Engine:
+        def json(self, method, path):
+            return [{"Id": "a" * 64, "Names": ["/" + PREFIX + attempt], "Labels": staging.labels(attempt)}]
+
+        def request(self, *args, **kwargs):
+            pytest.fail("A live controller lease must prevent removal")
+
+    with staging.attempt() as (attempt, inputs, results):
+        staging.reconcile(Engine())
+        assert inputs.is_dir() and results.is_dir()

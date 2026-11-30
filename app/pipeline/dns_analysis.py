@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 
 from app.pipeline.state import PhaseHandle
+from app.services.lineage import clean_uid, evidence_from_dns_records
 
 if TYPE_CHECKING:
     from app.detectors.profiles import DetectionProfile
@@ -206,6 +207,7 @@ class DNSRecord:
     rcode: str = ""
     answers: list[str] = field(default_factory=list)
     ttls: list[int] = field(default_factory=list)
+    uid: str = ""
 
 
 @dataclass
@@ -919,6 +921,14 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
     return results[:20]
 
 
+def _attach_dns_evidence(payload: dict[str, Any], records: list[DNSRecord]) -> dict[str, Any]:
+    """Stamp Zeek uids onto one detection. Omit the key when none are usable."""
+    evidence = evidence_from_dns_records(records)
+    if evidence:
+        payload["evidence"] = evidence
+    return payload
+
+
 def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
     """
     Parse Zeek dns.log DataFrame into DNSRecord objects.
@@ -969,6 +979,7 @@ def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
                         rcode=rcode,
                         answers=answers,
                         ttls=ttls,
+                        uid=clean_uid(row.get("uid")) or "",
                     )
                 )
         except (ValueError, TypeError) as e:
@@ -1051,10 +1062,12 @@ def analyze_dns(
 
     # Pre-index DNS records by base domain to avoid O(N*M) scans
     domain_records_index: dict[str, list[DNSRecord]] = defaultdict(list)
+    query_records_index: dict[str, list[DNSRecord]] = defaultdict(list)
     # (same registrable-domain helper as the grouping above, so the two agree).
     first_seen_by_query: dict[str, float] = {}
     for r in records:
         domain_records_index[registrable_domain(r.query)].append(r)
+        query_records_index[r.query].append(r)
         if r.query not in first_seen_by_query or r.ts < first_seen_by_query[r.query]:
             first_seen_by_query[r.query] = r.ts
 
@@ -1115,51 +1128,60 @@ def analyze_dns(
         "nxdomain_analysis": nxdomain_analysis,
         "query_velocity": query_velocity,
         "dga_detections": [
-            {
-                "domain": r.domain,
-                "score": r.score,
-                "entropy": r.entropy,
-                "consonant_ratio": r.consonant_ratio,
-                "digit_ratio": r.digit_ratio,
-                "length": r.length,
-                "is_dga": r.is_dga,
-                "reason": r.reason,
-                "analyzed_label": r.analyzed_label,
-                "normalized_entropy": r.normalized_entropy,
-                "first_seen": first_seen_by_query.get(r.domain),
-            }
+            _attach_dns_evidence(
+                {
+                    "domain": r.domain,
+                    "score": r.score,
+                    "entropy": r.entropy,
+                    "consonant_ratio": r.consonant_ratio,
+                    "digit_ratio": r.digit_ratio,
+                    "length": r.length,
+                    "is_dga": r.is_dga,
+                    "reason": r.reason,
+                    "analyzed_label": r.analyzed_label,
+                    "normalized_entropy": r.normalized_entropy,
+                    "first_seen": first_seen_by_query.get(r.domain),
+                },
+                query_records_index.get(r.domain, []),
+            )
             for r in dga_results[:MAX_DGA_RESULTS]
         ],
         "tunneling_detections": [
-            {
-                "domain": r.domain,
-                "subdomain_count": r.subdomain_count,
-                "avg_subdomain_length": r.avg_subdomain_length,
-                "max_subdomain_length": r.max_subdomain_length,
-                "unique_subdomains": r.unique_subdomains,
-                "query_volume": r.query_volume,
-                "txt_record_ratio": r.txt_record_ratio,
-                "score": r.score,
-                "is_tunneling": r.is_tunneling,
-                "reason": r.reason,
-                "first_seen": r.first_seen,
-                "last_seen": r.last_seen,
-            }
+            _attach_dns_evidence(
+                {
+                    "domain": r.domain,
+                    "subdomain_count": r.subdomain_count,
+                    "avg_subdomain_length": r.avg_subdomain_length,
+                    "max_subdomain_length": r.max_subdomain_length,
+                    "unique_subdomains": r.unique_subdomains,
+                    "query_volume": r.query_volume,
+                    "txt_record_ratio": r.txt_record_ratio,
+                    "score": r.score,
+                    "is_tunneling": r.is_tunneling,
+                    "reason": r.reason,
+                    "first_seen": r.first_seen,
+                    "last_seen": r.last_seen,
+                },
+                domain_records_index.get(r.domain, []),
+            )
             for r in tunneling_results[:MAX_TUNNELING_RESULTS]
         ],
         "fast_flux_detections": [
-            {
-                "domain": r.domain,
-                "unique_ips": r.unique_ips,
-                "ip_changes": r.ip_changes,
-                "min_ttl": r.min_ttl,
-                "avg_ttl": r.avg_ttl,
-                "time_window": r.time_window,
-                "score": r.score,
-                "is_fast_flux": r.is_fast_flux,
-                "reason": r.reason,
-                "first_seen": first_seen_by_query.get(r.domain),
-            }
+            _attach_dns_evidence(
+                {
+                    "domain": r.domain,
+                    "unique_ips": r.unique_ips,
+                    "ip_changes": r.ip_changes,
+                    "min_ttl": r.min_ttl,
+                    "avg_ttl": r.avg_ttl,
+                    "time_window": r.time_window,
+                    "score": r.score,
+                    "is_fast_flux": r.is_fast_flux,
+                    "reason": r.reason,
+                    "first_seen": first_seen_by_query.get(r.domain),
+                },
+                query_records_index.get(r.domain, []),
+            )
             for r in fast_flux_results[:MAX_FAST_FLUX_RESULTS]
         ],
         "high_risk_domains": [r.domain for r in dga_results if r.is_dga]

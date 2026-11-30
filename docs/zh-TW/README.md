@@ -17,7 +17,7 @@
 
 > 公開文件與設計交付只使用 `[IP 01]`、`[HOST 01]`、`[CAPTURE 01]` 等不可逆替代標籤，不會嵌入原始位址、主機名稱、案件內容、擷取檔名、機密、電子郵件、本機路徑或精確住家位置。
 
-📖 **[使用手冊（繁體中文）](USER_MANUAL.md)** | **[User Manual (English)](../en/USER_MANUAL.md)**
+📖 **[v3 工作台使用手冊（繁體中文）](workbench-manual.md)** | **[v3 Workbench Manual (English)](../en/workbench-manual.md)** | **[預先建置映像檔安裝指南](install-prebuilt-image.md)**
 
 ---
 
@@ -101,13 +101,13 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 8. Raw data — 檢視底層證據
 
-流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。啟用已儲存資料保留時，原始 Zeek log 會繼續保留以重建 JA3；每次執行產生的提取檔則依下方說明，在超過 30 天後清除。
+流量、DNS、TLS、JA3/JA3S、Zeek、提取酬載的中繼資料與 YARA 資料集都可直接檢視，並保留精確時間戳記、擷取來源、協定細節、封包數與位元組數。已儲存的 JA3 證據在過期的 Zeek 執行目錄被清除後依然可用；每次執行產生的提取檔則在超過 30 天後符合清除條件。
 
 ![PCAP Hunter v3 的 Raw data 工作區](../images/workbench-v3/08-raw-data.png)
 
 ### 9. Reports — 敘事與機器可讀交付
 
-產生或重新整理選用的 AI 威脅報告、確認納入的確定性證據來源、下載 PDF，或切換到結構化匯出格式，全程不需要重新執行封包分析。
+檢視已保存的 AI 威脅報告、以 **Refresh** 重新載入已保存狀態、確認納入的確定性證據來源與對外連線政策、下載 PDF，或切換到結構化匯出格式，全程不需要重新執行封包分析。
 
 ![PCAP Hunter v3 的 Reports 工作區](../images/workbench-v3/09-reports.png)
 
@@ -141,19 +141,11 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 - **擷取品質遙測** — 封包/流量規模、解析涵蓋率、時間範圍、取樣上限、管道警告與偵測器可視性缺口會與發現一併保存。
 - **攻擊敘事合成** — 將原始事件轉譯為連貫、可執行的資安事件故事。
 
-### IOC 優先級評分
-- **分層訊號架構** — 以三層模型動態將指標分級為嚴重（Critical）、高（High）、中（Medium）、低（Low）：
-  - **第一層（決定性）**：OSINT 確認（VirusTotal、GreyNoise 判定惡意）— 任何單一第一層命中即設定分數下限。
-  - **第二層（行為性）**：C2 信標、流量不對稱、DNS 通道、DGA 網域。
-  - **第三層（情境性）**：AbuseIPDB、自簽憑證、過期憑證、YARA 比對。
-- 僅有第三層訊號時，等級絕不會超過「中」；「高」或「嚴重」需要跨層級的交叉佐證。
-- **可解釋的風險** — 儀表板的「Why this risk level?」展開面板會精確列出促成判定的訊號。
-
-### 跨指標關聯引擎
+### 跨指標關聯與風險評分
 - **獨立互補公式** — 採用 `1 − Π(1 − wᵢsᵢ)`（貝氏獨立模型）取代線性加總，產生報酬遞減效果，同時讓多個弱訊號得以有意義地疊加。
-- **強訊號下限** — 已確認的 VirusTotal 偵測會自動設定最低分數，不受其他因素影響。
-- 彙整所有分析模組的訊號（OSINT、信標偵測、DNS、TLS、YARA、流量分析）。
-- 為每個指標產生複合威脅分數，附帶判定分類（嚴重 / 高 / 中 / 低）。
+- **分層佐證與強訊號下限** — 已確認的第一層 OSINT 偵測（如 VirusTotal 或 GreyNoise 惡意命中）會自動設定最低分數下限；單純的情境訊號維持在適中區間，而跨層級交叉佐證才會推升至高或嚴重等級。
+- **廣泛訊號彙整** — 彙整 OSINT、信標偵測、DNS（DGA、通道、Fast Flux）、TLS／JA3、YARA 與流量分析訊號，涵蓋 IPv4 與 IPv6 指標。
+- 為每個指標產生複合威脅分數與判定分類（嚴重 / 高 / 中 / 低），並隨每筆分析持久化保存關聯結果與攻擊時間軸。
 
 ### 流量分析與資料外洩偵測
 - **資料外洩偵測** — 辨識每對來源/目的端的可疑外送：接收位元組比率（預設門檻：10:1，最低 1 MB）。
@@ -162,7 +154,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 多 PCAP 批次處理
 - **多檔案上傳** — 同時上傳並分析多個 PCAP 檔案。
-- **經驗證的檔案上傳** — Starlette 會先暫存 multipart 上傳內容，較大的檔案會寫入磁碟；工作台再以有限區塊儲存 `.pcap` 與 `.pcapng`，檢查單檔與批次上限及 Magic Bytes，批次失敗時會移除已儲存的檔案。
+- **經驗證的串流檔案上傳** — 共用的串流 multipart 解析器會直接將請求區塊寫入 `./data/uploads` 下的 `.pcap`／`.pcapng` 目標檔案（不會另外暫存第二份副本），檢查單檔與批次上限及 Magic Bytes，若驗證或排程失敗會回滾已建立的檔案與暫存案件。
 - **跨檔案關聯** — 偵測跨檔案共用的 IP、網域與 JA3 指紋。
 - **合併儀表板** — 彙整結果，附逐檔案詳細資訊卡與批次摘要。
 - **資源限制** — 每檔預設 2 GiB（可用 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 調整）、每批最多 50 個檔案且總計 5 GiB；瀏覽器會讀取伺服器提供的上限。
@@ -170,7 +162,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 ### 並行管道執行
 - **TShark 欄位解析 + Zeek 平行執行** — 兩個最重的階段透過 ThreadPoolExecutor 同時執行。
 - **四路分析扇出** — 解析合流後，DNS、TLS、信標偵測與 HTTP 酬載提取全部同時執行。
-- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次執行提取時清除；Zeek 目錄只在未啟用已儲存案件保留時，於下次執行 Zeek 時清除。
+- **每次執行的產物隔離** — Zeek 與酬載提取的輸出寫入 `data/zeek|carved/<case>_<uuid8>/`，同時執行的分析不會互相覆寫。超過 30 天的提取目錄會在下次執行提取時清除；超過 7 天的 Zeek 目錄會在下次執行 Zeek 時清除（即使啟用已儲存案件保留亦同；已保存的 JA3 證據留在資料庫中）。
 - **子行程逾時保護** — 每個外部工具呼叫（zeek、tshark 計數/提取/TLS 萃取）都有明確的逾時上限。
 - **Tshark `-c` 最佳化** — 封包上限直接在 tshark 層強制執行，I/O 零浪費。
 
@@ -180,7 +172,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### Zeek 整合
 - 上傳 PCAP 後自動執行 Zeek — 無需手動下指令。
-- 解析並關聯核心 Zeek log：`conn.log`、`dns.log`、`http.log`、`ssl.log`。
+- 解析並關聯核心 Zeek log（`conn.log`、`dns.log`、`http.log`、`ssl.log`），並在產生時一併收集 `files.log`、`notice.log`、`weird.log` 與 `x509.log` 供 **Raw data** 檢視（專屬的 `notice.log`／`http.log` 異常偵測器與 `files.log` 檔案雜湊 IOC 匯出規劃於後續偵測器更新中推出）。
 
 ### 進階 DNS 與 TLS 鑑識
 - **DGA 偵測** — 基於夏農熵（Shannon Entropy）的網域生成演算法識別。
@@ -247,7 +239,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ## 整合 API
 
-PCAP Hunter 隨附以 FastAPI 打造的 REST API，與正式 React 工作台並行運作，讓 SOAR 平台、SIEM 系統與自訂腳本能以程式方式提交 PCAP、輪詢工作進度、取得案件 / PDF 報告，並拉取 IOC 摘要（JSON / CSV / STIX 2.1）。它重複使用與 UI 相同的 10 階段管道、SQLite 案件資料庫與設定；資料庫支援的 API 金鑰可在 **Settings → API access** 管理。無介面結果包含擷取品質指標與 ATT&CK 假設，IOC 摘要則包含相關技術 ID；若排程或保存失敗，暫存檔案與案件會一併移除。
+PCAP Hunter 隨附以 FastAPI 打造的 REST API，與正式 React 工作台並行運作，讓 SOAR 平台、SIEM 系統與自訂腳本能以程式方式提交 PCAP、輪詢工作進度、取得案件 / PDF 報告，並拉取 IOC 摘要（JSON / CSV / STIX 2.1）。它重複使用與 UI 相同的 10 階段管道、SQLite 案件資料庫與設定；資料庫支援的 API 金鑰（`phk_`）透過已驗證的管理端點管理（`POST /api/v1/admin/keys` 等），而 v3 工作台中的 **Settings → API access** 僅顯示唯讀狀態。無介面結果包含擷取品質指標與 ATT&CK 假設，IOC 摘要則包含相關技術 ID；上傳檔會在排入佇列前以串流方式驗證，若排程或保存失敗，暫存檔案與案件會一併移除，不留下孤立資料。
 
 ```bash
 make run-api     # http://localhost:8000
@@ -263,39 +255,42 @@ make smoke-api   # 對本地 API 執行端對端冒煙測試
 
 ```
 app/
-├── analysis/        # 關聯引擎、流量分析、IOC 評分、敘事產生
-├── api/             # FastAPI 整合 API（REST 端點、認證、金鑰管理）
+├── agents/          # 案件範圍代理程式路由、本機 stdio MCP 轉接器、受信任啟動器、佇列暫存
+├── analysis/        # 關聯引擎、流量分析、敘事產生、擷取可視性
+├── api/             # FastAPI 整合 API（REST 端點、認證、金鑰管理、自動清理）
 │   ├── routers/     # health、pcaps、jobs、cases、iocs、admin
 │   ├── key_auth.py  # 資料庫 + 環境變數認證流程
 │   ├── key_repository.py  # SQLite API 金鑰儲存
 │   ├── rate_limiter.py    # 逐金鑰滑動視窗速率限制
-│   └── queue.py     # 背景管道執行（ProcessPoolExecutor）
-├── database/        # 案件管理（SQLite）
-├── llm/             # LLM 用戶端 + 多供應商分派（providers.py）
+│   └── queue.py     # 背景管道執行（ProcessPoolExecutor、forkserver）
+├── contracts/       # 版本化持久化資料格式、分析 / TLS / UI Pydantic 傳輸合約
+├── database/        # SQLite 連線輔助工具、user_version 結構遷移、Case / Analysis / Job / Evidence 儲存層
+├── llm/             # LLM 用戶端、多供應商分派（providers.py）、訂閱 CLI / 輔助橋接程式
 ├── pipeline/        # 10 階段分析管道
-│   ├── runner.py    # 無介面協調器（平行階段、每次執行專屬目錄）
-│   ├── beacon.py    # C2 信標偵測
-│   ├── carve.py     # HTTP 酬載提取
+│   ├── runner.py    # 無介面協調器（平行階段、每次執行專屬目錄、工作期限）
+│   ├── beacon.py    # C2 信標偵測（流量層 + 連線層）
+│   ├── carve.py     # HTTP 酬載提取（數量上限、SHA256 去重、封裝 .carved.gz）
 │   ├── dns_analysis.py  # DGA、通道偵測、Fast Flux
 │   ├── geoip.py     # GeoIP 解析
-│   ├── ja3.py       # JA3/JA3S 指紋識別
+│   ├── ja3.py       # JA3/JA3S 指紋識別與持久化工作階段證據
 │   ├── batch.py     # 多 PCAP 批次處理與關聯
-│   ├── osint.py     # OSINT 供應商查詢（平行）
+│   ├── osint.py     # OSINT 供應商查詢（平行、有限重試與斷路器）
 │   ├── osint_cache.py   # SQLite OSINT 快取層
-│   ├── rdns_cache.py    # SQLite 反向 DNS 快取層
+│   ├── rdns_cache.py    # SQLite 反向 DNS 快取層（前 N 名上限與逾時斷路器）
 │   ├── tls_certs.py # 憑證驗證
-│   └── yara_scan.py # YARA 規則掃描
+│   └── yara_scan.py # YARA 規則掃描（具時間預算上限）
 ├── reports/         # PDF 報告產生（WeasyPrint + kaleido 圖表）
-├── security/        # OPSEC 強化與資料清理
+├── security/        # 網路對外連線政策、解析器環境與 rlimit 隔離、OPSEC 強化與資料清理
+├── services/        # 應用程式服務（finalize_analysis、RunSettings、DataPaths）
 ├── threat_intel/    # MITRE ATT&CK 對應
-├── web/             # 正式 FastAPI UI 服務與 React 靜態檔案
-├── ui/              # 保留供獨立執行使用的舊版 Streamlit 介面
-├── utils/           # 匯出、GeoIP、設定、執行檔探索、CEF
+├── web/             # 正式 FastAPI UI 服務、選用啟動 token、React 靜態檔案
+├── ui/              # 舊版 Streamlit 介面（可透過 `make run` 執行，已非主要產品介面）
+├── utils/           # 匯出、GeoIP、設定、執行檔探索、資料保留、CEF、STIX
 ├── config.py        # 應用程式預設值
-└── main.py          # 舊版 Streamlit 進入點
+└── main.py          # 舊版 Streamlit 進入點（`make run`）
 
 prototype-friendly-ui/
-├── src/             # React 19 工作台、連動篩選、地圖與隱私模式
+├── src/             # React 19 工作台、連動篩選、地圖、隱私模式、自動產生的 .d.ts 型別檔
 ├── worker/          # 前端 worker 進入點
 └── vite.config.mjs  # 正式前端建置設定
 ```
@@ -321,7 +316,11 @@ prototype-friendly-ui/
 
 ### 方案 A — Docker（建議）
 
-這是標準的建置與驗證路徑。映像檔已內建 tshark、zeek、WeasyPrint 函式庫與所有 Python 相依套件——主機上只需要安裝 Docker。
+這是標準的建置與驗證路徑。映像檔已內建 tshark、zeek、WeasyPrint 函式庫、Chrome Headless Shell 與所有 Python 執行階段相依套件——主機上只需要安裝 Docker。
+
+**想略過在本機編譯 Zeek 與 TShark？** 可直接從 GHCR 拉取已簽署的多架構（`linux/amd64` + `linux/arm64`）發佈映像檔，附帶 SLSA 來源證明與 CycloneDX SBOM 認證：請見 **[預先建置映像檔安裝指南](install-prebuilt-image.md)**。
+
+若要從原始碼自行建置並執行：
 
 ```bash
 git clone https://github.com/ninedter/pcap-hunter.git
@@ -334,16 +333,19 @@ make docker-down      # 停止 compose 服務
 Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
-- UI 與 API 會把大型 multipart 上傳檔暫存到磁碟型具名 volume `pcap-hunter-upload-tmp`，掛載位置為 `/app/upload-tmp`。映像檔先建立僅供 uid 1000 使用的目錄；此 volume 與 `./data` 綁定掛載目錄分開。上傳期間須預留暫存檔及正式儲存檔所需空間。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
-- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存案件的自動清理；原始擷取檔與提取檔仍依各自期限清理。已儲存的 JA3 資料可供重新開啟分析與重新產生報告使用，不再依賴過期的 Zeek `ssl.log`。`./data/carved` 中的原始提取檔可能含有惡意程式，會持續累積，直到下次執行酬載提取時清除超過 30 天的執行目錄；即使啟用此設定也會清除。過期的 Zeek 目錄也會於下次執行 Zeek 時清除，包括啟用此設定時。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。
+- **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入。若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。
+- UI 與 API 會將 multipart 上傳請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp` 中另外暫存第二份副本（`TMPDIR=/app/upload-tmp` 是獨立的私有暫存空間，供工具暫存檔使用，並非第二份上傳緩衝區）。請確保實際資料綁定掛載（`./data` 或 `PCAP_HUNTER_DATA_BIND`）具備足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決資料目錄已滿的問題。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
+- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，但此旗標**只**停用整合 API 每小時清理對**已儲存案件**的自動過期刪除，**不會**保留磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3/JA3S 紀錄、關聯結果、時間軸與 IOC）保存在 SQLite 中，重新開啟分析或重新整理報告時不需依賴原始 Zeek log；而超過 7 天的原始 Zeek 執行目錄仍會在每次啟用 Zeek 的分析時清除，超過 30 天的提取檔執行目錄也會在下次酬載提取及 API 清理時清除。舊版平面目錄中的單獨檔案不在這項清理範圍；被清除的提取檔路徑將無法再存取。另請注意，每小時清理排程**僅**由 `pcap-hunter-api` 執行——若僅啟動 UI（不含 API），舊上傳檔、快取 PDF 與已完成工作不會有每小時自動清理。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
 
-### 方案 B — 獨立安裝（舊版 Streamlit 介面）
+### 方案 B — 獨立安裝（主機開發與舊版 Streamlit 介面）
 
-> **這不是 v3 工作台。** `make run` 啟動的是**舊版 Streamlit 介面**（`app/main.py`）。視覺導覽中的 React 工作台由 `uvicorn app.web.app:create_app` 提供，**Docker（方案 A）才是執行 v3 工作台的支援方式**。需要在主機上執行工作台的開發者可使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
+> **這不是正式環境執行 v3 工作台的支援路徑。** **Docker（方案 A）**——或[預先建置的 GHCR 映像檔](install-prebuilt-image.md)——才是執行視覺導覽中 React 工作台的支援方式。需要在主機上執行工作台的開發者可使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
+>
+> **舊版 Streamlit 介面與執行階段相依套件：** `make run` 啟動的是舊版 Streamlit 介面（`app/main.py` + `app/ui/`），已非正式產品 UI（後續打包更新計畫將 Streamlit 移出 `requirements-runtime.txt` 改為選用 `legacy` 套件組）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
 >
 > **Python：** 支援且經過測試的版本是 3.13——Docker 映像檔、CI 與含雜湊的 `requirements*.lock` 鎖定檔都以它為目標。獨立安裝程式是依 `requirements.txt` 中未鎖定的版本範圍安裝，而不是使用鎖定檔；CI 不會驗證其他直譯器版本。
 
@@ -368,7 +370,7 @@ make run              # 舊版 Streamlit 介面 → http://localhost:8501
 
 PDF 圖表影像由 `kaleido>=1.5,<2` 產生，這個版本**不再內建瀏覽器**——它需要主機上已有 Chrome 或 Chromium。安裝程式會試著產生一張測試圖表，找不到瀏覽器時會顯示警告。解決方式有兩種：執行 `plotly_get_chrome`（隨 Plotly 安裝，會下載一份專用的 Chrome）；或自行安裝 Chrome/Chromium，若未被自動偵測到，再將 `BROWSER_PATH` 設為其執行檔路徑。沒有瀏覽器時，除了 PDF 報告中的圖表影像之外，其餘功能都能正常運作。（Docker 映像檔已內建經校驗碼固定的 Chrome Headless Shell，因此這只影響獨立安裝。）
 
-必要的 Python 套件會逐一驗證（streamlit、pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
+必要的 Python 執行階段套件會逐一驗證（streamlit、pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級（後續打包更新計畫將 `streamlit` 移至選用舊版套件組）。
 
 偏好平台慣用的工作流程？以下包裝指令全都委派給同一個 `install.py`：
 
@@ -415,6 +417,8 @@ make docker-up   # 以 Docker 執行 v3 工作台（支援的方式）→ http:/
 
 在瀏覽器中開啟 `http://localhost:8501`。Docker 是執行本文件所述 v3 工作台的支援方式。
 
+在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選密鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器（請勿使用 `docker compose restart`，它會保留舊的環境變數）。啟動日誌會印出 `http://localhost:8501/?token=...` 啟動網址（使用 `PCAP_HUNTER_UI_TOKEN` 時開啟 `/?token=<自選密鑰>`）；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui/*` 請求皆須附帶該 Cookie。交換 Cookie 並**不會**消耗該 token——只要該密鑰仍有效，啟動網址皆可**重複使用**，請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重啟或重建 `pcap-hunter-ui` 都會輪替新的隨機啟動 token；使用 `PCAP_HUNTER_UI_TOKEN` 時則維持固定，直到修改環境變數並以 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，工作階段 Cookie 密鑰都會在每次 UI 重啟時輪替）。本機回環 Docker 快速開始預設不啟用。
+
 以下兩種主機端做法與它**並不等同**：
 
 ```bash
@@ -433,31 +437,15 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 5. **審閱** — 從 Dashboard 與 Findings 前往 Evidence、Traffic、MITRE ATT&CK、Threat intelligence、Raw data、Reports 與 Cases。
 6. **匯出** — 下載 CSV/JSON 資料、PDF 報告、STIX 套件、ATT&CK Navigator 圖層或 CEF syslog 事件。
 
-### 重新產生報告
+### 檢視與重新整理報告
 
-更換了 LLM 供應商、模型或報告語言？開啟 **Reports** 並點擊 **Refresh**，即可只重新產生 AI 報告，不必重新處理整份 PCAP。
+開啟 **Reports → AI threat report** 可檢視已保存的威脅敘事、證據涵蓋率摘要與對外連線收據。**Refresh** 會從後端重新載入已保存的狀態——並**不會**啟動新的 LLM 工作。若要改用不同的 LLM 供應商、模型、報告語言或對外連線政策產生報告，請先在 **Settings → LLM & reports** 更新並儲存設定，再提交新的分析工作。即使不使用 LLM，確定性證據、PDF 與結構化匯出依然可用。
 
 ### 資料管理
 
-使用 **Settings → Data & retention** 分別管理 PCAP 資料、OSINT 快取與案件資料庫。
+**Settings → Data & retention** 會顯示保留中的案件、分析與 IOC 筆數以及資料保留狀態；瀏覽器工作台刻意不提供破壞性刪除操作。若需主動刪除案件，請使用整合 API 上需驗證的 `DELETE /api/v1/cases/{case_id}` 端點（需具備 `full` 權限的金鑰）。
 
-API 每小時執行一次清理，三類資料可分別設定保存期限：已儲存案件預設永久保留
-（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天
-（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天
-（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。
-`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 會保留已儲存案件，但原始封包檔與提取檔案
-仍依各自的期限清理。若未設定新的封包檔或提取檔案期限，原有的
-`PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為
-預設值。快取 PDF 與已完成工作維持原有預設 30 天。
-同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的預設值；
-設為 `0` 時不清理。
-
-在共用主機或跳板主機上，可取消 `docker-compose.yml` 的
-`PCAP_HUNTER_UI_AUTH: token` 註解並重新啟動 UI 服務。啟動日誌會列出一次性的
-`http://localhost:8501/?token=...` 網址；請透過本機連接埠轉送開啟。網址中的
-token 會交換成 HttpOnly、SameSite=Strict 的瀏覽器 Cookie，並從網址列移除。
-此後 `/api/ui` 請求都需要該 Cookie。也可在 UI 服務設定自選的
-`PCAP_HUNTER_UI_TOKEN`，再開啟 `/?token=<自選密鑰>` 一次。預設不啟用。
+整合 API 會排程每小時執行一次清理，三類資料可分別設定保存期限（此每小時排程**僅**在 `pcap-hunter-api` 服務中執行；若為純 UI 部署，例如 `make run-web` 或僅啟動 `pcap-hunter-ui`，則不會有舊上傳檔、快取 PDF 或已完成工作的每小時清理，只會觸發分析管道對過期 Zeek 與提取檔執行目錄的每次執行清理）：已儲存案件預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` **只**保護 API 清理中的已儲存案件不會過期——原始封包檔、提取檔案與原始單次執行 Zeek log 目錄（不論此旗標是否啟用，皆於每次啟用 Zeek 的分析時清除超過 7 天的目錄，而持久化案件證據保留於 SQLite）仍依各自期限清理。若未設定對應的新變數，原有的 `PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為備援預設值。快取 PDF 與已完成工作維持原有預設 30 天。同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的備援預設值與 `0`（不清理）。
 
 ---
 
@@ -470,6 +458,12 @@ token 會交換成 HttpOnly、SameSite=Strict 的瀏覽器 Cookie，並從網址
 - LLM 預設值：LM Studio 位於 `http://localhost:1234/v1`
 - YARA 規則：目錄留空時，若 `data/yara_rules/` 存在則自動使用
 - v3 設定 API 會以 HTTP 422 拒絕 `cfg_zeek_bin` 與 `cfg_tshark_bin`；解析器由執行環境自行尋找。舊版 Streamlit 介面仍支援這兩項本機路徑設定。
+
+### 網路對外連線政策與解析器邊界
+
+新的分析工作預設採用 **Offline（離線）** 政策。執行設定與 Settings 另提供 **Intel only（僅限情資）**（允許 rDNS 與 OSINT）與 **Full（完整）**（一併允許雲端 AI）。離線政策仍允許連線至本機 LLM 端點。已保存的分析會記錄實際生效的對外連線政策與對外請求計數。
+
+每次呼叫 TShark 解析器都會加上 `-n`，每個解析器子行程也會注入 `ZEEK_DNS_FAKE=1`（Zeek 官方文件說明用於停用 DNS 查詢）。這些控制可防止解析器主動解析網域名稱；而解析器的硬性網路邊界則由容器網路提供。代理程式工作容器目前完全無網路。一般工作台與 API 上傳目前仍使用應用程式容器的網路；Phase 5 的 SEC-1B 計畫將所有上傳解析移至無網路的容器邊界內。
 
 ### LLM 訂閱模式
 
@@ -507,11 +501,11 @@ pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀�
 | DGA 熵值 | 4.0 位元 | DGA 偵測的夏農熵門檻 |
 | Fast Flux | 10 個以上 IP | 每個網域的最少相異 IP 數 |
 | 流量不對稱 | 10:1 且 ≥1 MB | 資料外洩候選門檻 |
-| C2 常見 Port | 4444、5555、6666、7777、8888、9999、1337、31337 | Port 異常比對清單 |
+| C2 常見連接埠 | 4444、5555、6666、7777、8888、9999、1337、31337 | 連接埠異常比對清單 |
 | TShark 欄位解析上限 | 200,000 個封包 | 深度解析上限 |
 | 流量取樣上限 | 每條流量 5,000 筆 | 取樣的時間戳記/封包長度（真實總計維持精確） |
 | 提取檔執行目錄保留 | 30 天 | `data/carved/` 的逾期目錄於下次提取時清除；`PCAP_HUNTER_CARVED_TTL_DAYS` 可覆寫舊版 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`（`0` 為永久保留） |
-| Zeek 執行目錄保留 | 7 天 | `data/zeek/` 的逾期目錄僅在未啟用已儲存案件保留時，於下次執行 Zeek 時清除 |
+| Zeek 執行目錄保留 | 7 天 | `data/zeek/` 的逾期目錄於下次執行 Zeek 時清除，包含啟用已儲存案件保留時 |
 | 子行程逾時 | zeek 600 秒；計數 120 秒；酬載提取 / TLS 萃取 300 秒 | 外部工具呼叫皆有逾時上限 |
 
 ---
@@ -583,7 +577,10 @@ make lock-check   # 已提交的鎖定檔與重新編譯的結果不同時，以
 
 ```bash
 DOCS_DATA="$(mktemp -d)"
-cp data/sample.pcap "$DOCS_DATA/sample.pcap"
+cp tests/fixtures/e2e_small.pcap "$DOCS_DATA/e2e_small.pcap"
+# 在 Linux 上，mktemp -d 預設權限為 0700；請授予容器 uid 1000 寫入權限
+# （例如提權變更擁有者，或在私用暫存目錄使用 chmod 0777 "$DOCS_DATA"）：
+sudo chown -R 1000:1000 "$DOCS_DATA"
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
 # 以 1440 × 1000 開啟各個視覺導覽路由，並加上 ?privacy=1 後擷取。
 ```
@@ -598,10 +595,13 @@ PCAP Hunter 使用**與生產環境相同形狀的測試資料**，而非簡化�
 
 ## 說明文件
 
-- **[User Manual (English)](../en/USER_MANUAL.md)** — 英文使用手冊
-- **[使用手冊（繁體中文）](USER_MANUAL.md)** — 繁體中文使用手冊
-- **[整合 API 參考文件](../API.md)** — REST 端點、認證、設定（英文）
+- **[v3 工作台使用手冊（繁體中文）](workbench-manual.md)** — React 工作台完整操作指南
+- **[v3 Workbench Manual (English)](../en/workbench-manual.md)** — 英文工作台使用手冊
+- **[預先建置映像檔安裝指南（繁體中文）](install-prebuilt-image.md)** · **[Install the Prebuilt Image (English)](../install-prebuilt-image.md)** — 拉取與驗證多架構 GHCR 發佈映像檔
+- **[整合 API 參考文件](../API.md)** — 由 OpenAPI 自動產生的路由與結構參考、認證與設定（英文）
 - **[API 整合指南（繁體中文）](api/README.md)** — SIEM / SOAR 整合範例
+- **[代理程式操作說明（繁體中文）](AGENT_USAGE.md)** · **[Agent Usage & MCP Setup (English)](../AGENT_USAGE.md)** — 案件範圍憑證與本機 stdio MCP
+- **[舊版使用手冊（繁體中文）](USER_MANUAL.md)** · **[Legacy Streamlit User Manual (English)](../en/USER_MANUAL.md)** — 舊版 `make run` 介面
 - **[English README](../../README.md)** — 英文版說明
 
 ---
@@ -610,10 +610,8 @@ PCAP Hunter 使用**與生產環境相同形狀的測試資料**，而非簡化�
 
 [MIT License](../../LICENSE) — 詳情請見授權檔案。
 
-## 下一版候選功能
+### 代理程式威脅獵捕存取
 
-- Dashboard 顯示協定與端點前十名，可深入 Investigate → Traffic 檢視完整協定分布及封包重播；圖表明確區分完整擷取統計與重播取樣。
-- LLM 連線驗證後提供可用模型清單。
-- [代理程式操作說明](AGENT_USAGE.md)：案件權限、到期憑證、完整證據分頁、本機 stdio MCP、離線封包提交與需分析人員審閱的調查草稿。
-- 每份代理封包使用獨立、受限、無網路的容器；可信任的啟動器獨佔 Docker socket。
-- CI 要求原生 amd64 與 arm64 建置、完整測試、隔離驗證及高／嚴重弱點與機密掃描。公開發行狀態以最終 PR 的實際檢查結果為準。
+透過 **Settings → Agent access** 可建立限於指定案件與操作、具到期時間的憑證。代理程式可查詢完整的已保存證據與流量清冊、引用不可變快照、將擷取檔提交至隔離的離線工作器，並附加可供分析人員審閱的調查草稿。代理程式憑證無法管理金鑰、變更設定、刪除案件或選擇外部模型端點。
+
+本機 stdio MCP 轉接器使用官方 SDK 與相同的已驗證 API。詳見[代理程式操作說明（繁體中文）](AGENT_USAGE.md)、[Agent usage and setup (English)](../AGENT_USAGE.md)與[實作與發佈計畫](../AGENTIC_RELEASE_PLAN.md)。請保持工作台與 API 僅綁定本機回環介面。Compose 部署會保留已儲存資料，並將離線代理程式解析與應用程式憑證隔離。

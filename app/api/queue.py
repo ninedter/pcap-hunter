@@ -43,6 +43,7 @@ from app.utils.network_utils import is_public_ip, pick_top_public_ips
 
 if TYPE_CHECKING:
     from app.contracts.analysis import Ja3Evidence
+    from app.contracts.llm import CitedReport
     from app.pipeline.runner import PipelineResult
 
 logger = logging.getLogger(__name__)
@@ -741,7 +742,7 @@ def _run_llm_stage(
     osint_data: dict,
     yara_results: dict | None,
     ja3: Ja3Evidence | None = None,
-) -> None:
+) -> CitedReport | None:
     """Stage 10: generate the narrative in the worker so browser stops cannot discard it."""
     # API submissions historically did not run an LLM stage; keep that contract
     # unless the caller explicitly opts in (the Streamlit durable-run path does).
@@ -904,19 +905,47 @@ def _run_llm_stage(
     try:
         report_options = {"deadline_monotonic": result.deadline.expires_at} if result.deadline is not None else {}
         metrics["llm"]["attempted"] = True
-        narrative = llm_providers.synthesize_report(
-            provider,
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            context=context,
-            language=language,
-            context_window_tokens=context_window,
-            unlimited_context=unlimited_context,
-            auth_mode=auth_mode,
-            egress_policy=_effective_egress_policy(opts),
-            **report_options,
-        )
+        cited_report = None
+        if result.analysis_id:
+            from app.agents.evidence import EvidenceService
+
+            analysis = repo.get_analysis(result.analysis_id)
+            if analysis is None:
+                raise RuntimeError("Saved analysis disappeared before LLM synthesis")
+            page = EvidenceService(repo).query(
+                analysis, "llm-report", kind="evidence", limit=llm_providers.CITED_MAX_RECORDS, order_by_severity=True
+            )
+            cited_report = llm_providers.synthesize_cited_report(
+                provider,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                context=context,
+                evidence_records=page["items"],
+                snapshot_id=page["snapshot_id"],
+                language=language,
+                context_window_tokens=context_window,
+                unlimited_context=unlimited_context,
+                auth_mode=auth_mode,
+                egress_policy=_effective_egress_policy(opts),
+                **report_options,
+            )
+            narrative = cited_report.summary
+        else:
+            # Legacy direct callers have no saved snapshot to cite.
+            narrative = llm_providers.synthesize_report(
+                provider,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                context=context,
+                language=language,
+                context_window_tokens=context_window,
+                unlimited_context=unlimited_context,
+                auth_mode=auth_mode,
+                egress_policy=_effective_egress_policy(opts),
+                **report_options,
+            )
         if _deadline_reached(result):
             stage_message = "Skipped: job deadline reached"
         elif narrative and not isinstance(narrative, llm_providers.ReportFailure):
@@ -938,6 +967,7 @@ def _run_llm_stage(
             logger.exception("Job %s: LLM stage failed", job_id)
             result.warnings.append(WARNING_LLM_FAILED)
     _update_manual_stage(repo, job_id, "LLM report", completed=True, message=stage_message)
+    return cited_report if result.summary_narrative else None
 
 
 def _persist_analysis(
@@ -1060,10 +1090,13 @@ def _run_llm_report_job(
         coverage=artifacts.get("ja3_coverage", "unavailable"),
     )
     _egress_metrics(result, options_dict)
+    cited_report = None
     if _deadline_reached(result):
         _skip_expired_stage(repo, job.id, "LLM report")
     else:
-        _run_llm_stage(result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results, saved_ja3)
+        cited_report = _run_llm_stage(
+            result, options_dict, job.id, repo, analysis.osint or {}, analysis.yara_results, saved_ja3
+        )
     report_egress = (result.capture_metrics or {}).get("egress")
     if report_egress:
         metrics = dict(analysis.capture_metrics or {})
@@ -1077,6 +1110,7 @@ def _run_llm_report_job(
         stages=result.stages_run,
         warnings=result.warnings,
         repo=repo,
+        cited_report=cited_report,
     )
     report_result = {"schema_version": 1, "kind": JobKind.LLM_REPORT.value, **result.to_dict()}
     if not repo.complete_job(job.id, json.dumps(report_result).encode("utf-8")):
@@ -1217,14 +1251,30 @@ def _worker_run(
             from app.pipeline.ja3 import derive_ja3_evidence
 
             ja3 = derive_ja3_evidence(result.zeek_log_paths)
-            if _deadline_reached(result):
-                _skip_expired_stage(repo, job_id, "LLM report")
-            else:
-                _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results, ja3)
-
             _persist_analysis(result, job, pcap_path, osint_data, yara_results, repo, ja3)
             if result.analysis_id is None:
                 raise EvidencePersistenceError("Evidence persistence did not complete; the job cannot be marked done.")
+
+            cited_report = None
+            if _deadline_reached(result):
+                _skip_expired_stage(repo, job_id, "LLM report")
+            else:
+                cited_report = _run_llm_stage(result, opts, job_id, repo, osint_data, yara_results, ja3)
+            if opts.get("llm_enabled", False):
+                from app.services.analysis import update_analysis_report
+
+                analysis = repo.get_analysis(result.analysis_id)
+                if analysis is None:
+                    raise EvidencePersistenceError("Saved analysis disappeared during report update")
+                analysis.capture_metrics = result.capture_metrics
+                update_analysis_report(
+                    analysis,
+                    narrative=result.summary_narrative or "",
+                    stages=result.stages_run,
+                    warnings=result.warnings,
+                    cited_report=cited_report,
+                    repo=repo,
+                )
 
             result_blob = json.dumps({"schema_version": 1, "kind": JobKind.ANALYSIS.value, **result.to_dict()}).encode(
                 "utf-8"

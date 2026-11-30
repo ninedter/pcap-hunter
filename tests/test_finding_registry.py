@@ -18,7 +18,9 @@ def test_finding_id_is_stable_and_blob_upgrades_legacy_rows():
     from app.contracts.blobs import decode_blob, encode_blob
     from app.contracts.findings import EvidenceRef, Finding
 
-    evidence = EvidenceRef(source="zeek:dns.log", uid="C123", frames=[4, 5], t0=12.0, t1=13.0, src="10.0.0.1")
+    evidence = EvidenceRef(
+        source="zeek:dns.log", uid="C123", frames=[4, 5], t0=12.0, t1=13.0, src="10.0.0.1", dst="192.0.2.1"
+    )
     first = Finding.create(
         detector="dns_dga",
         detector_version="1",

@@ -107,6 +107,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/analyses/{analysis_id}/lineage-filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lineage Filters
+         * @description Build a tshark display filter and Zeek one-liners from validated fields.
+         */
+        post: operations["lineage_filters_api_ui_analyses__analysis_id__lineage_filters_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/analyses/{analysis_id}/supporting.zip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Supporting Capture
+         * @description Download the packets named by a validated filter, plus a manifest.
+         */
+        post: operations["supporting_capture_api_ui_analyses__analysis_id__supporting_zip_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/bootstrap": {
         parameters: {
             query?: never;
@@ -433,6 +473,44 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Citation */
+        Citation: {
+            /** Id */
+            id: string;
+            /** Investigate Url */
+            investigate_url: string;
+            /** Type */
+            type: string;
+            /** Value */
+            value: string;
+        };
+        /** CitedReport */
+        CitedReport: {
+            /** Claims */
+            claims: components["schemas"]["ResolvedClaim"][];
+            /**
+             * Dropped Claims
+             * @default 0
+             */
+            dropped_claims: number;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "resolved" | "insufficient_evidence" | "fallback";
+            /** Prompted Evidence Count */
+            prompted_evidence_count: number;
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Summary */
+            summary: string;
+        };
         /** CreateAgent */
         CreateAgent: {
             /** Case Ids */
@@ -563,6 +641,67 @@ export interface components {
             detail?: components["schemas"]["ValidationError"][];
         };
         JsonValue: unknown;
+        /**
+         * LineageFilterResponse
+         * @description Copy-ready commands. ``filter`` is omitted when only a Zeek uid is known.
+         */
+        LineageFilterResponse: {
+            /** Filter */
+            filter?: string | null;
+            /** Jq */
+            jq?: string | null;
+            /** Tshark */
+            tshark?: string | null;
+            /** Zeek Cut */
+            zeek_cut?: string | null;
+        };
+        /**
+         * LineageQuery
+         * @description Validated fields a copy-ready filter may use. Free text is rejected.
+         */
+        LineageQuery: {
+            /** Dport */
+            dport?: number | null;
+            /** Dst */
+            dst?: string | null;
+            /** Frames */
+            frames?: number[] | null;
+            /** Log */
+            log?: ("conn.log" | "dns.log" | "http.log" | "ssl.log" | "files.log" | "notice.log") | null;
+            /** Proto */
+            proto?: ("tcp" | "udp") | null;
+            /** Sport */
+            sport?: number | null;
+            /** Src */
+            src?: string | null;
+            /** T0 */
+            t0?: number | null;
+            /** T1 */
+            t1?: number | null;
+            /** Uid */
+            uid?: string | null;
+        };
+        /** ResolvedClaim */
+        ResolvedClaim: {
+            /**
+             * Confidence
+             * @enum {string}
+             */
+            confidence: "low" | "medium" | "high";
+            /** Evidence */
+            evidence: components["schemas"]["Citation"][];
+            /** Evidence Ids */
+            evidence_ids: string[];
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "low" | "medium" | "high" | "critical";
+            /** Statement */
+            statement: string;
+            /** Techniques */
+            techniques: string[];
+        };
         /**
          * SuppressionRequest
          * @description Mark a finding, entity, or detector+entity benign with a reason.
@@ -841,6 +980,7 @@ export interface components {
             home: components["schemas"]["UiHome"];
             /** Inter Arrivals */
             inter_arrivals: components["schemas"]["UiHistogramRow"][];
+            llm_report: components["schemas"]["CitedReport"] | null;
             /** Map Flows */
             map_flows: components["schemas"]["UiMapFlowRow"][];
             /** Network */
@@ -1842,6 +1982,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UiSuppressionCreated"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lineage_filters_api_ui_analyses__analysis_id__lineage_filters_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                analysis_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LineageQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LineageFilterResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    supporting_capture_api_ui_analyses__analysis_id__supporting_zip_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                analysis_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LineageQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

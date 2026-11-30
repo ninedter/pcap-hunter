@@ -1,0 +1,2 @@
+# Optional legacy Streamlit interface. Not installed in the runtime image.
+streamlit>=1.66.1,<2

@@ -1,0 +1,325 @@
+"""Evidence-cited report contracts and provider behavior."""
+
+from __future__ import annotations
+
+import json
+
+from app.agents.evidence import EvidenceService
+from app.database.models import IOC, Analysis, Case, IOCType, Severity
+from app.database.repository import CaseRepository
+from app.llm import providers
+
+
+def _saved_evidence(tmp_path):
+    repo = CaseRepository(db_path=str(tmp_path / "cited.db"))
+    case_id = repo.create_case(Case(title="cited report"))
+    analysis = Analysis(
+        case_id=case_id,
+        pcap_path="capture.pcap",
+        pcap_hash="a" * 64,
+        packet_count=12,
+        features={"flows": [], "artifacts": {"ips": ["198.51.100.7"]}},
+        iocs=[IOC(ioc_type=IOCType.IP, value="198.51.100.7", severity=Severity.HIGH, context="Observed beacon")],
+    )
+    analysis.id = repo.save_analysis(analysis)
+    service = EvidenceService(repo)
+    page = service.query(analysis, "llm-test", limit=20)
+    return repo, analysis, page["items"], page["snapshot_id"]
+
+
+def test_valid_claim_resolves_saved_evidence_and_persists(tmp_path, monkeypatch):
+    from app.services.analysis import update_analysis_report
+
+    repo, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    record = records[0]
+    response = {
+        "summary": "The capture includes a high priority indicator.",
+        "claims": [
+            {
+                "statement": "The IP was observed in the capture.",
+                "severity": "high",
+                "confidence": "high",
+                "evidence_ids": [record["id"]],
+                "techniques": [],
+            }
+        ],
+    }
+    monkeypatch.setattr(providers, "_request_cited_json", lambda **kwargs: json.dumps(response))
+
+    report = providers.synthesize_cited_report(
+        "lmstudio",
+        base_url="http://localhost:1234",
+        api_key="local",
+        model="test",
+        context={"packet_count": 12, "features": analysis.features},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+    )
+    update_analysis_report(
+        analysis, narrative=report.summary, stages=["llm"], warnings=[], cited_report=report, repo=repo
+    )
+    saved = repo.get_analysis(analysis.id)
+
+    assert report.outcome == "resolved"
+    assert report.claims[0].evidence[0].id == record["id"]
+    assert report.claims[0].evidence[0].investigate_url == record["investigate_url"]
+    assert saved.session_artifacts["llm_report"]["claims"][0]["evidence_ids"] == [record["id"]]
+    assert saved.session_artifacts["llm_report"]["snapshot_id"] == snapshot_id
+
+
+def test_unknown_ids_drop_claim_and_return_insufficient_evidence(tmp_path, monkeypatch):
+    _, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    response = {
+        "summary": "Unsupported conclusion",
+        "claims": [
+            {
+                "statement": "Unsupported claim",
+                "severity": "critical",
+                "confidence": "high",
+                "evidence_ids": ["fabricated-id"],
+                "techniques": [],
+            }
+        ],
+    }
+    monkeypatch.setattr(providers, "_request_cited_json", lambda **kwargs: json.dumps(response))
+
+    report = providers.synthesize_cited_report(
+        "openai",
+        base_url="",
+        api_key="test",
+        model="test",
+        context={"packet_count": 12, "features": analysis.features},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+    )
+
+    assert report.outcome == "insufficient_evidence"
+    assert report.claims == []
+    assert report.dropped_claims == 1
+    assert "Unsupported" not in report.summary
+
+
+def test_invalid_json_retries_once_then_uses_deterministic_summary(tmp_path, monkeypatch):
+    _, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    calls = []
+
+    def invalid(**kwargs):
+        calls.append(kwargs)
+        return "not JSON"
+
+    monkeypatch.setattr(providers, "_request_cited_json", invalid)
+    report = providers.synthesize_cited_report(
+        "anthropic",
+        base_url="",
+        api_key="test",
+        model="test",
+        context={"packet_count": 12, "features": analysis.features},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+    )
+
+    assert len(calls) == 2
+    assert report.outcome == "fallback"
+    assert "12 packets" in report.summary
+    assert report.claims == []
+
+
+def test_severity_ranking_precedes_evidence_limit(tmp_path):
+    repo = CaseRepository(db_path=str(tmp_path / "ranked.db"))
+    analysis = Analysis(
+        case_id=repo.create_case(Case(title="Rank evidence")),
+        pcap_path="capture.pcap",
+        pcap_hash="b" * 64,
+        iocs=[IOC(ioc_type=IOCType.DOMAIN, value=f"low-{index}.example", severity=Severity.LOW) for index in range(205)]
+        + [IOC(ioc_type=IOCType.DOMAIN, value="critical.example", severity=Severity.CRITICAL)],
+    )
+    analysis.id = repo.save_analysis(analysis)
+    page = EvidenceService(repo).query(analysis, "llm-report", limit=40, order_by_severity=True)
+    assert len(page["items"]) == 40
+    assert page["items"][0]["value"] == "critical.example"
+
+
+def test_openai_json_mode_rejection_retries_without_format(tmp_path, monkeypatch):
+    import httpx
+
+    _, _, records, snapshot_id = _saved_evidence(tmp_path)
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if "response_format" in requests[-1]:
+            return httpx.Response(400, json={"error": {"message": "Unsupported response_format"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"summary":"Missing claims"}'}}]})
+
+    monkeypatch.setattr(providers, "policy_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(handler)))
+    report = providers.synthesize_cited_report(
+        "lmstudio",
+        base_url="http://localhost:1234",
+        api_key="local",
+        model="test",
+        context={"packet_count": 12},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+    )
+
+    assert requests[0]["response_format"] == {"type": "json_object"}
+    assert len(requests) >= 3
+    assert "response_format" not in requests[1]
+    assert "previous response was invalid" in requests[-1]["messages"][1]["content"]
+    assert report.outcome == "fallback"
+
+
+def _valid_response(record):
+    return {
+        "summary": "A high priority indicator was observed.",
+        "claims": [
+            {
+                "statement": "The capture includes an observed IP.",
+                "severity": "high",
+                "confidence": "high",
+                "evidence_ids": [record["id"]],
+                "techniques": [],
+            }
+        ],
+    }
+
+
+def test_openai_json_mode_resolves_transport_response(tmp_path, monkeypatch):
+    import httpx
+
+    _, _, records, snapshot_id = _saved_evidence(tmp_path)
+    requests = []
+    payload = _valid_response(records[0])
+    payload["claims"].append({**payload["claims"][0], "evidence_ids": ["fabricated-id"]})
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+    monkeypatch.setattr(providers, "policy_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(handler)))
+    report = providers.synthesize_cited_report(
+        "openai",
+        base_url="",
+        api_key="test",
+        model="test",
+        context={},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+    )
+
+    assert len(requests) == 1
+    assert requests[0]["response_format"] == {"type": "json_object"}
+    assert report.outcome == "resolved"
+    assert report.dropped_claims == 1
+    assert [claim.evidence_ids for claim in report.claims] == [[records[0]["id"]]]
+
+
+def test_anthropic_tool_transport(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    _, _, records, snapshot_id = _saved_evidence(tmp_path)
+
+    def create(**payload):
+        assert payload["tool_choice"] == {"type": "tool", "name": "submit_report"}
+        assert payload["tools"][0]["input_schema"] == providers.ModelCitedReport.model_json_schema()
+        assert records[0]["id"] in payload["messages"][0]["content"]
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="tool_use", name="submit_report", input=_valid_response(records[0]))]
+        )
+
+    fake_client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **_: fake_client))
+    report = providers.synthesize_cited_report(
+        "anthropic",
+        base_url="",
+        api_key="test",
+        model="test",
+        context={},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+    )
+    assert report.outcome == "resolved"
+    assert report.claims[0].evidence_ids == [records[0]["id"]]
+
+
+def test_subscription_json_instruction_and_policy(tmp_path, monkeypatch):
+    import pytest
+
+    _, _, records, snapshot_id = _saved_evidence(tmp_path)
+    calls = []
+
+    def generate(cli, *, system_prompt, prompt, **kwargs):
+        calls.append(cli)
+        assert "Output JSON only." in system_prompt
+        assert records[0]["id"] in prompt
+        return json.dumps(_valid_response(records[0]))
+
+    monkeypatch.setattr(providers.subscription, "generate", generate)
+    options = dict(
+        base_url="",
+        api_key="",
+        model="",
+        context={},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+        auth_mode=providers.AUTH_SUBSCRIPTION,
+    )
+    with pytest.raises(providers.EgressDenied):
+        providers.synthesize_cited_report("openai", egress_policy="offline", **options)
+    assert calls == []
+    assert providers.synthesize_cited_report("openai", **options).outcome == "resolved"
+    assert calls == [providers.CLI_FOR_PROVIDER["openai"]]
+
+
+def test_json_mode_fallback_obeys_deadline(tmp_path, monkeypatch):
+    import time
+
+    import httpx
+
+    _, _, records, snapshot_id = _saved_evidence(tmp_path)
+    requests = []
+    deadline = time.monotonic() + 10
+    real_monotonic = time.monotonic
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(422, json={"error": {"param": "response_format"}})
+
+    def deliver_rejection(call, *_args, **_kwargs):
+        try:
+            return call()
+        finally:
+            monkeypatch.setattr(providers.time, "monotonic", lambda: max(real_monotonic(), deadline))
+
+    monkeypatch.setattr(providers, "call_until_deadline", deliver_rejection)
+    monkeypatch.setattr(providers, "policy_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(handler)))
+    report = providers.synthesize_cited_report(
+        "lmstudio",
+        base_url="http://localhost:1234",
+        api_key="local",
+        model="test",
+        context={},
+        evidence_records=records,
+        snapshot_id=snapshot_id,
+        deadline_monotonic=deadline,
+    )
+    assert len(requests) == 1
+    assert report.outcome == "fallback"
+
+
+def test_empty_snapshot_skips_provider(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(providers, "_request_cited_json", lambda **_: pytest.fail("no evidence may be sent"))
+    report = providers.synthesize_cited_report(
+        "lmstudio",
+        base_url="http://localhost:1234",
+        api_key="local",
+        model="test",
+        context={},
+        evidence_records=[],
+        snapshot_id="empty",
+    )
+    assert report.outcome == "insufficient_evidence"
+    assert report.prompted_evidence_count == 0

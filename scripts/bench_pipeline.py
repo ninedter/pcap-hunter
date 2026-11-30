@@ -69,6 +69,20 @@ def _normalized(value):
     return value
 
 
+_LINEAGE_KEYS = frozenset({"evidence", "uid", "uids", "frames", "frame_min", "frame_max"})
+
+
+def _strip_lineage(value):
+    """Drop packet-lineage metadata so a detection digest stays stable."""
+    if isinstance(value, dict):
+        return {str(key): _strip_lineage(item) for key, item in value.items() if str(key) not in _LINEAGE_KEYS}
+    if isinstance(value, list):
+        return [_strip_lineage(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_lineage(item) for item in value)
+    return value
+
+
 def detection_digest(
     result: PipelineResult, *, ja3_matches: list[dict] | None = None, correlations: list | None = None
 ) -> str:
@@ -95,7 +109,7 @@ def detection_digest(
         "correlations": correlations or [],
     }
     canonical = json.dumps(
-        _normalized(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        _normalized(_strip_lineage(payload)), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     )
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

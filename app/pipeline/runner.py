@@ -433,6 +433,15 @@ def run_pipeline(
     if zeek_coverage and isinstance(features, dict):
         features.setdefault("coverage", {})["zeek"] = zeek_coverage
 
+    # Conn uids are read here, at the analyzer cap, so the display load of
+    # conn.log above stays at ZEEK_DISPLAY_ROWS. A bad log must not fail the run.
+    try:
+        from app.services.lineage import attach_conn_uids
+
+        attach_conn_uids(features.get("flows") or [], zeek_log_paths.get("conn.log"))
+    except Exception:
+        logger.warning("conn uid lineage failed", exc_info=True)
+
     # --- Stages 4-7: post-parse analysis fan-out ---
     # DNS + TLS read the full Zeek tables (zeek_full); beacon reads features["flows"]; carve reads only the
     # pcap. They are mutually independent, so run them concurrently. Phase handles are
@@ -482,6 +491,10 @@ def run_pipeline(
                 for key, value in rec.items():
                     if isinstance(value, float) and not math.isfinite(value):
                         rec[key] = None
+                # A partial evidence column is NaN, then None. Absent means no lineage.
+                evidence = rec.get("evidence")
+                if not isinstance(evidence, list) or not evidence:
+                    rec.pop("evidence", None)
             outcomes["beacon"] = {"result": records}
             h.done("Beaconing step complete.")
         except Exception as exc:
@@ -573,6 +586,16 @@ def run_pipeline(
             if sha:
                 features["artifacts"]["hashes"].append(sha)
         features["artifacts"]["hashes"] = uniq_sorted(features["artifacts"]["hashes"])
+
+    # Display samples only. http/notice/files detectors live elsewhere; this stamps uids.
+    try:
+        from app.services.lineage import lineage_from_display_tables
+
+        lineage = lineage_from_display_tables(zeek_tables)
+        if lineage:
+            features["lineage"] = lineage
+    except Exception:
+        logger.warning("display-log lineage failed", exc_info=True)
 
     partial_mapping = ATTACKMapper().map_analysis(
         features=features,

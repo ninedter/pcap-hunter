@@ -1,13 +1,14 @@
 // @ts-check
-import { useState } from "react";
+import { useId, useState } from "react";
 import { CheckCircle, WarningCircle, X } from "@phosphor-icons/react";
 import { STAGE_COVERAGE_LABELS, buildStageCoverage } from "../../progress.js";
 import { buildAttackNavigatorLayer } from "../../uiActions.js";
 import { downloadText } from "../../lib/download.js";
-import { SegmentedTabs } from "../../components/SegmentedTabs.jsx";
+import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { ExportCards } from "../../components/ExportCards.jsx";
 
 export function MitreWorkspace({ data, initialView = "findings" }) {
+  const tabsId = useId();
   const [view, setView] = useState(["findings", "coverage", "export"].includes(initialView) ? initialView : "findings");
   const [selectedTechnique, setSelectedTechnique] = useState(/** @type {any} */ (null));
   const mapping = data.attack_mapping || {};
@@ -52,7 +53,9 @@ export function MitreWorkspace({ data, initialView = "findings" }) {
         active={view}
         onChange={(next) => { setView(next); setSelectedTechnique(null); }}
         label="MITRE view"
+        idPrefix={tabsId}
       />
+      <TabPanel idPrefix={tabsId} id={view}>
       {view === "findings" && (
         <section className="panel table-panel">
           <div className="data-table mitre-table">
@@ -135,6 +138,7 @@ export function MitreWorkspace({ data, initialView = "findings" }) {
         </section>
       )}
       {view === "export" && <ExportCards items={exportActions} />}
+      </TabPanel>
     </div>
   );
 }

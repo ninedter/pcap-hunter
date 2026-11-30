@@ -1,0 +1,8 @@
+- docs: workbench manual needs post-Phase-1 update (key volume, egress, token, uploads, retention); README stale v3 wording (Reports Refresh, Data & retention, data/sample.pcap)
+- P2-C: persist derived JA3 rows + summary (design §2/§4.9), then re-enable Zeek run-dir pruning under PRESERVE_SAVED_DATA (today compose retains all zeek run dirs; host-dev prunes and loses JA3 for >7d analyses) — from p0-infra recheck.
+- Docs/Make: Linux bind mount ./data must be writable by uid 1000 (pre-existing); document `sudo chown -R 1000:1000 data` or make docker-up prepare it.
+- README: link docs/install-prebuilt-image.md (EN+zh-TW); ci.yml: gate release.yml security test in quick job; factor shared acceptance steps (prep-release follow-ups)
+- docs: legacy USER_MANUAL (en/zh-TW) says all run dirs prune at 7 days; frontend DataSettings copy says preserved captures remain — update to Phase 1 retention TTLs (from p1-hygiene)
+- P4: runner never populates features.artifacts.ja3 JA3/JA3S pairs from Zeek, so ATTACKMapper's shared-JA3 + C2-JA3S corroboration (B6) is unreachable in production; wire pairs through (fix-int-p0 finding)
+- P5 SEC-1B: all uploads parsed in the network-none job container = the real child-process egress guarantee (p1-egress relies on tshark -n + ZEEK_DNS_FAKE until then)
+- AGENTS.md (local): replace IOCScorer references (module/class examples, 'Adding OSINT provider' step 5); document new Phase 0-5 structure at the end

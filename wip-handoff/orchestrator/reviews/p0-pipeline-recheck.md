@@ -1,0 +1,11 @@
+# p0-pipeline recheck
+
+1. **FIXED (ordinary concurrency)** — `app/reports/chart_images.py:331-332` takes the process-wide lock for each chart render. The original two-report swap regression (`test_concurrent_two_reports_never_swap_charts`) passes. The timeout-path race below remains a separate issue.
+2. **NOT FIXED (major)** — A chart request can still hang when Chrome startup hangs. `app/reports/chart_images.py:78` runs an unbounded `fig.to_image()` in the initial availability check, before the new timeouts apply. After a failed server startup, `app/reports/chart_images.py:301` also calls `fig.to_image()` with no timeout. With the real Kaleido entry point patched to wait indefinitely, a subprocess timed out after 3 seconds before entering `chart_render_session()`; a second probe timed out after 2.5 seconds in the fallback despite 0.2-second start and stop limits. The new tests mock successful fallback rendering and miss both paths.
+3. **FIXED** — `app/pipeline/carve.py:184-205` holds a final unterminated line until clean exit and discards it on timeout; `:137-147` discards the same fragment in `TimeoutExpired.output`. The real-child regression kept the complete record and wrote no truncated artifact.
+
+**New issue — major, `app/reports/chart_images.py:204-210,284-288`:** On render/stop timeout, daemon render and stop threads can remain alive while the code forces Kaleido's private `_initialized` flag to false. A later session can overwrite the live singleton's queues and thread reference. In a controlled probe using the installed Kaleido `GlobalKaleidoServer`, unblocking the old render after a new session started produced `ValueError: task_done() called too many times` in its server thread and a subsequent stop error (`GlobalKaleidoServer` missing `_thread`). This can poison later PDF chart renders. The ordinary concurrency test does not cover a timed-out render followed by another report.
+
+Touched tests: `PYTHONPATH=. /Users/ninedter/Documents/Git Related/GitHub/ninedter/pcap-hunter/.venv/bin/python -m pytest tests/api/test_job_recovery.py tests/api/test_queue.py tests/api/test_settings.py tests/test_background_analysis.py tests/test_carve_streaming.py tests/test_chart_images.py tests/test_chart_rendering.py -q -p no:cacheprovider` — **157 passed in 43.72s**. No Docker run, per task.
+
+**Verdict: FIX AGAIN.**

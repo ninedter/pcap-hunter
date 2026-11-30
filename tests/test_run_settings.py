@@ -194,6 +194,98 @@ def test_effective_snapshot_and_profile_distinguish_endpoint_paths_without_expos
     assert "tenant-a-secret" not in json.dumps(run_profile(tenant_a, tool_versions={}, rules_sha256=None))
 
 
+def test_blank_saved_openai_url_uses_effective_environment_destination_in_identity():
+    saved = {"cfg_llm_provider": "openai", "cfg_openai_base_url": ""}
+    first = RunSettings.resolve(
+        explicit={}, saved=saved, environ={"OPENAI_BASE_URL": "https://proxy.example/v1/tenant-a"}
+    )
+    second = RunSettings.resolve(
+        explicit={}, saved=saved, environ={"OPENAI_BASE_URL": "https://proxy.example/v1/tenant-b"}
+    )
+
+    assert first.llm.endpoint == "https://proxy.example/v1/tenant-a"
+    assert second.llm.endpoint == "https://proxy.example/v1/tenant-b"
+    assert (
+        effective_option_snapshot(first)["_llm_endpoint_identity"]
+        != effective_option_snapshot(second)["_llm_endpoint_identity"]
+    )
+    assert (
+        run_profile(first, tool_versions={}, rules_sha256=None)["profile_sha256"]
+        != run_profile(second, tool_versions={}, rules_sha256=None)["profile_sha256"]
+    )
+    assert "tenant-a" not in json.dumps(effective_option_snapshot(first))
+
+
+def test_blank_saved_lmstudio_url_uses_effective_environment_destination_in_identity():
+    saved = {"cfg_llm_provider": "lmstudio", "cfg_llm_endpoint": ""}
+    first = RunSettings.resolve(explicit={}, saved=saved, environ={"LMSTUDIO_BASE_URL": "http://localhost:1234/v1/a"})
+    second = RunSettings.resolve(explicit={}, saved=saved, environ={"LMSTUDIO_BASE_URL": "http://localhost:1234/v1/b"})
+
+    assert first.llm.endpoint == "http://localhost:1234/v1/a"
+    assert (
+        effective_option_snapshot(first)["_llm_endpoint_identity"]
+        != effective_option_snapshot(second)["_llm_endpoint_identity"]
+    )
+    assert (
+        run_profile(first, tool_versions={}, rules_sha256=None)["profile_sha256"]
+        != run_profile(second, tool_versions={}, rules_sha256=None)["profile_sha256"]
+    )
+
+
+def test_anthropic_sdk_environment_destination_is_in_identity():
+    saved = {"cfg_llm_provider": "anthropic"}
+    first = RunSettings.resolve(
+        explicit={},
+        saved=saved,
+        environ={"ANTHROPIC_API_KEY": "example-secret", "ANTHROPIC_BASE_URL": "https://anthropic.example/tenant-a"},
+    )
+    second = RunSettings.resolve(
+        explicit={},
+        saved=saved,
+        environ={"ANTHROPIC_API_KEY": "example-secret", "ANTHROPIC_BASE_URL": "https://anthropic.example/tenant-b"},
+    )
+
+    assert first.llm.endpoint == "https://anthropic.example/tenant-a"
+    assert (
+        effective_option_snapshot(first)["_llm_endpoint_identity"]
+        != effective_option_snapshot(second)["_llm_endpoint_identity"]
+    )
+    assert (
+        run_profile(first, tool_versions={}, rules_sha256=None)["profile_sha256"]
+        != run_profile(second, tool_versions={}, rules_sha256=None)["profile_sha256"]
+    )
+    assert "example-secret" not in json.dumps(effective_option_snapshot(first))
+
+
+@pytest.mark.parametrize(
+    ("provider", "saved_url", "expected"),
+    [
+        ("openai", {"cfg_openai_base_url": ""}, "https://api.openai.com/v1"),
+        ("anthropic", {}, "https://api.anthropic.com"),
+    ],
+)
+def test_cloud_provider_default_destination_has_an_identity(provider, saved_url, expected):
+    settings = RunSettings.resolve(explicit={}, saved={"cfg_llm_provider": provider, **saved_url}, environ={})
+    assert settings.llm.endpoint == expected
+    assert effective_option_snapshot(settings)["_llm_endpoint_identity"] is not None
+
+
+@pytest.mark.parametrize(
+    ("provider", "saved_url", "env_name"),
+    [
+        ("openai", "cfg_openai_base_url", "OPENAI_BASE_URL"),
+        ("lmstudio", "cfg_llm_endpoint", "LMSTUDIO_BASE_URL"),
+    ],
+)
+def test_saved_endpoint_ignores_invalid_lower_priority_environment_url(provider, saved_url, env_name):
+    settings = RunSettings.resolve(
+        explicit={},
+        saved={"cfg_llm_provider": provider, saved_url: "https://saved.example/v1"},
+        environ={env_name: "not-a-url"},
+    )
+    assert settings.llm.endpoint == "https://saved.example/v1"
+
+
 @pytest.mark.parametrize(
     "saved",
     [

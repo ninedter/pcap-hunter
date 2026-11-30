@@ -147,7 +147,7 @@ REQUIRED_BINARIES = [
 # a yellow "optional" instead of failing the check.
 PYTHON_PACKAGES: list[tuple[str, bool]] = [
     # (distribution name, required)
-    ("streamlit", True),
+    ("streamlit", False),  # Legacy UI only.
     ("pandas", True),
     ("numpy", True),
     ("openai", True),

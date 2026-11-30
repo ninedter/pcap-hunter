@@ -68,7 +68,11 @@ verify:
 # blank dashboards. The v3 React workbench is `make docker-up` (supported) or
 # `make run-web` (host, for development).
 run: check-deps
-	streamlit run app/main.py
+	@$(PYTHON) -c 'from importlib.util import find_spec; import sys; sys.exit(find_spec("streamlit") is None)' || { \
+		echo 'The legacy UI requires Streamlit. Run pip install -r requirements-legacy.txt or pip install ".[legacy]".' >&2; \
+		exit 1; \
+	}
+	$(PYTHON) -m streamlit run app/main.py
 
 clean:
 	rm -rf .pytest_cache .coverage htmlcov

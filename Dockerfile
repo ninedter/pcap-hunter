@@ -111,6 +111,7 @@ COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject
 COPY --chown=runner:runner README.md ./
 COPY --chown=runner:runner requirements*.txt requirements*.lock ./
 COPY --chown=runner:runner prototype-friendly-ui/package.json ./prototype-friendly-ui/package.json
+COPY --chown=runner:runner prototype-friendly-ui/package-lock.json ./prototype-friendly-ui/package-lock.json
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 # Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.

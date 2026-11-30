@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
+import shutil
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from app import __version__
+from scripts import check_dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,7 +54,7 @@ def test_project_metadata_sources_dependencies_and_version_from_app():
     assert dynamic["version"] == {"attr": "app.__version__"}
     assert dynamic["dependencies"] == {"file": ["requirements-runtime.txt"]}
     assert dynamic["optional-dependencies"]["legacy"] == {"file": ["requirements-legacy.txt"]}
-    assert dynamic["optional-dependencies"]["dev"] == {"file": ["requirements-dev.txt"]}
+    assert dynamic["optional-dependencies"]["dev"] == {"file": ["requirements-dev.txt", "requirements-legacy.txt"]}
     assert project["scripts"]["pcap-hunter"] == "app.cli:main"
     assert metadata["tool"]["pytest"]["ini_options"]["pythonpath"] == ["."]
     assert metadata["tool"]["ruff"]["target-version"] == "py313"
@@ -56,6 +63,51 @@ def test_project_metadata_sources_dependencies_and_version_from_app():
     # are checked against the one Python source during every test run.
     assert json.loads((ROOT / "prototype-friendly-ui/package.json").read_text())["version"] == __version__
     assert f"[![Version: v{__version__}]" in (ROOT / "README.md").read_text()
+
+
+def test_frontend_lock_versions_match_app():
+    lock = json.loads((ROOT / "prototype-friendly-ui/package-lock.json").read_text())
+    assert lock["version"] == lock["packages"][""]["version"] == __version__
+
+
+def test_package_data_includes_runtime_and_legacy_assets():
+    metadata = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    package_data = metadata["tool"]["setuptools"]["package-data"]
+
+    for package, filename in (
+        ("app", "assets/world_cities.json"),
+        ("app", "assets/topojson/world_110m.json"),
+        ("app", "static/logo-256.png"),
+        ("app.ui", "friendly_theme.css"),
+    ):
+        directory = ROOT.joinpath(*package.split("."))
+        included = {path for pattern in package_data.get(package, []) for path in directory.glob(pattern)}
+        assert directory / filename in included
+
+
+def test_doctor_reports_missing_streamlit_as_optional(monkeypatch):
+    check_package = check_dependencies.check_python_package
+    monkeypatch.setattr(
+        check_dependencies,
+        "check_python_package",
+        lambda name: (False, None) if name == "streamlit" else check_package(name),
+    )
+    result = check_dependencies.run_checks()
+    assert {"name": "streamlit", "required": False, "installed": False, "version": None} in result["python_packages"]
+    assert "python:streamlit" not in result["missing_required"]
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is required to exercise the legacy target")
+def test_make_run_explains_how_to_install_missing_streamlit():
+    result = subprocess.run(
+        ["make", "-o", "check-deps", "run", f"PYTHON={shlex.quote(sys.executable)} -S"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert "pip install -r requirements-legacy.txt" in result.stderr
 
 
 def test_legacy_requirement_participates_in_lock_check_and_dev_install():

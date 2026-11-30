@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import shlex
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -23,15 +25,34 @@ def _locked_names(name: str) -> set[str]:
     return set(re.findall(r"^([a-z0-9-]+)==", (ROOT / name).read_text(), flags=re.MULTILINE))
 
 
+def _public_callables(module: ModuleType) -> dict:
+    return {
+        name: value
+        for name, value in vars(module).items()
+        if not name.startswith("_") and callable(value) and getattr(value, "__module__", None) == module.__name__
+    }
+
+
 def test_chart_implementations_live_below_reports_with_legacy_reexports():
     from app.reports import charts, colors
     from app.ui import charts as legacy_charts
     from app.ui import colors as legacy_colors
 
-    assert legacy_charts.plot_flow_timeline is charts.plot_flow_timeline
-    assert legacy_charts.plot_world_map is charts.plot_world_map
-    assert legacy_colors.severity_color is colors.severity_color
+    for shim, implementation in ((legacy_charts, charts), (legacy_colors, colors)):
+        implemented = _public_callables(implementation)
+        assert {name: value for name, value in vars(shim).items() if not name.startswith("_") and callable(value)} == (
+            implemented
+        )
+        assert {name for name in shim.__all__ if callable(getattr(shim, name))} == implemented.keys()
     assert legacy_colors.SEVERITY_COLORS is colors.SEVERITY_COLORS
+
+
+def test_legacy_entry_points_chart_imports_resolve():
+    source = ROOT / "app/main.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    imports = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "app.ui.charts"]
+    assert imports
+    exec(compile(ast.Module(body=imports, type_ignores=[]), str(source), "exec"), {})
 
 
 def test_runtime_lock_excludes_legacy_only_packages_and_test_lock_keeps_them():
@@ -59,10 +80,24 @@ def test_project_metadata_sources_dependencies_and_version_from_app():
     assert metadata["tool"]["pytest"]["ini_options"]["pythonpath"] == ["."]
     assert metadata["tool"]["ruff"]["target-version"] == "py313"
 
-    # Historical changelog entries stay historical; current release surfaces
-    # are checked against the one Python source during every test run.
     assert json.loads((ROOT / "prototype-friendly-ui/package.json").read_text())["version"] == __version__
-    assert f"[![Version: v{__version__}]" in (ROOT / "README.md").read_text()
+
+
+@pytest.mark.parametrize("path", ["README.md", "docs/zh-TW/README.md"])
+def test_readme_version_badge_matches_app(path):
+    readme = (ROOT / path).read_text(encoding="utf-8")
+    assert f"[![Version: v{__version__}](https://img.shields.io/badge/version-v{__version__}-" in readme
+
+
+def test_api_documentation_version_matches_app():
+    docs = (ROOT / "docs/API.md").read_text(encoding="utf-8")
+    assert f"| **API version** | `{__version__}` |" in docs
+
+
+def test_newest_released_changelog_version_matches_app():
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    versions = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", changelog, flags=re.MULTILINE)
+    assert versions and versions[0] == __version__
 
 
 def test_frontend_lock_versions_match_app():

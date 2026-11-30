@@ -2,7 +2,11 @@
 .git
 .gitignore
 data/
-docs/
+docs/*
+!docs/API.md
+!docs/zh-TW/
+docs/zh-TW/*
+!docs/zh-TW/README.md
 htmlcov/
 .pytest_cache/
 .ruff_cache/

@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -13,6 +14,7 @@ from typing import Any
 from urllib.parse import quote
 
 from app import config as C
+from app.llm.deadline import call_until_deadline
 from app.pipeline.geoip import GeoIP
 from app.pipeline.osint_cache import get_osint_cache
 from app.pipeline.progress import JobDeadline, PhaseHandle
@@ -131,6 +133,53 @@ def _get_session():
     if not hasattr(_thread_local, "session"):
         _thread_local.session = hardened_session(timeout=12)
     return _thread_local.session
+
+
+def _track_request_sockets(session: Any, register_socket: Callable[[socket.socket], None]) -> None:
+    """Expose a deadline-bound Requests session's active sockets for cancellation.
+
+    Closing a Requests session clears its connection pools but does not close a
+    socket still waiting for response headers. A private pool class records
+    each socket before the blocking header read so the deadline can shut it
+    down. Fake sessions used by tests keep their own behavior.
+    """
+    from requests import Session
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    if not isinstance(session, Session):
+        return
+
+    class TrackedHTTPConnection(HTTPConnection):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            register_socket(sock)
+            return sock
+
+    class TrackedHTTPSConnection(HTTPSConnection):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            register_socket(sock)
+            return sock
+
+        def connect(self):
+            super().connect()
+            if self.sock is not None:
+                register_socket(self.sock)
+
+    class TrackedHTTPPool(HTTPConnectionPool):
+        ConnectionCls = TrackedHTTPConnection
+
+    class TrackedHTTPSPool(HTTPSConnectionPool):
+        ConnectionCls = TrackedHTTPSConnection
+
+    for scheme, pool_class in (("http", TrackedHTTPPool), ("https", TrackedHTTPSPool)):
+        adapter = session.get_adapter(f"{scheme}://")
+        if isinstance(adapter, HTTPAdapter):
+            manager = adapter.poolmanager
+            manager.pool_classes_by_scheme = dict(manager.pool_classes_by_scheme)
+            manager.pool_classes_by_scheme[scheme] = pool_class
 
 
 # Global cache instance (lazy loaded)
@@ -493,14 +542,25 @@ def _read_deadline_response(response, deadline: JobDeadline) -> bytes:
     return bytes(body)
 
 
-def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline: JobDeadline | None = None):
-    session = _get_session()
+def _j_once(
+    url,
+    headers=None,
+    params=None,
+    *,
+    session,
+    timeout: float | None = None,
+    deadline: JobDeadline | None = None,
+    on_response: Callable[[Any], None] | None = None,
+):
+    """Perform one provider request and consume its body in the calling thread."""
     r = None
     try:
         request_options = {"timeout": timeout} if timeout is not None else {}
         if deadline is not None:
             request_options["stream"] = True
         r = session.get(url, headers=headers or {}, params=params or {}, **request_options)
+        if on_response is not None:
+            on_response(r)
         parsed_body = None
         body_text = None
         if deadline is not None:
@@ -556,6 +616,88 @@ def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline
         if deadline is not None and r is not None:
             r.close()
     return _redact_provider_payload(result, headers, params)
+
+
+def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline: JobDeadline | None = None):
+    """Bound the entire provider request, including response headers, by the job deadline."""
+    if deadline is None:
+        return _j_once(url, headers, params, session=_get_session(), timeout=timeout)
+
+    active: dict[str, Any] = {"session": None, "response": None, "sockets": []}
+    active_lock = threading.Lock()
+    cancelled = threading.Event()
+
+    def close_socket(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def register_socket(sock: socket.socket) -> None:
+        with active_lock:
+            active["sockets"].append(sock)
+            expired = cancelled.is_set()
+        if expired:
+            close_socket(sock)
+
+    def close_active() -> None:
+        cancelled.set()
+        with active_lock:
+            sockets = list(active["sockets"])
+            response, session = active["response"], active["session"]
+        for sock in sockets:
+            close_socket(sock)
+        for resource in (response, session):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug("Could not close expired OSINT request resource", exc_info=False)
+
+    def on_response(response: Any) -> None:
+        with active_lock:
+            active["response"] = response
+            expired = cancelled.is_set()
+        if expired:
+            response.close()
+
+    def consume() -> dict:
+        session = _get_session()
+        with active_lock:
+            active["session"] = session
+            expired = cancelled.is_set()
+        if expired:
+            close_active()
+            return {"_error": "job deadline reached", "_skipped": True}
+        _track_request_sockets(session, register_socket)
+        if cancelled.is_set():
+            close_active()
+            return {"_error": "job deadline reached", "_skipped": True}
+        try:
+            return _j_once(
+                url,
+                headers,
+                params,
+                session=session,
+                timeout=timeout,
+                deadline=deadline,
+                on_response=on_response,
+            )
+        finally:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+
+    try:
+        return call_until_deadline(consume, deadline.expires_at, close=close_active, name="osint-deadline")
+    except TimeoutError:
+        cancelled.set()
+        return {"_error": "job deadline reached", "_skipped": True}
 
 
 def _cached_query(indicator: str, provider: str, query_fn) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import threading
 import time
@@ -29,6 +30,7 @@ from app.pipeline.osint import (
 )
 from app.pipeline.osint_cache import OSINTCache
 from app.pipeline.progress import JobDeadline
+from app.security.opsec import hardened_session
 
 KEYS = {"VT_KEY": "vt-key-12345", "OTX_KEY": "otx-key-12345", "SHODAN_KEY": "sh-key-12345"}
 
@@ -153,6 +155,51 @@ def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_
     assert result["ips"]["1.1.1.1"]["greynoise"]["_skipped"] is True
     assert slow.closed
     assert time.monotonic() - started < 0.3
+
+
+def test_trickled_response_headers_obey_absolute_deadline(monkeypatch):
+    stop = threading.Event()
+    disconnected = threading.Event()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(2)
+    port = listener.getsockname()[1]
+
+    def send_slow_headers():
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(1)
+                connection.recv(4096)
+                for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}":
+                    if stop.is_set():
+                        break
+                    try:
+                        connection.sendall(bytes([byte]))
+                    except OSError:
+                        disconnected.set()
+                        break
+                    time.sleep(0.025)
+        except OSError:
+            pass
+        finally:
+            listener.close()
+
+    server = threading.Thread(target=send_slow_headers, daemon=True)
+    server.start()
+    monkeypatch.setattr(osint, "_get_session", lambda: hardened_session(timeout=12))
+    deadline = JobDeadline.after(0.12)
+    started = time.monotonic()
+    try:
+        result = _j_with_retry(f"http://127.0.0.1:{port}/lookup", provider="vt", guard=ProviderGuard(deadline=deadline))
+        elapsed = time.monotonic() - started
+        assert result["_skipped"] is True
+        assert elapsed < 0.3
+        assert disconnected.wait(0.4), "expired request left the header socket open"
+    finally:
+        stop.set()
+        server.join(timeout=2)
 
 
 def test_expired_osint_budget_without_phase_returns_empty_evidence():

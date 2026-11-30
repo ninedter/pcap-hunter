@@ -11,6 +11,7 @@ import io
 import subprocess
 import threading
 import time
+import tracemalloc
 from unittest.mock import patch
 
 import pytest
@@ -248,6 +249,7 @@ class TestCarveStreaming:
 
         assert results == []
         assert existing.read_bytes() == b"pre-existing contents"
+        assert list(tmp_path.iterdir()) == [existing]
 
     def test_caps_truncate_with_warning(self, tmp_path, monkeypatch):
         from app import config as C
@@ -271,6 +273,7 @@ class TestCarveStreaming:
         assert [r["tcp_stream"] for r in results] == ["2", "4"]
         assert warnings == ["carve_truncated"]
         assert len(list(tmp_path.glob("*.carved.gz"))) == 2
+        assert not list(tmp_path.glob(".carve-*.tmp"))
 
     def test_legacy_unwrapped_carve_is_readable(self, tmp_path):
         legacy = tmp_path / "old.bin"
@@ -370,24 +373,44 @@ class TestCarveStreaming:
 
         fake = FakePopen([])
         fake.stdout = BoundedPipe(oversized_line + encoded_over_cap + CARVE_LINE)
-        decoded_fields = []
-
-        def decode_limited(value):
-            assert len(value) <= 2 * C.CARVE_MAX_FILE_BYTES
-            decoded_fields.append(value)
-            return _decode_tshark_file_data(value)
-
         warnings = []
         with (
             patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
             patch("subprocess.Popen", return_value=fake),
-            patch.object(carve_mod, "_decode_tshark_file_data", side_effect=decode_limited),
+            patch.object(carve_mod, "_decode_tshark_file_data", side_effect=AssertionError("full-field decode ran")),
         ):
             results = carve_http_payloads("dummy.pcap", str(tmp_path), warnings=warnings)
 
         assert [row["tcp_stream"] for row in results] == ["3"]
-        assert decoded_fields == ["hello"]
+        assert read_carved(results[0]["path"]) == b"hello"
         assert warnings == ["carve_truncated"]
+
+    def test_accepted_colon_hex_body_keeps_peak_memory_near_encoded_line(self, tmp_path, monkeypatch):
+        from app import config as C
+
+        file_bytes = 8 * 1024 * 1024
+        monkeypatch.setattr(C, "CARVE_MAX_FILE_BYTES", file_bytes)
+        monkeypatch.setattr(C, "CARVE_MAX_TOTAL_BYTES", file_bytes)
+        body = "ab:" * (file_bytes - 1) + "ab"
+        line = f"1700000000.0\t3\tapplication/octet-stream\t{file_bytes}\t{body}\n"
+        expected_sha = hashlib.sha256(b"\xab" * file_bytes).hexdigest()
+        fake = FakePopen([line])
+
+        tracemalloc.start()
+        try:
+            with (
+                patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+                patch("subprocess.Popen", return_value=fake),
+            ):
+                results = carve_http_payloads("dummy.pcap", str(tmp_path))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert len(results) == 1
+        assert results[0]["sha256"] == expected_sha
+        assert peak < 2.5 * len(line), f"carve allocated {peak} bytes for a {len(line)}-byte encoded line"
+        assert read_carved(results[0]["path"]) == b"\xab" * file_bytes
 
     def test_carve_timeout_keeps_partial_results_and_flags_timeout(self, tmp_path, monkeypatch):
         """Watchdog timeout kills tshark, retains already-carved files, and marks timed_out."""

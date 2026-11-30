@@ -1,6 +1,8 @@
 import gzip
 import io
 import os
+import re
+import tempfile
 from pathlib import Path
 
 from app import config as C
@@ -9,6 +11,40 @@ from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
 WRAPPED_CARVE_HEADER = b"PCAP-HUNTER-CARVED\x00\x01"
 WARNING_CARVE_TRUNCATED = "carve_truncated"
 _MAX_CARVE_METADATA_CHARS = 4096
+_CARVE_DECODE_CHUNK_CHARS = 1024 * 1024
+_HEX_BODY_CHARS = re.compile(r"[0-9A-Fa-f: ]*\Z")
+
+
+class _CarveSizeExceeded(Exception):
+    """An accepted field decoded past the configured per-file byte cap."""
+
+
+def _body_is_hex(raw_line: str, start: int, end: int, digits: int) -> bool:
+    """Check tshark's hex form in bounded slices without copying the whole body."""
+    if not digits or digits % 2:
+        return False
+    for offset in range(start, end, _CARVE_DECODE_CHUNK_CHARS):
+        if _HEX_BODY_CHARS.fullmatch(raw_line[offset : min(end, offset + _CARVE_DECODE_CHUNK_CHARS)]) is None:
+            return False
+    return True
+
+
+def _carve_body_chunks(raw_line: str, start: int, end: int, *, hex_body: bool):
+    """Yield decoded body bytes from roughly 1 MiB encoded slices."""
+    carry = ""
+    for offset in range(start, end, _CARVE_DECODE_CHUNK_CHARS):
+        chunk = raw_line[offset : min(end, offset + _CARVE_DECODE_CHUNK_CHARS)]
+        if not hex_body:
+            yield chunk.encode("utf-8", "surrogateescape")
+            continue
+        compact = carry + chunk.replace(":", "").replace(" ", "")
+        carry = compact[-1] if len(compact) % 2 else ""
+        if carry:
+            compact = compact[:-1]
+        if compact:
+            yield bytes.fromhex(compact)
+    if carry:
+        raise ValueError("Odd-length hex body after validation")
 
 
 def _bounded_tshark_lines(stdout, max_chars: int):
@@ -164,6 +200,7 @@ def carve_http_payloads(
         while line_end and raw_line[line_end - 1] in "\r\n":
             line_end -= 1
         cursor = 0
+        metadata_bounds = []
         for _ in range(4):
             end = raw_line.find("\t", cursor, line_end)
             if end < 0:
@@ -171,50 +208,70 @@ def carve_http_payloads(
             if end - cursor > _MAX_CARVE_METADATA_CHARS:
                 truncated = True
                 return
+            metadata_bounds.append((cursor, end))
             cursor = end + 1
         body_end = raw_line.find("\t", cursor, line_end)
         if body_end < 0:
             body_end = line_end
         separators = raw_line.count(":", cursor, body_end) + raw_line.count(" ", cursor, body_end)
-        if body_end - cursor - separators > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
+        digits = body_end - cursor - separators
+        if digits > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
             truncated = True
             return
-        line = raw_line[:line_end]
-        parts = line.split("\t", 8)
-        ts, stream_id, ctype, clen, body = parts[:5]
-        extra = parts[5:9] + [""] * 4
-        if any(len(field) > _MAX_CARVE_METADATA_CHARS for field in extra[:4]):
-            truncated = True
-            return
+        ts, stream_id, ctype, clen = (raw_line[start:end] for start, end in metadata_bounds)
+        extra = [""] * 4
+        if body_end < line_end:
+            extra_cursor = body_end + 1
+            for index in range(4):
+                end = raw_line.find("\t", extra_cursor, line_end) if index < 3 else -1
+                if end < 0:
+                    end = line_end
+                if end - extra_cursor > _MAX_CARVE_METADATA_CHARS:
+                    truncated = True
+                    return
+                extra[index] = raw_line[extra_cursor:end]
+                if end == line_end:
+                    break
+                extra_cursor = end + 1
         # Tunnelled frames list several addresses comma-joined; the first is the outer header.
         src_ip = (extra[0] or extra[2]).split(",")[0].strip()
         dst_ip = (extra[1] or extra[3]).split(",")[0].strip()
-        data_bytes = _decode_tshark_file_data(body)
-        if len(data_bytes) > C.CARVE_MAX_FILE_BYTES:
+        hex_body = _body_is_hex(raw_line, cursor, body_end, digits)
+        candidate: pathlib.Path | None = None
+        decoded_size = 0
+        digest = hashlib.sha256()
+        try:
+            descriptor, candidate_name = tempfile.mkstemp(prefix=".carve-", suffix=".tmp", dir=out_dir)
+            candidate = pathlib.Path(candidate_name)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(WRAPPED_CARVE_HEADER)
+                with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as wrapped:
+                    for chunk in _carve_body_chunks(raw_line, cursor, body_end, hex_body=hex_body):
+                        decoded_size += len(chunk)
+                        if decoded_size > C.CARVE_MAX_FILE_BYTES:
+                            raise _CarveSizeExceeded
+                        digest.update(chunk)
+                        wrapped.write(chunk)
+                os.fchmod(output.fileno(), 0o400)
+            h = digest.hexdigest()
+            fpath = stored.get(h)
+            if fpath is None:
+                if stored_bytes + decoded_size > C.CARVE_MAX_TOTAL_BYTES:
+                    truncated = True
+                    return
+                fpath = pathlib.Path(out_dir) / f"{h}.carved.gz"
+                os.link(candidate, fpath)
+                stored[h] = fpath
+                stored_bytes += decoded_size
+        except _CarveSizeExceeded:
             truncated = True
             return
-        h = hashlib.sha256(data_bytes).hexdigest()
-        fpath = stored.get(h)
-        if fpath is None:
-            if stored_bytes + len(data_bytes) > C.CARVE_MAX_TOTAL_BYTES:
-                truncated = True
-                return
-            fpath = pathlib.Path(out_dir) / f"{h}.carved.gz"
-            created_here = False
-            try:
-                descriptor = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-                created_here = True
-                with os.fdopen(descriptor, "wb") as output:
-                    output.write(WRAPPED_CARVE_HEADER)
-                    output.write(gzip.compress(data_bytes, mtime=0))
-                    os.fchmod(output.fileno(), 0o400)
-            except OSError as e:
-                if created_here:
-                    fpath.unlink(missing_ok=True)
-                logger.warning("Failed to write carved file %s: %s", fpath, e)
-                return
-            stored[h] = fpath
-            stored_bytes += len(data_bytes)
+        except OSError as e:
+            logger.warning("Failed to write carved file %s: %s", candidate, e)
+            return
+        finally:
+            if candidate is not None:
+                candidate.unlink(missing_ok=True)
         results.append(
             {
                 "time": ts,

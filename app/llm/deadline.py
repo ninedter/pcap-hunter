@@ -1,4 +1,4 @@
-"""Absolute wall-clock bounds for blocking model SDK response consumption."""
+"""Absolute wall-clock bounds for blocking HTTP response consumption."""
 
 from __future__ import annotations
 
@@ -15,13 +15,17 @@ class ReportFailure(str):
 
 
 def call_until_deadline(
-    call: Callable[[], T], deadline_monotonic: float | None, *, close: Callable[[], object] | None = None
+    call: Callable[[], T],
+    deadline_monotonic: float | None,
+    *,
+    close: Callable[[], object] | None = None,
+    name: str = "llm-deadline",
 ) -> T:
-    """Return a model call's result only if it finishes before the job deadline.
+    """Return a call's result only if it finishes before the job deadline.
 
-    SDK read timeouts reset when response bytes arrive. Run the blocking call in
-    a daemon thread so the job can abandon a slow stream at its absolute
-    deadline, then close that call's private client to interrupt the socket.
+    Socket read timeouts reset when response bytes arrive. Run the blocking
+    call in a daemon thread so the job can abandon a slow response at its
+    absolute deadline, then close its private client or session.
     """
     if deadline_monotonic is None:
         return call()
@@ -40,11 +44,11 @@ def call_until_deadline(
         finally:
             done.set()
 
-    threading.Thread(target=consume, name="llm-deadline-call", daemon=True).start()
+    threading.Thread(target=consume, name=f"{name}-call", daemon=True).start()
     finished = done.wait(max(0.0, deadline_monotonic - time.monotonic()))
     if not finished or time.monotonic() >= deadline_monotonic:
         if close is not None:
-            threading.Thread(target=close, name="llm-deadline-close", daemon=True).start()
+            threading.Thread(target=close, name=f"{name}-close", daemon=True).start()
         raise TimeoutError("Job deadline reached while consuming the LLM response")
 
     succeeded, value = outcome[0]

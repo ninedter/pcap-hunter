@@ -11,6 +11,20 @@ IMAGE = "sha256:" + "a" * 64
 CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
 
 
+@pytest.mark.parametrize("jobs_mode", [None, "external", "in-process"])
+def test_capture_execution_requires_explicit_opt_in_for_host_parsing(monkeypatch, jobs_mode):
+    from app.services.capture_job import capture_execution
+
+    if jobs_mode is None:
+        monkeypatch.delenv("PCAP_HUNTER_JOBS_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", jobs_mode)
+    monkeypatch.delenv("PCAP_HUNTER_CAPTURE_EXECUTION", raising=False)
+    assert capture_execution() == "container"
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    assert capture_execution() == "in-process"
+
+
 def test_bind_job_container_isolation(tmp_path, monkeypatch):
     uploads = tmp_path / "uploads"
     uploads.mkdir()
@@ -91,7 +105,8 @@ def test_collect_result_is_bounded_and_rejects_symlinks(tmp_path):
     assert read_job_result(tmp_path / "missing.json", len(payload)) is None
 
 
-def test_container_deadline_removes_parser_before_returning_partial(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expires_during_inspect", [False, True])
+def test_container_deadline_removes_parser_before_returning_partial(tmp_path, monkeypatch, expires_during_inspect):
     from app.pipeline.progress import CallbackProgress, JobDeadline
     from app.pipeline.runner import PipelineOptions
     from app.services.capture_job import run_capture_job
@@ -109,6 +124,10 @@ def test_container_deadline_removes_parser_before_returning_partial(tmp_path, mo
                 return {"Id": IMAGE, "Architecture": "arm64", "Os": "linux"}
             if path == "/info":
                 return {"SecurityOptions": ["name=seccomp,profile=builtin"]}
+            if path.endswith("/json"):
+                assert expires_during_inspect
+                monkeypatch.setattr(JobDeadline, "expired", lambda self: True)
+                return {"State": {"Running": False, "ExitCode": 137}}
             assert path.startswith("/containers/create?")
             state.append("create")
             checkpoint = Path(payload["HostConfig"]["Mounts"][1]["Source"]) / "packet-count.json"
@@ -118,7 +137,8 @@ def test_container_deadline_removes_parser_before_returning_partial(tmp_path, mo
             if method == "POST":
                 state.append("start")
                 checkpoint.write_bytes(b"12")
-                monkeypatch.setattr(JobDeadline, "expired", lambda self: True)
+                if not expires_during_inspect:
+                    monkeypatch.setattr(JobDeadline, "expired", lambda self: True)
             else:
                 assert method == "DELETE" and path.endswith("?force=1&v=0")
                 state.append("remove")

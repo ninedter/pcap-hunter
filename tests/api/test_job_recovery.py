@@ -36,7 +36,8 @@ from app.database.repository import CaseRepository
 
 
 @pytest.fixture(autouse=True)
-def _restore_process_role():
+def _restore_process_role(monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     original = queue_mod._process_role
     yield
     queue_mod._process_role = original

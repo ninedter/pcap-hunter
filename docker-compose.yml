@@ -83,6 +83,8 @@ services:
       PCAP_HUNTER_JOB_IMAGE: ${PCAP_HUNTER_IMAGE:-pcap-hunter:latest}
       PCAP_HUNTER_JOB_STAGING: /job-staging
       PCAP_HUNTER_JOB_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-staging
+      PCAP_HUNTER_JOB_INPUT_STAGING: /job-input-staging
+      PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-input-staging
       PCAP_HUNTER_API_WORKERS:
       PCAP_HUNTER_EGRESS_POLICY:
       LM_BASE_URL: "${LM_BASE_URL:-http://host.docker.internal:1234/v1}"
@@ -98,6 +100,7 @@ services:
       - pcap-hunter-home:/home/runner
       - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
       - pcap-hunter-job-staging:/job-staging
+      - pcap-hunter-job-input-staging:/job-input-staging
       - /var/run/docker.sock:/var/run/docker.sock:ro
     read_only: true
     tmpfs: ["/tmp:rw,nosuid,nodev,size=1g,mode=1777"]
@@ -153,6 +156,8 @@ volumes:
   pcap-hunter-upload-tmp:
   pcap-hunter-home:
   pcap-hunter-config-keys:
+  # Capture snapshots are disk-backed. Only the parser's writable results use tmpfs.
+  pcap-hunter-job-input-staging:
   pcap-hunter-job-staging:
     driver: local
     driver_opts:

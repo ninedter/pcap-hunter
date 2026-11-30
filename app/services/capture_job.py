@@ -22,7 +22,13 @@ from app.contracts.analysis import Ja3Evidence
 from app.contracts.blobs import decode_blob, encode_blob, normalize_json
 from app.pipeline.ja3 import derive_ja3_evidence
 from app.pipeline.progress import WARNING_JOB_DEADLINE, CallbackProgress, JobDeadline, Progress
-from app.pipeline.runner import PipelineOptions, PipelineResult, run_pipeline
+from app.pipeline.runner import (
+    PipelineOptions,
+    PipelineResult,
+    _carved_run_retention_seconds,
+    _prune_stale_run_dirs,
+    run_pipeline,
+)
 from app.pipeline.yara_scan import scan_carved_files
 from app.services.job_container import Docker, bind_job_mounts, container_spec, job_container, read_job_result
 from app.services.paths import DataPaths
@@ -58,13 +64,13 @@ CAPTURE_FIELDS = frozenset(
     }
 )
 POLL_SECONDS = 0.2
+STAGING_PREFIX = "pcap-hunter-capture-"
 logger = logging.getLogger(__name__)
 
 
 def capture_execution() -> str:
     """Select a parser once per job from operator settings."""
-    default = "container" if os.environ.get("PCAP_HUNTER_JOBS_MODE") == "external" else "in-process"
-    mode = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", default)
+    mode = os.environ.get("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
     if mode not in {"container", "in-process"}:
         raise ValueError("PCAP_HUNTER_CAPTURE_EXECUTION must be container or in-process")
     return mode
@@ -79,6 +85,24 @@ def _capture_source(path: str, roots: tuple[Path, ...]) -> Path:
     ):
         raise ValueError("Invalid job capture")
     return capture
+
+
+def _daemon_source(docker: Docker, mount: dict, staging: Path, volume: str | None) -> None:
+    if volume:
+        location = docker.json("GET", "/volumes/" + quote(volume, safe=""))["Mountpoint"]
+        mount["Source"] = str(Path(location) / Path(mount["Source"]).relative_to(staging.resolve()))
+
+
+def _prune_abandoned_staging(staging: Path, deadline: JobDeadline) -> None:
+    # A crashed worker can leave a snapshot behind. Allow the full execution
+    # budget plus grace for cleanup, and only consider our own temp directories.
+    cutoff = time.time() - max(C.JOB_DEADLINE_SECONDS, deadline.remaining_seconds()) - 60
+    for entry in staging.glob(STAGING_PREFIX + "*"):
+        try:
+            if not entry.is_symlink() and entry.is_dir() and entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except FileNotFoundError:
+            continue  # Another worker cleaned it up.
 
 
 def _restore_carves(items: list[dict], output: Path, paths: DataPaths) -> list[dict]:
@@ -177,12 +201,20 @@ def run_capture_job(
         raise ValueError("Docker's default seccomp policy is required")
 
     staging = staging or Path(os.environ["PCAP_HUNTER_JOB_STAGING"])
-    volume = os.environ.get("PCAP_HUNTER_JOB_STAGING_VOLUME")
-    daemon_path = Path(docker.json("GET", "/volumes/" + quote(volume, safe=""))["Mountpoint"]) if volume else None
-    with tempfile.TemporaryDirectory(prefix="capture-", dir=staging) as temporary:
-        folder = Path(temporary)
-        uploads, output = folder / "input", folder / "results"
-        uploads.mkdir()
+    input_staging = Path(os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING") or staging)
+    result_volume = os.environ.get("PCAP_HUNTER_JOB_STAGING_VOLUME")
+    input_volume = os.environ.get("PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME") or (
+        result_volume if input_staging == staging else None
+    )
+    _prune_abandoned_staging(input_staging, deadline)
+    if input_staging != staging:
+        _prune_abandoned_staging(staging, deadline)
+    with (
+        tempfile.TemporaryDirectory(prefix=STAGING_PREFIX, dir=input_staging) as input_dir,
+        tempfile.TemporaryDirectory(prefix=STAGING_PREFIX, dir=staging) as result_dir,
+    ):
+        uploads = Path(input_dir)
+        output = Path(result_dir) / "results"
         output.mkdir()
         capture = uploads / ("capture" + source.suffix.lower())
         with source.open("rb") as incoming, capture.open("wb") as copied:
@@ -197,12 +229,14 @@ def run_capture_job(
         capture.chmod(0o444)
         if options.do_carve and options.do_yara:
             _stage_rules(Path(rules_directory) if rules_directory.strip() else paths.yara_rules, output / "rules")
+        if deadline.expired():
+            phase.done("Stopped: job deadline reached")
+            return partial
         # Bind only this leaf. The private parent prevents access by other host users.
         output.chmod(0o733)
         mounts = bind_job_mounts(capture, uploads, output)
-        if daemon_path is not None:
-            for mount in mounts:
-                mount["Source"] = str(daemon_path / Path(mount["Source"]).relative_to(staging.resolve()))
+        _daemon_source(docker, mounts[0], input_staging, input_volume)
+        _daemon_source(docker, mounts[1], staging, result_volume)
         spec = container_spec(
             image["Id"],
             entrypoint=["python", "-m", "app.services.capture_job"],
@@ -216,7 +250,8 @@ def run_capture_job(
             mounts=mounts,
         )
         with job_container(docker, spec, name="ph-upload-" + uuid4().hex, platform=platform) as container:
-            docker.request("POST", f"/containers/{container}/start")
+            if not deadline.expired():
+                docker.request("POST", f"/containers/{container}/start")
             next_heartbeat = time.monotonic()
             while not deadline.expired():
                 if heartbeat is not None and time.monotonic() >= next_heartbeat:
@@ -224,6 +259,8 @@ def run_capture_job(
                         raise RuntimeError("Isolated parser lost its job lease")
                     next_heartbeat = time.monotonic() + 5
                 state = docker.json("GET", f"/containers/{container}/json")["State"]
+                if deadline.expired():
+                    break
                 if not state["Running"]:
                     if state["ExitCode"]:
                         raise RuntimeError("Isolated capture parser failed")
@@ -242,11 +279,15 @@ def run_capture_job(
             return partial
         if raw is None:
             raise ValueError("Isolated capture parser did not produce a result")
+        if not raw.startswith(b"{"):
+            raise ValueError("Invalid parser result encoding")
         data = decode_blob("job_result", raw)
         fields = data["result"]
         if fields.keys() != CAPTURE_FIELDS:
             raise ValueError("Invalid parser result fields")
         result = PipelineResult(case_id=case_id, **fields)
+        if options.do_carve and (retention := _carved_run_retention_seconds()):
+            _prune_stale_run_dirs(paths.carved, retention)
         result.carved_items = _restore_carves(result.carved_items, output, paths)
         phase.done("Offline parsing complete")
         return result, Ja3Evidence(**data["ja3"]), _restore_yara_paths(data["yara"], result.carved_items)

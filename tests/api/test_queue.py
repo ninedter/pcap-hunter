@@ -29,6 +29,11 @@ from app.database.models import Analysis, Case, CaseStatus, Job, JobKind, JobSta
 from app.database.repository import CaseRepository
 
 
+@pytest.fixture(autouse=True)
+def _explicit_host_execution(monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+
+
 def _fake_cited_report(summary, kwargs):
     return CitedReport(
         outcome="fallback",

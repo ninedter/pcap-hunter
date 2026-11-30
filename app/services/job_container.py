@@ -167,7 +167,7 @@ def bind_job_mounts(capture: Path, upload_root: Path, results: Path) -> list[dic
     if results.is_symlink() or not target.is_dir() or target.is_relative_to(root) or root.is_relative_to(target):
         raise ValueError("Invalid job result directory")
     return [
-        {"Type": "bind", "Source": str(source), "Target": "/job/capture.pcap", "ReadOnly": True},
+        {"Type": "bind", "Source": str(source), "Target": "/job/capture" + source.suffix.lower(), "ReadOnly": True},
         {"Type": "bind", "Source": str(target), "Target": "/job/results", "ReadOnly": False},
     ]
 

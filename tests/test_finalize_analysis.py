@@ -380,6 +380,7 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         lambda pcap_path, case_id, options, progress, **_kwargs: production_capture.pipeline_result(case_id),
     )
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
     osint = (

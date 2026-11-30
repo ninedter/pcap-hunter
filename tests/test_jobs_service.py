@@ -18,12 +18,15 @@ from app.database.job_store import JobLeaseLostError
 from app.database.models import Analysis, Case, JobStatus
 from app.database.repository import CaseRepository
 from app.services import jobs
+from app.utils import config_manager
 
 CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr(config_manager, "_config_manager", config_manager.ConfigManager(tmp_path / "settings.json"))
     return CaseRepository(str(tmp_path / "cases.db"))
 
 
@@ -38,6 +41,14 @@ def worker_exit(*args):
     os._exit(23)
 
 
+def worker_with_test_config(job_id, db_path, *args):
+    from app.api.queue import _worker_run
+
+    os.environ["PCAP_HUNTER_CAPTURE_EXECUTION"] = "in-process"
+    config_manager.get_config_manager(Path(db_path).with_name("settings.json"))
+    _worker_run(job_id, db_path, *args)
+
+
 def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
     from app.api import deps
     from app.api.app import create_app as create_api
@@ -47,7 +58,6 @@ def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
     monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(repo._db_path))
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", "external")
-    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
         getter.cache_clear()
 
@@ -74,12 +84,15 @@ def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
         with jobs.JobsService(repo, max_workers=1) as service:
             until = time.monotonic() + 30
             while time.monotonic() < until and any(repo.get_job(job_id).status != JobStatus.DONE for job_id in ids):
-                service.run_once()
+                service.run_once(execute=worker_with_test_config)
                 time.sleep(0.02)
         for job_id in ids:
             job = repo.get_job(job_id)
             assert job.status == JobStatus.DONE, job.error_detail
-            assert json.loads(job.result_json)["analysis_id"]
+            result = json.loads(job.result_json)
+            assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
+            saved = repo.get_analysis(result["analysis_id"])
+            assert saved.session_artifacts["evidence_provenance"]["egress"]["capture_execution"] == "in-process"
     finally:
         for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
             getter.cache_clear()
@@ -126,7 +139,7 @@ def test_cancel_queued_job_and_recover_after_worker_crash(repo):
         service.run_once(execute=worker_exit)
         until = time.monotonic() + 30
         while time.monotonic() < until and repo.get_job(next_job).status != JobStatus.DONE:
-            service.run_once()
+            service.run_once(execute=worker_with_test_config)
             time.sleep(0.02)
     assert repo.get_job(cancelled).status == JobStatus.CANCELLED
     assert repo.get_job(crashed).error_code == "worker_crashed"
@@ -136,7 +149,7 @@ def test_cancel_queued_job_and_recover_after_worker_crash(repo):
 def test_shutdown_drains_in_flight_job_and_keeps_queued_job(repo):
     active, waiting = enqueue(repo), enqueue(repo)
     with jobs.JobsService(repo, max_workers=1) as service:
-        service.run_once()
+        service.run_once(execute=worker_with_test_config)
         assert repo.get_job(active).status == JobStatus.RUNNING
     assert repo.get_job(active).status == JobStatus.DONE
     assert repo.get_job(waiting).status == JobStatus.QUEUED
@@ -144,10 +157,9 @@ def test_shutdown_drains_in_flight_job_and_keeps_queued_job(repo):
 
 def worker_with_expired_deadline(*args):
     from app import config
-    from app.api.queue import _worker_run
 
     config.JOB_DEADLINE_SECONDS = 0
-    _worker_run(*args)
+    worker_with_test_config(*args)
 
 
 def test_worker_persists_partial_result_at_deadline(repo):
@@ -200,7 +212,7 @@ def test_container_failure_does_not_execute_in_process(repo, monkeypatch):
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
 
     def failed_container(*args, **kwargs):
-        raise RuntimeError("Isolated capture parser failed")
+        raise RuntimeError("Isolated capture failed with private path /private/capture.pcap")
 
     def unexpected_fallback(**kwargs):
         pytest.fail("Container execution must never fall back")
@@ -211,4 +223,5 @@ def test_container_failure_does_not_execute_in_process(repo, monkeypatch):
     job = repo.get_job(job_id)
     assert job.status == JobStatus.FAILED
     assert job.error_code == "pipeline_error"
+    assert "/private/capture.pcap" not in job.error_detail
     assert job.result_json is None

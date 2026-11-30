@@ -47,7 +47,7 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
 
 ```bash
 export PCAP_HUNTER_API_KEY="$(openssl rand -hex 32)"
-uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 > The module exposes only the `create_app()` factory — the `--factory` flag is required. `uvicorn app.api.app:app` will not start.
@@ -55,9 +55,13 @@ uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
 Or with the Makefile:
 
 ```bash
-PCAP_HUNTER_API_KEY=changeme make run-api       # production-ish: 127.0.0.1:8000
-PCAP_HUNTER_API_KEY=changeme make run-api-dev   # --reload + debug logging
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api       # 127.0.0.1:8000
+PCAP_HUNTER_CAPTURE_EXECUTION=in-process make run-api-dev   # --reload + debug logging
 ```
+
+These host examples explicitly enable parsing in the worker process. The default
+uses a network-disabled Docker parser per capture. See the jobs configuration for
+standalone Docker workers. [Running the Jobs Service](../README.md#running-the-jobs-service)
 
 Or with Docker Compose (the `pcap-hunter-api` service binds `127.0.0.1:8000` on the host):
 
@@ -2214,6 +2218,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
+| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. Set `in-process` explicitly for host parsing. The analysis egress receipt records the mode. |
 | `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | **Analysis worker processes** for the job queue's `ProcessPoolExecutor` — not uvicorn web workers |
 | `PCAP_HUNTER_API_CORS_ORIGINS` | (none — CORS disabled) | Comma-separated allowed origins. When set, CORS allows methods `GET, POST, DELETE` and headers `Authorization, Content-Type, If-None-Match, X-Request-ID`, without credentials |
 | `PCAP_HUNTER_API_REQUIRE_HTTPS` | `false` | Reserved — parsed but **not currently enforced**; terminate TLS at a reverse proxy |

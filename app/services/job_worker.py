@@ -1300,6 +1300,7 @@ def _worker_run(
     # already closed this job, the late outcome is dropped instead of
     # overwriting it.
     with _JobHeartbeat(repo, job_id):
+        execution = None
         try:
             if job.kind == JobKind.UNKNOWN:
                 raise JobKindError("unknown_job_kind", "Job kind is unknown; resubmit this job.")
@@ -1398,7 +1399,10 @@ def _worker_run(
                 if isinstance(exc, EvidencePersistenceError)
                 else "pipeline_error"
             )
-            if not repo.fail_job_if_active(job_id, code, str(exc)[:500]):
+            detail = str(exc)[:500]
+            if execution == "container" and code == "pipeline_error":
+                detail = "Isolated analysis failed. See jobs service logs for details."
+            if not repo.fail_job_if_active(job_id, code, detail):
                 logger.warning("Job %s failed after it was already closed; keeping the earlier outcome", job_id)
 
 

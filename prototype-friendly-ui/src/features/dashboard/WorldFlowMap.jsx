@@ -1,0 +1,193 @@
+// @ts-check
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowRight, GlobeHemisphereWest } from "@phosphor-icons/react";
+import {
+  ComposableMap,
+  Geographies,
+  Geography,
+  Line as MapLine,
+  Marker,
+  ZoomableGroup,
+  createCoordinates,
+} from "@vnedyalk0v/react19-simple-maps";
+import worldGeography from "world-atlas/countries-110m.json";
+import {
+  aggregateMapFlows,
+  getFlowAssessment,
+  getMapAggregationLabel,
+  getMapAggregationLevel,
+  getNextMapZoom,
+} from "../../mapAggregation.js";
+import { getScrollBehavior } from "../../lib/motion.js";
+import { FlowDestinationTree } from "./FlowDestinationTree.jsx";
+
+export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, autoFocus = false }) {
+  const sectionRef = useRef(/** @type {HTMLElement | null} */ (null));
+  const [selectedIp, setSelectedIp] = useState(flows[0]?.ip || "");
+  const [position, setPosition] = useState({ coordinates: createCoordinates(0, 8), zoom: 1 });
+  const selected = flows.find((flow) => flow.ip === selectedIp) || flows[0];
+  const homePoint = createCoordinates(home.lon || 0, home.lat || 0);
+  const aggregationLevel = getMapAggregationLevel(position.zoom);
+  const visibleMapItems = useMemo(() => aggregateMapFlows(flows, aggregationLevel), [flows, aggregationLevel]);
+  const activeMapItem = visibleMapItems.find((item) => item.members.some((flow) => flow.ip === selected?.ip));
+
+  const selectMapItem = (item) => {
+    const primaryFlow = item.primaryFlow || item.members[0];
+    if (primaryFlow) setSelectedIp(primaryFlow.ip);
+    if (aggregationLevel !== "city") {
+      setPosition({ coordinates: createCoordinates(item.coordinates[0], item.coordinates[1]), zoom: getNextMapZoom(aggregationLevel) });
+    }
+  };
+
+  useEffect(() => {
+    if (!flows.length) setSelectedIp("");
+    else if (!flows.some((flow) => flow.ip === selectedIp)) setSelectedIp(flows[0].ip);
+  }, [flows, selectedIp]);
+
+  useEffect(() => {
+    if (!autoFocus || !sectionRef.current) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      sectionRef.current?.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
+      sectionRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [autoFocus]);
+
+  return (
+    <section className="panel world-map-panel dashboard-view-target" id="world-flow-map" tabIndex={-1} ref={sectionRef}>
+      <div className="panel-title compact map-title">
+        <div>
+          <h2>Global traffic origins & connectivity</h2>
+          <p>{home.city || "Home"} → public destinations · zoom reveals continent, country, then city detail</p>
+        </div>
+        <div className="map-actions">
+          <button type="button" className="button secondary" onClick={() => setPosition({ coordinates: createCoordinates(0, 8), zoom: 1 })}>
+            Reset map
+          </button>
+        </div>
+      </div>
+      <div className="world-map-layout">
+        <div
+          className="world-map-canvas"
+          aria-label={`World map showing network flow paths from ${home.city || "the home location"} to ${flows.length} public destinations, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}`}
+        >
+          <ComposableMap projection="geoEqualEarth" projectionConfig={{ scale: 180, center: createCoordinates(0, 1) }} width={960} height={560}>
+            <ZoomableGroup center={position.coordinates} zoom={position.zoom} minZoom={1} maxZoom={4} onMoveEnd={setPosition}>
+              <Geographies geography={worldGeography}>
+                {({ geographies }) => geographies.map((geo) => (
+                  <Geography
+                    key={geo.rsmKey}
+                    geography={geo}
+                    tabIndex={-1}
+                    style={{
+                      default: { fill: "#132c49", stroke: "#35506c", strokeWidth: 0.45, outline: "none" },
+                      hover: { fill: "#193b60", stroke: "#4c6c8d", strokeWidth: 0.6, outline: "none" },
+                      pressed: { fill: "#193b60", outline: "none" },
+                    }}
+                  />
+                ))}
+              </Geographies>
+              {visibleMapItems.map((item) => (
+                <MapLine
+                  key={`line-${item.key}`}
+                  from={homePoint}
+                  to={createCoordinates(item.coordinates[0], item.coordinates[1])}
+                  stroke={item.assessment === "Review" ? "#ffbd59" : item.assessment === "Expected" ? "#4da7f7" : "#8b96aa"}
+                  strokeWidth={Math.min(6, Math.max(1.4, item.packets / 300)) / position.zoom}
+                  strokeLinecap="round"
+                  fill="transparent"
+                  className={activeMapItem?.key === item.key ? "map-flow active" : "map-flow"}
+                />
+              ))}
+              <Marker coordinates={homePoint}>
+                <circle r={7 / position.zoom} fill="#ff3942" stroke="#ffffff" strokeWidth={2.5 / position.zoom} />
+                <text y={-13 / position.zoom} textAnchor="middle" className="map-label home" style={{ fontSize: `${10 / position.zoom}px`, strokeWidth: 3 / position.zoom }}>
+                  {home.city || "Home"}
+                </text>
+              </Marker>
+              {visibleMapItems.map((item) => {
+                const isActive = activeMapItem?.key === item.key;
+                const baseRadius = item.endpointCount > 1 ? Math.min(11, 7 + Math.log2(item.endpointCount)) : 5;
+                const showLabel = aggregationLevel === "continent" || isActive || item.endpointCount > 1;
+                return (
+                  <Marker
+                    key={item.key}
+                    coordinates={createCoordinates(item.coordinates[0], item.coordinates[1])}
+                    onClick={() => selectMapItem(item)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        selectMapItem(item);
+                      }
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${item.label}, ${item.endpointCount} ${item.endpointCount === 1 ? "endpoint" : "endpoints"}, ${item.packets.toLocaleString()} packets, ${item.assessment}`}
+                    className={isActive ? "map-marker selected" : "map-marker"}
+                  >
+                    <circle r={(isActive ? baseRadius + 1.5 : baseRadius) / position.zoom} fill={item.color} stroke="#ffffff" strokeWidth={2 / position.zoom} />
+                    {item.endpointCount > 1 && (
+                      <text y={2.6 / position.zoom} textAnchor="middle" className="map-cluster-count" style={{ fontSize: `${7.5 / position.zoom}px` }}>
+                        {item.endpointCount}
+                      </text>
+                    )}
+                    {showLabel && (
+                      <text y={-(baseRadius + 7) / position.zoom} textAnchor="middle" className="map-label" style={{ fontSize: `${10 / position.zoom}px`, strokeWidth: 3 / position.zoom }}>
+                        {item.label}
+                      </text>
+                    )}
+                  </Marker>
+                );
+              })}
+            </ZoomableGroup>
+          </ComposableMap>
+          <div className="map-legend">
+            <strong className="map-detail-label">{getMapAggregationLabel(aggregationLevel)}</strong>
+            <span><i className="map-key blue" /> Expected flow</span>
+            <span title="No reputation provider answered for these destinations, or only for some in the group"><i className="map-key grey" /> Not assessed</span>
+            <span><i className="map-key amber" /> Review</span>
+            <span>Drag to pan · scroll to zoom</span>
+          </div>
+        </div>
+        <aside className="flow-inspector">
+          <div className="flow-inspector-head">
+            <div className="flow-inspector-kicker">
+              <span className="eyebrow">Selected destination</span>
+              {selected && (
+                <span
+                  className={`flow-assessment ${{ Review: "review", Expected: "expected" }[getFlowAssessment(selected)] || "unassessed"}`}
+                  title={getFlowAssessment(selected) === "Not assessed" ? "No reputation provider answered for this destination" : undefined}
+                >
+                  {getFlowAssessment(selected)}
+                </span>
+              )}
+            </div>
+            <strong>{selected?.city || "No match"}</strong>
+            <small>{selected ? `${selected.country} · ${selected.ip}` : "Adjust the dashboard filters"}</small>
+          </div>
+          {selected ? (
+            <>
+              <div className="flow-stats">
+                <div><span>Packets</span><strong>{selected.packets.toLocaleString()}</strong></div>
+                <div><span>Traffic</span><strong>{selected.bytes}</strong></div>
+                <div className="protocol-stat"><span>Protocols</span><strong>{selected.protocols.join(" · ")}</strong></div>
+              </div>
+              <button type="button" className="button secondary full" onClick={() => onOpenFlows?.(selected)}>
+                Open matching flows <ArrowRight size={16} />
+              </button>
+            </>
+          ) : (
+            <div className="map-empty-copy">
+              <GlobeHemisphereWest size={30} weight="duotone" />
+              <strong>No public GeoIP matches</strong>
+              <span>The global canvas stays available; public destinations appear here when resolved.</span>
+            </div>
+          )}
+          <FlowDestinationTree flows={flows} selected={selected} onSelect={setSelectedIp} />
+        </aside>
+      </div>
+    </section>
+  );
+}
+
+export default WorldFlowMap;

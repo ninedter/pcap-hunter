@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import plotly.graph_objects as go
+import pytest
 
 from app.reports import chart_images
 
@@ -216,4 +217,195 @@ class TestChartRenderSession:
         assert html.count("data:image/png;base64,") >= 5
         assert to_image_mock.call_count >= 5
         start_mock.assert_called_once()
+        stop_mock.assert_called_once()
+
+    def test_concurrent_two_reports_never_swap_charts(self):
+        """Two concurrent PDF renders sharing the sync server must each get their own charts."""
+        import base64
+        import queue
+        import threading
+
+        import kaleido
+
+        # Emulate Kaleido 1.5.0's GlobalKaleidoServer bug: one task queue + one return
+        # queue where call_function() does put() -> join() -> get(). When two callers
+        # enter concurrently without external serialization, task A finishes first while
+        # caller B can wake up and pop A's result from the shared return queue.
+        task_q: queue.Queue = queue.Queue()
+        return_q: queue.Queue = queue.Queue()
+        two_in_flight = threading.Barrier(2)
+        swapped_gate = threading.Event()
+        stop_flag = threading.Event()
+
+        def _server_loop():
+            while not stop_flag.is_set():
+                try:
+                    item = task_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    task_q.task_done()
+                    return
+                label = item
+                return_q.put(f"PNG-{label}".encode())
+                task_q.task_done()
+
+        srv_thread = threading.Thread(target=_server_loop, daemon=True)
+        srv_thread.start()
+
+        class _RacyFigure:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def to_image(self, **kwargs) -> bytes:
+                # If two threads call to_image concurrently, synchronize them so B
+                # intentionally reads first and swaps results with A.
+                task_q.put(self.label)
+                try:
+                    two_in_flight.wait(timeout=0.08)
+                    concurrent = True
+                except threading.BrokenBarrierError:
+                    concurrent = False
+                task_q.join()
+                if concurrent and self.label == "A":
+                    # Let B pop A's result first when calls were NOT serialized.
+                    swapped_gate.wait(timeout=0.2)
+                res = return_q.get()
+                if concurrent and self.label == "B":
+                    swapped_gate.set()
+                return res
+
+        results: dict[str, bytes] = {}
+        errors: list[BaseException] = []
+
+        def _run_report(case_label: str) -> None:
+            try:
+                with chart_images.chart_render_session():
+                    uri = chart_images.figure_to_data_uri(_RacyFigure(case_label))
+                assert uri is not None
+                results[case_label] = base64.b64decode(uri.split(",", 1)[1])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        try:
+            with (
+                patch.object(chart_images, "_kaleido_available", return_value=True),
+                patch.object(kaleido, "start_sync_server"),
+                patch.object(kaleido, "stop_sync_server"),
+            ):
+                t_a = threading.Thread(target=_run_report, args=("A",))
+                t_b = threading.Thread(target=_run_report, args=("B",))
+                t_a.start()
+                t_b.start()
+                t_a.join(timeout=5)
+                t_b.join(timeout=5)
+        finally:
+            stop_flag.set()
+            task_q.put(None)
+            srv_thread.join(timeout=2)
+
+        assert errors == []
+        assert results == {"A": b"PNG-A", "B": b"PNG-B"}
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_server_thread_startup_failure_does_not_hang_and_falls_back(self, monkeypatch):
+        """If Kaleido.__aenter__ raises inside the server thread, startup must not hang and must fall back."""
+        import time
+
+        import kaleido
+        from kaleido.kaleido import Kaleido
+
+        async def _boom_aenter(self):
+            raise RuntimeError("chrome failed inside server thread")
+
+        monkeypatch.setattr(Kaleido, "__aenter__", _boom_aenter)
+        monkeypatch.setattr(chart_images, "KALEIDO_START_TIMEOUT_SECONDS", 1.0)
+        monkeypatch.setattr(chart_images, "KALEIDO_STOP_TIMEOUT_SECONDS", 1.0)
+
+        fig = MagicMock(spec=go.Figure)
+        fig.to_image.return_value = b"\x89PNGfallback-after-thread-crash"
+
+        t0 = time.monotonic()
+        with patch.object(chart_images, "_kaleido_available", return_value=True):
+            with chart_images.chart_render_session():
+                # Server must have been torn down cleanly so per-figure fallback does not hit a dead server.
+                assert not kaleido._global_server.is_running()
+                uri = chart_images.figure_to_data_uri(fig)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.0, f"chart_render_session hung for {elapsed:.2f}s"
+        assert uri is not None and uri.startswith("data:image/png;base64,")
+        fig.to_image.assert_called_once()
+
+    def test_server_startup_hang_times_out_and_falls_back(self, monkeypatch):
+        """If Kaleido.__aenter__ hangs forever in the server thread, startup times out cleanly and falls back."""
+        import asyncio
+        import time
+
+        import kaleido
+        from kaleido.kaleido import Kaleido
+
+        async def _hang_aenter(self):
+            # Exceeds both start and stop timeouts (0.2s each), then returns cleanly
+            # so the server thread consumes the queued stop sentinel without raising.
+            await asyncio.sleep(0.6)
+            return self
+
+        async def _noop_aexit(self, *exc_info):
+            return None
+
+        async def _noop_calc(self, *args, **kwargs):
+            return b""
+
+        monkeypatch.setattr(Kaleido, "__aenter__", _hang_aenter)
+        monkeypatch.setattr(Kaleido, "__aexit__", _noop_aexit)
+        monkeypatch.setattr(Kaleido, "calc_fig", _noop_calc)
+        monkeypatch.setattr(chart_images, "KALEIDO_START_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr(chart_images, "KALEIDO_STOP_TIMEOUT_SECONDS", 0.2)
+
+        fig = MagicMock(spec=go.Figure)
+        fig.to_image.return_value = b"\x89PNGfallback-after-hang"
+
+        t0 = time.monotonic()
+        with patch.object(chart_images, "_kaleido_available", return_value=True):
+            with chart_images.chart_render_session():
+                assert not kaleido._global_server.is_running()
+                uri = chart_images.figure_to_data_uri(fig)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.0, f"startup hang was not bounded ({elapsed:.2f}s)"
+        assert uri is not None and uri.startswith("data:image/png;base64,")
+        fig.to_image.assert_called_once()
+
+    def test_per_call_render_timeout_returns_none_and_tears_down_server(self, monkeypatch):
+        """A hung render call inside an active session times out instead of hanging the request."""
+        import threading
+        import time
+
+        import kaleido
+
+        monkeypatch.setattr(chart_images, "KALEIDO_RENDER_TIMEOUT_SECONDS", 0.15)
+        monkeypatch.setattr(chart_images, "KALEIDO_STOP_TIMEOUT_SECONDS", 0.2)
+        unblock = threading.Event()
+
+        class _HungFigure:
+            def to_image(self, **kwargs) -> bytes:
+                unblock.wait(timeout=5)
+                return b"\x89PNGnever"
+
+        t0 = time.monotonic()
+        try:
+            with (
+                patch.object(chart_images, "_kaleido_available", return_value=True),
+                patch.object(kaleido, "start_sync_server"),
+                patch.object(kaleido, "stop_sync_server") as stop_mock,
+            ):
+                with chart_images.chart_render_session():
+                    uri = chart_images.figure_to_data_uri(_HungFigure())
+        finally:
+            unblock.set()
+        elapsed = time.monotonic() - t0
+
+        assert uri is None
+        assert elapsed < 1.5, f"per-call render hung for {elapsed:.2f}s"
         stop_mock.assert_called_once()

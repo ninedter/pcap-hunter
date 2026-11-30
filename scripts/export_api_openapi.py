@@ -33,6 +33,14 @@ _TAG_LABELS = {
     "agent administration": "Agent Administration",
     "agents": "Case-Scoped Agents",
 }
+_TAG_AUTH = {
+    "health": "none",
+    "ingress": "`full`",
+    "egress": "`feed` or `full`",
+    "admin": "`full`",
+    "agent administration": "`full`",
+    "agents": "case-scoped agent (`pha_`)",
+}
 
 
 class _DummyKeyRepo:
@@ -247,20 +255,24 @@ def render_markdown_reference(schema: dict[str, Any] | None = None) -> str:
     lines: list[str] = [
         f"> **Generated from `app.api.app:create_app`** (API `{api_version}`, OpenAPI `{openapi_version}`; "
         "snapshot: [`docs/api/openapi.json`](api/openapi.json)). "
-        "Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`.",
+        "Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. "
+        "Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, "
+        "rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, "
+        "`409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json`.",
         "",
         "### OpenAPI Route Index",
         "",
-        "| Group | Method | Path | Summary | Status Codes |",
-        "|-------|--------|------|---------|--------------|",
+        "| Group | Method | Path | Auth | Summary | Schema-Declared Statuses |",
+        "|-------|--------|------|------|---------|--------------------------|",
     ]
 
     for tag in ordered_tags:
         label = _TAG_LABELS.get(tag.lower(), tag)
+        auth = _TAG_AUTH.get(tag.lower(), "see route docs")
         for method, path, op in grouped[tag]:
             summary = _escape_cell(op.get("summary") or "")
             codes = ", ".join(f"`{code}`" for code in sorted(op.get("responses") or {}))
-            lines.append(f"| {_escape_cell(label)} | `{method}` | `{path}` | {summary} | {codes} |")
+            lines.append(f"| {_escape_cell(label)} | `{method}` | `{path}` | {auth} | {summary} | {codes} |")
 
     lines.extend(["", "### OpenAPI Operations", ""])
 
@@ -358,7 +370,7 @@ def render_markdown_reference(schema: dict[str, Any] | None = None) -> str:
                     f"`{code}` ({_escape_cell(resp.get('description') or '')}: {_format_response_schema(resp)})"
                     for code, resp in sorted(responses.items())
                 ]
-                lines.append("Responses: " + "; ".join(resp_parts) + ".")
+                lines.append("Schema-declared responses: " + "; ".join(resp_parts) + ".")
                 lines.append("")
 
     if schemas:

@@ -113,6 +113,96 @@ def test_cli_main_returns_nonzero_on_broken_links(tmp_path: Path, capsys):
     assert "missing.md" in capsys.readouterr().err
 
 
+def test_empty_repository_fails_instead_of_passing_vacuously(tmp_path: Path, capsys):
+    assert checker.collect_doc_files(tmp_path) == []
+    assert checker.main(["--root", str(tmp_path)]) == 1
+    assert "no markdown" in capsys.readouterr().err.lower()
+
+
+def test_multiline_destinations_and_nested_badges_are_checked(tmp_path: Path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "target.md").write_text("# Target\n\n## Present\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Home\n\n"
+        "[Missing](\nmissing.md)\n\n"
+        "[![Badge](https://img.shields.io/badge/v-1-blue.svg)](\ndocs/missing-badge.md)\n\n"
+        "[Multi-line\nlabel](docs/missing-label.md)\n\n"
+        "[Valid](\ndocs/target.md#present)\n",
+        encoding="utf-8",
+    )
+
+    broken = checker.check_repository(tmp_path)
+    targets = {item.target for item in broken}
+
+    assert targets == {
+        "missing.md",
+        "docs/missing-badge.md",
+        "docs/missing-label.md",
+    }
+
+
+def test_html_anchors_inside_inline_code_fences_and_comments_are_ignored(tmp_path: Path):
+    (tmp_path / "README.md").write_text(
+        "# Home\n\n"
+        'Inline code example: `<a id="安裝"></a>` and `<a name="inline-name"></a>`.\n\n'
+        "```html\n"
+        '<a id="fenced-id"></a>\n'
+        "```\n\n"
+        '<!-- <a id="commented-id"></a> -->\n'
+        '<!--\n<a id="multiline-comment-id"></a>\n-->\n\n'
+        '<a id="real-anchor"></a>\n\n'
+        "- [CJK fake](#安裝)\n"
+        "- [Inline name fake](#inline-name)\n"
+        "- [Fenced fake](#fenced-id)\n"
+        "- [Comment fake](#commented-id)\n"
+        "- [Multiline comment fake](#multiline-comment-id)\n"
+        "- [Real ok](#real-anchor)\n",
+        encoding="utf-8",
+    )
+
+    broken = checker.check_repository(tmp_path)
+    targets = {item.target for item in broken}
+
+    assert targets == {
+        "#安裝",
+        "#inline-name",
+        "#fenced-id",
+        "#commented-id",
+        "#multiline-comment-id",
+    }
+
+
 def test_repository_documentation_has_no_broken_links():
+    doc_files = checker.collect_doc_files(checker.REPO_ROOT)
+    rel_paths = {path.relative_to(checker.REPO_ROOT).as_posix() for path in doc_files}
+    assert {
+        "README.md",
+        "CHANGELOG.md",
+        "docs/API.md",
+        "docs/en/workbench-manual.md",
+        "docs/zh-TW/workbench-manual.md",
+        "docs/zh-TW/README.md",
+    }.issubset(rel_paths)
+
     broken = checker.check_repository(checker.REPO_ROOT)
     assert broken == [], "\n".join(checker.format_broken_link(item, checker.REPO_ROOT) for item in broken)
+
+
+def test_docker_test_stage_and_dockerignore_expose_doc_and_openapi_inputs():
+    dockerignore_lines = [
+        line.strip()
+        for line in (checker.REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert "docs/" not in dockerignore_lines
+    assert "!docs/**/*.md" in dockerignore_lines
+    assert "!docs/api/openapi.json" in dockerignore_lines
+    assert "!docs/api/ui-openapi.json" in dockerignore_lines
+    assert "!docs/images/workbench-v3/*.png" in dockerignore_lines
+
+    dockerfile = (checker.REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    _, _, test_stage = dockerfile.partition("FROM runtime AS test")
+    assert "README.md" in test_stage
+    assert "CHANGELOG.md" in test_stage
+    assert "LICENSE" in test_stage
+    assert "docs/" in test_stage

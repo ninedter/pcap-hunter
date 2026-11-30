@@ -135,21 +135,23 @@ Authorization: Bearer <token>
 |----------|--------|-------------|------------|
 | 1 | Environment variable (main) | Any string | `PCAP_HUNTER_API_KEY=...` |
 | 2 | Environment variable (feed) | Any string | `PCAP_HUNTER_FEED_KEY=...` |
-| 3 | Database-backed keys | `phk_` prefix + 32 hex chars | Created via admin endpoints (or the legacy Streamlit UI) |
+| 3 | Database-backed integration keys | `phk_` prefix + 32 hex chars | Created via admin endpoints (`POST /api/v1/admin/keys`) or legacy Streamlit UI |
+| — | Case-scoped agent credentials (`/api/v1/agent/*` only) | `pha_` prefix | Created via `POST /api/v1/admin/agents` or **Settings → Agent access** |
 
-Environment-variable keys are checked first using constant-time comparison (no database query). If neither matches, the token is SHA-256 hashed and looked up in the key database. Expired and revoked DB keys fail with the same `invalid_key` error as unknown tokens — callers deliberately cannot distinguish key states.
+Environment-variable keys are checked first using constant-time comparison (no database query). If neither matches, integration routes SHA-256 hash the token and look it up in the API key database. Expired and revoked DB keys fail with the same `invalid_key` error as unknown tokens — callers deliberately cannot distinguish key states. Case-scoped agent routes under `/api/v1/agent/*` authenticate exclusively against the agent credential registry (`pha_` tokens) rather than `full` or `feed` API keys.
 
-### Scopes
+### Credential Scopes & Access
 
-| Scope | Access | Typical Use |
-|-------|--------|-------------|
-| `full` | All endpoints | SOAR integrations, admin scripts |
-| `feed` | IOC feed endpoints only (`/api/v1/iocs.*`) | SIEM pull agents, threat intel platforms |
+| Credential / Scope | Access | Typical Use |
+|--------------------|--------|-------------|
+| `full` | Ingress (`/api/v1/pcaps`, `/api/v1/jobs/*`, `/api/v1/cases/*`), Egress (`/api/v1/iocs.*`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`). **Not** accepted on `/api/v1/agent/*` routes. | SOAR integrations, admin scripts, provisioning agent grants |
+| `feed` | Egress IOC feed endpoints only (`/api/v1/iocs.json`, `/api/v1/iocs.csv`, `/api/v1/iocs.stix`, `/api/v1/iocs/stix`) | SIEM pull agents, threat intel platforms |
+| Case-scoped agent (`pha_`) | `/api/v1/agent/*` routes only, restricted to the grant's allowed `case_ids`, `permissions`, expiry, and request/submission budgets. Cannot administer keys, change settings, delete cases, or call non-agent `/api/v1/*` routes. | Threat-hunting agents and local stdio MCP adapter |
 
 - `PCAP_HUNTER_API_KEY` grants `full` scope.
 - `PCAP_HUNTER_FEED_KEY` grants `feed` scope.
-- Database keys carry their scope in the key record.
-- `full` implies `feed` — a full-scope key can pull the IOC feed.
+- Database-backed `phk_` keys carry their scope (`full` or `feed`) in the key record.
+- `full` implies `feed` — a full-scope key can pull the IOC feed, but cannot act as a case-scoped agent credential on `/api/v1/agent/*`.
 
 ### Startup Requirement
 
@@ -236,51 +238,58 @@ Two related paths exist:
 
 ## Endpoints Reference
 
+### Authentication & Runtime Error Contract
+
+The generated OpenAPI tables below list **schema-declared** FastAPI responses only. Runtime middleware, dependencies, and handlers enforce additional authentication and error responses across every route group:
+
+- **Credential requirements:** `/healthz`, `/readyz`, `/docs`, `/redoc`, and `/api/v1/openapi.json` are unauthenticated; Ingress (`/api/v1/pcaps`, `/api/v1/jobs/*`, `/api/v1/cases/*`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`) require a **`full`**-scope API key; Egress IOC feeds (`/api/v1/iocs.*`, `/api/v1/iocs/stix`) accept **`feed`** or **`full`**; and `/api/v1/agent/*` routes require a **case-scoped agent credential (`pha_`)** with matching case access and permission.
+- **Runtime status codes outside the OpenAPI schema:** callers must handle `401` (missing/invalid/expired/revoked credential), `403` (insufficient scope or agent permission/case restriction), `404` (unknown case, job, analysis, or key), `409` (for example `DELETE /api/v1/cases/{case_id}` returning `case_has_running_job` while a job is actively running), `413`/`415` (upload limits or non-PCAP magic bytes), `429` (rate limit exceeded with `Retry-After`), and `503` (queue full or fail-closed agent audit unavailable). Every error is returned as RFC 7807 `application/problem+json` — see [Error Handling](#error-handling).
+
 <!-- BEGIN GENERATED OPENAPI REFERENCE -->
 
-> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`.
+> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json`.
 
 ### OpenAPI Route Index
 
-| Group | Method | Path | Summary | Status Codes |
-|-------|--------|------|---------|--------------|
-| Health | `GET` | `/healthz` | Healthz | `200` |
-| Health | `GET` | `/readyz` | Readyz | `200` |
-| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}` | Get Case | `200`, `422` |
-| Ingress (PCAPs, Jobs & Cases) | `DELETE` | `/api/v1/cases/{case_id}` | Delete Case | `204`, `422` |
-| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}/report.pdf` | Get Case Report | `200`, `422` |
-| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}` | Get Job | `200`, `422` |
-| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}/result` | Get Job Result | `200`, `422` |
-| Ingress (PCAPs, Jobs & Cases) | `POST` | `/api/v1/pcaps` | Submit Pcap | `202`, `422` |
-| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.csv` | Iocs Csv | `200`, `422` |
-| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.json` | Iocs Json | `200`, `422` |
-| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.stix` | Iocs Stix | `200`, `422` |
-| Egress (IOC Feeds) | `GET` | `/api/v1/iocs/stix` | Iocs Stix | `200`, `422` |
-| Admin (API Keys) | `GET` | `/api/v1/admin/keys` | List Keys | `200`, `422` |
-| Admin (API Keys) | `POST` | `/api/v1/admin/keys` | Create Key | `201`, `422` |
-| Admin (API Keys) | `GET` | `/api/v1/admin/keys/{key_id}` | Get Key | `200`, `422` |
-| Admin (API Keys) | `PATCH` | `/api/v1/admin/keys/{key_id}` | Update Key | `200`, `422` |
-| Admin (API Keys) | `DELETE` | `/api/v1/admin/keys/{key_id}` | Revoke Key | `200`, `422` |
-| Admin (API Keys) | `GET` | `/api/v1/admin/keys/{key_id}/usage` | Get Key Usage | `200`, `422` |
-| Admin (API Keys) | `GET` | `/api/v1/admin/usage/summary` | Get Usage Summary | `200`, `422` |
-| Agent Administration | `GET` | `/api/v1/admin/agents` | Admin List | `200`, `422` |
-| Agent Administration | `POST` | `/api/v1/admin/agents` | Admin Create | `201`, `422` |
-| Agent Administration | `DELETE` | `/api/v1/admin/agents/{actor_id}` | Admin Revoke | `204`, `422` |
-| Agent Administration | `GET` | `/api/v1/admin/agents/{actor_id}/audit` | Admin Audit | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/agent/capabilities` | Capabilities | `200`, `422` |
-| Case-Scoped Agents | `POST` | `/api/v1/agent/captures` | Submit | `202`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/agent/cases` | List Cases | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/agent/cases/{case_id}` | Summary | `200`, `422` |
-| Case-Scoped Agents | `POST` | `/api/v1/agent/cases/{case_id}/drafts` | Append Draft | `201`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/agent/cases/{case_id}/report.pdf` | Report | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/agent/jobs/{job_id}` | Job Status | `200`, `422` |
-| Case-Scoped Agents | `POST` | `/api/v1/agent/jobs/{job_id}/cancel` | Cancel | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/evidence` | Evidence | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/evidence/{evidence_id}` | Detail | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/flows` | Flows | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/indicator` | Indicator | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/manifest` | Manifest | `200`, `422` |
-| Case-Scoped Agents | `GET` | `/api/v1/cases/{case_id}/analyses` | Analyses | `200`, `422` |
+| Group | Method | Path | Auth | Summary | Schema-Declared Statuses |
+|-------|--------|------|------|---------|--------------------------|
+| Health | `GET` | `/healthz` | none | Healthz | `200` |
+| Health | `GET` | `/readyz` | none | Readyz | `200` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}` | `full` | Get Case | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `DELETE` | `/api/v1/cases/{case_id}` | `full` | Delete Case | `204`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/cases/{case_id}/report.pdf` | `full` | Get Case Report | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}` | `full` | Get Job | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `GET` | `/api/v1/jobs/{job_id}/result` | `full` | Get Job Result | `200`, `422` |
+| Ingress (PCAPs, Jobs & Cases) | `POST` | `/api/v1/pcaps` | `full` | Submit Pcap | `202`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.csv` | `feed` or `full` | Iocs Csv | `200`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.json` | `feed` or `full` | Iocs Json | `200`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs.stix` | `feed` or `full` | Iocs Stix | `200`, `422` |
+| Egress (IOC Feeds) | `GET` | `/api/v1/iocs/stix` | `feed` or `full` | Iocs Stix | `200`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/keys` | `full` | List Keys | `200`, `422` |
+| Admin (API Keys) | `POST` | `/api/v1/admin/keys` | `full` | Create Key | `201`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/keys/{key_id}` | `full` | Get Key | `200`, `422` |
+| Admin (API Keys) | `PATCH` | `/api/v1/admin/keys/{key_id}` | `full` | Update Key | `200`, `422` |
+| Admin (API Keys) | `DELETE` | `/api/v1/admin/keys/{key_id}` | `full` | Revoke Key | `200`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/keys/{key_id}/usage` | `full` | Get Key Usage | `200`, `422` |
+| Admin (API Keys) | `GET` | `/api/v1/admin/usage/summary` | `full` | Get Usage Summary | `200`, `422` |
+| Agent Administration | `GET` | `/api/v1/admin/agents` | `full` | Admin List | `200`, `422` |
+| Agent Administration | `POST` | `/api/v1/admin/agents` | `full` | Admin Create | `201`, `422` |
+| Agent Administration | `DELETE` | `/api/v1/admin/agents/{actor_id}` | `full` | Admin Revoke | `204`, `422` |
+| Agent Administration | `GET` | `/api/v1/admin/agents/{actor_id}/audit` | `full` | Admin Audit | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/capabilities` | case-scoped agent (`pha_`) | Capabilities | `200`, `422` |
+| Case-Scoped Agents | `POST` | `/api/v1/agent/captures` | case-scoped agent (`pha_`) | Submit | `202`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/cases` | case-scoped agent (`pha_`) | List Cases | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/cases/{case_id}` | case-scoped agent (`pha_`) | Summary | `200`, `422` |
+| Case-Scoped Agents | `POST` | `/api/v1/agent/cases/{case_id}/drafts` | case-scoped agent (`pha_`) | Append Draft | `201`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/cases/{case_id}/report.pdf` | case-scoped agent (`pha_`) | Report | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/agent/jobs/{job_id}` | case-scoped agent (`pha_`) | Job Status | `200`, `422` |
+| Case-Scoped Agents | `POST` | `/api/v1/agent/jobs/{job_id}/cancel` | case-scoped agent (`pha_`) | Cancel | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/evidence` | case-scoped agent (`pha_`) | Evidence | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/evidence/{evidence_id}` | case-scoped agent (`pha_`) | Detail | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/flows` | case-scoped agent (`pha_`) | Flows | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/indicator` | case-scoped agent (`pha_`) | Indicator | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/analyses/{analysis_id}/manifest` | case-scoped agent (`pha_`) | Manifest | `200`, `422` |
+| Case-Scoped Agents | `GET` | `/api/v1/cases/{case_id}/analyses` | case-scoped agent (`pha_`) | Analyses | `200`, `422` |
 
 ### OpenAPI Operations
 
@@ -288,11 +297,11 @@ Two related paths exist:
 
 **`GET /healthz`** — Healthz
 
-Responses: `200` (Successful Response: `application/json` (object)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)).
 
 **`GET /readyz`** — Readyz
 
-Responses: `200` (Successful Response: `application/json` (object)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)).
 
 #### Ingress (PCAPs, Jobs & Cases) (OpenAPI)
 
@@ -303,7 +312,7 @@ Responses: `200` (Successful Response: `application/json` (object)).
 | `case_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`DELETE /api/v1/cases/{case_id}`** — Delete Case
 
@@ -312,7 +321,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `case_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `204` (Successful Response: —); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `204` (Successful Response: —); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/cases/{case_id}/report.pdf`** — Get Case Report
 
@@ -321,7 +330,7 @@ Responses: `204` (Successful Response: —); `422` (Validation Error: `applicati
 | `case_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/jobs/{job_id}`** — Get Job
 
@@ -330,7 +339,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `job_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json` (`JobStatusResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (`JobStatusResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/jobs/{job_id}/result`** — Get Job Result
 
@@ -339,7 +348,7 @@ Responses: `200` (Successful Response: `application/json` (`JobStatusResponse`))
 | `job_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`POST /api/v1/pcaps`** — Submit Pcap
 
@@ -359,7 +368,7 @@ Request body (required): `multipart/form-data`
 | `severity_hint` | string | no | — | — |
 | `tags` | string | no | — | — |
 
-Responses: `202` (Successful Response: `application/json` (`PcapSubmissionResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `202` (Successful Response: `application/json` (`PcapSubmissionResponse`)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 #### Egress (IOC Feeds) (OpenAPI)
 
@@ -376,7 +385,7 @@ Responses: `202` (Successful Response: `application/json` (`PcapSubmissionRespon
 | `cursor` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/iocs.json`** — Iocs Json
 
@@ -391,7 +400,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `cursor` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/iocs.stix`** — Iocs Stix
 
@@ -408,7 +417,7 @@ STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). P
 | `cursor` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/iocs/stix`** — Iocs Stix
 
@@ -425,7 +434,7 @@ STIX 2.1 indicator bundle of the IOC feed. Timestamps are STIX UTC (``...Z``). P
 | `cursor` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 #### Admin (API Keys) (OpenAPI)
 
@@ -438,7 +447,7 @@ List all API keys (no raw key or hash exposed).
 | `include_revoked` | `query` | boolean | no | `false` | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json` (array[object])); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (array[object])); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`POST /api/v1/admin/keys`** — Create Key
 
@@ -450,7 +459,7 @@ Create a new API key. The raw key is only shown once in the response.
 
 Request body (required): `application/json` — schema `CreateKeyRequest`.
 
-Responses: `201` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `201` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/admin/keys/{key_id}`** — Get Key
 
@@ -461,7 +470,7 @@ Get details for a single API key.
 | `key_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`PATCH /api/v1/admin/keys/{key_id}`** — Update Key
 
@@ -474,7 +483,7 @@ Partially update an API key's mutable fields.
 
 Request body (required): `application/json` — schema `UpdateKeyRequest`.
 
-Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`DELETE /api/v1/admin/keys/{key_id}`** — Revoke Key
 
@@ -485,7 +494,7 @@ Revoke an API key (soft delete) and clear its rate limit state.
 | `key_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/admin/keys/{key_id}/usage`** — Get Key Usage
 
@@ -497,7 +506,7 @@ Get daily usage history for a single API key.
 | `days` | `query` | integer | no | `30` | range: 1..365 |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/admin/usage/summary`** — Get Usage Summary
 
@@ -508,7 +517,7 @@ Get aggregated daily usage across all API keys.
 | `days` | `query` | integer | no | `30` | range: 1..365 |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json` (object)); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 #### Agent Administration (OpenAPI)
 
@@ -518,7 +527,7 @@ Responses: `200` (Successful Response: `application/json` (object)); `422` (Vali
 |-----------|----|------|----------|---------|-------|
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`POST /api/v1/admin/agents`** — Admin Create
 
@@ -528,7 +537,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 
 Request body (required): `application/json` — schema `CreateAgent`.
 
-Responses: `201` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `201` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`DELETE /api/v1/admin/agents/{actor_id}`** — Admin Revoke
 
@@ -537,7 +546,7 @@ Responses: `201` (Successful Response: `application/json`); `422` (Validation Er
 | `actor_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `204` (Successful Response: —); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `204` (Successful Response: —); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/admin/agents/{actor_id}/audit`** — Admin Audit
 
@@ -547,7 +556,7 @@ Responses: `204` (Successful Response: —); `422` (Validation Error: `applicati
 | `limit` | `query` | integer | no | `100` | range: 1..500 |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 #### Case-Scoped Agents (OpenAPI)
 
@@ -557,7 +566,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 |-----------|----|------|----------|---------|-------|
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`POST /api/v1/agent/captures`** — Submit
 
@@ -567,7 +576,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 
 Request body (required): `multipart/form-data` — schema `Body_submit_api_v1_agent_captures_post`.
 
-Responses: `202` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `202` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/agent/cases`** — List Cases
 
@@ -575,7 +584,7 @@ Responses: `202` (Successful Response: `application/json`); `422` (Validation Er
 |-----------|----|------|----------|---------|-------|
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/agent/cases/{case_id}`** — Summary
 
@@ -584,7 +593,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `case_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`POST /api/v1/agent/cases/{case_id}/drafts`** — Append Draft
 
@@ -595,7 +604,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 
 Request body (required): `application/json` — schema `Draft`.
 
-Responses: `201` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `201` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/agent/cases/{case_id}/report.pdf`** — Report
 
@@ -604,7 +613,7 @@ Responses: `201` (Successful Response: `application/json`); `422` (Validation Er
 | `case_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/agent/jobs/{job_id}`** — Job Status
 
@@ -613,7 +622,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `job_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`POST /api/v1/agent/jobs/{job_id}/cancel`** — Cancel
 
@@ -622,7 +631,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `job_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/analyses/{analysis_id}/evidence`** — Evidence
 
@@ -641,7 +650,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `end` | `query` | string (nullable) | no | — | maxLength: 40 |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`** — Detail
 
@@ -652,7 +661,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `snapshot_id` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/analyses/{analysis_id}/flows`** — Flows
 
@@ -671,7 +680,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `end` | `query` | string (nullable) | no | — | maxLength: 40 |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/analyses/{analysis_id}/indicator`** — Indicator
 
@@ -682,7 +691,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `snapshot_id` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/analyses/{analysis_id}/manifest`** — Manifest
 
@@ -692,7 +701,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `snapshot_id` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 **`GET /api/v1/cases/{case_id}/analyses`** — Analyses
 
@@ -701,7 +710,7 @@ Responses: `200` (Successful Response: `application/json`); `422` (Validation Er
 | `case_id` | `path` | string | yes | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
+Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 ### OpenAPI Component Schemas
 

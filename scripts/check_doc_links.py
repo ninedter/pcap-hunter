@@ -17,8 +17,8 @@ DEFAULT_EXCLUDED_DIRS = ("docs/reviews",)
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _HTML_ANCHOR_RE = re.compile(r"""<[^>]+?\b(?:id|name)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
-_REF_DEF_RE = re.compile(r"""^[ \t]{0,3}\[([^\]]+)\]:[ \t]*(<[^>]+>|[^\s]+)""")
-_INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_REF_DEF_RE = re.compile(r"""^[ \t]{0,3}\[([^\]]+)\]:[ \t]*(?:\n[ \t]*)?(<[^>]+>|[^\s]+)""", re.MULTILINE)
 _MD_LINK_IN_HEADING_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
@@ -32,6 +32,11 @@ class BrokenLink:
     line: int
     target: str
     reason: str
+
+
+def _blank_preserving_newlines(text: str) -> str:
+    """Replace every non-newline character with a space so line numbers remain exact."""
+    return "".join("\n" if ch == "\n" else " " for ch in text)
 
 
 def _strip_heading_markup(heading: str) -> str:
@@ -59,36 +64,92 @@ def github_slugify(heading: str) -> str:
     return "".join(out)
 
 
-def _iter_non_fenced_lines(markdown: str):
-    """Yield (1-based line_no, line) tuples outside fenced code blocks."""
+def _mask_fenced_blocks(markdown: str) -> str:
+    """Mask fenced code blocks with spaces while preserving line structure."""
     in_fence = False
     fence_char = ""
     fence_len = 0
+    out_lines: list[str] = []
 
-    for line_no, line in enumerate(markdown.splitlines(), start=1):
-        match = _FENCE_RE.match(line)
+    for line in markdown.splitlines(keepends=True):
+        stripped_end = line.rstrip("\r\n")
+        match = _FENCE_RE.match(stripped_end)
         if match:
             marker = match.group(1)
             if not in_fence:
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
+                out_lines.append(_blank_preserving_newlines(line))
                 continue
-            if marker[0] == fence_char and len(marker) >= fence_len and line[match.end() :].strip() == "":
+            if marker[0] == fence_char and len(marker) >= fence_len and stripped_end[match.end() :].strip() == "":
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
+                out_lines.append(_blank_preserving_newlines(line))
                 continue
-        if not in_fence:
-            yield line_no, line
+        if in_fence:
+            out_lines.append(_blank_preserving_newlines(line))
+        else:
+            out_lines.append(line)
+
+    return "".join(out_lines)
+
+
+def _mask_inline_code_spans(text: str) -> str:
+    """Mask Markdown backtick code spans with spaces while preserving newlines."""
+    chars = list(text)
+    n = len(chars)
+    i = 0
+    while i < n:
+        if chars[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if chars[i] == "`":
+            run_start = i
+            while i < n and chars[i] == "`":
+                i += 1
+            tick_len = i - run_start
+            # Find matching closing run of exact length tick_len
+            j = i
+            close_end = -1
+            while j < n:
+                if chars[j] == "`":
+                    c_start = j
+                    while j < n and chars[j] == "`":
+                        j += 1
+                    if j - c_start == tick_len:
+                        close_end = j
+                        break
+                else:
+                    j += 1
+            if close_end != -1:
+                for k in range(run_start, close_end):
+                    if chars[k] != "\n":
+                        chars[k] = " "
+                i = close_end
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _mask_non_prose(markdown: str) -> str:
+    """Mask fenced blocks, inline code spans, and HTML comments while preserving newlines."""
+    masked = _mask_fenced_blocks(markdown)
+    masked = _mask_inline_code_spans(masked)
+    masked = _HTML_COMMENT_RE.sub(lambda m: _blank_preserving_newlines(m.group(0)), masked)
+    return masked
 
 
 def extract_anchors(markdown: str) -> set[str]:
-    """Extract GitHub heading slugs and explicit HTML id/name anchors from Markdown."""
+    """Extract GitHub heading slugs and explicit HTML id/name anchors outside code and comments."""
     anchors: set[str] = set()
     counts: dict[str, int] = {}
 
-    for _, line in _iter_non_fenced_lines(markdown):
+    # Headings keep inline code text (e.g. ### `POST /api/v1/pcaps`), so scan after
+    # masking fenced blocks and HTML comments only.
+    no_fences = _HTML_COMMENT_RE.sub(lambda m: _blank_preserving_newlines(m.group(0)), _mask_fenced_blocks(markdown))
+    for line in no_fences.splitlines():
         heading_match = _HEADING_RE.match(line)
         if heading_match:
             base = github_slugify(heading_match.group(2))
@@ -97,37 +158,35 @@ def extract_anchors(markdown: str) -> set[str]:
                 slug = base if seen == 0 else f"{base}-{seen}"
                 counts[base] = seen + 1
                 anchors.add(slug)
-        for html_match in _HTML_ANCHOR_RE.finditer(line):
-            anchors.add(html_match.group(1).strip())
+
+    # HTML anchors must NOT come from inline code, fenced blocks, or HTML comments.
+    prose_only = _mask_non_prose(markdown)
+    for html_match in _HTML_ANCHOR_RE.finditer(prose_only):
+        anchors.add(html_match.group(1).strip())
 
     return anchors
 
 
-def _mask_inline_code(line: str) -> str:
-    """Replace inline code spans with spaces so links inside backticks are ignored."""
-    return _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), line)
-
-
-def _parse_link_destination(line: str, open_paren_idx: int) -> tuple[str, int] | None:
-    """Parse a Markdown inline link destination starting at '(' and return (target, close_idx)."""
-    n = len(line)
+def _parse_link_destination(text: str, open_paren_idx: int) -> tuple[str, int] | None:
+    """Parse a Markdown inline link destination starting at '(' (including across newlines)."""
+    n = len(text)
     i = open_paren_idx + 1
-    while i < n and line[i] in " \t":
+    while i < n and text[i] in " \t\r\n":
         i += 1
     if i >= n:
         return None
 
-    if line[i] == "<":
-        end_angle = line.find(">", i + 1)
-        if end_angle == -1:
+    if text[i] == "<":
+        end_angle = text.find(">", i + 1)
+        if end_angle == -1 or "\n" in text[i + 1 : end_angle]:
             return None
-        target = line[i + 1 : end_angle].strip()
+        target = text[i + 1 : end_angle].strip()
         j = end_angle + 1
     else:
         start = i
         depth = 0
         while i < n:
-            ch = line[i]
+            ch = text[i]
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
@@ -137,44 +196,49 @@ def _parse_link_destination(line: str, open_paren_idx: int) -> tuple[str, int] |
                 if depth == 0:
                     break
                 depth -= 1
-            elif ch in " \t":
+            elif ch in " \t\r\n":
                 break
             i += 1
-        target = line[start:i].strip()
+        target = text[start:i].strip()
         j = i
 
-    while j < n and line[j] in " \t":
+    while j < n and text[j] in " \t\r\n":
         j += 1
 
     # Skip an optional quoted title ("..." or '...') before the closing ')'
-    if j < n and line[j] in {'"', "'"}:
-        quote = line[j]
+    if j < n and text[j] in {'"', "'"}:
+        quote = text[j]
         j += 1
         while j < n:
-            if line[j] == "\\" and j + 1 < n:
+            if text[j] == "\\" and j + 1 < n:
                 j += 2
                 continue
-            if line[j] == quote:
+            if text[j] == quote:
                 j += 1
                 break
             j += 1
-        while j < n and line[j] in " \t":
+        while j < n and text[j] in " \t\r\n":
             j += 1
 
-    if j < n and line[j] == ")" and target:
+    if j < n and text[j] == ")" and target:
         return target, j
     return None
 
 
-def _extract_inline_links(line: str) -> list[str]:
-    """Extract all inline Markdown link/image destinations from a single line, including nested badges."""
-    targets: list[str] = []
+def _extract_inline_links(text: str) -> list[tuple[int, str]]:
+    """Extract all inline Markdown link/image destinations with 1-based line numbers."""
+    links: list[tuple[int, str]] = []
     bracket_stack: list[int] = []
-    n = len(line)
+    n = len(text)
     i = 0
     while i < n:
-        ch = line[i]
+        ch = text[i]
         if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        # A blank line ends a paragraph, so unclosed '[' brackets never cross paragraphs.
+        if ch == "\n" and i + 1 < n and text[i + 1] == "\n":
+            bracket_stack.clear()
             i += 2
             continue
         if ch == "[":
@@ -183,31 +247,32 @@ def _extract_inline_links(line: str) -> list[str]:
             continue
         if ch == "]" and bracket_stack:
             bracket_stack.pop()
-            if i + 1 < n and line[i + 1] == "(":
-                parsed = _parse_link_destination(line, i + 1)
+            if i + 1 < n and text[i + 1] == "(":
+                parsed = _parse_link_destination(text, i + 1)
                 if parsed is not None:
                     target, close_idx = parsed
-                    targets.append(target)
+                    line_no = text.count("\n", 0, i) + 1
+                    links.append((line_no, target))
                     i = close_idx + 1
                     continue
         i += 1
-    return targets
+    return links
 
 
 def extract_links(markdown: str) -> list[tuple[int, str]]:
     """Extract (line_no, raw_target) pairs for inline and reference Markdown links."""
+    prose = _mask_non_prose(markdown)
     links: list[tuple[int, str]] = []
-    for line_no, line in _iter_non_fenced_lines(markdown):
-        masked = _mask_inline_code(line)
-        ref_match = _REF_DEF_RE.match(masked)
-        if ref_match:
-            target = ref_match.group(2).strip()
-            if target.startswith("<") and target.endswith(">"):
-                target = target[1:-1].strip()
-            links.append((line_no, target))
-            continue
-        for target in _extract_inline_links(masked):
-            links.append((line_no, target))
+
+    for ref_match in _REF_DEF_RE.finditer(prose):
+        target = ref_match.group(2).strip()
+        if target.startswith("<") and target.endswith(">"):
+            target = target[1:-1].strip()
+        line_no = prose.count("\n", 0, ref_match.start()) + 1
+        links.append((line_no, target))
+
+    links.extend(_extract_inline_links(prose))
+    links.sort(key=lambda item: item[0])
     return links
 
 
@@ -306,11 +371,16 @@ def format_broken_link(item: BrokenLink, repo_root: Path = REPO_ROOT) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point; exits 1 if any relative documentation link is broken."""
+    """CLI entry point; exits 1 if no docs are found or any relative link is broken."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")
     parser.add_argument("--include-reviews", action="store_true", help="also check docs/reviews/")
     args = parser.parse_args(argv)
+
+    doc_files = collect_doc_files(args.root, include_reviews=args.include_reviews)
+    if not doc_files:
+        sys.stderr.write(f"error: no Markdown documentation files found under {args.root}\n")
+        return 1
 
     broken = check_repository(args.root, include_reviews=args.include_reviews)
     if broken:

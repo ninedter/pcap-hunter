@@ -39,6 +39,9 @@ def test_every_openapi_operation_appears_in_rendered_markdown():
     schema = exporter.build_openapi_schema()
     rendered_md = exporter.render_markdown_reference(schema)
 
+    assert "Schema-Declared Statuses" in rendered_md
+    assert "case-scoped agent (`pha_`)" in rendered_md
+    assert "Schema-declared responses:" in rendered_md
     for path, methods in schema["paths"].items():
         for method in methods:
             if method.lower() in {"get", "post", "put", "patch", "delete"}:

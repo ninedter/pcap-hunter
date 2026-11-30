@@ -146,7 +146,7 @@ Environment-variable keys are checked first using constant-time comparison (no d
 |--------------------|--------|-------------|
 | `full` | Ingress (`POST /api/v1/pcaps`, `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs/{job_id}/result`, `GET`/`DELETE /api/v1/cases/{case_id}`, `GET /api/v1/cases/{case_id}/report.pdf`, `POST /api/v1/analyses/{analysis_id}/lineage-filters`, `POST /api/v1/analyses/{analysis_id}/supporting.zip`), Findings (`GET /api/v1/analyses/{analysis_id}/findings`, `POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`), Egress (`/api/v1/iocs.*`, `/api/v1/iocs/stix`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`). **Not** accepted on case-scoped agent routes (returns `401 invalid_agent_key`). | SOAR integrations, admin scripts, provisioning agent grants |
 | `feed` | Egress IOC feed endpoints only (`GET /api/v1/iocs.json`, `GET /api/v1/iocs.csv`, `GET /api/v1/iocs.stix`, `GET /api/v1/iocs/stix`) | SIEM pull agents, threat intel platforms |
-| Case-scoped agent (`pha_`) | All `/api/v1/agent/*` routes **and** the six case/analysis evidence routes mounted under `/api/v1` (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`), restricted to the grant's allowed `case_ids`, `permissions`, expiry, and request/submission budgets. Cannot administer keys, change settings, delete cases, or call `full`/`feed` integration routes. | Threat-hunting agents and local stdio MCP adapter |
+| Case-scoped agent (`pha_`) | All `/api/v1/agent/*` routes **and** the six case/analysis evidence routes (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`), restricted to the grant's allowed `case_ids`, `permissions`, expiry, and request/submission budgets. Cannot administer keys, change settings, delete cases, or call `full`/`feed` integration routes. | Threat-hunting agents and local stdio MCP adapter |
 
 - `PCAP_HUNTER_API_KEY` grants `full` scope.
 - `PCAP_HUNTER_FEED_KEY` grants `feed` scope.
@@ -155,7 +155,9 @@ Environment-variable keys are checked first using constant-time comparison (no d
 
 ### Startup Requirement
 
-The API **refuses to start** if no authentication source is configured (no env vars and no DB keys). This prevents accidentally running an unauthenticated API.
+Outside agent mode, the API refuses to start unless at least one integration key source is available (`PCAP_HUNTER_API_KEY`, `PCAP_HUNTER_FEED_KEY`, or an active database-backed `phk_` key).
+
+With `PCAP_HUNTER_AGENT_MODE=1`, the API can start without integration keys. Compose enables this mode. Protected integration routes still require a valid key with the appropriate scope, and case-scoped agent routes still require an active `pha_` credential.
 
 Two softer conditions log a **startup warning** instead of refusing to boot:
 
@@ -246,7 +248,7 @@ The generated OpenAPI tables below list **schema-declared** FastAPI responses on
   - **Unauthenticated:** `/healthz`, `/readyz`, `/docs`, `/redoc`, and `/api/v1/openapi.json`.
   - **`full`-scope API key:** Ingress (`POST /api/v1/pcaps`, `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs/{job_id}/result`, `GET`/`DELETE /api/v1/cases/{case_id}`, `GET /api/v1/cases/{case_id}/report.pdf`, `POST /api/v1/analyses/{analysis_id}/lineage-filters`, `POST /api/v1/analyses/{analysis_id}/supporting.zip`), Findings (`GET /api/v1/analyses/{analysis_id}/findings`, `POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`).
   - **`feed` or `full` API key:** Egress IOC feeds (`GET /api/v1/iocs.json`, `GET /api/v1/iocs.csv`, `GET /api/v1/iocs.stix`, `GET /api/v1/iocs/stix`).
-  - **Case-scoped agent credential (`pha_`):** All `/api/v1/agent/*` routes **plus** the six evidence-retrieval routes mounted under `/api/v1` (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`). Passing a `full` or `phk_` key to any of these returns `401 invalid_agent_key`.
+  - **Case-scoped agent credential (`pha_`):** All `/api/v1/agent/*` routes **plus** the six evidence-retrieval routes (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`). Passing a `full` or `phk_` key to any of these returns `401 invalid_agent_key`.
 - **Runtime status codes outside the OpenAPI schema:** callers must handle `401` (missing, invalid, expired, or revoked credential), `403` (insufficient integration-key scope or missing agent permission `agent_permission_denied`), `404` (unknown case, job, analysis, or key — **including** agent requests for a case outside the grant's `case_ids`, which return `404 case_not_found` rather than `403`), `409` (for example `DELETE /api/v1/cases/{case_id}` returning `case_has_running_job` while a job is running, or `idempotency_key_conflict`), `413`/`415` (upload limits, 64 KiB non-multipart body limit, or non-PCAP magic bytes), `429` (rate limit or agent budget exceeded with `Retry-After`), and `503` (queue full or fail-closed `agent_audit_unavailable`).
 - **Error media types:** route exceptions (`HTTPException`), routing errors (`404`/`405`), and validation errors (`422`) are formatted as RFC 7807 `application/problem+json`. Two `AgentBoundaryMiddleware` responses return bare `application/json` `{"detail": ...}` instead: `413 {"detail": "json_request_too_large"}` (triggered on **any** API route for a non-multipart `POST`/`PUT`/`PATCH` body over 64 KiB) and `503 {"detail": "agent_audit_unavailable"}` (fail-closed agent audit write failure, with `Retry-After: 5`) — see [Error Handling](#error-handling).
 
@@ -2196,7 +2198,7 @@ Every response includes an `X-Request-ID` header (a generated UUID hex when you 
 curl -H "X-Request-ID: my-trace-001" ...
 ```
 
-The same ID is echoed in the `request_id` field of every error body and in the server-side audit log line.
+The server-side audit log also records the ID. RFC 7807 errors use `application/problem+json`. Problem documents include the same ID in their `request_id` field. The two bare JSON middleware errors carry it only in the response header.
 
 ---
 
@@ -2220,6 +2222,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_KEY` | (none) | Bootstrap key with `full` scope |
 | `PCAP_HUNTER_FEED_KEY` | (none) | Bootstrap key with `feed` scope |
+| `PCAP_HUNTER_AGENT_MODE` | Unset (`1` in Compose) | Set to `1` to allow startup without integration keys. Protected routes still enforce their credential requirements. |
 
 ### Limits
 

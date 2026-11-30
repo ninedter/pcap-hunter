@@ -1,0 +1,319 @@
+"""The local workbench's documented wire shapes must match real responses."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+from app.analysis.narrator import TimelineEvent
+from app.api.deps import get_repo
+from app.database.models import IOC, Analysis, Case, IOCType, Job, Severity
+from app.database.repository import CaseRepository
+from app.utils.config_manager import SENSITIVE_KEYS, ConfigManager
+from app.web import app as web_app
+from scripts.export_ui_openapi import OUTPUT, render_openapi
+
+
+def _client(monkeypatch, tmp_path):
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    manager = ConfigManager(tmp_path / "settings.json")
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.web.state.get_config_manager", lambda: manager)
+    app = web_app.create_app()
+    app.dependency_overrides[get_repo] = lambda: repo
+    return TestClient(app, base_url="http://localhost"), repo, manager
+
+
+def test_all_workbench_json_success_operations_have_response_schemas():
+    app = web_app.create_app()
+    paths = app.openapi()["paths"]
+    for path, methods in paths.items():
+        if not path.startswith("/api/ui/") and path != "/api/ui/bootstrap":
+            continue
+        for method, operation in methods.items():
+            if method not in {"get", "post", "put", "delete"}:
+                continue
+            for status, response in operation["responses"].items():
+                if not status.startswith("2") or status == "204" or path.endswith("report.pdf"):
+                    continue
+                assert "schema" in response["content"]["application/json"], (method, path, status)
+    for route in app.routes:
+        if isinstance(route, APIRoute) and route.path.startswith("/api/ui/"):
+            if route.path.endswith("report.pdf") or route.status_code == 204:
+                continue
+            assert route.response_model is not None, route.path
+
+
+def test_checked_in_openapi_snapshot_is_current_and_excludes_setting_secrets():
+    from app.contracts.ui import PROVIDER_FLAG_KEYS
+
+    assert OUTPUT.read_bytes() == render_openapi()
+    assert PROVIDER_FLAG_KEYS == SENSITIVE_KEYS
+    schema = web_app.create_app().openapi()
+    settings_schema = schema["components"]["schemas"]["UiSettingsResponse"]
+    assert not SENSITIVE_KEYS.intersection(settings_schema["properties"])
+    assert "cfg_future_private_token" not in render_openapi().decode()
+
+
+def test_historical_analysis_can_express_unknown_correlations_and_timeline():
+    from app.contracts.ui import UiAnalysisDetail
+
+    historical = Analysis(id="old-analysis", case_id="old-case").to_dict()
+    historical["correlations"] = None
+    historical["attack_timeline"] = None
+
+    assert UiAnalysisDetail.model_validate(historical).correlations is None
+
+
+def test_bootstrap_and_poll_jobs_validate_against_the_same_job_model(monkeypatch, tmp_path):
+    from app.contracts.ui import UiBootstrapResponse, UiJob, UiJobsResponse
+
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    repo.create_case(Case(id="case-ui", title="capture.pcap"))
+    repo.create_job(Job(id="job-ui", case_id="case-ui", pcap_path="/data/capture.pcap"))
+
+    bootstrap = client.get("/api/ui/bootstrap")
+    polled = client.get("/api/ui/jobs")
+
+    assert bootstrap.status_code == polled.status_code == 200
+    assert (
+        UiBootstrapResponse.model_validate(bootstrap.json()).jobs == UiJobsResponse.model_validate(polled.json()).jobs
+    )
+    assert UiJob.model_validate(polled.json()["jobs"][0]).id == "job-ui"
+    assert bootstrap.json()["dashboard"]["evidence_total"] == 0
+
+
+def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tmp_path):
+    from app.contracts.ui import UiCaseDetail, UiEvidencePage
+
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    repo.create_case(Case(id="case-ui", title="Production shaped evidence"))
+    repo.save_analysis(
+        Analysis(
+            id="analysis-ui",
+            case_id="case-ui",
+            pcap_path="/data/capture.pcap",
+            pcap_hash="f" * 64,
+            packet_count=2,
+            capture_metrics={"egress": {"policy": "intel-only", "rdns": {"lookups": 2, "skipped": 1}}},
+            features={
+                "flows": [
+                    {
+                        "src": "10.0.0.1",
+                        "dst": "8.8.8.8",
+                        "proto": "udp",
+                        "count": 2,
+                        "bytes": 120,
+                        "first_ts": 1_780_000_000,
+                        "last_ts": 1_780_000_002,
+                    }
+                ],
+                "artifacts": {"domains": ["example.test"]},
+            },
+            attack_timeline=[
+                TimelineEvent(
+                    timestamp="2026-05-28T20:26:40+00:00",
+                    event_type="connection",
+                    description="Observed flow",
+                    severity="high",
+                    source_ip="10.0.0.1",
+                    dest_ip="8.8.8.8",
+                    iocs=["8.8.8.8"],
+                ).to_dict()
+            ],
+            iocs=[
+                IOC(ioc_type=IOCType.DOMAIN, value="example.test", severity=Severity.HIGH),
+                IOC(ioc_type=IOCType.IP, value="8.8.8.8", severity=Severity.LOW),
+            ],
+        )
+    )
+
+    case = client.get("/api/ui/cases/case-ui")
+    first = client.get("/api/ui/analyses/analysis-ui/evidence", params={"limit": 1})
+    assert case.status_code == first.status_code == 200
+    assert UiCaseDetail.model_validate(case.json()).analyses[0].id == "analysis-ui"
+    bootstrap = client.get("/api/ui/bootstrap")
+    assert bootstrap.status_code == 200
+    assert bootstrap.json()["dashboard"]["attack_timeline"][0]["severity_label"] == "high"
+    assert bootstrap.json()["dashboard"]["egress"]["rdns"]["lookups"] == 2
+    page = UiEvidencePage.model_validate(first.json())
+    assert page.returned_count == 1
+    assert page.total_matching >= 2
+    assert page.next_cursor
+    second = client.get("/api/ui/analyses/analysis-ui/evidence", params={"limit": 1, "cursor": page.next_cursor})
+    assert second.status_code == 200
+    assert UiEvidencePage.model_validate(second.json()).snapshot_id == page.snapshot_id
+    assert second.json()["items"][0]["id"] != page.items[0].id
+    detail = client.get(
+        f"/api/ui/analyses/analysis-ui/evidence/{page.items[0].id}", params={"snapshot_id": page.snapshot_id}
+    )
+    assert detail.status_code == 200
+    assert detail.json()["id"] == page.items[0].id
+
+    flows = client.get("/api/ui/analyses/analysis-ui/evidence", params={"kind": "flows"})
+    flow_page = UiEvidencePage.validate_kind(flows.json(), "flows")
+    assert flow_page.total_matching == 1
+    assert flow_page.items[0].src == "10.0.0.1"
+
+
+def test_settings_projection_never_exposes_saved_unknown_or_sensitive_keys(monkeypatch, tmp_path):
+    from app.contracts.ui import UiSettingsResponse
+
+    client, _, manager = _client(monkeypatch, tmp_path)
+    manager.save({"cfg_shodan_key": "secret-value", "cfg_future_private_token": "future-secret"})
+
+    settings = client.get("/api/ui/settings")
+    bootstrap = client.get("/api/ui/bootstrap")
+
+    assert settings.status_code == bootstrap.status_code == 200
+    for payload in (settings.json(), bootstrap.json()["config"]):
+        assert UiSettingsResponse.model_validate(payload)
+        assert not SENSITIVE_KEYS.intersection(payload)
+        assert "cfg_future_private_token" not in payload
+        assert "future-secret" not in str(payload)
+
+
+def test_settings_endpoint_does_not_build_bootstrap_or_read_cases(monkeypatch, tmp_path):
+    client, _, _ = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr(web_app, "build_workbench_state", lambda *args, **kwargs: 1 / 0)
+    monkeypatch.setattr(web_app, "get_repo", lambda: 1 / 0)
+
+    assert client.get("/api/ui/settings").status_code == 200
+
+
+def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_path):
+    from app.contracts.ui import (
+        UiAgentCreated,
+        UiAgentGrantsResponse,
+        UiGeoLocation,
+        UiIdResponse,
+        UiItemsResponse,
+        UiModelsResponse,
+        UiNoteCreated,
+        UiSettingsSaved,
+        UiSubmitResponse,
+        UiSubscriptionStatus,
+        UiWhoisResponse,
+    )
+
+    client, _, _ = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr(web_app, "get_queue", lambda: SimpleNamespace(enqueue=lambda submission: "queued-job"))
+    monkeypatch.setattr(web_app, "_uploads_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_app, "_allowed_capture_path", lambda value: tmp_path / "capture.pcap")
+    monkeypatch.setattr(web_app, "_discover_llm_models", lambda *args, **kwargs: ["local-model"])
+    monkeypatch.setattr(
+        web_app.subscription, "status", lambda cli: {"installed": True, "logged_in": True, "subscription": True}
+    )
+    monkeypatch.setattr(web_app, "get_whois_info", lambda target: {"domain_name": target})
+    (tmp_path / "capture.pcap").write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 24)
+
+    created = client.post("/api/ui/cases", json={"title": "Contract case"})
+    case_id = UiIdResponse.model_validate(created.json()).id
+    assert created.status_code == 201
+    assert (
+        UiNoteCreated.model_validate(
+            client.post(f"/api/ui/cases/{case_id}/notes", json={"content": "Evidence reviewed"}).json()
+        ).content
+        == "Evidence reviewed"
+    )
+    assert (
+        UiSubmitResponse.model_validate(
+            client.post("/api/ui/paths", json={"paths": ["capture.pcap"], "include_llm": False}).json()
+        )
+        .jobs[0]
+        .job_id
+        == "queued-job"
+    )
+    upload = client.post("/api/ui/uploads", files={"files": ("capture.pcap", b"\xd4\xc3\xb2\xa1" + b"\x00" * 24)})
+    assert upload.status_code == 202
+    assert UiSubmitResponse.model_validate(upload.json()).jobs[0].name == "capture.pcap"
+    assert UiSettingsSaved.model_validate(
+        client.put("/api/ui/settings", json={"cfg_llm_language": "US English"}).json()
+    )
+    assert UiModelsResponse.model_validate(client.post("/api/ui/llm/models", json={"provider": "lmstudio"}).json())
+    assert UiSubscriptionStatus.model_validate(
+        client.post("/api/ui/llm/subscription-status", json={"provider": "openai"}).json()
+    ).ready
+    assert UiItemsResponse.model_validate(client.get("/api/ui/geo/continents").json()).items
+    assert UiItemsResponse.model_validate(
+        client.get("/api/ui/geo/countries", params={"continent": "Asia"}).json()
+    ).items
+    assert UiItemsResponse.model_validate(client.get("/api/ui/geo/cities", params={"country": "Taiwan"}).json()).items
+    assert UiGeoLocation.model_validate(
+        client.get("/api/ui/geo/location", params={"country": "Taiwan", "city": "Taipei"}).json()
+    ).latitude
+    assert UiWhoisResponse.model_validate(client.get("/api/ui/whois", params={"target": "example.com"}).json())
+
+    grant = client.post(
+        "/api/ui/agents", json={"name": "Analyst helper", "case_ids": [case_id], "permissions": ["cases:read"]}
+    )
+    assert grant.status_code == 201
+    assert UiAgentCreated.model_validate(grant.json()).key.startswith("pha_")
+    listing = UiAgentGrantsResponse.model_validate(client.get("/api/ui/agents").json())
+    assert listing.items[0].id == grant.json()["id"]
+    assert "key" not in listing.items[0].model_dump()
+    assert client.request("DELETE", f"/api/ui/agents/{grant.json()['id']}", json={}).status_code == 204
+
+
+def test_bootstrap_rejects_unexpected_response_fields_without_logging_values(monkeypatch, tmp_path, caplog):
+    client, _, _ = _client(monkeypatch, tmp_path)
+    original = web_app.build_workbench_state
+
+    def contaminated(*args, **kwargs):
+        payload = original(*args, **kwargs)
+        payload["unexpected_private_data"] = "secret"
+        return payload
+
+    monkeypatch.setattr(web_app, "build_workbench_state", contaminated)
+    with caplog.at_level("ERROR", logger="app.web.security"):
+        response = client.get("/api/ui/bootstrap")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal_server_error"}
+    assert "secret" not in caplog.text
+
+
+def test_evidence_validation_does_not_log_rejected_record_values(monkeypatch, tmp_path, caplog):
+    from app.agents.evidence import EvidenceService
+
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    repo.create_case(Case(id="case-ui", title="Evidence validation"))
+    repo.save_analysis(
+        Analysis(
+            id="analysis-ui",
+            case_id="case-ui",
+            iocs=[IOC(ioc_type=IOCType.DOMAIN, value="example.test", severity=Severity.LOW)],
+        )
+    )
+    valid_page = client.get("/api/ui/analyses/analysis-ui/evidence").json()
+    record_id = valid_page["items"][0]["id"]
+    snapshot_id = valid_page["snapshot_id"]
+    original = EvidenceService.query
+    original_record = EvidenceService.record
+
+    def contaminated(self, *args, **kwargs):
+        page = original(self, *args, **kwargs)
+        page["unexpected_private_data"] = "secret"
+        return page
+
+    monkeypatch.setattr(EvidenceService, "query", contaminated)
+    with caplog.at_level("ERROR", logger="app.web.security"):
+        response = client.get("/api/ui/analyses/analysis-ui/evidence")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal_server_error"}
+    assert "secret" not in caplog.text
+
+    def contaminated_record(self, *args, **kwargs):
+        record = original_record(self, *args, **kwargs)
+        record["unexpected_private_data"] = "secret"
+        return record
+
+    monkeypatch.setattr(EvidenceService, "record", contaminated_record)
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="app.web.security"):
+        response = client.get(f"/api/ui/analyses/analysis-ui/evidence/{record_id}", params={"snapshot_id": snapshot_id})
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal_server_error"}
+    assert "secret" not in caplog.text

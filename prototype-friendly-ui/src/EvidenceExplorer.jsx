@@ -1,3 +1,8 @@
+// @ts-check
+/** @typedef {import("./generated/ui-api").components} UiComponents */
+/** @typedef {import("./generated/ui-api").operations} UiOperations */
+/** @typedef {UiOperations["evidence_api_ui_analyses__analysis_id__evidence_get"]["responses"][200]["content"]["application/json"]} UiEvidencePage */
+/** @typedef {UiComponents["schemas"]["UiEvidenceDetail"]} UiEvidenceDetail */
 import { useEffect, useState } from "react";
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "./privacy.js";
 
@@ -8,13 +13,13 @@ export function AnalysisScope({ workbench }) {
 export default function EvidenceExplorer({ workbench, kind = "evidence" }) {
   const analysisId = workbench.activeResourceId?.();
   const privateView = isPrivacyMode(window.location.search);
-  const [page, setPage] = useState(null);
+  const [page, setPage] = useState(/** @type {UiEvidencePage | null} */ (null));
   const [value, setValue] = useState("");
   const [type, setType] = useState("");
   const [query, setQuery] = useState({ value: "", type: "" });
   const [cursor, setCursor] = useState(null);
   const [previous, setPrevious] = useState([]);
-  const [detail, setDetail] = useState(null);
+  const [detail, setDetail] = useState(/** @type {UiEvidenceDetail | {notice: string} | null} */ (null));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => { setCursor(null); setPrevious([]); setDetail(null); const initial = kind === "evidence" ? window.history.state?.evidenceQuery || "" : ""; setQuery({ value: initial, type: "" }); setValue(initial); setType(""); }, [analysisId, kind]);
@@ -27,7 +32,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence" }) {
     if (query.type) params.set(kind === "flows" ? "protocol" : "type", query.type);
     fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/evidence?${params}`, { signal: controller.signal, cache: "no-store" }).then(async (response) => {
       const payload = await response.json(); if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "Evidence query failed.");
-      setPage(payload);
+      setPage(/** @type {UiEvidencePage} */ (payload));
     }).catch((e) => { if (e.name !== "AbortError") setError(e.message); }).finally(() => { if (!controller.signal.aborted) setBusy(false); });
     return () => controller.abort();
   }, [analysisId, kind, cursor, query]);
@@ -37,7 +42,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence" }) {
     if (!analysisId || !evidenceId || !snapshot || privateView) return;
     const controller = new AbortController();
     fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/evidence/${encodeURIComponent(evidenceId)}?snapshot_id=${encodeURIComponent(snapshot)}`, { signal: controller.signal }).then(async (response) => {
-      const payload = await response.json(); if (!response.ok) throw new Error("The cited evidence could not be loaded."); setDetail(payload);
+      const payload = await response.json(); if (!response.ok) throw new Error("The cited evidence could not be loaded."); setDetail(/** @type {UiEvidenceDetail} */ (payload));
     }).catch((e) => { if (e.name !== "AbortError") setError(e.message); });
     return () => controller.abort();
   }, [analysisId, privateView]);

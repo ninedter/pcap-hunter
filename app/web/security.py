@@ -6,6 +6,8 @@ import logging
 import secrets
 from urllib.parse import urlsplit
 
+from fastapi.exceptions import ResponseValidationError
+from pydantic import ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
@@ -158,6 +160,14 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
 
         try:
             response = await call_next(request)
+        except (ResponseValidationError, ValidationError) as exc:
+            # Pydantic includes rejected input values in this exception. A new
+            # secret field must fail closed without copying its value to logs.
+            logger.error(
+                "Invalid UI response in %s %s (%d fields)", request.method, request.url.path, len(exc.errors())
+            )
+            failure = JSONResponse({"detail": "internal_server_error"}, status_code=500)
+            return _harden(failure, api=True)
         except Exception:
             # Without this, Starlette's outermost error handler answers with a bare
             # text/plain 500 that carries none of the hardening headers. The exception

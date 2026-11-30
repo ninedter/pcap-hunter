@@ -42,6 +42,22 @@ from app.api.queue import (
 )
 from app.api.routers.cases import build_case_report_response
 from app.api.validation import is_valid_pcap_magic
+from app.contracts.ui import (
+    UiBootstrapResponse,
+    UiCaseDetail,
+    UiGeoLocation,
+    UiIdResponse,
+    UiItemsResponse,
+    UiJobsResponse,
+    UiModelsResponse,
+    UiNoteCreated,
+    UiSettingsError,
+    UiSettingsResponse,
+    UiSettingsSaved,
+    UiSubmitResponse,
+    UiSubscriptionStatus,
+    UiWhoisResponse,
+)
 from app.database.models import Case, CaseStatus, Severity
 from app.llm import subscription
 from app.llm.providers import AUTH_MODES
@@ -518,48 +534,48 @@ def create_app() -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/api/ui/bootstrap")
-    def bootstrap(analysis_id: str | None = None) -> JSONResponse:
+    @app.get("/api/ui/bootstrap", response_model=UiBootstrapResponse, response_model_exclude_unset=True)
+    def bootstrap(analysis_id: str | None = None) -> dict[str, Any]:
         payload = build_workbench_state(get_repo(), analysis_id=analysis_id)
         payload["upload_limits"] = {
             "maxFiles": MAX_CAPTURE_FILES,
             "maxFileBytes": get_settings().max_pcap_bytes,
             "maxTotalBytes": MAX_CAPTURE_TOTAL_BYTES,
         }
-        return JSONResponse(payload)
+        return payload
 
-    @app.get("/api/ui/cases/{case_id}")
-    def case_detail(case_id: str) -> JSONResponse:
+    @app.get("/api/ui/cases/{case_id}", response_model=UiCaseDetail)
+    def case_detail(case_id: str) -> dict[str, Any]:
         case = get_repo().get_case(case_id)
         if case is None:
             raise HTTPException(status_code=404, detail="case_not_found")
-        return JSONResponse(case.to_dict())
+        return case.to_dict()
 
     @app.get("/api/ui/cases/{case_id}/report.pdf")
     def case_report_pdf(case_id: str) -> FileResponse:
         return build_case_report_response(case_id, get_repo())
 
-    @app.get("/api/ui/geo/continents")
-    def geo_continents() -> JSONResponse:
-        return JSONResponse({"items": get_continents()})
+    @app.get("/api/ui/geo/continents", response_model=UiItemsResponse)
+    def geo_continents() -> dict[str, Any]:
+        return {"items": get_continents()}
 
-    @app.get("/api/ui/geo/countries")
-    def geo_countries(continent: str) -> JSONResponse:
-        return JSONResponse({"items": get_countries(continent)})
+    @app.get("/api/ui/geo/countries", response_model=UiItemsResponse)
+    def geo_countries(continent: str) -> dict[str, Any]:
+        return {"items": get_countries(continent)}
 
-    @app.get("/api/ui/geo/cities")
-    def geo_cities(country: str) -> JSONResponse:
-        return JSONResponse({"items": get_cities(country)})
+    @app.get("/api/ui/geo/cities", response_model=UiItemsResponse)
+    def geo_cities(country: str) -> dict[str, Any]:
+        return {"items": get_cities(country)}
 
-    @app.get("/api/ui/geo/location")
-    def geo_location(country: str, city: str) -> JSONResponse:
+    @app.get("/api/ui/geo/location", response_model=UiGeoLocation)
+    def geo_location(country: str, city: str) -> dict[str, Any]:
         latitude, longitude = get_location_details(city, country)
         if latitude == 0.0 and longitude == 0.0:
             raise HTTPException(status_code=404, detail="location_not_found")
-        return JSONResponse({"latitude": latitude, "longitude": longitude})
+        return {"latitude": latitude, "longitude": longitude}
 
-    @app.get("/api/ui/whois")
-    def whois_lookup(target: str) -> JSONResponse:
+    @app.get("/api/ui/whois", response_model=UiWhoisResponse)
+    def whois_lookup(target: str) -> dict[str, Any]:
         normalized = target.strip().rstrip(".").lower()
         try:
             parsed_ip = ipaddress.ip_address(normalized)
@@ -582,10 +598,10 @@ def create_app() -> FastAPI:
             record = dict(info)
         except (TypeError, ValueError):
             record = {"raw": getattr(info, "text", str(info))}
-        return JSONResponse({"target": normalized, "kind": kind, "record": _json_safe_whois(record)})
+        return {"target": normalized, "kind": kind, "record": _json_safe_whois(record)}
 
-    @app.post("/api/ui/cases", status_code=201)
-    async def create_case_record(request: Request) -> JSONResponse:
+    @app.post("/api/ui/cases", status_code=201, response_model=UiIdResponse)
+    async def create_case_record(request: Request) -> dict[str, Any]:
         payload = await _json_object(request, detail="case_object_required")
         raw_tags = payload.get("tags")
         if raw_tags is None:
@@ -605,10 +621,10 @@ def create_app() -> FastAPI:
             tags=[str(tag).strip()[:100] for tag in raw_tags if str(tag).strip()][:20],
         )
         get_repo().create_case(case)
-        return JSONResponse({"id": case.id}, status_code=201)
+        return {"id": case.id}
 
-    @app.post("/api/ui/cases/{case_id}/notes")
-    async def add_case_note(case_id: str, request: Request) -> JSONResponse:
+    @app.post("/api/ui/cases/{case_id}/notes", response_model=UiNoteCreated)
+    async def add_case_note(case_id: str, request: Request) -> dict[str, Any]:
         case = get_repo().get_case(case_id)
         if case is None:
             raise HTTPException(status_code=404, detail="case_not_found")
@@ -619,14 +635,14 @@ def create_app() -> FastAPI:
         if not content:
             raise HTTPException(status_code=422, detail="note_required")
         note_id = get_repo().add_note(case_id, content)
-        return JSONResponse({"id": note_id, "content": content})
+        return {"id": note_id, "content": content}
 
-    @app.post("/api/ui/uploads", status_code=202)
+    @app.post("/api/ui/uploads", status_code=202, response_model=UiSubmitResponse)
     async def upload_pcaps(
         files: list[UploadFile] = File(...),
         include_llm: bool = True,
         egress_policy: EgressPolicy | None = None,
-    ) -> JSONResponse:
+    ) -> dict[str, Any]:
         if not files:
             raise HTTPException(status_code=422, detail="at_least_one_capture_required")
         if len(files) > MAX_CAPTURE_FILES:
@@ -669,10 +685,10 @@ def create_app() -> FastAPI:
                 path.unlink(missing_ok=True)
             repo.delete_case(case_id)
             raise
-        return JSONResponse({"case_id": case_id, "jobs": jobs}, status_code=202)
+        return {"case_id": case_id, "jobs": jobs}
 
-    @app.post("/api/ui/paths", status_code=202)
-    async def submit_capture_paths(request: Request) -> JSONResponse:
+    @app.post("/api/ui/paths", status_code=202, response_model=UiSubmitResponse)
+    async def submit_capture_paths(request: Request) -> dict[str, Any]:
         payload = await _json_object(request, detail="at_least_one_capture_path_required")
         raw_paths = payload.get("paths")
         if not isinstance(raw_paths, list) or not raw_paths:
@@ -708,23 +724,28 @@ def create_app() -> FastAPI:
         except BaseException:
             repo.delete_case(case.id)
             raise
-        return JSONResponse({"case_id": case.id, "jobs": jobs}, status_code=202)
+        return {"case_id": case.id, "jobs": jobs}
 
-    @app.get("/api/ui/jobs")
-    def list_ui_jobs() -> JSONResponse:
+    @app.get("/api/ui/jobs", response_model=UiJobsResponse)
+    def list_ui_jobs() -> dict[str, Any]:
         """Job list only, in the same shape as the bootstrap payload's ``jobs``.
 
         Lets the client poll run progress without rebuilding the whole
         workbench state (dashboard, cases, config) on every tick.
         """
-        return JSONResponse({"jobs": serialize_jobs(get_repo())})
+        return {"jobs": serialize_jobs(get_repo())}
 
-    @app.get("/api/ui/settings")
-    def get_ui_settings() -> JSONResponse:
-        return JSONResponse(public_config())
+    @app.get("/api/ui/settings", response_model=UiSettingsResponse, response_model_exclude_unset=True)
+    def get_ui_settings() -> dict[str, Any]:
+        return public_config()
 
-    @app.put("/api/ui/settings")
-    async def save_ui_settings(request: Request) -> JSONResponse:
+    @app.put(
+        "/api/ui/settings",
+        response_model=UiSettingsSaved,
+        response_model_exclude_unset=True,
+        responses={422: {"model": UiSettingsError}},
+    )
+    async def save_ui_settings(request: Request) -> dict[str, Any] | JSONResponse:
         payload = await _json_object(request, detail="settings_object_required")
 
         def _save() -> tuple[dict[str, str], list[str]]:
@@ -757,10 +778,12 @@ def create_app() -> FastAPI:
         if errors:
             summary = "; ".join(f"{key} {message}" for key, message in sorted(errors.items()))
             return JSONResponse(
-                {
-                    "detail": f"Settings were not saved: {summary}.",
-                    "errors": [{"field": key, "message": message} for key, message in sorted(errors.items())],
-                },
+                UiSettingsError.model_validate(
+                    {
+                        "detail": f"Settings were not saved: {summary}.",
+                        "errors": [{"field": key, "message": message} for key, message in sorted(errors.items())],
+                    }
+                ).model_dump(),
                 status_code=422,
             )
         body: dict[str, Any] = {"saved": True}
@@ -770,10 +793,10 @@ def create_app() -> FastAPI:
                 "The provider API URL now points at a different host, so its stored API key was cleared. "
                 "Enter the key for the new host and save again."
             )
-        return JSONResponse(body)
+        return body
 
-    @app.post("/api/ui/llm/subscription-status")
-    async def llm_subscription_status(request: Request) -> JSONResponse:
+    @app.post("/api/ui/llm/subscription-status", response_model=UiSubscriptionStatus)
+    async def llm_subscription_status(request: Request) -> dict[str, Any]:
         """Report whether the provider's signed-in CLI is ready (booleans, version and a short message only)."""
         try:
             payload = await request.json()
@@ -792,24 +815,22 @@ def create_app() -> FastAPI:
         has_subscription = bool(info.get("subscription"))
         version = info.get("version")
         # Explicit allowlist: nothing else from the CLI/bridge payload (e.g. an account email) is returned.
-        return JSONResponse(
-            {
-                "provider": provider,
-                "cli": cli,
-                "cli_label": CLI_LABELS[cli],
-                "installed": installed,
-                "logged_in": logged_in,
-                "subscription": has_subscription,
-                "version": version if isinstance(version, str) else None,
-                "transport": "bridge" if info.get("transport") == "bridge" else "local",
-                "ready": installed and logged_in and has_subscription,
-                "message": str(info.get("detail") or "")[:500],
-                "models": list(CLAUDE_MODEL_ALIASES) if provider == "anthropic" else [],
-            }
-        )
+        return {
+            "provider": provider,
+            "cli": cli,
+            "cli_label": CLI_LABELS[cli],
+            "installed": installed,
+            "logged_in": logged_in,
+            "subscription": has_subscription,
+            "version": version if isinstance(version, str) else None,
+            "transport": "bridge" if info.get("transport") == "bridge" else "local",
+            "ready": installed and logged_in and has_subscription,
+            "message": str(info.get("detail") or "")[:500],
+            "models": list(CLAUDE_MODEL_ALIASES) if provider == "anthropic" else [],
+        }
 
-    @app.post("/api/ui/llm/models")
-    async def discover_llm_models(request: Request) -> JSONResponse:
+    @app.post("/api/ui/llm/models", response_model=UiModelsResponse, responses={502: {"model": UiModelsResponse}})
+    async def discover_llm_models(request: Request) -> dict[str, Any] | JSONResponse:
         """Fetch a provider's model list for the settings form.
 
         The client may supply unsaved values while editing settings.  They are
@@ -885,10 +906,12 @@ def create_app() -> FastAPI:
             # details; do not expose or log them from this UI endpoint.
             logger.warning("Model discovery failed for LLM provider %s", provider)
             return JSONResponse(
-                {
-                    "models": [],
-                    "message": "Could not retrieve models. Check the provider settings and try again.",
-                },
+                UiModelsResponse.model_validate(
+                    {
+                        "models": [],
+                        "message": "Could not retrieve models. Check the provider settings and try again.",
+                    }
+                ).model_dump(),
                 status_code=502,
             )
 
@@ -896,7 +919,7 @@ def create_app() -> FastAPI:
         message = f"{label} returned {len(models)} model{'s' if len(models) != 1 else ''}."
         if not models:
             message = f"{label} returned no models."
-        return JSONResponse({"models": models, "message": message})
+        return {"models": models, "message": message}
 
     @app.get("/{asset_path:path}")
     def frontend(asset_path: str) -> FileResponse:

@@ -6,16 +6,17 @@ from app.agents.evidence import EvidenceService, analysis_ref
 from app.agents.registry import AgentRegistry
 from app.agents.routes import CreateAgent, create_agent
 from app.api.deps import get_repo
+from app.contracts.ui import UiAgentCreated, UiAgentGrantsResponse, UiEvidenceDetail, UiEvidencePage
 
 router = APIRouter(prefix="/api/ui", tags=["local agent settings"])
 
 
-@router.get("/agents")
+@router.get("/agents", response_model=UiAgentGrantsResponse)
 def agents(repo=Depends(get_repo)):
     return {"items": AgentRegistry(repo).list()}
 
 
-@router.post("/agents", status_code=201)
+@router.post("/agents", status_code=201, response_model=UiAgentCreated)
 def new_agent(body: CreateAgent, repo=Depends(get_repo)):
     registry = AgentRegistry(repo)
     result = create_agent(body, repo)
@@ -30,7 +31,7 @@ def revoke_agent(actor_id: str, repo=Depends(get_repo)):
     registry.audit("local-analyst", "revoke_agent", None, 204, "local-ui")
 
 
-@router.get("/analyses/{analysis_id}/evidence")
+@router.get("/analyses/{analysis_id}/evidence", response_model=UiEvidencePage)
 def evidence(analysis_id: str, request: Request, repo=Depends(get_repo)):
     analysis = analysis_ref(repo, analysis_id)
     if not analysis:
@@ -40,12 +41,14 @@ def evidence(analysis_id: str, request: Request, repo=Depends(get_repo)):
     limit = params.pop("limit", "100")
     if not limit.isdigit():
         raise HTTPException(422, "invalid_evidence_limit")
-    return EvidenceService(repo).query(analysis, "local-analyst", kind=kind, limit=int(limit), **params)
+    return UiEvidencePage.validate_kind(
+        EvidenceService(repo).query(analysis, "local-analyst", kind=kind, limit=int(limit), **params), kind
+    )
 
 
-@router.get("/analyses/{analysis_id}/evidence/{evidence_id}")
+@router.get("/analyses/{analysis_id}/evidence/{evidence_id}", response_model=UiEvidenceDetail)
 def detail(analysis_id: str, evidence_id: str, snapshot_id: str = Query(max_length=64), repo=Depends(get_repo)):
     analysis = analysis_ref(repo, analysis_id)
     if not analysis:
         raise HTTPException(404, "analysis_not_found")
-    return EvidenceService(repo).record(analysis, evidence_id, snapshot_id)
+    return UiEvidenceDetail.model_validate(EvidenceService(repo).record(analysis, evidence_id, snapshot_id))

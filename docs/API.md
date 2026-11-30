@@ -65,7 +65,7 @@ Or with Docker Compose (the `pcap-hunter-api` service binds `127.0.0.1:8000` on 
 PCAP_HUNTER_API_KEY="$(openssl rand -hex 32)" docker compose up -d pcap-hunter-api
 ```
 
-> The compose file passes `PCAP_HUNTER_API_KEY`/`PCAP_HUNTER_FEED_KEY` through from your shell with an empty default. If you re-`up` the stack without exporting them, the container boots keyless and either refuses to start (no DB keys exist) or relies entirely on DB-backed keys — see [Startup Requirement](#startup-requirement).
+> Compose passes `PCAP_HUNTER_API_KEY` and `PCAP_HUNTER_FEED_KEY` through from your shell and sets `PCAP_HUNTER_AGENT_MODE=1`, so the API starts even with zero integration keys. Protected integration and agent routes still require their respective credentials. Outside agent mode, startup requires an integration key. See [Startup Requirement](#startup-requirement).
 
 ### 2. Verify the server is healthy
 
@@ -1061,11 +1061,13 @@ Submit a PCAP file for background analysis. The upload is streamed to disk in 1 
 | `name` | string | No | upload filename, else `api-<case_id>` | Case title |
 | `tags` | string | No | `[]` | JSON array (e.g. `["soar","edr"]`) or comma-separated list (`soar,edr`) |
 | `severity_hint` | string | No | `medium` | `low`, `medium`, `high`, or `critical`; unrecognized values fall back to `medium` |
-| `egress_policy` | string | No | `offline` | `offline`, `intel-only`, or `full`; limits PTR, OSINT, and cloud LLM requests for this run |
+| `egress_policy` | string | No | `offline` | `offline`, `intel-only`, or `full`. Controls PTR and OSINT within the worker's trusted egress policy |
 | `osint_enabled` | boolean | No | policy-derived | Legacy OSINT switch; `false` disables both PTR and OSINT even when policy permits them (see below) |
 | `pyshark_packet_limit` | integer | No | server default (200,000) | Cap on packets to deep-parse. Omit the field to use the default (`DEFAULT_PYSHARK_LIMIT`, 200,000); a positive value is a hard cap; `0` (or a negative value) means **unlimited** — every packet is parsed |
 
-**Egress policy:** `offline` sends no PTR or OSINT requests and blocks cloud LLM synthesis. A local LLM endpoint (loopback, `host.docker.internal`, RFC1918 or ULA literal) remains eligible. `intel-only` allows PTR and OSINT but blocks cloud LLM synthesis, including subscription CLIs. `full` allows all three. An explicit `egress_policy` is the upper bound: `osint_enabled=true` cannot override `offline`, while `osint_enabled=false` disables PTR and OSINT under any policy. To preserve older callers, an explicitly submitted `osint_enabled=true` without `egress_policy` selects `intel-only`; omitting both fields selects `offline`. This API does not request an LLM report by default. The workbench uses the saved `cfg_egress_policy` default (initially `offline`) and accepts a policy override for each upload or path run.
+Under `offline`, the job skips PTR and OSINT. Both `intel-only` and `full` permit them. At execution, the worker applies the stricter of the submitted policy and the current saved `cfg_egress_policy` (falling back to `PCAP_HUNTER_EGRESS_POLICY` when no policy is saved). A saved `offline` policy therefore caps a `full` request. Submitting `osint_enabled=false` disables PTR and OSINT under any policy. For older callers, submitting `osint_enabled=true` without `egress_policy` selects `intel-only`. Omitting both fields selects `offline`.
+
+The upload endpoint sets `llm_enabled=False` for every policy and provides no LLM opt-in. Workbench synthesis follows its own report settings and the effective egress policy.
 
 **OSINT enrichment:** when the effective policy and switch allow it, the worker enriches the top public IPs after analysis using provider keys from saved config (`cfg_*_key` values) or, as a fallback, the environment (`OTX_KEY`, `VT_KEY`, `ABUSEIPDB_KEY`, `GREYNOISE_KEY`, `SHODAN_KEY`). If no provider keys are configured, the job still completes with `osint_not_configured`. Public IPv6 addresses are enriched alongside IPv4. The saved OSINT response cache (`cfg_osint_cache_enabled`, off by default) controls reuse. At most 100 domains are queried per run, with DNS-flagged domains first. A provider answering `429` or `5xx` is retried up to twice; after three consecutive failures or a long `Retry-After`, it is skipped for the rest of the run. PTR lookups are separately limited to the top 50 public IPs, 2 seconds per lookup and 10 seconds total, with a timeout breaker after three consecutive timeouts. The analysis `capture_metrics.egress` and provenance receipt record the effective policy, PTR coverage, provider request counts and LLM endpoint class.
 
@@ -1246,10 +1248,11 @@ curl http://localhost:8000/api/v1/jobs/j_7d4e9f21 \
 }
 ```
 
-> Two further failure codes are written by job recovery rather than by the pipeline (see [Background Processing](#background-processing)):
+> The jobs service can also record these failure codes. See [Background Processing](#background-processing).
 >
-> - `interrupted_restart` — the job was `running` when its worker went away: either the service that owned it restarted, or its heartbeat went stale for 120 seconds — while the service is running this must be seen on two consecutive sweeps, so a host suspend does not fail a healthy job ("The service restarted with this job in flight; resubmit the PCAP to retry.").
-> - `input_missing_after_restart` — the job was still `queued` when the service restarted and its uploaded capture no longer exists, so it could not be re-dispatched.
+> - `interrupted_restart` applies to a legacy running job without a lease after two consecutive sweeps observe the same stale heartbeat.
+> - `input_missing_after_restart` means the claimed job's capture or saved analysis input is missing.
+> - `worker_crashed` means a worker or its pool exited before the job finished.
 >
 > A terminal state is final: once a job is `done`, `failed` or `cancelled`, a late write from a worker or from recovery never changes it.
 
@@ -2186,7 +2189,7 @@ RFC 7807 problem document format:
 | `key_not_found` | 404 | API key ID does not exist |
 | `invalid_expires_at` | 422 | `expires_at` in a key PATCH is not valid ISO 8601 |
 | `invalid_since` | 422 | Feed `since` is not an ISO 8601 datetime |
-| `invalid_cursor` | 422 | Feed `cursor` is not a value returned as `next_cursor` |
+| `invalid_cursor` | 422 | Feed `cursor` is malformed, belongs to different filters, or points to a boundary observation that was removed. Legacy numeric offsets of up to 12 digits are accepted |
 | `validation_error` | 422 | Request body/query validation failed (see `errors` array) |
 | `method_not_allowed` | 405 | HTTP method not supported on this route |
 | `not_found` | 404 | Unknown route (no handler matched the path) |
@@ -2214,7 +2217,8 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
-| `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | **Analysis worker processes** for the job queue's `ProcessPoolExecutor` — not uvicorn web workers |
+| `PCAP_HUNTER_JOBS_MODE` | `in-process` (`external` in Compose) | Runs the jobs service inside a standalone server or submits to an external jobs service |
+| `PCAP_HUNTER_API_WORKERS` | cgroup-aware half CPU count, capped by 1.5 GiB/worker memory budget (min 1) | Sizes the jobs service's analysis process pool. In Compose, set it on `pcap-hunter-jobs` |
 | `PCAP_HUNTER_API_CORS_ORIGINS` | (none — CORS disabled) | Comma-separated allowed origins. When set, CORS allows methods `GET, POST, DELETE` and headers `Authorization, Content-Type, If-None-Match, X-Request-ID`, without credentials |
 | `PCAP_HUNTER_API_REQUIRE_HTTPS` | `false` | Reserved — parsed but **not currently enforced**; terminate TLS at a reverse proxy |
 
@@ -2242,7 +2246,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 | `PCAP_HUNTER_API_PCAP_TTL_DAYS` | `7` | Days to keep uploaded PCAPs |
 | `PCAP_HUNTER_CASE_TTL_DAYS` | `0` | Days to keep saved cases; `0` keeps them indefinitely. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` also disables case expiry |
 | `PCAP_HUNTER_CAPTURE_TTL_DAYS` | `7` | Days to keep uploaded PCAPs; falls back to `PCAP_HUNTER_API_PCAP_TTL_DAYS` when unset |
-| `PCAP_HUNTER_CARVED_TTL_DAYS` | `30` | Days to keep carved files and per-run directories in both API GC and runner pruning; falls back to `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` when unset. `0` keeps them indefinitely |
+| `PCAP_HUNTER_CARVED_TTL_DAYS` | `30` | Carved-output retention for API GC and runner pruning. Set the same value on `pcap-hunter-api` and `pcap-hunter-jobs` in Compose. Falls back to `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` when unset. `0` keeps carved output indefinitely |
 | `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` | `30` | Legacy carved TTL fallback and cached PDF TTL (reports regenerate on demand) |
 | `PCAP_HUNTER_API_JOB_TTL_DAYS` | `30` | Days to keep finished job records (afterwards `GET /jobs/{id}` returns 404) |
 
@@ -2252,7 +2256,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_DATA_DIR` | `data` | Canonical writable data root (`DataPaths.resolve()`); explicit per-path overrides below still apply |
 | `PCAP_HUNTER_API_DB_PATH` | (unset — two files) | When unset, cases live in `<data>/cases.db` and API keys in `<data>/api_keys.db`. When set, **both** repositories use this single SQLite file |
-| `PCAP_HUNTER_API_UPLOADS_DIR` | `data/api_uploads` | Where submitted PCAPs are stored |
+| `PCAP_HUNTER_API_UPLOADS_DIR` | `data/api_uploads` | Where submitted PCAPs are stored. See the [Compose upload directory example](../README.md#customize-the-compose-upload-directory) for a shared path |
 | `PCAP_HUNTER_API_ARTIFACTS_DIR` | `data/carved` | Carved-artifact root swept by GC |
 | `PCAP_HUNTER_API_REPORTS_DIR` | `data/reports` | Cache directory for on-demand PDF reports (legacy alias: `PCAP_HUNTER_REPORTS_DIR`) |
 
@@ -2365,23 +2369,21 @@ API-submitted PCAPs create regular Cases that appear in the workbench's Cases vi
 
 ### Background Processing
 
-PCAP analysis runs in a `ProcessPoolExecutor` (`PCAP_HUNTER_API_WORKERS` processes; default half the CPU count, min 1). Each worker:
+Compose runs one `pcap-hunter-jobs` service for workbench and Integrations API analyses. Both frontends use `PCAP_HUNTER_JOBS_MODE=external` and submit jobs to the shared SQLite database. A standalone server defaults to `in-process` and runs the same jobs service internally. The jobs service owns the `ProcessPoolExecutor`. Set `PCAP_HUNTER_API_WORKERS` on `pcap-hunter-jobs` in Compose to size that pool. Each worker:
 
 1. Receives a job submission with PCAP path and options
 2. Calls `run_pipeline()` with a `CallbackProgress` adapter
 3. Updates job progress in the database at each stage transition
-4. Refreshes the job's heartbeat from a timer every 15 seconds for the whole run — including long OSINT and LLM stages — so a stale heartbeat means the worker process is gone, not that a stage is slow
+4. Refreshes the job's heartbeat every 15 seconds throughout the run, including during long OSINT or LLM stages
 5. Stores the full result JSON on completion
 
-**Job ownership and recovery.** Every job records an internal owner token identifying the server process that dispatched it (`role@host:pid:boot`; the role is `api` for this service and `web` for the workbench, which shares the database). The token is recovery bookkeeping only and is not returned by any endpoint. It lets each service recover its own jobs without touching the other service's live ones:
+SQLite retains queued jobs across restarts. The jobs service claims available work in submission order, including eligible legacy workbench and API rows. Each claim gets a new internal lease token. If a capture or analysis input is missing when a job is claimed, the job fails with `input_missing_after_restart`.
 
-- **At startup**, `running` jobs owned by an earlier boot of the same service are failed with `interrupted_restart`, as is any `running` job whose heartbeat is older than 120 seconds.
-- **At startup**, `queued` jobs that lost their dispatcher (owned by an earlier boot of the same service, or legacy rows with no owner) are re-dispatched in submission order when their input still exists; otherwise they are failed with `input_missing_after_restart`.
-- **Every 60 seconds** while the service runs, a sweep fails `running` jobs whose heartbeat has gone stale (a worker killed mid-run, or a job interrupted moments before a fast restart).
-- **Terminal states are never overwritten.** Completion, failure and cancellation are compare-and-set writes that apply only while a job is `queued` or `running`, so a worker finishing late cannot resurrect a job that recovery or a cancel already closed.
-- If a worker process is killed and breaks the worker pool, the pool is rebuilt on the next dispatch instead of failing every later submission.
+- A running job with a lease becomes eligible for a fresh execution attempt 120 seconds after its last heartbeat. A new lease prevents the previous attempt from writing an outcome. Completion, failure, and cancellation preserve terminal states.
+- A 60-second sweep handles legacy running jobs without a lease. It marks a job failed with `interrupted_restart` after two consecutive sweeps observe the same stale heartbeat.
+- A failed worker process can cause in-flight jobs in the live pool to fail with `worker_crashed`. The service rebuilds a broken pool for later dispatches.
 
-Agent-submitted jobs are owned by the offline launcher and are not touched by this recovery (see [Agent usage and setup](AGENT_USAGE.md)).
+Agent-submitted captures run through the separate offline launcher, which owns their recovery. See [Agent usage and setup](AGENT_USAGE.md).
 
 ### Garbage Collection
 

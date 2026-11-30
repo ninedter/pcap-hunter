@@ -38,7 +38,6 @@ from typing import Callable
 import pandas as pd
 
 from app import config as C
-from app.analysis.flow_analysis import project_http_exfil_rows
 from app.analysis.visibility import build_capture_metrics
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
@@ -409,6 +408,14 @@ def run_pipeline(
             logger.error("Zeek failed for %s: %s", filename, exc)
             logs = {}
             warnings.append(WARNING_ZEEK_FAILED)
+        # Also scrub site policy logs that the loader does not normally expose,
+        # and partial output left behind by a failed Zeek invocation.
+        raw_logs = {path.name: str(path) for path in zeek_run_dir.glob("*.log")}
+        raw_logs.update(logs)
+        failed_logs = scrub_password_logs(raw_logs)
+        if failed_logs:
+            warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
+            logs = {name: path for name, path in logs.items() if name not in failed_logs}
         if logs:
             zeek_log_paths.update(logs)
             row_cap = C.ZEEK_ANALYSIS_MAX_ROWS if C.ZEEK_ANALYSIS_MAX_ROWS > 0 else None
@@ -426,18 +433,11 @@ def run_pipeline(
                     df = pd.DataFrame()
                 # Analyzers get every loaded row; only the stored/displayed copy is sampled.
                 # The sample is an independent copy so releasing the full table frees it.
-                # Basic passwords stay on the in-memory analyzer frame long enough to
-                # record presence, and are absent from the display copy and the file.
                 zeek_tables[name] = redact_zeek_frame(df.head(display_rows))
                 if analyzed_log:
                     zeek_full[name] = df
                 zeek_coverage[name] = _zeek_row_accounting(df, zeek_tables[name], analyzed_log=analyzed_log)
                 del df
-            failed_logs = scrub_password_logs(zeek_log_paths)
-            if failed_logs:
-                warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
-                for name in failed_logs:
-                    zeek_log_paths.pop(name)
             if any(entry["analysis_truncated"] for entry in zeek_coverage.values()):
                 warnings.append(WARNING_ZEEK_ROWS_CAPPED)
             if any(entry["bad_lines"] for entry in zeek_coverage.values()):
@@ -445,7 +445,7 @@ def run_pipeline(
             stages_run.append("zeek")
             h.done("Zeek logs loaded.")
         else:
-            if WARNING_ZEEK_FAILED not in warnings:
+            if not failed_logs and WARNING_ZEEK_FAILED not in warnings:
                 warnings.append(WARNING_ZEEK_NO_LOGS)
             h.done("Zeek produced no logs.")
 
@@ -601,7 +601,6 @@ def run_pipeline(
     http_err: Exception | None = None
     notice_err: Exception | None = None
     files_err: Exception | None = None
-    http_exfil_rows: list = []
     if jobs:
         with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
             futures = [pool.submit(fn, h) for fn, h in jobs]
@@ -611,7 +610,6 @@ def run_pipeline(
             finally:
                 # Copy what the detectors need, then drop the full tables before
                 # ATT&CK mapping, metrics and the caller's OSINT/LLM stages.
-                http_exfil_rows = project_http_exfil_rows(zeek_full.get("http.log") if zeek_full else None)
                 http_out, http_err = _run_detector(
                     zeek_full.get("http.log") if zeek_full else None, lambda frame: analyze_http(frame, profile=profile)
                 )
@@ -657,10 +655,6 @@ def run_pipeline(
         features["http_analysis"] = http_out
         if http_out.get("truncated"):
             warnings.append(WARNING_HTTP_ANALYSIS_TRUNCATED)
-    # Always stash the projection, including [] when the log was absent, so
-    # later exfil callers do not fall back to an unbounded display table.
-    if http_out is not None or http_exfil_rows:
-        features["http_exfil_rows"] = http_exfil_rows
     if notice_err is not None:
         logger.warning("Zeek notice analysis failed: %s", notice_err)
         warnings.append(WARNING_ZEEK_NOTICE_FAILED)

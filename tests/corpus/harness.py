@@ -13,7 +13,7 @@ import yaml
 
 from app import config as C
 from app.analysis.correlation import correlate_indicators
-from app.analysis.flow_analysis import detect_flow_asymmetry, http_rows_for_asymmetry
+from app.analysis.flow_analysis import detect_flow_asymmetry
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
 from app.pipeline.dns_analysis import analyze_dns
@@ -180,9 +180,7 @@ def evaluate_case(labels_path: Path) -> CaseResult:
     dns_analysis = analyze_dns(zeek_tables, profile=profile)
     tls_analysis = analyze_certificates(pcap_path=None, zeek_tables=zeek_tables)
     beacon_df = rank_beaconing(features["flows"], top_n=20, profile=profile)
-    asymmetry = detect_flow_asymmetry(
-        features["flows"], http_rows=http_rows_for_asymmetry(features, zeek_tables), profile=profile
-    )
+    asymmetry = detect_flow_asymmetry(features["flows"], profile=profile)
     _, ja3_analysis = extract_ja3_from_zeek_tables(log_paths)
     notice_analysis = analyze_notices(zeek_tables.get("notice.log"))
     file_analysis = extract_file_hashes(zeek_tables.get("files.log"))

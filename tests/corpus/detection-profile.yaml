@@ -19,8 +19,3 @@ thresholds:
   flow_asymmetry_elevated_ratio: 5.0
   c2_ports: [4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337]
   http_rare_user_agent_max_uses: 1
-approved_uploads:
-  backup.service.test:
-  - 93.184.216.34
-  sync.backup.test:
-  - 93.184.216.34

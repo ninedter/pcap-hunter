@@ -393,8 +393,8 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                 }
             ],
             limitations=[
-                "The synthetic deployment profile explicitly approves this Host and destination IP. "
-                "The capture contains one successful POST at 48 MB. No password is stored in the fixture."
+                "The authorized 48 MB POST is benign, but its raw byte asymmetry triggers the detector. "
+                "An audited analyst suppression can keep a known backup out of the findings view."
             ],
         )
     )
@@ -771,14 +771,17 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                     ts=EPOCH,
                 )
             ],
-            limitations=["A separate exact Host and destination IP is approved in the synthetic deployment profile."],
+            limitations=[
+                "This authorized backup triggers the raw byte-asymmetry detector "
+                "because of its upload-to-download ratio."
+            ],
         )
     )
     cases.append(
         _case(
             "malicious",
             "heldout_raw_upload",
-            "Eight megabytes outbound with no HTTP log, so the named-upload shape does not apply",
+            "Eight megabytes outbound with no HTTP log",
             flows=[
                 _flow(CLIENT, HELD_OUT_IP, 45010, 443, [EPOCH, EPOCH + 0.5, EPOCH + 1.1], total_bytes=8_000_000),
                 _flow(HELD_OUT_IP, CLIENT, 443, 45010, [EPOCH + 0.3, EPOCH + 0.9], total_bytes=10_000),
@@ -808,7 +811,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
         _case(
             "malicious",
             "heldout_named_theft",
-            "One successful 180MB POST to a hostname, above the named-upload tier",
+            "One successful 180 MB POST to a hostname",
             flows=[
                 _flow(
                     CLIENT,
@@ -835,7 +838,7 @@ def build_cases(seed: int = DEFAULT_SEED) -> list[tuple[str, str, dict[str, obje
                 )
             ],
             expected={"exfil": [{"src": CLIENT, "dst": THEFT_IP}]},
-            limitations=["The destination is unapproved. Even an approved endpoint would be reviewed above 100 MB."],
+            limitations=["The HTTP Host does not change the byte-asymmetry score."],
         )
     )
     cases.append(
@@ -971,8 +974,7 @@ def generate(root: Path, seed: int = DEFAULT_SEED) -> list[Path]:
     default_profile = Path(__file__).resolve().parents[1] / "config" / "detection-profiles" / "default.yaml"
     profile_path = root / "detection-profile.yaml"
     profile_path.write_text(
-        default_profile.read_text(encoding="utf-8").replace("name: default", "name: corpus")
-        + yaml.safe_dump({"approved_uploads": {"backup.service.test": [EXAMPLE_IP], "sync.backup.test": [EXAMPLE_IP]}}),
+        default_profile.read_text(encoding="utf-8").replace("name: default", "name: corpus"),
         encoding="utf-8",
     )
     written = [profile_path]

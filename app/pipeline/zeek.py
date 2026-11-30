@@ -85,6 +85,9 @@ def parse_zeek_timestamp(value: Any) -> float | None:
 
 
 WARNING_ZEEK_LOG_SCRUB_FAILED = "zeek_log_scrub_failed"
+# Zeek records are shallow. Reject untrusted nesting well before the decoder
+# or downstream DataFrame serializers reach their recursion limits.
+_MAX_ZEEK_JSON_DEPTH = 128
 
 
 def is_password_field(name: object) -> bool:
@@ -151,7 +154,7 @@ def scrub_password_logs(paths: Mapping[str, str] | None) -> set[str]:
             continue
         try:
             scrub_password_log(str(path))
-        except (OSError, ValueError, RecursionError) as exc:
+        except Exception as exc:
             # Error text from a parser may itself contain the sensitive value.
             logger.warning("Could not scrub Zeek log %s (%s)", name, type(exc).__name__)
             failed.add(name)
@@ -197,6 +200,19 @@ def scrub_password_log(path: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _validate_json_depth(value: Any, depth: int = 0) -> None:
+    if depth > _MAX_ZEEK_JSON_DEPTH:
+        raise ValueError("Zeek log JSON exceeds maximum nesting depth")
+    if isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            if isinstance(item, (dict, list)):
+                _validate_json_depth(item, depth + 1)
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Zeek log contains a non-JSON constant")
+
+
 def _scrub_json_passwords(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
     def clean_object(fields: list[tuple[str, Any]]) -> dict[str, Any]:
         nonlocal contains_password
@@ -214,15 +230,11 @@ def _scrub_json_passwords(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
             continue
         contains_password = False
         newline = line[len(line.rstrip("\r\n")) :]
-        try:
-            row = json.loads(line, object_pairs_hook=clean_object)
-        except ValueError:
-            row = None
+        row = json.loads(line, object_pairs_hook=clean_object, parse_constant=_reject_json_constant)
         if not isinstance(row, dict):
-            # Preserve the downstream bad-row count without retaining any
-            # contents of a row whose fields cannot be verified.
-            yield line, "{" + newline
-        elif contains_password:
+            raise ValueError("Zeek log JSON row is not an object")
+        _validate_json_depth(row)
+        if contains_password:
             yield line, json.dumps(row, separators=(",", ":")) + newline
         else:
             yield line, line
@@ -238,14 +250,12 @@ def _scrub_tsv_passwords(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
         if text.startswith("#fields\t"):
             fields = text.split("\t")[1:]
             indexes = [index for index, name in enumerate(fields) if is_password_field(name)]
-        elif text and not text.startswith("#"):
+        elif text.strip() and not text.startswith("#"):
             values = text.split("\t")
             if len(values) != len(fields):
-                # Keep a bad row recognizable to subsequent Zeek readers.
-                values = ["-"] if len(fields) != 1 else ["-", "-"]
+                raise ValueError("Zeek log TSV row does not match its header")
             for index in indexes:
-                if index < len(values):
-                    values[index] = "-"
+                values[index] = "-"
             yield line, "\t".join(values) + line[len(text) :]
             continue
         yield line, line

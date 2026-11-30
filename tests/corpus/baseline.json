@@ -18,7 +18,7 @@
       },
       "exfil": {
         "fn": 0,
-        "fp": 0,
+        "fp": 1,
         "tp": 0
       },
       "fast_flux": {
@@ -219,7 +219,7 @@
       },
       "exfil": {
         "fn": 0,
-        "fp": 0,
+        "fp": 1,
         "tp": 0
       },
       "fast_flux": {
@@ -2247,7 +2247,7 @@
     "malicious/windows_ja3_c2",
     "malicious/zeek_port_scan"
   ],
-  "fixture_sha256": "647daae8deae2678037ee577b954f2ca4c6b7d02dd13ea5ee68b8e882829c2b0",
+  "fixture_sha256": "18bb5832c466e009b015bf2eb1d4f7578e0c588d85d9a45e4d86b0175609f2c6",
   "metrics": {
     "beacon": {
       "benign_fp": 2,
@@ -2274,10 +2274,10 @@
       "tp": 1
     },
     "exfil": {
-      "benign_fp": 0,
+      "benign_fp": 2,
       "fn": 0,
-      "fp": 0,
-      "precision": 1.0,
+      "fp": 2,
+      "precision": 0.714286,
       "recall": 1.0,
       "tp": 5
     },

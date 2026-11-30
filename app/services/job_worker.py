@@ -854,7 +854,7 @@ def _run_llm_stage(
     # Streamlit path. Without these rows, background reports received no
     # correlations, flow anomalies, or final OSINT/YARA-aware ATT&CK mapping.
     from app.analysis.correlation import correlate_indicators
-    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
+    from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
     from app.analysis.visibility import build_capture_metrics
     from app.detectors.profiles import load_detection_profile
     from app.threat_intel.attack_mapping import ATTACKMapper
@@ -865,9 +865,7 @@ def _run_llm_stage(
     try:
         if flows:
             profile = load_detection_profile(str(opts.get("detection_profile") or "default"))
-            flow_asymmetry = detect_flow_asymmetry(
-                flows, http_rows=http_rows_for_asymmetry(result.features, result.zeek_tables), profile=profile
-            )
+            flow_asymmetry = detect_flow_asymmetry(flows, profile=profile)
             port_anomalies = detect_port_anomalies(flows, profile=profile)
     except Exception:
         logger.exception("Job %s: flow post-analysis for LLM context failed", job_id)

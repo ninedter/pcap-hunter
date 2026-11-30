@@ -15,5 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- A separate exact Host and destination IP is approved in the synthetic deployment
-  profile.
+- This authorized backup triggers the raw byte-asymmetry detector because of its upload-to-download
+  ratio.

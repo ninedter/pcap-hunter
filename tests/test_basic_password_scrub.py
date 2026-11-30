@@ -7,6 +7,7 @@ import pathlib
 import tracemalloc
 
 import pandas as pd
+import pytest
 
 from app.pipeline.http_analysis import analyze_http
 from app.pipeline.zeek import load_zeek_any, redact_zeek_record, scrub_password_log
@@ -56,7 +57,7 @@ def test_empty_username_is_basic_and_unset_or_absent_usernames_are_not():
 
 
 def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tmp_path):
-    """The password stays in memory only long enough to record that it was present."""
+    """The raw log is clear of secrets before the runner hands it to the loader."""
     import app.pipeline.runner as R
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineOptions, run_pipeline
@@ -79,6 +80,13 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
         return {"http.log": str(path)}
 
     monkeypatch.setattr(R, "run_zeek", write_log)
+    loaded = []
+
+    def load_scrubbed(path, **kwargs):
+        loaded.append(pathlib.Path(path).read_text(encoding="utf-8"))
+        return load_zeek_any(path, **kwargs)
+
+    monkeypatch.setattr(R, "load_zeek_any", load_scrubbed)
     result = run_pipeline(
         str(pcap),
         "password",
@@ -92,10 +100,11 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
     assert SECRET not in log_text
     assert JSON_SECRET not in log_text
     assert "password" not in log_text
+    assert loaded == [log_text]
     finding = result.http_analysis["basic_auth"]
     assert len(finding) == 1
     assert finding[0]["username"] == ""
-    assert finding[0]["password_present"] is True
+    assert finding[0]["password_present"] is False
     blob = json.dumps(
         {
             "http": result.http_analysis,
@@ -106,6 +115,53 @@ def test_runner_scrubs_the_log_the_display_table_and_the_finding(monkeypatch, tm
     assert SECRET not in blob
     assert JSON_SECRET not in blob
     assert table.iloc[0]["context"] == {"realm": "example", "fields": [{"user": "guest"}]}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"password":"' + SECRET + '","context":' + '{"child":' * 993 + "null" + "}" * 994,
+        '{"password":"' + SECRET + '"',
+        "#fields\tuid\tpassword\nC1\t" + SECRET + "\textra",
+        '{"password":"' + SECRET + '"}\n{',
+    ],
+    ids=["deep-json", "malformed-json", "malformed-tsv", "malformed-after-redaction"],
+)
+def test_unscrubbable_zeek_log_is_deleted_before_loading(monkeypatch, tmp_path, payload):
+    from app.pipeline import runner
+    from app.pipeline.progress import CallbackProgress
+
+    capture = tmp_path / "capture.pcap"
+    capture.touch()
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "data"))
+    logs = {}
+
+    def run_zeek(_capture, out_dir, **_kwargs):
+        directory = pathlib.Path(out_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ("http.log", "site-custom.log"):
+            path = directory / name
+            path.write_text(payload + "\n", encoding="utf-8")
+            logs[name] = str(path)
+        return {"http.log": logs["http.log"]}
+
+    loaded = []
+    monkeypatch.setattr(runner, "run_zeek", run_zeek)
+    monkeypatch.setattr(runner, "load_zeek_any", lambda path, **_kwargs: loaded.append(path))
+    result = runner.run_pipeline(
+        str(capture),
+        "failed-scrub",
+        runner.PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=True, do_carve=False),
+        CallbackProgress(lambda _event: None, total_phases=0),
+    )
+
+    assert not result.zeek_log_paths
+    assert not result.zeek_tables
+    assert not result.http_analysis
+    assert "zeek_log_scrub_failed" in result.warnings
+    assert not loaded
+    assert not any(pathlib.Path(path).exists() for path in logs.values())
+    assert not list(pathlib.Path(logs["http.log"]).parent.glob(".zeek-scrub-*"))
 
 
 def _saved(tmp_path, *, zeek_tables, zeek_log_paths, features, warnings=()):
@@ -167,7 +223,7 @@ def test_saved_analysis_drops_passwords_from_tables_features_and_raw_logs(tmp_pa
     assert JSON_SECRET not in persisted
     assert TSV_SECRET not in persisted
     assert "password" not in saved.session_artifacts["zeek_tables"]["http.log"][0]
-    assert "password" not in saved.features["http_exfil_rows"][0]
+    assert "http_exfil_rows" not in saved.features
     assert JSON_SECRET not in json_log.read_text(encoding="utf-8")
     assert TSV_SECRET not in tsv_log.read_text(encoding="utf-8")
     assert "\t-\n" in tsv_log.read_text(encoding="utf-8")
@@ -302,13 +358,12 @@ def test_tsv_timestamps_drive_periodic_posts_and_notice_order(tmp_path):
     assert findings[0]["count"] == 4
 
 
-def test_raw_scrub_drops_qualified_escaped_and_malformed_secrets(tmp_path):
+def test_raw_scrub_drops_qualified_escaped_and_shadowed_secrets(tmp_path):
     log = tmp_path / "http.log"
     log.write_text(
         '{"uid":"kept","uri":"/password-reset"}\n'
         '{"uid":"redacted","http.password":"one","\\u0070assword":"two","http":{"password":"three"}}\n'
-        '{"uid":"duplicate","http":{"password":"hidden"},"http":{}}\n'
-        '{"uid":"broken","http.password":"four"\n',
+        '{"uid":"duplicate","http":{"password":"hidden"},"http":{}}\n',
         encoding="utf-8",
     )
     scrub_password_log(str(log))
@@ -317,9 +372,7 @@ def test_raw_scrub_drops_qualified_escaped_and_malformed_secrets(tmp_path):
         '{"uid":"kept","uri":"/password-reset"}',
         '{"uid":"redacted","http":{}}',
         '{"uid":"duplicate","http":{}}',
-        "{",
     ]
-    assert load_zeek_any(str(log)).attrs["zeek_bad_lines"] == 1
 
 
 def test_raw_tsv_scrub_uses_each_header_and_redacts_qualified_columns(tmp_path):
@@ -330,14 +383,15 @@ def test_raw_tsv_scrub_uses_each_header_and_redacts_qualified_columns(tmp_path):
     assert log.read_bytes() == (b"#fields\tuid\thttp.password\r\nC1\t-\r\n#fields\tpassword\tuid\r\n-\tC2\r\n")
 
 
-def test_scrub_io_failure_excludes_raw_log_from_saved_case(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error", [PermissionError, RuntimeError])
+def test_scrub_failure_excludes_raw_log_and_table_from_saved_case(monkeypatch, tmp_path, error):
     import app.pipeline.zeek as zeek
 
     log = tmp_path / "http.log"
     log.write_text(json.dumps(_http_row(username="guest", **{"http.password": SECRET})) + "\n")
 
     def fail_replace(*args):
-        raise PermissionError("simulated scrub I/O failure")
+        raise error("simulated scrub failure")
 
     monkeypatch.setattr(zeek.os, "replace", fail_replace)
     saved = _saved(
@@ -347,6 +401,7 @@ def test_scrub_io_failure_excludes_raw_log_from_saved_case(monkeypatch, tmp_path
         features={"flows": [], "artifacts": {"ips": [], "domains": []}},
     )
     assert saved.session_artifacts["zeek_log_paths"] == {}
+    assert saved.session_artifacts["zeek_tables"] == {}
     assert not log.exists()
     assert "zeek_log_scrub_failed" in saved.session_artifacts["pipeline_warnings"]
 

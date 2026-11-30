@@ -210,16 +210,17 @@ def _asymmetry(saved, destination: str) -> list[dict]:
     ]
 
 
-def test_saved_approved_upload_discount_does_not_hide_theft(tmp_path, monkeypatch):
+def test_saved_exfil_scores_ignore_legacy_upload_approval(tmp_path, monkeypatch):
+    """Legacy HTTP rows cannot suppress a flow when its TCP tuple was reused."""
     from app.detectors import profiles
 
     default = profiles.load_detection_profile().path.read_text()
-    approved = (Path(__file__).parent / "corpus" / "detection-profile.yaml").read_text()
+    approved = default.replace("name: default", "name: corpus")
+    approved += "approved_uploads:\n  backup.service.test: [93.184.216.34]\n"
     (tmp_path / "default.yaml").write_text(default)
     (tmp_path / "corpus.yaml").write_text(approved)
     monkeypatch.setattr(profiles, "_ROOT", tmp_path)
 
-    """The corpus harness is not the saved path. Finalization has to see the HTTP rows."""
     client = "10.17.0.5"
     backup = "93.184.216.34"
     theft = "93.184.216.36"
@@ -246,12 +247,17 @@ def test_saved_approved_upload_discount_does_not_hide_theft(tmp_path, monkeypatc
         "request_body_len": 48_000_000,
     }
     huge = dict(named, **{"id.resp_h": theft, "host": "drop.unknown.test", "uri": "/put"})
-    artifacts = {"artifacts": {"ips": [backup, theft], "domains": []}}
+    artifacts = {
+        "artifacts": {"ips": [backup, theft], "domains": []},
+        "parse_stats": {"limit_reached": True},
+    }
 
     saved_backup = _finalize(
         tmp_path, "backup", pair(backup, 48_000_000), artifacts | {"http_exfil_rows": [named]}, profile="corpus"
     )
-    assert _asymmetry(saved_backup, backup) == []
+    # Legacy HTTP approval metadata must never reduce new exfiltration scores.
+    assert len(_asymmetry(saved_backup, backup)) == 1
+    assert "http_exfil_rows" not in saved_backup.features
 
     saved_mixed = _finalize(
         tmp_path,
@@ -266,6 +272,7 @@ def test_saved_approved_upload_discount_does_not_hide_theft(tmp_path, monkeypatc
 
     saved_raw = _finalize(tmp_path, "raw", pair(backup, 48_000_000), dict(artifacts))
     raw_signals = _asymmetry(saved_raw, backup)
+    assert _asymmetry(saved_backup, backup) == raw_signals
     assert len(raw_signals) == 1
     assert raw_signals[0]["score"] > 0.3
 
@@ -379,6 +386,7 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     from app.api import queue as queue_mod
     from app.api.routers.cases import build_case_report_response
     from app.pipeline import runner as runner_mod
+    from app.pipeline.zeek import WARNING_ZEEK_LOG_SCRUB_FAILED, scrub_password_logs
     from app.reports import pdf_generator
     from app.ui import cases_tab
     from app.web import app as web_app
@@ -400,7 +408,9 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         def load(self):
             return {}
 
-    ja3_coverage = "unavailable" if partial_ja3 else "complete"
+    ja3_coverage = "not_run" if partial_ja3 else "complete"
+    expected_ja3_records = [] if partial_ja3 else production_capture.ja3.records
+    expected_ja3_summary = {} if partial_ja3 else production_capture.ja3.summary
     if partial_ja3:
         with production_capture.ssl_log.open("a", encoding="utf-8") as log:
             log.write("{broken json\n")
@@ -409,11 +419,20 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: Config())
     monkeypatch.setattr(web_app, "get_config_manager", lambda: Config())
 
-    monkeypatch.setattr(
-        runner_mod,
-        "run_pipeline",
-        lambda pcap_path, case_id, options, progress, **_kwargs: production_capture.pipeline_result(case_id),
-    )
+    def run_pipeline(pcap_path, case_id, options, progress, **_kwargs):
+        result = production_capture.pipeline_result(case_id)
+        # Each adapter has its own raw log path. A scrub failure in one run
+        # deletes only that run's file.
+        log = tmp_path / f"{case_id}-ssl.log"
+        log.write_bytes(production_capture.ssl_log.read_bytes())
+        result.zeek_log_paths = {"ssl.log": str(log)}
+        if scrub_password_logs(result.zeek_log_paths):
+            result.warnings.append(WARNING_ZEEK_LOG_SCRUB_FAILED)
+            result.zeek_log_paths.clear()
+        return result
+
+    legacy_result = run_pipeline(None, "legacy", None, None)
+    monkeypatch.setattr(runner_mod, "run_pipeline", run_pipeline)
     monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
     monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
@@ -467,12 +486,12 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
                 "beacon_df": pd.DataFrame.from_records(production_capture.beacon_records),
                 "__pcap_path": str(production_capture.path),
                 "__total_pkts": production_capture.packet_count,
-                "zeek_log_paths": {"ssl.log": str(production_capture.ssl_log)},
-                "ja3_df": pd.DataFrame.from_records(production_capture.ja3.records),
-                "ja3_analysis": production_capture.ja3.summary,
+                "zeek_log_paths": legacy_result.zeek_log_paths,
+                "ja3_df": pd.DataFrame.from_records(expected_ja3_records),
+                "ja3_analysis": expected_ja3_summary,
                 "ja3_coverage": ja3_coverage,
                 "pipeline_stages": ["pcap_count", "pyshark_pass", "zeek", "beacon"],
-                "pipeline_warnings": [],
+                "pipeline_warnings": legacy_result.warnings,
             }
         )
         with patch("app.ui.cases_tab.st.rerun"):
@@ -523,7 +542,8 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         assert baseline.features["beacon_records"] == production_capture.beacon_records
         assert baseline.correlations and baseline.attack_timeline
         assert baseline.session_artifacts["ja3_coverage"] == ja3_coverage
-        assert baseline.session_artifacts["ja3_records"] == production_capture.ja3.records
+        assert baseline.session_artifacts["ja3_records"] == expected_ja3_records
+        assert (WARNING_ZEEK_LOG_SCRUB_FAILED in baseline.session_artifacts["pipeline_warnings"]) == partial_ja3
         for analysis in analyses[1:]:
             assert analysis.features["beacon_records"] == baseline.features["beacon_records"]
             assert analysis.osint == baseline.osint

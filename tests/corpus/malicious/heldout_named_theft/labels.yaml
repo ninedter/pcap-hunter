@@ -1,5 +1,5 @@
 schema: 1
-description: One successful 180MB POST to a hostname, above the named-upload tier
+description: One successful 180 MB POST to a hostname
 expected:
   beacon: []
   dga: []
@@ -17,5 +17,4 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- The destination is unapproved. Even an approved endpoint would be reviewed above
-  100 MB.
+- The HTTP Host does not change the byte-asymmetry score.

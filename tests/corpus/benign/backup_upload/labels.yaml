@@ -15,6 +15,5 @@ expected:
   http_periodic_post: []
   http_basic_auth: []
 limitations:
-- The synthetic deployment profile explicitly approves this Host and destination IP.
-  The capture contains one successful POST at 48 MB. No password is stored in the
-  fixture.
+- The authorized 48 MB POST is benign, but its raw byte asymmetry triggers the detector.
+  An audited analyst suppression can keep a known backup out of the findings view.

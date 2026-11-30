@@ -227,14 +227,12 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
     st.session_state["port_anomalies"] = None
     try:
         from app.analysis.correlation import correlate_indicators
-        from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies, http_rows_for_asymmetry
+        from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
 
         flows = features.get("flows") or []
         profile = load_detection_profile(str(st.session_state.get("__detection_profile") or "default"))
         if flows:
-            st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
-                flows, http_rows=http_rows_for_asymmetry(features, st.session_state.get("zeek_tables")), profile=profile
-            )
+            st.session_state["flow_asymmetry"] = detect_flow_asymmetry(flows, profile=profile)
             st.session_state["port_anomalies"] = detect_port_anomalies(flows, profile=profile)
         rebuilt = []
         for analysis in analyses:
@@ -249,7 +247,6 @@ def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
                 asymmetry = (
                     detect_flow_asymmetry(
                         analysis_flows,
-                        http_rows=http_rows_for_asymmetry(analysis_features, artifacts.get("zeek_tables")),
                         profile=load_detection_profile(str(artifacts.get("detection_profile") or "default")),
                     )
                     if analysis_flows

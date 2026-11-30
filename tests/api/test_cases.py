@@ -301,6 +301,87 @@ def test_report_pdf_tolerates_malformed_beacon_records(client, tmp_path, monkeyp
     assert captured["beacon_df"] is None
 
 
+def test_report_pdf_uses_saved_findings_and_legacy_beacon_fallback(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+    from app.database.models import Analysis, Case
+    from app.pipeline.geoip import GeoIP
+    from app.reports.pdf_generator import PDFReportGenerator
+
+    repo = get_repo()
+    repo.create_case(Case(id="saved-report", title="saved findings"))
+    repo.save_analysis(
+        Analysis(
+            case_id="saved-report",
+            pcap_path="capture.pcap",
+            features={"flows": [], "artifacts": {"ips": ["8.8.8.8"]}},
+            session_artifacts={"beacon_records": [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9}]},
+            correlations=[{"indicator": "8.8.8.8", "verdict": "high", "signals": [{"name": "beacon_score"}]}],
+            attack_timeline=[{"event_type": "c2_beacon", "timestamp": "2026-01-01T00:00:00+00:00"}],
+        )
+    )
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    cached = reports_dir / "saved-report.pdf"
+    cached.write_bytes(b"%PDF-old-without-findings")
+    future = time.time() + 3600
+    os.utime(cached, (future, future))
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports_dir))
+    monkeypatch.setattr(
+        GeoIP,
+        "lookup",
+        lambda ip: {"ip": ip, "country": "Testland", "city": "Test City", "lat": 1.0, "lon": 2.0},
+    )
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    captured = {}
+
+    def fake_generate(self, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(content=b"%PDF-1.4 fake")
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+    response = client.get("/api/v1/cases/saved-report/report.pdf", headers={"Authorization": "Bearer MAIN"})
+    assert response.status_code == 200
+    assert response.content == b"%PDF-1.4 fake"
+    assert captured["beacon_df"].iloc[0]["dst"] == "8.8.8.8"
+    assert captured["correlations"][0]["signals"][0]["name"] == "beacon_score"
+    assert captured["attack_timeline"][0]["event_type"] == "c2_beacon"
+    assert captured["geoip_data"][0]["country"] == "Testland"
+    html = PDFReportGenerator()._build_html(
+        report_md="",
+        features=captured["features"],
+        osint=None,
+        yara_results=None,
+        dns_analysis=None,
+        tls_analysis=None,
+        case_info=None,
+        beacon_df=captured["beacon_df"],
+        correlations=captured["correlations"],
+        geoip_data=None,
+        attack_timeline=None,
+    )
+    assert 'id="beacons"' in html and "8.8.8.8" in html
+    assert 'id="correlations"' in html and "beacon_score" in html
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", lambda self, **kwargs: pytest.fail("re-rendered fresh report"))
+    assert (
+        client.get("/api/v1/cases/saved-report/report.pdf", headers={"Authorization": "Bearer MAIN"}).content
+        == b"%PDF-1.4 fake"
+    )
+
+    updated = repo.get_case("saved-report").analyses[0]
+    updated.features = {"flows": [], "artifacts": {"ips": []}}
+    updated.session_artifacts = {"beacon_records": []}
+    updated.correlations = []
+    updated.attack_timeline = []
+    repo.save_analysis(updated)
+    monkeypatch.setattr(PDFReportGenerator, "generate", lambda self, **kwargs: SimpleNamespace(content=b"%PDF-cleared"))
+    assert (
+        client.get("/api/v1/cases/saved-report/report.pdf", headers={"Authorization": "Bearer MAIN"}).content
+        == b"%PDF-cleared"
+    )
+    assert not (reports_dir / "saved-report.pdf.findings").exists()
+
+
 def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     """DELETE must clean up the uploaded pcap, cached pdf, and per-run zeek/carve dirs."""
     from app import config as config_module
@@ -318,11 +399,17 @@ def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     uploads.mkdir(parents=True, exist_ok=True)
     reports.mkdir(parents=True, exist_ok=True)
     (uploads / f"{case_id}.pcap").write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    (uploads / f"{case_id}_1.pcap").write_bytes(b"pcap")
+    (uploads / f"{case_id}_2.pcapng").write_bytes(b"pcapng")
+    (uploads / f"{case_id}2_1.pcap").write_bytes(b"neighbor")
+    (uploads / f"{case_id}_not-a-number.pcap").write_bytes(b"unrelated")
     (reports / f"{case_id}.pdf").write_bytes(b"%PDF-fake")
+    (reports / f"{case_id}.pdf.findings").write_text("old marker")
     # Per-run output dirs as the pipeline runner creates them: <sanitized-case>_<uuid8>
     (zeek_base / f"{case_id}_deadbeef").mkdir(parents=True)
     (zeek_base / f"{case_id}_deadbeef" / "conn.log").write_text("zeek log")
     (carve_base / f"{case_id}_deadbeef").mkdir(parents=True)
+    (carve_base / f"{case_id}_not-a-run").mkdir(parents=True)
     # Another case's run dir must survive the cleanup glob.
     (zeek_base / "othercase_cafe0001").mkdir(parents=True)
     # A dir that shares the case_id as a prefix but WITHOUT the underscore separator
@@ -332,9 +419,15 @@ def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
     assert r.status_code == 204
     assert not (uploads / f"{case_id}.pcap").exists()
+    assert not (uploads / f"{case_id}_1.pcap").exists()
+    assert not (uploads / f"{case_id}_2.pcapng").exists()
+    assert (uploads / f"{case_id}2_1.pcap").exists()
+    assert (uploads / f"{case_id}_not-a-number.pcap").exists()
     assert not (reports / f"{case_id}.pdf").exists()
+    assert not (reports / f"{case_id}.pdf.findings").exists()
     assert not (zeek_base / f"{case_id}_deadbeef").exists()
     assert not (carve_base / f"{case_id}_deadbeef").exists()
+    assert (carve_base / f"{case_id}_not-a-run").exists()
     assert (zeek_base / "othercase_cafe0001").exists()
     assert (zeek_base / f"{case_id}x_cafe0001").exists(), "over-greedy glob must not delete dirs with extended prefix"
 

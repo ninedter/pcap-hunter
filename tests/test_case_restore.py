@@ -19,7 +19,7 @@ import streamlit as st
 
 from app.database.models import Analysis, Case
 from app.database.repository import CaseRepository
-from app.ui.cases_tab import _render_case_detail, _restore_analysis_to_session
+from app.ui.cases_tab import _quick_save_analysis, _render_case_detail, _restore_analysis_to_session
 
 
 def _make_analysis(**overrides) -> Analysis:
@@ -81,6 +81,13 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["yara_results"] == {"matches": [{"rule": "apt_beacon", "file": "carved_1.bin"}]}
         assert st.session_state["report"] == "# Threat Report\n\nSuspicious beaconing observed."
 
+    def test_persisted_findings_restored(self):
+        correlation = {"indicator": "8.8.8.8", "signals": [{"name": "beacon_score"}]}
+        event = {"event_type": "c2_beacon", "timestamp": "2026-01-01T00:00:00+00:00"}
+        _restore_analysis_to_session(_make_analysis(correlations=[correlation], attack_timeline=[event]))
+        assert st.session_state["correlations"] == [correlation]
+        assert st.session_state["attack_timeline"] == [event]
+
     def test_empty_report_normalized_to_none(self):
         """Model default is "" but the app's no-report sentinel is None."""
         _restore_analysis_to_session(_make_analysis(report=""))
@@ -95,8 +102,7 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["beacon_df"].empty
 
     def test_stale_non_persisted_keys_reset(self):
-        """Keys with no column on Analysis must not leak data from the previous
-        live run into a restored case."""
+        """An analysis with no saved findings must not reuse a prior run's values."""
         st.session_state["ja3_df"] = pd.DataFrame([{"ja3": "abc"}])
         st.session_state["ja3_analysis"] = {"suspicious": ["abc"]}
         st.session_state["zeek_tables"] = {"dns.log": pd.DataFrame([{"query": "old.example"}])}
@@ -110,8 +116,7 @@ class TestRestoreAnalysisToSession:
         assert st.session_state["ja3_analysis"] == {}
         assert st.session_state["zeek_tables"] == {}
         assert st.session_state["carved"] == []
-        # None (not []) so the dashboard's empty states report "not available"
-        # instead of a false "ran clean" for results that weren't persisted.
+        # Empty saved correlations keep the existing "not available" UI state.
         assert st.session_state["correlations"] is None
         assert st.session_state["flow_asymmetry"] is None
         assert st.session_state["port_anomalies"] is None
@@ -222,3 +227,30 @@ class TestDetailViewAutoRestoreGuard:
             _render_case_detail(case_id)
         restore_mock.assert_called_once()
         assert restore_mock.call_args[0][0].id == analysis_id
+
+
+def test_legacy_quick_save_persists_live_correlations_and_timeline(tmp_path):
+    from app.analysis.correlation import CorrelationResult, CorrelationSignal
+
+    st.session_state.clear()
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    st.session_state["case_repo"] = repo
+    st.session_state["features"] = {"flows": [], "artifacts": {"ips": ["8.8.8.8"]}}
+    st.session_state["beacon_df"] = pd.DataFrame.from_records(
+        [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9, "first_ts": 1700000000}]
+    )
+    st.session_state["correlations"] = [
+        CorrelationResult(
+            indicator="8.8.8.8",
+            indicator_type="ip",
+            composite_score=0.9,
+            verdict="critical",
+            signals=[CorrelationSignal("beacon_score", 0.9, 0.9, "beacon")],
+        )
+    ]
+    with patch("app.ui.cases_tab.st.rerun"):
+        _quick_save_analysis()
+    saved = repo.get_case(st.session_state["selected_case_id"]).analyses[0]
+    assert saved.correlations[0]["signals"][0]["name"] == "beacon_score"
+    assert saved.attack_timeline[0]["event_type"] == "c2_beacon"
+    st.session_state.clear()

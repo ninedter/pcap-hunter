@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import glob
+import hashlib
+import json
 import logging
 import os
 import pathlib
@@ -57,6 +58,29 @@ def _report_source_timestamp(analysis) -> float:
     return stamp
 
 
+def _findings_cache_key(analysis) -> str | None:
+    """Identify report inputs added after the original PDF cache format."""
+    from app.utils.common import is_public_ipv4
+
+    features = analysis.features or {}
+    beacons = features.get("beacon_records") or (analysis.session_artifacts or {}).get("beacon_records") or []
+    public_ips = [
+        ip
+        for ip in ((features.get("artifacts") or {}).get("ips") or [])[:200]
+        if isinstance(ip, str) and is_public_ipv4(ip)
+    ]
+    if not (beacons or analysis.correlations or analysis.attack_timeline or public_ips):
+        return None
+    payload = {
+        "version": 2,
+        "beacons": beacons,
+        "correlations": analysis.correlations,
+        "attack_timeline": analysis.attack_timeline,
+        "geo_ips": public_ips,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def build_case_report_response(case_id: str, repo) -> FileResponse:
     """Build or return the cached PDF for any trusted local/API caller."""
     case = repo.get_case(case_id)
@@ -66,7 +90,14 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
     latest = max(case.analyses, key=lambda a: a.sort_timestamp) if case.analyses else None
     reports_dir = _reports_dir()
     pdf_path = reports_dir / f"{case_id}.pdf"
+    cache_marker = reports_dir / f"{case_id}.pdf.findings"
     cache_fresh = pdf_path.exists() and (latest is None or pdf_path.stat().st_mtime >= _report_source_timestamp(latest))
+    findings_key = _findings_cache_key(latest) if latest else None
+    if cache_fresh and (findings_key or cache_marker.exists()):
+        try:
+            cache_fresh = findings_key is not None and cache_marker.read_text(encoding="ascii") == findings_key
+        except OSError:
+            cache_fresh = False
     if not cache_fresh:
         if latest is None:
             # No analysis to render. A pre-existing cached file (orphaned by
@@ -95,13 +126,29 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
             )
         import pandas as pd
 
-        beacon_records = (latest.features or {}).get("beacon_records") or []
+        beacon_records = (
+            (latest.features or {}).get("beacon_records")
+            or (latest.session_artifacts or {}).get("beacon_records")
+            or []
+        )
         beacon_df = None
         if beacon_records:
             try:
                 beacon_df = pd.DataFrame.from_records(beacon_records)
             except Exception as exc:
                 logger.warning("Malformed beacon_records for case %s; omitting beacon table: %s", case_id, exc)
+        geoip_data = []
+        try:
+            from app.pipeline.geoip import GeoIP
+            from app.utils.common import is_public_ipv4
+
+            for ip in ((latest.features or {}).get("artifacts") or {}).get("ips", [])[:200]:
+                if is_public_ipv4(ip):
+                    location = GeoIP.lookup(ip)
+                    if location:
+                        geoip_data.append(location)
+        except Exception as exc:
+            logger.warning("GeoIP lookup for case %s report failed: %s", case_id, exc)
         report = generator.generate(
             report_md=latest.report or "",
             features=latest.features or {},
@@ -110,6 +157,9 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
             dns_analysis=latest.dns_analysis,
             tls_analysis=latest.tls_analysis,
             beacon_df=beacon_df,
+            correlations=latest.correlations or None,
+            geoip_data=geoip_data or None,
+            attack_timeline=latest.attack_timeline or None,
         )
         if report is None:
             raise HTTPException(
@@ -127,6 +177,16 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
         except BaseException:
             os.unlink(tmp_name)
             raise
+        if findings_key:
+            try:
+                cache_marker.write_text(findings_key, encoding="ascii")
+            except OSError as exc:
+                logger.warning("Report cache marker for case %s could not be written: %s", case_id, exc)
+        else:
+            try:
+                cache_marker.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Report cache marker for case %s could not be removed: %s", case_id, exc)
 
     return FileResponse(
         path=str(pdf_path),
@@ -180,20 +240,29 @@ def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(g
     # never turn the 204 into a failure.
     try:
         uploads_dir = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", "data/api_uploads"))
-        (uploads_dir / f"{case_id}.pcap").unlink(missing_ok=True)
+        upload_name = re.compile(rf"{re.escape(case_id)}_\d+\.(?:pcap|pcapng)")
+        if uploads_dir.is_dir():
+            for path in uploads_dir.iterdir():
+                if (path.name == f"{case_id}.pcap" or upload_name.fullmatch(path.name)) and (
+                    path.is_file() or path.is_symlink()
+                ):
+                    path.unlink(missing_ok=True)
         (_reports_dir() / f"{case_id}.pdf").unlink(missing_ok=True)
+        (_reports_dir() / f"{case_id}.pdf.findings").unlink(missing_ok=True)
 
         # Config constants resolved at call time (module-level import would work too).
         from app import config as C
 
-        # Sanitization deliberately diverges from app.pipeline.runner._derive_run_id:
-        # the router SKIPs empty sanitized ids rather than falling back to "run",
-        # because globbing "run_*" would delete other cases' dirs.
+        # Only an unchanged case ID maps unambiguously to this run-dir prefix.
+        # Sanitized or truncated IDs can collide with another case's prefix.
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", case_id)[:40].lstrip(".")
-        if safe:
+        if safe and safe == case_id:
+            run_name = re.compile(rf"{re.escape(safe)}_[a-f0-9]{{8}}")
             for base in (C.ZEEK_DIR, C.CARVE_DIR):
-                for d in glob.glob(str(base / f"{safe}_*")):
-                    shutil.rmtree(d, ignore_errors=True)
+                if base.is_dir():
+                    for path in base.iterdir():
+                        if run_name.fullmatch(path.name) and path.is_dir() and not path.is_symlink():
+                            shutil.rmtree(path, ignore_errors=True)
     except Exception as exc:
         logger.warning("Artifact cleanup after deleting case %s failed: %s", case_id, exc)
 

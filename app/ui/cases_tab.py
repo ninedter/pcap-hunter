@@ -56,9 +56,9 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
 
     Mirrors the session keys the pipeline populates after a live run. Keys that
     are not persisted on Analysis (beacon_df, zeek_tables, carved files, JA3,
-    correlation/anomaly results) are reset instead of leaving stale data from a
-    previously analyzed capture. ATT&CK mapping and capture-quality metrics are
-    persisted when the analysis was saved. Dashboard filters are cleared because
+    anomaly results) are reset instead of leaving stale data from a previously
+    analyzed capture. Correlations, timeline, ATT&CK mapping and capture-quality
+    metrics are restored when they were saved. Dashboard filters are cleared because
     they reference IPs/time ranges from the prior capture and would otherwise
     filter the restored flows down to nothing.
 
@@ -100,7 +100,8 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
     st.session_state["carved"] = list(session_artifacts.get("carved") or [])
     # None (not []) so empty-state rendering says "not available — re-run", rather
     # than a false "ran clean" for results that simply weren't persisted.
-    st.session_state["correlations"] = None
+    st.session_state["correlations"] = analysis.correlations or None
+    st.session_state["attack_timeline"] = analysis.attack_timeline or []
     st.session_state["flow_asymmetry"] = None
     st.session_state["port_anomalies"] = None
     st.session_state["rdns_map"] = dict(session_artifacts.get("rdns_map") or {})
@@ -181,6 +182,30 @@ def _current_session_artifacts() -> dict:
         "pipeline_stages": list(st.session_state.get("pipeline_stages") or []),
         "rdns_map": dict(st.session_state.get("rdns_map") or {}),
     }
+
+
+def _current_saved_findings() -> dict:
+    """Capture the live correlation verdicts and a durable attack timeline."""
+    from app.analysis.narrator import build_saved_findings
+
+    beacon_df = st.session_state.get("beacon_df")
+    beacon_records = (
+        json.loads(beacon_df.to_json(orient="records", date_format="iso"))
+        if isinstance(beacon_df, pd.DataFrame)
+        else []
+    )
+    correlations, attack_timeline = build_saved_findings(
+        features=st.session_state.get("features") or {},
+        osint=st.session_state.get("osint") or {},
+        beacon_records=beacon_records,
+        dns_analysis=st.session_state.get("dns_analysis"),
+        tls_analysis=st.session_state.get("tls_analysis"),
+        yara_results=st.session_state.get("yara_results"),
+    )
+    live = st.session_state.get("correlations")
+    if isinstance(live, list):
+        correlations = [item.to_dict() if hasattr(item, "to_dict") else item for item in live]
+    return {"correlations": correlations, "attack_timeline": attack_timeline}
 
 
 def _restore_expensive_derived_state(analyses: list[Analysis]) -> None:
@@ -818,6 +843,7 @@ def _quick_save_analysis():
         attack_mapping=attack_mapping,
         capture_metrics=st.session_state.get("capture_metrics"),
         session_artifacts=_current_session_artifacts(),
+        **_current_saved_findings(),
     )
 
     # Extract IOCs
@@ -857,6 +883,7 @@ def _add_current_analysis_to_case(case: Case):
         attack_mapping=attack_mapping,
         capture_metrics=st.session_state.get("capture_metrics"),
         session_artifacts=_current_session_artifacts(),
+        **_current_saved_findings(),
     )
 
     analysis.iocs = repo.extract_iocs(analysis)

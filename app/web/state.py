@@ -885,7 +885,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "heatmap": heatmap,
         "sankey": _sankey(flows),
         "network": _network(flows),
-        "attack_timeline": [],
+        "attack_timeline": analysis.attack_timeline or [],
         "report": analysis.report or "",
         "stages": artifacts.get("pipeline_stages") or [],
         "warnings": artifacts.get("pipeline_warnings") or [],

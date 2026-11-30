@@ -111,5 +111,8 @@ RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-
 COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject.toml Makefile ./
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
+# Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.
+COPY --chown=runner:runner scripts/ ./scripts/
+COPY --chown=runner:runner .github/workflows/ ./.github/workflows/
 USER runner
-CMD ["sh", "-c", "ruff format --check app tests docker && ruff check app tests docker && python -m pytest tests/ -q --cov=app --cov-fail-under=66"]
+CMD ["sh", "-c", "ruff format --check app tests docker scripts && ruff check app tests docker scripts && python -m pytest tests/ -q --cov=app --cov-fail-under=66"]

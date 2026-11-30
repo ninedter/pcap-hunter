@@ -15,7 +15,7 @@ make docker-up
 
 Docker Compose binds the workbench (`http://localhost:8501`) and the separate Integrations API (`http://localhost:8000`) to local loopback.
 
-- **Data directory:** `./data` is mounted at `/app/data`; set `PCAP_HUNTER_DATA_BIND` before starting if you use another host data directory. On Linux hosts, ensure `./data` (or the bound directory) is writable by container `uid 1000` (for example `chown -R 1000:1000 ./data`).
+- **Data directory:** `./data` is mounted at `/app/data`; set `PCAP_HUNTER_DATA_BIND` before starting if you use another host data directory. On Linux hosts, ensure the actual bind directory is writable by container `uid 1000` (if your host UID is not 1000, run a privileged ownership change such as `mkdir -p ./data && sudo chown -R 1000:1000 ./data`, or grant equivalent write access for `uid 1000`).
 - **Saved configuration and key volume:** Saved settings live in `pcap-hunter-home`; their random Fernet encryption key lives in the separate `pcap-hunter-config-keys` volume (`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`). On the first start after upgrading from an older release, PCAP Hunter copies any existing key from the home volume, verifies it can decrypt stored credentials, and removes the old copy. **Stop both the UI and API services and back up both volumes together**; restoring configuration without its matching key makes stored API credentials unreadable. Also back up `./data` for cases and captures.
 - **Stop services:** `make docker-down`.
 
@@ -23,11 +23,12 @@ Docker Compose binds the workbench (`http://localhost:8501`) and the separate In
 
 By default, the loopback-bound workbench does not require login. On a shared host or jump box, enable the optional Jupyter-style launch token on `pcap-hunter-ui`:
 
-1. Uncomment `PCAP_HUNTER_UI_AUTH: token` in `docker-compose.yml` and restart `pcap-hunter-ui` (or set `PCAP_HUNTER_UI_TOKEN` to a chosen secret).
-2. Read the one-time `http://localhost:8501/?token=...` launch URL printed in the UI container's startup log (or open `/?token=<your secret>` when using `PCAP_HUNTER_UI_TOKEN`).
-3. Open that URL through your local port forward. The server exchanges the token for an `HttpOnly`, `SameSite=Strict` browser cookie and strips the token from the address bar; `/api/ui/*` routes then require that cookie. Keep the launch URL private.
+1. Uncomment `PCAP_HUNTER_UI_AUTH: token` in `docker-compose.yml` (or set `PCAP_HUNTER_UI_TOKEN` to a chosen secret) and **recreate** the container with `docker compose up -d pcap-hunter-ui`. Do not use `docker compose restart`, which keeps the old container environment.
+2. Read the `http://localhost:8501/?token=...` launch URL printed in the UI container's startup log (or open `/?token=<your secret>` when using `PCAP_HUNTER_UI_TOKEN`).
+3. Open that URL through your local port forward. The server exchanges the token for an `HttpOnly`, `SameSite=Strict` browser cookie and strips the token from the address bar; `/api/ui/*` routes then require that cookie.
+4. **Reuse and rotation:** Exchanging the token does **not** consume it — the launch URL stays **reusable** for as long as its secret remains valid, so keep it private. With `PCAP_HUNTER_UI_AUTH=token`, a fresh launch token is generated on every `pcap-hunter-ui` process start/recreation; with `PCAP_HUNTER_UI_TOKEN`, the launch secret stays fixed until you change the environment variable and recreate the container with `docker compose up -d pcap-hunter-ui` (the internal session cookie secret rotates on every UI restart either way).
 
-For host development with Python 3.13, the application dependencies, Node.js/npm, and native tools installed, use `make run-web`. It builds and serves the same React workbench at `127.0.0.1:8501`. `make run` starts the legacy Streamlit UI (an optional extra outside the runtime image). See the [README installation guide](../../README.md#installation) for setup details.
+For host development with Python 3.13, the application dependencies, Node.js/npm, and native tools installed, use `make run-web`. It builds and serves the same React workbench at `127.0.0.1:8501`. `make run` starts the legacy Streamlit UI (no longer the product UI). See the [README installation guide](../../README.md#installation) for setup details.
 
 ## First run with the bundled capture
 
@@ -44,8 +45,8 @@ The repository includes a small, fully synthetic sample at [`tests/fixtures/e2e_
 
 Drag `.pcap` or `.pcapng` files onto **Analyze**, or use its file picker.
 
-- **Streaming uploads and limits:** The workbench queries the server for active upload limits — by default **2 GiB per file** (`PCAP_HUNTER_API_MAX_PCAP_BYTES`), **50 nonempty files**, and **5 GiB per batch** (`UPLOAD_MAX_BATCH_BYTES`). Oversized requests are rejected early via `Content-Length` and enforced again while streaming in bounded chunks. In Docker, multipart uploads spool in the disk-backed named volume `pcap-hunter-upload-tmp` (`TMPDIR=/app/upload-tmp`, separate from the 1 GiB `/tmp` tmpfs and from `./data`). Allow free space for both the spool file and the saved copy during intake.
-- **Validation and rollback:** Each file is checked for valid `.pcap`/`.pcapng` magic bytes; if a batch fails validation, already-written files from that batch are removed. Multiple files create one batch case with a job for each capture; only completed jobs contribute results when a batch finishes with problems.
+- **Streaming uploads and limits:** The workbench queries the server for active upload limits — by default **2 GiB per file** (`PCAP_HUNTER_API_MAX_PCAP_BYTES`), **50 nonempty files**, and **5 GiB per batch** (`UPLOAD_MAX_BATCH_BYTES`). Oversized requests are rejected early via `Content-Length` and enforced again while streaming. The shared streaming multipart parser writes request chunks **directly** into the destination files under `./data/uploads` (mounted at `/app/data/uploads`) without spooling a second copy into `pcap-hunter-upload-tmp` (`TMPDIR=/app/upload-tmp` is reserved for scratch/temp files, not a duplicate upload buffer). Ensure sufficient free space on the actual data destination (`./data` or `PCAP_HUNTER_DATA_BIND`) — expanding `pcap-hunter-upload-tmp` will not fix a full data bind mount.
+- **Validation and rollback:** Each file is checked for valid `.pcap`/`.pcapng` magic bytes; if streaming, size/count validation, magic-byte checking, or job queueing fails, already-written files from that batch are unlinked and any provisional case is removed. Multiple files create one batch case with a job for each capture; only completed jobs contribute results when a batch finishes with problems.
 - **Container paths:** Alternatively, type a **container path** and select **Add path**. In the standard Docker setup, place a capture under the mounted `./data` directory and use its `/app/data/...` path; the server accepts only readable PCAP/PCAPNG files in its allowed capture directories. Uploads and paths must be submitted as separate batches. A host path outside the container mount is not a valid container path.
 
 ## Configure and run analysis
@@ -62,7 +63,7 @@ New runs default to **Offline** so analyzing an untrusted capture never disclose
 | **Intel only** | Allowed (bounded) | Allowed | Blocked | Allowed |
 | **Full** | Allowed (bounded) | Allowed | Allowed | Allowed |
 
-- **Upgrade notice:** When upgrading from an earlier release that had saved OSINT keys, cloud LLM keys, or cloud subscription mode configured (without a saved `cfg_egress_policy`), the workbench displays a one-time notice reminding you that new runs now default to **Offline** until you select **Intel only** or **Full**.
+- **Upgrade notice:** The workbench shows the upgrade reminder only when `cfg_egress_policy` has **not** yet been explicitly saved **and** the saved config contains at least one OSINT key (`cfg_otx_key`, `cfg_vt_key`, `cfg_abuseipdb_key`, `cfg_greynoise_key`, `cfg_shodan_key`), `cfg_anthropic_key`, or cloud subscription mode (`openai`/`anthropic` set to `subscription`). Saving any `cfg_egress_policy` suppresses the notice. Note that `cfg_openai_key` alone is intentionally excluded from the trigger (because older installs may have stored a local LM Studio key there), so an upgraded OpenAI-API-key-only installation can lose cloud synthesis under the new **Offline** default without showing the notice — explicitly select **Full** when you want cloud OpenAI reports.
 - **What is skipped and recorded:** Under **Offline**, OSINT enrichment and PTR lookups are skipped; under **Offline** or **Intel only**, cloud LLM report generation (including OpenAI/Anthropic subscription CLIs) is skipped with warning `cloud_llm_blocked_by_egress_policy`. **Run setup**, **Findings**, and **Coverage & gaps** explicitly call out policy-skipped stages rather than showing silent blanks. Every saved analysis records an egress receipt (effective policy, PTR lookup counts, per-provider OSINT request counts, and LLM endpoint class/attempt).
 - **Parser boundary:** Every TShark invocation uses `-n` and every Zeek child receives `ZEEK_DNS_FAKE=1` with a scrubbed environment and resource limits (`RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`).
 
@@ -82,7 +83,7 @@ The queue displays these ten stages. Packet parsing and Zeek run in parallel aft
 | --- | --- |
 | Packet counting | Capture packet total and baseline for progress/coverage. |
 | Packet parsing | Flows, endpoints, protocols, packet timing, and bounded replay samples. |
-| Zeek processing | Core logs (`conn.log`, `dns.log`, `http.log`, `ssl.log`) plus optional `files.log`, `notice.log`, `weird.log`, and `x509.log`; surfaces Zeek `notice.log` alerts, `http.log` anomalies (IP-literal `Host`, rare User-Agents, periodic POST URIs, cleartext Basic auth), `files.log` file hashes, and persisted JA3/JA3S evidence. |
+| Zeek processing | Core logs (`conn.log`, `dns.log`, `http.log`, `ssl.log`) plus optional `files.log`, `notice.log`, `weird.log`, and `x509.log` collected when produced, along with persisted JA3/JA3S evidence. |
 | DNS analysis | Queried domains and signals such as DGA, tunneling, and fast flux. |
 | TLS certificates | Certificate metadata and validation alerts when TLS handshakes are present. |
 | Beaconing | Ranked periodic-traffic candidates (flow- and connection-level); timing alone is not proof of command and control. |
@@ -101,7 +102,7 @@ Map and chart selections can filter linked views; clear the filter to return to 
 
 ### Evidence, traffic, and threat intelligence
 
-In **Investigate**, choose **Saved analysis** to inspect an older completed run; the default is the latest. **Evidence** searches the complete *saved* inventory by exact indicator value and type (including IPs, domains, URLs, JA3 fingerprints, and file hashes from carved payloads and Zeek `files.log`), with 100 records per page, total match counts, next/previous pages, and record details. **Raw data** provides the saved flow inventory, Zeek log samples (including `notice.log`, `http.log`, and `files.log`), and persisted JA3/JA3S records with exact source-IP and protocol filters. Because JA3 evidence is saved inside the analysis record, reopened analyses keep full JA3 context even after expired per-run Zeek directories are pruned. The complete saved inventory can still reflect a partial packet parse; a no-match result does not prove absence from the original capture.
+In **Investigate**, choose **Saved analysis** to inspect an older completed run; the default is the latest. **Evidence** searches the complete *saved* inventory by exact indicator value and type (including IPs, domains, URLs, JA3 fingerprints, and SHA256 file hashes from carved HTTP payloads), with 100 records per page, total match counts, next/previous pages, and record details. **Raw data** provides the saved flow inventory, Zeek log samples (including `notice.log`, `http.log`, and `files.log` when present), and persisted JA3/JA3S records with exact source-IP and protocol filters. Because JA3 evidence is saved inside the analysis record, reopened analyses keep full JA3 context even after expired per-run Zeek directories are pruned. The complete saved inventory can still reflect a partial packet parse; a no-match result does not prove absence from the original capture.
 
 **Traffic** shows all-capture parsed protocol bytes beside a bounded replay of retained packet samples. Filter replay by IP, protocol, time range, or private-address exclusion; play, pause, step, and inspect events. The sample and truncation labels explain why replay totals can differ from capture totals. **Threat intel** shows configured provider status separately from observed-only or enriched IOC rows. Select an IP or domain for a WHOIS/RDAP lookup; that interactive lookup itself may use the network.
 
@@ -115,24 +116,29 @@ Each Analyze submission creates a case automatically. **Cases** can search cases
 
 ### Retention TTLs and `PCAP_HUNTER_PRESERVE_SAVED_DATA`
 
-**Settings → Data & retention** displays retained counts and does not delete data. The Integrations API runs an hourly cleanup with three independent TTLs (set any window to `0` to keep that category indefinitely):
+**Settings → Data & retention** displays retained counts and does not delete data. Cleanup runs in two distinct places:
 
-| Category | Environment variable | Default | Notes |
-| --- | --- | --- | --- |
-| Saved cases | `PCAP_HUNTER_CASE_TTL_DAYS` | `0` (forever) | Also protected by `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` (set in Compose). |
-| Uploaded raw captures | `PCAP_HUNTER_CAPTURE_TTL_DAYS` | `7` days | Falls back to `PCAP_HUNTER_API_PCAP_TTL_DAYS`; active jobs are never deleted. |
-| Carved files & run dirs | `PCAP_HUNTER_CARVED_TTL_DAYS` | `30` days | Falls back to `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`; also pruned on the next carve run. |
-| Zeek per-run dirs | *(fixed 7-day window)* | `7` days | Pruned on the next Zeek run even when preserve is enabled; saved JA3 evidence stays in SQLite. |
-| Cached PDFs & finished jobs | `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` / `PCAP_HUNTER_API_JOB_TTL_DAYS` | `30` days | Cached PDFs regenerate on demand. |
+- **Integrations API hourly GC (`pcap-hunter-api` only):** The hourly retention sweep is scheduled **only** by the Integrations API lifespan. In a **UI-only deployment** (such as `make run-web` or running `pcap-hunter-ui` without `pcap-hunter-api`), there is **no hourly cleanup** of uploaded raw captures, cached PDFs, finished jobs, or expired cases — only the pipeline's per-run directory pruning runs.
+- **Pipeline per-run pruning (every Zeek/carve run):** Independent of API GC, each Zeek-enabled run prunes raw per-run Zeek log directories older than 7 days, and each carve-enabled run prunes carved run directories older than `PCAP_HUNTER_CARVED_TTL_DAYS`.
 
-In Docker Compose, `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` keeps saved cases even if a case TTL is set, while raw captures and carved payloads still follow their separate TTLs. For deliberate deletion, a full-scope operator can use `DELETE /api/v1/cases/{case_id}` on the authenticated Integrations API; it removes the case, its database rows, and associated capture files (including workbench multi-file uploads), while a running job blocks deletion. See the [case deletion contract](../API.md#case-management) before using it. Agent credentials cannot delete cases.
+Set any TTL environment variable below to `0` to keep that category indefinitely:
+
+| Category | Environment variable | Default | Runs in | Notes |
+| --- | --- | --- | --- | --- |
+| Persisted cases & evidence | `PCAP_HUNTER_CASE_TTL_DAYS` | `0` (forever) | API hourly GC | `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` (set in Compose) guards **only** saved-case expiry in API GC. Persisted case evidence (analysis metadata, Zeek display samples, JA3/JA3S evidence, correlations, timelines, IOCs) stays in SQLite. |
+| Uploaded raw captures | `PCAP_HUNTER_CAPTURE_TTL_DAYS` | `7` days | API hourly GC | Falls back to `PCAP_HUNTER_API_PCAP_TTL_DAYS`; active jobs are never deleted. Not cleaned in a UI-only deployment. |
+| Carved files & run dirs | `PCAP_HUNTER_CARVED_TTL_DAYS` | `30` days | API hourly GC + next carve run | Falls back to `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`; unaffected by `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`. |
+| Raw per-run Zeek log dirs | *(fixed 7-day window)* | `7` days | Next Zeek-enabled run | **Not preserved** by `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` — pruned on every Zeek-enabled run regardless of the flag. Persisted case evidence (including JA3 records and Zeek display samples) stays in SQLite. |
+| Cached PDFs & finished jobs | `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` / `PCAP_HUNTER_API_JOB_TTL_DAYS` | `30` days | API hourly GC | Cached PDFs regenerate on demand. Not cleaned in a UI-only deployment. |
+
+In Docker Compose, `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` protects **saved cases in SQLite** even if `PCAP_HUNTER_CASE_TTL_DAYS` is set; it does **not** prevent raw per-run Zeek log directories, raw uploads, or carved payloads from expiring. For deliberate deletion, a full-scope operator can use `DELETE /api/v1/cases/{case_id}` on the authenticated Integrations API. A running job blocks deletion with HTTP `409`; otherwise the endpoint deletes the case's database rows first and returns HTTP `204` to confirm **database deletion**. Artifact cleanup afterwards is **best effort**: it attempts to remove uploaded captures in `data/uploads/` (`<case_id>.pcap` and `<case_id>_<n>.pcap|pcapng`), cached PDFs (`data/reports/<case_id>.pdf` and `.pdf.findings`), and matching per-run `data/zeek/<case_id>_<hex8>/` and `data/carved/<case_id>_<hex8>/` directories. A `204` does not guarantee every file left disk (for example, if permissions prevent removal), and captures submitted by existing container path (`POST /api/ui/paths`) are outside this cleanup. See the [case deletion contract](../API.md#case-management) before using it. Agent credentials cannot delete cases.
 
 ## Reports and exports
 
 **Reports → AI threat report** displays the saved narrative, if generated, with evidence-coverage and egress labels. External links in rendered reports are defanged and embedded images are replaced with `[image omitted]` so report content cannot trigger outbound browser requests. **Refresh** reloads saved state; it does not start a new LLM job. Without a narrative, deterministic evidence and exports remain available.
 
 - **Download PDF:** Generates or serves a cached case PDF using the **latest analysis in that case**; check the case before downloading if you selected an older analysis in Investigate. The PDF needs the rendering libraries supplied by Docker and includes the persisted correlations, attack timeline, and dashboard charts. Chart rendering runs in an isolated worker with a 60-second total budget (30 seconds per figure); if any chart fails, times out, or lacks a headless browser on a standalone install, the PDF still generates and prints an explicit **chart omission note** stating how many charts were omitted and why.
-- **Reports → Exports:** Downloads the saved narrative as Markdown, complete saved evidence plus flows as JSON, and the active evidence inventory (including carved and Zeek `files.log` file hashes) as CSV. Browser evidence export stops above 20 MiB and asks you to narrow the query or use paginated API retrieval.
+- **Reports → Exports:** Downloads the saved narrative as Markdown, complete saved evidence plus flows as JSON, and the active evidence inventory (including carved file hashes) as CSV. Browser evidence export stops above 20 MiB and asks you to narrow the query or use paginated API retrieval.
 - **MITRE & API exports:** **Investigate → MITRE ATT&CK → Exports** offers an ATT&CK Navigator layer and technique-evidence JSON. The separate [Integrations API](../API.md#ioc-feed) provides IOC feeds in JSON, CSV, and STIX (including file hashes).
 
 ## Configure optional services
@@ -158,11 +164,11 @@ In **Settings → Threat intelligence**, enter keys for any of VirusTotal, Abuse
 | Symptom | Check and action |
 | --- | --- |
 | OSINT, rDNS, or cloud AI was skipped after upgrading | New runs default to the **Offline** egress policy. Choose **Intel only** (rDNS + OSINT) or **Full** (adds cloud AI) in **Settings** or per run in **Analyze → Upload & configure**. |
-| Prompted for launch token or `/api/ui/*` returns `401` | `PCAP_HUNTER_UI_AUTH=token` or `PCAP_HUNTER_UI_TOKEN` is enabled. Open the one-time `/?token=...` URL printed in the `pcap-hunter-ui` startup logs (or your configured secret) to set the session cookie. |
+| Prompted for launch token or `/api/ui/*` returns `401` | `PCAP_HUNTER_UI_AUTH=token` or `PCAP_HUNTER_UI_TOKEN` is enabled. Open the reusable `/?token=...` URL printed in the `pcap-hunter-ui` startup logs (or your configured secret) to set the session cookie; if you just edited `docker-compose.yml`, recreate the container with `docker compose up -d pcap-hunter-ui`. |
 | Tool check needed; packet or Zeek stage missing | Open **Settings → Tools & YARA**. Use `make doctor` for a host installation, or the supported Docker image with bundled tools. Review **Coverage & gaps** before interpreting findings. |
-| Upload rejected | Confirm `.pcap`/`.pcapng`, a nonempty valid capture, server limits (default 2 GiB/file, 5 GiB/batch, 50 files), and free space in both `pcap-hunter-upload-tmp` and `./data`. On Linux, check `./data` ownership (`uid 1000`). For a path submission, use an allowed path visible **inside** the container. |
+| Upload rejected | Confirm `.pcap`/`.pcapng`, a nonempty valid capture, server limits (default 2 GiB/file, 5 GiB/batch, 50 files), and free space on the actual data destination (`./data` or `PCAP_HUNTER_DATA_BIND`; uploads stream straight into `./data/uploads`, so expanding `pcap-hunter-upload-tmp` will not fix a full data bind). On Linux, ensure the bind path is writable by `uid 1000` (`sudo chown -R 1000:1000 <bind-path>` or equivalent). For a path submission, use an allowed path visible **inside** the container. |
 | Run finishes with `job_deadline` warning | The capture exceeded `JOB_DEADLINE_SECONDS` (default 1,800 s). Partial results are saved; use a smaller packet limit (**Fast triage** / **Balanced**) or raise `JOB_DEADLINE_SECONDS`. |
-| Run fails or disk fills | Read the per-file reason in **Analyze → Run queue** and check free space for `./data` (or `PCAP_HUNTER_DATA_BIND`), `pcap-hunter-upload-tmp`, and Docker storage. Export needed case data before any manual cleanup. |
+| Run fails or disk fills | Read the per-file reason in **Analyze → Run queue** and check free space on `./data` (or `PCAP_HUNTER_DATA_BIND`), Docker storage, and `pcap-hunter-upload-tmp` (tool scratch). Export needed case data before any manual cleanup. |
 | Saved API keys unreadable after restore | Ensure both `pcap-hunter-home` and `pcap-hunter-config-keys` were backed up and restored together while UI and API were stopped. |
 | LLM unavailable | Turn off the optional AI report for a deterministic run. For LM Studio, start its server and verify the Docker host URL; for a cloud key check endpoint/model/key and set egress policy to **Full**; for subscription mode start the host bridge, set **Full** egress, and use **Check subscription**. |
 | PDF unavailable or charts omitted | Use the Docker runtime with its PDF libraries and Chrome Headless Shell, or check the host's WeasyPrint/Pango and Chrome/Chromium installation. A PDF with missing charts includes an omission note explaining the count and reason. A case needs a completed saved analysis. |

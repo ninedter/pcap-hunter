@@ -2,7 +2,7 @@
 
 > **Current v3 React workbench:** [Read the workbench manual](workbench-manual.md).
 
-> ⚠️ **This manual documents the optional legacy Streamlit interface** (`make run`, tab-based layout; requires installing the optional `legacy` extra via `pip install -e '.[legacy]'`). It has not been rewritten for the version 3 React workbench that `make docker-up` serves. For the current workbench, read the [v3 workbench manual](workbench-manual.md) or follow the [visual tour](../../README.md#visual-tour) and [usage guide](../../README.md#usage-guide) in the README. The pipeline, detections, thresholds and export formats described below are shared across both interfaces; the screens, tab names and navigation are not.
+> ⚠️ **This manual documents the legacy Streamlit interface** (`make run`, tab-based layout; no longer the product UI). It has not been rewritten for the version 3 React workbench that `make docker-up` serves. For the current workbench, read the [v3 workbench manual](workbench-manual.md) or follow the [visual tour](../../README.md#visual-tour) and [usage guide](../../README.md#usage-guide) in the README. The pipeline, detections, thresholds and export formats described below are shared across both interfaces; the screens, tab names and navigation are not.
 
 **PCAP Hunter** is an AI-enhanced threat hunting workbench that bridges the gap between manual packet analysis and automated security monitoring. It combines industry-standard tools (**Zeek**, **TShark**) with **LLMs** and **OSINT** threat intelligence to rapidly ingest, analyze, and extract actionable intelligence from network traffic.
 
@@ -45,7 +45,7 @@ make docker-down      # stop when finished
 
 Good to know:
 
-- **`./data` is mounted into the container** — PCAPs, carved files, Zeek logs, and the case database live on the host and survive container restarts. Put YARA rules under `./data/yara_rules`. On Linux hosts, ensure `./data` is writable by `uid 1000` (`chown -R 1000:1000 ./data`).
+- **`./data` is mounted into the container** — PCAPs, carved files, Zeek logs, and the case database live on the host and survive container restarts. Put YARA rules under `./data/yara_rules`. On Linux hosts, ensure `./data` (or `PCAP_HUNTER_DATA_BIND`) is writable by `uid 1000` (if your host UID is not 1000, run `sudo chown -R 1000:1000 ./data` or grant equivalent write access).
 - **API keys you save in the UI persist** in the `pcap-hunter-home` Docker volume, encrypted with a random key file stored in the separate `pcap-hunter-config-keys` volume (back up both volumes together). The compose file still pins `hostname:` only so older machine-derived configs can migrate on first start.
 - **Want a prebuilt image?** Pull a signed multi-arch release from GHCR: see [Install the prebuilt image](../install-prebuilt-image.md).
 - **LM Studio on the host is reachable from the container** — `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
@@ -307,12 +307,12 @@ Programmatic keys for the Integrations API are managed in the separate **API Key
 ## Data Retention
 
 - Each run writes Zeek and carved-file outputs into **per-run directories**: `data/zeek/<case>_<uuid8>/` and `data/carved/<case>_<uuid8>/` — concurrent runs never clobber each other. Carved payloads are stored wrapped as `.carved.gz` (`0600`, non-executable) and deduplicated by SHA256.
-- **Split retention windows** govern cleanup rather than a single 7-day timer:
-  - **Zeek run directories:** pruned after **7 days** on the next Zeek run (including when `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` is enabled). Saved JA3 evidence is persisted in SQLite so reopened analyses do not depend on expired Zeek `ssl.log` files.
+- **Split retention windows** govern cleanup rather than a single 7-day timer. Note that the hourly garbage-collection sweep is scheduled **only** by the Integrations API (`pcap-hunter-api`) — a UI-only deployment has no hourly cleanup of old uploads, cached PDFs, finished jobs, or expired cases, and relies solely on pipeline per-run pruning of Zeek and carved directories:
+  - **Raw per-run Zeek log directories:** pruned after **7 days** on every Zeek-enabled run regardless of `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` (that flag guards only saved-case expiry in API GC). Persisted case evidence (analysis metadata, Zeek display samples, and JA3/JA3S evidence) stays in SQLite so reopened analyses do not depend on raw Zeek `ssl.log` files.
   - **Carved run directories:** default **30 days** (`PCAP_HUNTER_CARVED_TTL_DAYS=30`, falling back to legacy `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`; set `0` to keep forever), pruned both on the next carve run and by API hourly garbage collection.
-  - **Uploaded raw captures (API / worker):** default **7 days** (`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`, falling back to `PCAP_HUNTER_API_PCAP_TTL_DAYS`; `0` keeps forever).
-  - **Saved cases:** kept forever by default (`PCAP_HUNTER_CASE_TTL_DAYS=0`), and protected from API GC when `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` is set.
-  - **Cached PDFs & finished jobs:** default 30 days.
+  - **Uploaded raw captures:** default **7 days** (`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`, falling back to `PCAP_HUNTER_API_PCAP_TTL_DAYS`; `0` keeps forever), cleaned by API hourly GC only.
+  - **Saved cases:** kept forever by default (`PCAP_HUNTER_CASE_TTL_DAYS=0`), and protected from API hourly GC when `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` is set.
+  - **Cached PDFs & finished jobs:** default 30 days, cleaned by API hourly GC only.
 - **Export any raw evidence you need to keep** — carved payloads or raw Zeek logs — before their respective windows expire.
 - OSINT responses and reverse-DNS results are cached in SQLite (rDNS TTL: 7 days) to preserve API quotas; clear them from Config when you need fresh lookups.
 

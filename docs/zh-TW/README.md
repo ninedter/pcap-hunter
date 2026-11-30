@@ -144,7 +144,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 ### 跨指標關聯與風險評分
 - **獨立互補公式** — 採用 `1 − Π(1 − wᵢsᵢ)`（貝氏獨立模型）取代線性加總，產生報酬遞減效果，同時讓多個弱訊號得以有意義地疊加。
 - **分層佐證與強訊號下限** — 已確認的第一層 OSINT 偵測（如 VirusTotal 或 GreyNoise 惡意命中）會自動設定最低分數下限；單純的情境訊號維持在適中區間，而跨層級交叉佐證才會推升至高或嚴重等級。
-- **廣泛訊號彙整** — 彙整 OSINT、信標偵測、DNS（DGA、通道、Fast Flux）、TLS／JA3、YARA、流量分析與 Zeek `notice.log`／`http.log` 異常訊號，涵蓋 IPv4 與 IPv6 指標。
+- **廣泛訊號彙整** — 彙整 OSINT、信標偵測、DNS（DGA、通道、Fast Flux）、TLS／JA3、YARA 與流量分析訊號，涵蓋 IPv4 與 IPv6 指標。
 - 為每個指標產生複合威脅分數與判定分類（嚴重 / 高 / 中 / 低），並隨每筆分析持久化保存關聯結果與攻擊時間軸。
 
 ### 流量分析與資料外洩偵測
@@ -154,7 +154,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### 多 PCAP 批次處理
 - **多檔案上傳** — 同時上傳並分析多個 PCAP 檔案。
-- **經驗證的檔案上傳** — Starlette 會先暫存 multipart 上傳內容，較大的檔案會寫入磁碟；工作台再以有限區塊儲存 `.pcap` 與 `.pcapng`，檢查單檔與批次上限及 Magic Bytes，批次失敗時會移除已儲存的檔案。
+- **經驗證的串流檔案上傳** — 共用的串流 multipart 解析器會直接將請求區塊寫入 `./data/uploads` 下的 `.pcap`／`.pcapng` 目標檔案（不會另外暫存第二份副本），檢查單檔與批次上限及 Magic Bytes，若驗證或排程失敗會回滾已建立的檔案與暫存案件。
 - **跨檔案關聯** — 偵測跨檔案共用的 IP、網域與 JA3 指紋。
 - **合併儀表板** — 彙整結果，附逐檔案詳細資訊卡與批次摘要。
 - **資源限制** — 每檔預設 2 GiB（可用 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 調整）、每批最多 50 個檔案且總計 5 GiB；瀏覽器會讀取伺服器提供的上限。
@@ -172,7 +172,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
 
 ### Zeek 整合
 - 上傳 PCAP 後自動執行 Zeek — 無需手動下指令。
-- 解析並關聯核心 Zeek log（`conn.log`、`dns.log`、`http.log`、`ssl.log`），並在產生時一併收集 `files.log`、`notice.log`、`weird.log` 與 `x509.log`——呈現 `notice.log` 警示、偵測 `http.log` 異常（IP 字面值 `Host`、罕見 User-Agent、週期性 POST URI、明文 Basic 驗證），並將 `files.log` 檔案雜湊納入 IOC 匯出。
+- 解析並關聯核心 Zeek log（`conn.log`、`dns.log`、`http.log`、`ssl.log`），並在產生時一併收集 `files.log`、`notice.log`、`weird.log` 與 `x509.log` 供 **Raw data** 檢視（專屬的 `notice.log`／`http.log` 異常偵測器與 `files.log` 檔案雜湊 IOC 匯出規劃於後續偵測器更新中推出）。
 
 ### 進階 DNS 與 TLS 鑑識
 - **DGA 偵測** — 基於夏農熵（Shannon Entropy）的網域生成演算法識別。
@@ -279,15 +279,15 @@ app/
 │   ├── rdns_cache.py    # SQLite 反向 DNS 快取層（前 N 名上限與逾時斷路器）
 │   ├── tls_certs.py # 憑證驗證
 │   └── yara_scan.py # YARA 規則掃描（具時間預算上限）
-├── reports/         # PDF 報告產生（WeasyPrint + kaleido 圖表、圖表與色彩模組）
+├── reports/         # PDF 報告產生（WeasyPrint + kaleido 圖表）
 ├── security/        # 網路對外連線政策、解析器環境與 rlimit 隔離、OPSEC 強化與資料清理
 ├── services/        # 應用程式服務（finalize_analysis、RunSettings、DataPaths）
 ├── threat_intel/    # MITRE ATT&CK 對應
 ├── web/             # 正式 FastAPI UI 服務、選用啟動 token、React 靜態檔案
-├── ui/              # 選用舊版 Streamlit 介面（需安裝選用 `legacy` 套件組）
+├── ui/              # 舊版 Streamlit 介面（可透過 `make run` 執行，已非主要產品介面）
 ├── utils/           # 匯出、GeoIP、設定、執行檔探索、資料保留、CEF、STIX
 ├── config.py        # 應用程式預設值
-└── main.py          # 選用舊版 Streamlit 進入點（需安裝選用 `legacy` 套件組）
+└── main.py          # 舊版 Streamlit 進入點（`make run`）
 
 prototype-friendly-ui/
 ├── src/             # React 19 工作台、連動篩選、地圖、隱私模式、自動產生的 .d.ts 型別檔
@@ -333,19 +333,19 @@ make docker-down      # 停止 compose 服務
 Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
-- **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入（例如 `mkdir -p ./data && chown -R 1000:1000 ./data`）。
-- UI 與 API 會把大型 multipart 上傳檔暫存到磁碟型具名 volume `pcap-hunter-upload-tmp`，掛載位置為 `/app/upload-tmp`。映像檔先建立僅供 uid 1000 使用的目錄；此 volume 與 `./data` 綁定掛載目錄分開。上傳期間須預留暫存檔及正式儲存檔所需空間。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
-- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，停用 API 對已儲存案件的自動清理；原始擷取檔與提取檔仍依各自期限清理。已儲存的 JA3 資料可供重新開啟分析與重新產生報告使用，不再依賴過期的 Zeek `ssl.log`。`./data/carved` 中的原始提取檔可能含有惡意軟體，會持續累積，直到下次執行酬載提取時清除超過 30 天的執行目錄；即使啟用此設定也會清除。過期的 Zeek 目錄也會於下次執行 Zeek 時清除，包括啟用此設定時。舊版平面目錄中的單獨檔案不在這項清理範圍。SQLite 仍保留分析中繼資料，但被清除的提取檔路徑將無法再存取。
+- **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入。若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。
+- UI 與 API 會將 multipart 上傳請求區塊**直接**串流寫入 `./data/uploads`（容器內 `/app/data/uploads`）的目標檔案，而不會在 `pcap-hunter-upload-tmp` 中另外暫存第二份副本（`TMPDIR=/app/upload-tmp` 是獨立的私有暫存空間，供工具暫存檔使用，並非第二份上傳緩衝區）。請確保實際資料綁定掛載（`./data` 或 `PCAP_HUNTER_DATA_BIND`）具備足夠的可用空間——擴充 `pcap-hunter-upload-tmp` 無法解決資料目錄已滿的問題。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
+- Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，但此旗標**只**停用整合 API 每小時清理對**已儲存案件**的自動過期刪除，**不會**保留磁碟上的原始單次執行 Zeek log 目錄、原始上傳檔或提取檔。持久化案件證據（分析中繼資料、Zeek 顯示樣本、JA3/JA3S 紀錄、關聯結果、時間軸與 IOC）保存在 SQLite 中，重新開啟分析或重新整理報告時不需依賴原始 Zeek log；而超過 7 天的原始 Zeek 執行目錄仍會在每次啟用 Zeek 的分析時清除，超過 30 天的提取檔執行目錄也會在下次酬載提取及 API 清理時清除。舊版平面目錄中的單獨檔案不在這項清理範圍；被清除的提取檔路徑將無法再存取。另請注意，每小時清理排程**僅**由 `pcap-hunter-api` 執行——若僅啟動 UI（不含 API），舊上傳檔、快取 PDF 與已完成工作不會有每小時自動清理。
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份前先停止 UI 與 API，**同時備份兩個具名 volume**；還原時也須先還原兩者，再啟動服務。若只還原設定而缺少相符金鑰，已儲存的 API 憑證將無法解密。案件與擷取檔請另外備份 `./data`。
 - 主機上執行的 LM Studio 從容器內即可連線——`LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
 - 訂閱模式會連線到主機上的輔助程式 `http://host.docker.internal:28765`，請以 `make subscription-bridge` 啟動。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
 
-### 方案 B — 獨立安裝（主機開發與選用舊版 Streamlit 介面）
+### 方案 B — 獨立安裝（主機開發與舊版 Streamlit 介面）
 
 > **這不是正式環境執行 v3 工作台的支援路徑。** **Docker（方案 A）**——或[預先建置的 GHCR 映像檔](install-prebuilt-image.md)——才是執行視覺導覽中 React 工作台的支援方式。需要在主機上執行工作台的開發者可使用 `make run-web`（除了本節的安裝之外還需要 Node.js/npm；請見 [Make 目標](#make-目標)）。
 >
-> **Streamlit 為選用舊版套件組：** 舊版 Streamlit 介面（`make run`、`app/main.py` + `app/ui/`）不在正式執行階段鎖定檔與 Docker 映像檔中。核心 PDF 與圖表產生已獨立於 `app/reports/`，不需依賴 Streamlit。只有在確實需要 `make run` 時，才安裝選用的 `legacy` 套件組（`pip install -e '.[legacy]'` 或 `streamlit`）。未使用的執行階段套件（例如 `matplotlib`、`pyshark`、`scapy`）也已不再是執行階段相依套件——封包解析直接呼叫 `tshark`。
+> **舊版 Streamlit 介面與執行階段相依套件：** `make run` 啟動的是舊版 Streamlit 介面（`app/main.py` + `app/ui/`），已非正式產品 UI（後續打包更新計畫將 Streamlit 移出 `requirements-runtime.txt` 改為選用 `legacy` 套件組）。未使用的執行階段套件（`matplotlib`、`pyshark`、`scapy`）已自執行階段相依套件中移除——封包解析直接呼叫 `tshark`。
 >
 > **Python：** 支援且經過測試的版本是 3.13——Docker 映像檔、CI 與含雜湊的 `requirements*.lock` 鎖定檔都以它為目標。獨立安裝程式是依 `requirements.txt` 中未鎖定的版本範圍安裝，而不是使用鎖定檔；CI 不會驗證其他直譯器版本。
 
@@ -370,7 +370,7 @@ make run              # 舊版 Streamlit 介面 → http://localhost:8501
 
 PDF 圖表影像由 `kaleido>=1.5,<2` 產生，這個版本**不再內建瀏覽器**——它需要主機上已有 Chrome 或 Chromium。安裝程式會試著產生一張測試圖表，找不到瀏覽器時會顯示警告。解決方式有兩種：執行 `plotly_get_chrome`（隨 Plotly 安裝，會下載一份專用的 Chrome）；或自行安裝 Chrome/Chromium，若未被自動偵測到，再將 `BROWSER_PATH` 設為其執行檔路徑。沒有瀏覽器時，除了 PDF 報告中的圖表影像之外，其餘功能都能正常運作。（Docker 映像檔已內建經校驗碼固定的 Chrome Headless Shell，因此這只影響獨立安裝。）
 
-必要的 Python 執行階段套件會逐一驗證（pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`streamlit`（僅在執行選用的舊版 `make run` 介面時需要）、`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級。
+必要的 Python 執行階段套件會逐一驗證（streamlit、pandas、numpy、openai、anthropic、requests、cryptography、plotly、kaleido、markdown、jinja2、fastapi、uvicorn）；`weasyprint` 與 `yara-python` 列為選用——缺少時應用程式會優雅降級（後續打包更新計畫將 `streamlit` 移至選用舊版套件組）。
 
 偏好平台慣用的工作流程？以下包裝指令全都委派給同一個 `install.py`：
 
@@ -417,7 +417,7 @@ make docker-up   # 以 Docker 執行 v3 工作台（支援的方式）→ http:/
 
 在瀏覽器中開啟 `http://localhost:8501`。Docker 是執行本文件所述 v3 工作台的支援方式。
 
-在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解並重新啟動該服務。啟動日誌會印出一次性的 `http://localhost:8501/?token=...` 網址；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui` 請求皆須附帶該 Cookie。也可在 UI 服務環境變數設定自選的 `PCAP_HUNTER_UI_TOKEN`，再開啟 `/?token=<自選密鑰>` 一次。本機回環 Docker 快速開始預設不啟用。請妥善保管啟動網址。
+在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選密鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器（請勿使用 `docker compose restart`，它會保留舊的環境變數）。啟動日誌會印出 `http://localhost:8501/?token=...` 啟動網址（使用 `PCAP_HUNTER_UI_TOKEN` 時開啟 `/?token=<自選密鑰>`）；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui/*` 請求皆須附帶該 Cookie。交換 Cookie 並**不會**消耗該 token——只要該密鑰仍有效，啟動網址皆可**重複使用**，請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重啟或重建 `pcap-hunter-ui` 都會輪替新的隨機啟動 token；使用 `PCAP_HUNTER_UI_TOKEN` 時則維持固定，直到修改環境變數並以 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，工作階段 Cookie 密鑰都會在每次 UI 重啟時輪替）。本機回環 Docker 快速開始預設不啟用。
 
 以下兩種主機端做法與它**並不等同**：
 
@@ -445,7 +445,7 @@ make run-web     # 在主機上執行 v3 工作台，供開發使用（另需 No
 
 **Settings → Data & retention** 會顯示保留中的案件、分析與 IOC 筆數以及資料保留狀態；瀏覽器工作台刻意不提供破壞性刪除操作。若需主動刪除案件，請使用整合 API 上需驗證的 `DELETE /api/v1/cases/{case_id}` 端點（需具備 `full` 權限的金鑰）。
 
-API 每小時執行一次清理，三類資料可分別設定保存期限：已儲存案件預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 即使在設有案件期限時也會保留已儲存案件，但原始封包檔與提取檔案仍依各自的期限清理。若未設定對應的新變數，原有的 `PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為備援預設值。快取 PDF 與已完成工作維持原有預設 30 天。同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的備援預設值與 `0`（不清理）。
+整合 API 會排程每小時執行一次清理，三類資料可分別設定保存期限（此每小時排程**僅**在 `pcap-hunter-api` 服務中執行；若為純 UI 部署，例如 `make run-web` 或僅啟動 `pcap-hunter-ui`，則不會有舊上傳檔、快取 PDF 或已完成工作的每小時清理，只會觸發分析管道對過期 Zeek 與提取檔執行目錄的每次執行清理）：已儲存案件預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`）、上傳的原始封包檔預設保留 7 天（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`）、提取的檔案預設保留 30 天（`PCAP_HUNTER_CARVED_TTL_DAYS=30`）。任一數值設為 `0` 即永久保留該類資料。`PCAP_HUNTER_PRESERVE_SAVED_DATA=1` **只**保護 API 清理中的已儲存案件不會過期——原始封包檔、提取檔案與原始單次執行 Zeek log 目錄（不論此旗標是否啟用，皆於每次啟用 Zeek 的分析時清除超過 7 天的目錄，而持久化案件證據保留於 SQLite）仍依各自期限清理。若未設定對應的新變數，原有的 `PCAP_HUNTER_API_PCAP_TTL_DAYS` 與 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` 仍可作為備援預設值。快取 PDF 與已完成工作維持原有預設 30 天。同一項提取檔案期限也適用於下次酬載提取時的執行目錄清理，包括舊版變數的備援預設值與 `0`（不清理）。
 
 ---
 
@@ -578,6 +578,9 @@ make lock-check   # 已提交的鎖定檔與重新編譯的結果不同時，以
 ```bash
 DOCS_DATA="$(mktemp -d)"
 cp tests/fixtures/e2e_small.pcap "$DOCS_DATA/e2e_small.pcap"
+# 在 Linux 上，mktemp -d 預設權限為 0700；請授予容器 uid 1000 寫入權限
+# （例如提權變更擁有者，或在私用暫存目錄使用 chmod 0777 "$DOCS_DATA"）：
+sudo chown -R 1000:1000 "$DOCS_DATA"
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
 # 以 1440 × 1000 開啟各個視覺導覽路由，並加上 ?privacy=1 後擷取。
 ```
@@ -598,7 +601,7 @@ PCAP Hunter 使用**與生產環境相同形狀的測試資料**，而非簡化�
 - **[整合 API 參考文件](../API.md)** — 由 OpenAPI 自動產生的路由與結構參考、認證與設定（英文）
 - **[API 整合指南（繁體中文）](api/README.md)** — SIEM / SOAR 整合範例
 - **[代理程式操作說明（繁體中文）](AGENT_USAGE.md)** · **[Agent Usage & MCP Setup (English)](../AGENT_USAGE.md)** — 案件範圍憑證與本機 stdio MCP
-- **[舊版使用手冊（繁體中文）](USER_MANUAL.md)** · **[Legacy Streamlit User Manual (English)](../en/USER_MANUAL.md)** — 選用的舊版 `make run` 介面
+- **[舊版使用手冊（繁體中文）](USER_MANUAL.md)** · **[Legacy Streamlit User Manual (English)](../en/USER_MANUAL.md)** — 舊版 `make run` 介面
 - **[English README](../../README.md)** — 英文版說明
 
 ---

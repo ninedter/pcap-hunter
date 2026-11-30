@@ -319,6 +319,7 @@ def extract_certificates_tshark(
 
     cmd = [
         tshark,
+        "-n",
         "-r",
         str(pcap_path),
         "-Y",

@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import pytest
+from pydantic import ValidationError
+
 from app.api.models import (
     JobStatusResponse,
     PcapSubmissionForm,
@@ -14,6 +17,14 @@ def test_pcap_submission_form_parses():
     form = PcapSubmissionForm(name="t", tags='["soar:tines"]', severity_hint="high")
     parsed = form.parsed_tags()
     assert parsed == ["soar:tines"]
+
+
+def test_submission_form_defaults_offline_and_rejects_unknown_policy():
+    form = PcapSubmissionForm()
+    assert form.egress_policy.value == "offline"
+    assert form.osint_enabled is False
+    with pytest.raises(ValidationError):
+        PcapSubmissionForm(egress_policy="unrestricted")
 
 
 def test_pcap_submission_form_empty_tags():

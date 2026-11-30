@@ -174,6 +174,8 @@ def test_worker_persists_analysis_and_iocs(tmp_path):
     assert analysis.packet_count == 20
     assert analysis.pcap_hash and len(analysis.pcap_hash) == 64
     assert analysis.features.get("flows"), "features must be persisted"
+    assert analysis.capture_metrics["egress"]["policy"] == "offline"
+    assert analysis.session_artifacts["evidence_provenance"]["egress"]["rdns"]["lookups"] == 0
 
     case = repo.get_case("cafe0001")
     assert len(case.analyses) == 1, "case must show the persisted analysis"
@@ -225,7 +227,9 @@ def test_worker_runs_osint_when_enabled(tmp_path, monkeypatch):
 
     monkeypatch.setattr(queue_mod, "osint_enrich", fake_enrich)
     monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {"VT_KEY": "x"})
-    monkeypatch.setattr(queue_mod, "bulk_resolve_ips", lambda ips, max_workers=8: {})
+    monkeypatch.setattr(
+        queue_mod, "_bounded_rdns", lambda ips: ({}, {"lookups": 0, "skipped": 0, "cache_hits": 0, "timeouts": 0})
+    )
 
     db = str(tmp_path / "t.db")
     repo = CaseRepository(db_path=db)
@@ -240,12 +244,15 @@ def test_worker_runs_osint_when_enabled(tmp_path, monkeypatch):
     assert captured["keys"] == {"VT_KEY": "x"}, "worker must pass the loaded provider keys to enrich"
     analysis = repo.get_analysis(result["analysis_id"])
     assert analysis.osint.get("ips") == {"8.8.8.8": {"vt": {}}}
+    assert analysis.session_artifacts["evidence_provenance"]["egress"]["policy"] == "intel-only"
 
 
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")
 def test_worker_warns_when_osint_enabled_but_unconfigured(tmp_path, monkeypatch):
     monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {})
-    monkeypatch.setattr(queue_mod, "bulk_resolve_ips", lambda ips, max_workers=8: {})
+    monkeypatch.setattr(
+        queue_mod, "_bounded_rdns", lambda ips: ({}, {"lookups": 0, "skipped": 0, "cache_hits": 0, "timeouts": 0})
+    )
 
     db = str(tmp_path / "t.db")
     repo = CaseRepository(db_path=db)
@@ -264,7 +271,11 @@ def test_rdns_is_persisted_without_osint_provider_keys(tmp_path, monkeypatch):
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     result = PipelineResult(features={"artifacts": {"ips": ["8.8.8.8"]}})
     monkeypatch.setattr(queue_mod, "_load_osint_keys", lambda: {})
-    monkeypatch.setattr(queue_mod, "bulk_resolve_ips", lambda ips, max_workers=8: {"8.8.8.8": "dns.google"})
+    monkeypatch.setattr(
+        queue_mod,
+        "_bounded_rdns",
+        lambda ips: ({"8.8.8.8": "dns.google"}, {"lookups": 1, "skipped": 0, "cache_hits": 0, "timeouts": 0}),
+    )
 
     osint = queue_mod._run_osint_stage(result, {"osint_enabled": True}, "missing-job", repo)
 
@@ -383,6 +394,12 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     persisted = repo.get_analysis(result["analysis_id"])
     assert result["summary_narrative"] == "# Durable report"
     assert persisted.report == "# Durable report"
+    assert persisted.capture_metrics["egress"]["llm"] == {
+        "provider": "lmstudio",
+        "endpoint_class": "local",
+        "attempted": True,
+        "blocked": False,
+    }
     assert "llm" in persisted.session_artifacts["pipeline_stages"]
     assert "correlations" in captured_llm_context
     assert "flow_asymmetry" in captured_llm_context
@@ -753,7 +770,12 @@ def _run_llm_worker(tmp_path, monkeypatch, settings):
     repo.create_case(Case(id="cafe0008", title="t", status=CaseStatus.IN_PROGRESS, severity=Severity.LOW))
     job_id = repo.create_job(Job(case_id="cafe0008", pcap_path=str(fake_pcap), options_json="{}"))
 
-    _worker_run(job_id, db, str(fake_pcap), {"osint_enabled": False, "llm_enabled": True, "do_yara": False})
+    _worker_run(
+        job_id,
+        db,
+        str(fake_pcap),
+        {"egress_policy": "full", "osint_enabled": False, "llm_enabled": True, "do_yara": False},
+    )
 
     result = json.loads(repo.get_job(job_id).result_json)
     return result, calls

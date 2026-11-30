@@ -457,7 +457,9 @@ class PDFReportGenerator:
     def _render_executive_summary(self, report_md: str) -> str:
         """Render executive summary from markdown report."""
         # Convert markdown to HTML
-        html_content = self._markdown_to_html(report_md)
+        from app.security.egress import render_defanged_report
+
+        html_content = render_defanged_report(report_md, self._markdown_to_html)
 
         # Demote LLM-content headings below the registry's section level: h2 is
         # reserved for numbered section headings (and the numbering relies on

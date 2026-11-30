@@ -14,6 +14,7 @@ from app.api.models import JobLinks, PcapSubmissionForm, PcapSubmissionResponse
 from app.api.queue import JobSubmission, QueueFullError
 from app.api.validation import is_valid_pcap_magic
 from app.database.models import Case, CaseStatus, Severity
+from app.security.egress import EgressKind, EgressPolicy, allows
 
 router = APIRouter(prefix="/api/v1/pcaps", tags=["ingress"])
 
@@ -45,7 +46,8 @@ async def submit_pcap(
     name: str | None = Form(default=None),
     tags: str | None = Form(default=None),
     severity_hint: str | None = Form(default=None),
-    osint_enabled: bool = Form(default=True),
+    osint_enabled: bool | None = Form(default=None),
+    egress_policy: EgressPolicy | None = Form(default=None),
     pyshark_packet_limit: int | None = Form(default=None),
     _scope=Depends(require_full_scope),
     repo=Depends(get_repo),
@@ -76,11 +78,16 @@ async def submit_pcap(
         raise HTTPException(status_code=415, detail="pcap_invalid_format")
 
     # Create case
+    # Explicit legacy osint_enabled=true still opts into intelligence egress
+    # when no policy is supplied. An explicit policy is always the upper bound.
+    policy = egress_policy or (EgressPolicy.INTEL_ONLY if osint_enabled is True else EgressPolicy.OFFLINE)
+    effective_osint = (osint_enabled is not False) and allows(policy, EgressKind.OSINT)
     form = PcapSubmissionForm(
         name=name,
         tags=tags,
         severity_hint=severity_hint,
-        osint_enabled=osint_enabled,
+        osint_enabled=effective_osint,
+        egress_policy=policy,
         pyshark_packet_limit=pyshark_packet_limit,
     )
     case = Case(
@@ -91,7 +98,8 @@ async def submit_pcap(
         tags=form.parsed_tags(),
     )
     options = {
-        "osint_enabled": osint_enabled,
+        "osint_enabled": effective_osint,
+        "egress_policy": policy.value,
         "do_yara": True,
         "do_carve": True,
         "do_pyshark": True,

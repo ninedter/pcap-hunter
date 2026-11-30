@@ -828,6 +828,8 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
             "network": [],
             "attack_timeline": [],
             "report": "",
+            "egress": None,
+            "report_egress": None,
             "stages": [],
             "warnings": [],
             "raw_flows": [],
@@ -926,6 +928,9 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "network": _network(flows),
         "attack_timeline": _attack_timeline_chart_rows(analysis.attack_timeline or [], capture_summary["first_seen"]),
         "report": analysis.report or "",
+        "egress": (analysis.capture_metrics or {}).get("egress")
+        or (artifacts.get("evidence_provenance") or {}).get("egress"),
+        "report_egress": (analysis.capture_metrics or {}).get("report_egress") or artifacts.get("report_egress"),
         "stages": artifacts.get("pipeline_stages") or [],
         "warnings": artifacts.get("pipeline_warnings") or [],
         "raw_flows": _raw_flow_rows(flows),
@@ -948,13 +953,23 @@ def public_config() -> dict[str, Any]:
     The secret set is :data:`app.utils.config_manager.SENSITIVE_KEYS`. A second
     copy here would ship any newly added credential to the browser in clear text.
     """
-    config = get_config_manager().load()
+    manager = get_config_manager()
+    config = manager.load()
     result = {
         key: value
         for key, value in config.items()
         if key not in SENSITIVE_KEYS and key not in {"cfg_zeek_bin", "cfg_tshark_bin"}
     }
     result["configured_providers"] = {key: bool(config.get(key)) for key in SENSITIVE_KEYS}
+    prior_egress_keys = SENSITIVE_KEYS - {"cfg_openai_key"}  # the legacy key may serve local LM Studio
+    provider = config.get("cfg_llm_provider")
+    cloud_subscription = (
+        provider in {"openai", "anthropic"} and config.get(f"cfg_{provider}_auth_mode") == "subscription"
+    )
+    explicit_keys = getattr(manager, "explicit_keys", lambda: set())()
+    result["egress_policy_upgrade_notice"] = "cfg_egress_policy" not in explicit_keys and (
+        any(config.get(key) for key in prior_egress_keys) or cloud_subscription
+    )
     return result
 
 

@@ -3,35 +3,51 @@ import test from "node:test";
 
 import { describeRetentionPolicy } from "../src/lib/retention.js";
 
-test("default retention copy reflects Phase 1 split TTLs for cases, captures, carved payloads, and Zeek logs", () => {
+test("default retention copy separates local pipeline pruning from conditional Integrations API hourly cleanup", () => {
   const policy = describeRetentionPolicy(false);
   assert.equal(policy.badge, "Split TTL retention");
-  assert.match(policy.heading, /cases, captures, and carved/i);
+  assert.match(policy.heading, /pipeline pruning|retention windows/i);
+  assert.match(policy.summary, /Integrations API/i);
+  assert.match(policy.summary, /UI-only/i);
 
-  const byLabel = Object.fromEntries(policy.windows.map((row) => [row.label, row]));
-  assert.match(byLabel["Saved cases"].value, /indefinitely/i);
-  assert.match(byLabel["Saved cases"].detail, /PCAP_HUNTER_CASE_TTL_DAYS/);
-  assert.match(byLabel["Uploaded raw captures"].value, /7 days/);
-  assert.match(byLabel["Uploaded raw captures"].detail, /PCAP_HUNTER_CAPTURE_TTL_DAYS/);
-  assert.match(byLabel["Carved payloads"].value, /30 days/);
-  assert.match(byLabel["Carved payloads"].detail, /PCAP_HUNTER_CARVED_TTL_DAYS/);
-  assert.match(byLabel["Zeek run directories"].value, /7 days/);
-  assert.match(byLabel["Cached PDFs & finished jobs"].value, /30 days/);
+  const pipelineByLabel = Object.fromEntries(policy.pipelineWindows.map((row) => [row.label, row]));
+  assert.match(pipelineByLabel["Raw per-run Zeek log directories"].value, /7 days/);
+  assert.match(pipelineByLabel["Raw per-run Zeek log directories"].detail, /regardless of PCAP_HUNTER_PRESERVE_SAVED_DATA/i);
+  assert.match(pipelineByLabel["Raw per-run Zeek log directories"].detail, /persisted case evidence/i);
+  assert.match(pipelineByLabel["Per-run carved payload directories"].value, /30 days/);
+  assert.match(pipelineByLabel["Per-run carved payload directories"].detail, /PCAP_HUNTER_CARVED_TTL_DAYS/);
+
+  const apiByLabel = Object.fromEntries(policy.apiGcWindows.map((row) => [row.label, row]));
+  assert.match(apiByLabel["Saved cases & persisted evidence"].value, /indefinitely/i);
+  assert.match(apiByLabel["Saved cases & persisted evidence"].detail, /PCAP_HUNTER_CASE_TTL_DAYS/);
+  assert.match(apiByLabel["Uploaded raw captures"].value, /7 days/);
+  assert.match(apiByLabel["Uploaded raw captures"].detail, /PCAP_HUNTER_CAPTURE_TTL_DAYS/);
+  assert.match(apiByLabel["Uploaded raw captures"].detail, /UI-only/i);
+  assert.match(apiByLabel["Carved artifact files (API GC)"].value, /30 days/);
+  assert.match(apiByLabel["Carved artifact files (API GC)"].detail, /PCAP_HUNTER_CARVED_TTL_DAYS/);
+  assert.match(apiByLabel["Cached PDFs & finished jobs"].value, /30 days/);
+  assert.match(apiByLabel["Cached PDFs & finished jobs"].detail, /PCAP_HUNTER_API_JOB_TTL_DAYS/);
+  assert.match(apiByLabel["Cached PDFs & finished jobs"].detail, /UI-only/i);
 });
 
-test("preserve-saved-data copy clarifies that saved cases and Zeek logs are preserved while captures and carved files still expire", () => {
+test("preserve-saved-data copy keeps Zeek logs at 7 days and scopes the flag to the UI vs Integrations API environment", () => {
   const policy = describeRetentionPolicy(true);
-  assert.equal(policy.badge, "Saved cases preserved");
-  assert.match(policy.heading, /raw captures and carved files still expire/i);
+  assert.doesNotMatch(policy.badge, /^Saved cases preserved$/i);
   assert.match(policy.summary, /PCAP_HUNTER_PRESERVE_SAVED_DATA=1/);
-  assert.match(policy.summary, /7-day default/);
-  assert.match(policy.summary, /30-day default/);
+  assert.match(policy.summary, /Integrations API/i);
+  assert.match(policy.summary, /workbench UI process/i);
 
-  const byLabel = Object.fromEntries(policy.windows.map((row) => [row.label, row]));
-  assert.match(byLabel["Saved cases"].value, /Preserved/i);
-  assert.match(byLabel["Uploaded raw captures"].value, /7 days/);
-  assert.match(byLabel["Uploaded raw captures"].detail, /continues even when saved cases are preserved/i);
-  assert.match(byLabel["Carved payloads"].value, /30 days/);
-  assert.match(byLabel["Carved payloads"].detail, /continues even when saved cases are preserved/i);
-  assert.match(byLabel["Zeek run directories"].value, /Preserved/i);
+  const pipelineByLabel = Object.fromEntries(policy.pipelineWindows.map((row) => [row.label, row]));
+  // Runner always prunes raw Zeek directories after 7 days regardless of PCAP_HUNTER_PRESERVE_SAVED_DATA.
+  assert.match(pipelineByLabel["Raw per-run Zeek log directories"].value, /7 days/);
+  assert.doesNotMatch(pipelineByLabel["Raw per-run Zeek log directories"].value, /Preserved/i);
+  assert.match(pipelineByLabel["Raw per-run Zeek log directories"].detail, /persisted case evidence/i);
+  assert.match(pipelineByLabel["Per-run carved payload directories"].value, /30 days/);
+
+  const apiByLabel = Object.fromEntries(policy.apiGcWindows.map((row) => [row.label, row]));
+  assert.match(apiByLabel["Saved cases & persisted evidence"].detail, /Integrations API process/i);
+  assert.match(apiByLabel["Uploaded raw captures"].value, /7 days/);
+  assert.match(apiByLabel["Uploaded raw captures"].detail, /PCAP_HUNTER_PRESERVE_SAVED_DATA=1/);
+  assert.match(apiByLabel["Carved artifact files (API GC)"].value, /30 days/);
+  assert.match(apiByLabel["Carved artifact files (API GC)"].detail, /PCAP_HUNTER_PRESERVE_SAVED_DATA=1/);
 });

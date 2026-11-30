@@ -82,7 +82,7 @@ class JobStore:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 return None
-            return Job.from_dict(dict(row))
+            return Job.from_dict(dict(row), decode_result=True)
         finally:
             conn.close()
 
@@ -109,7 +109,10 @@ class JobStore:
         conn = self._get_conn()
         try:
             rows = conn.execute(
-                f"SELECT * FROM jobs {where} ORDER BY submitted_at DESC LIMIT ?",  # noqa: S608 - fixed clauses
+                f"SELECT id,case_id,pcap_path,options_json,kind,status,progress_stage,progress_done,"
+                "progress_total,progress_percent,progress_message,submitted_at,started_at,finished_at,"
+                "heartbeat_at,error_code,error_detail,owner_token,NULL AS result_json "
+                f"FROM jobs {where} ORDER BY submitted_at DESC LIMIT ?",  # noqa: S608 - fixed clauses
                 params,
             ).fetchall()
             return [Job.from_dict(dict(row)) for row in rows]

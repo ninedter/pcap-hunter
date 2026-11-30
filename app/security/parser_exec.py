@@ -13,7 +13,29 @@ from pathlib import Path
 from app import config as C
 
 _SCRATCH_HOME: tuple[int, str] = (-1, "")
-_ENV_KEYS = ("PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "LD_LIBRARY_PATH", "ZEEKPATH", "ZEEK_PLUGIN_PATH")
+_ENV_KEYS = (
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_MONETARY",
+    "LC_PAPER",
+    "LC_NAME",
+    "LC_ADDRESS",
+    "LC_TELEPHONE",
+    "LC_MEASUREMENT",
+    "LC_IDENTIFICATION",
+    "TZ",
+    "TMPDIR",
+    "LD_LIBRARY_PATH",
+    "ZEEKPATH",
+    "ZEEK_PLUGIN_PATH",
+)
 
 
 def _scratch_home() -> str:
@@ -35,7 +57,6 @@ def _scratch_home() -> str:
 def parser_environment() -> dict[str, str]:
     """Allow only parser runtime variables; put user configuration in a scratch home."""
     env = {key: os.environ[key] for key in _ENV_KEYS if key in os.environ}
-    env.update({key: value for key, value in os.environ.items() if key.startswith("LC_")})
     home = _scratch_home()
     env["PATH"] = env.get("PATH") or os.defpath
     env["HOME"] = home

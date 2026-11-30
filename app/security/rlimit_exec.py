@@ -41,7 +41,11 @@ def main(argv: list[str] | None = None) -> None:
     if options.core != 0:
         parser.error("core limit must be zero")
     _set_limit("CORE", 0)
-    os.execvp(command[0], command)
+    try:
+        os.execvp(command[0], command)
+    except OSError as exc:
+        sys.stderr.write(f"parser exec failed: {command[0]}: {exc.strerror or exc}\n")
+        raise SystemExit(127) from None
 
 
 if __name__ == "__main__":

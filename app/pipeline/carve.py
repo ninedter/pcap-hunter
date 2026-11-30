@@ -228,6 +228,13 @@ def carve_http_payloads(pcap_path: str, out_dir: str, phase=None) -> list[dict]:
             phase.done(f"tshark carve timed out (kept {len(results)} bodies).")
         return CarveResults(results, timed_out=True)
 
+    if proc is not None and not skipped_early and proc.returncode not in (0, None) and not results:
+        if phase:
+            phase.done("tshark failed.")
+        if proc.returncode == 127:
+            raise CarveError("tshark exec failed: parser launcher could not start tshark (rc=127)")
+        raise CarveError(f"tshark exited with code {proc.returncode} without carved payloads")
+
     if phase:
         if phase.should_skip():
             phase.done("HTTP carving skipped.")

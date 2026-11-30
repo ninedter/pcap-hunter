@@ -22,7 +22,10 @@ def parser_isolation_probe():
     """Exercise the shipped launcher with secrets present in its parent."""
     from app import config as C
 
-    secrets = {name: "acceptance-secret" for name in ("PCAP_HUNTER_API_KEY", "VT_KEY", "ANTHROPIC_API_KEY")}
+    secrets = {
+        name: "acceptance-secret"
+        for name in ("PCAP_HUNTER_API_KEY", "VT_KEY", "ANTHROPIC_API_KEY", "LC_SERVICE_TOKEN", "LC_FOO_KEY")
+    }
     with patch.dict(os.environ, secrets):
         argv, env = parser_command(
             [

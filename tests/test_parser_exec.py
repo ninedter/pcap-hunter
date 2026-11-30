@@ -26,15 +26,31 @@ def _assert_isolated(cmd: list[str], kwargs: dict, expected_tool: str) -> None:
 
 
 def test_parser_child_cannot_read_parent_secrets(monkeypatch):
-    for name in ("PCAP_HUNTER_API_KEY", "VT_KEY", "ANTHROPIC_API_KEY"):
+    for name in ("PCAP_HUNTER_API_KEY", "VT_KEY", "ANTHROPIC_API_KEY", "LC_SERVICE_TOKEN", "LC_FOO_KEY"):
         monkeypatch.setenv(name, "secret")
+    monkeypatch.setenv("LC_NUMERIC", "C")
     argv, env = parser_command([sys.executable, "-c", "import os,json; print(json.dumps(dict(os.environ)))"])
 
     child = subprocess.run(argv, env=env, check=True, capture_output=True, text=True, timeout=10)
     seen = json.loads(child.stdout)
 
-    assert not {"PCAP_HUNTER_API_KEY", "VT_KEY", "ANTHROPIC_API_KEY"} & seen.keys()
+    assert not {"PCAP_HUNTER_API_KEY", "VT_KEY", "ANTHROPIC_API_KEY", "LC_SERVICE_TOKEN", "LC_FOO_KEY"} & seen.keys()
+    assert seen["LC_NUMERIC"] == "C"
     assert seen["HOME"] == env["HOME"]
+
+
+@pytest.mark.parametrize("target_kind", ["missing", "not_executable"])
+def test_launcher_reports_exec_failure_with_distinct_exit_code(tmp_path, target_kind):
+    target = tmp_path / "unavailable-parser"
+    if target_kind == "not_executable":
+        target.write_text("not executable", encoding="utf-8")
+        target.chmod(0o644)
+
+    argv, env = parser_command([str(target)])
+    child = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+
+    assert child.returncode == 127
+    assert "parser exec failed:" in child.stderr
 
 
 def test_parser_environment_keeps_native_library_path_but_rehomes_user_config(monkeypatch, tmp_path):

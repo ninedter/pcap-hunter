@@ -102,14 +102,7 @@ jobs:
         env:
           EXPECTED_SHA: ${{ needs.prepare.outputs.source-sha }}
           EXPECTED_MACHINE: ${{ matrix.machine }}
-        run: |
-          set -euo pipefail
-          mkdir -p .ci-evidence
-          test "$(uname -m)" = "$EXPECTED_MACHINE"
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          uname -a > .ci-evidence/runner.txt
-          docker version >> .ci-evidence/runner.txt
-          git rev-parse HEAD > .ci-evidence/tested-commit.txt
+        run: sh scripts/ci_native_acceptance.sh record-runner-identity
       - name: Set up native Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Size the Zeek source build to the runner
@@ -128,73 +121,28 @@ jobs:
           cache-from: type=gha,scope=pcap-hunter-${{ matrix.arch }}
           cache-to: type=gha,scope=pcap-hunter-${{ matrix.arch }},mode=max
       - name: Python checks and offline PDF/security tests
-        run: |
-          docker run --rm --init --network none --no-healthcheck \
-            -v "$GITHUB_WORKSPACE/.github/workflows/release.yml:/release.yml:ro" \
-            -v "$GITHUB_WORKSPACE/scripts/release_tagging.py:/release-tagging.py:ro" \
-            -e PCAP_HUNTER_RELEASE_WORKFLOW=/release.yml \
-            -e PCAP_HUNTER_RELEASE_TAGGING=/release-tagging.py \
-            pcap-hunter:test
+        run: sh scripts/ci_native_acceptance.sh run-test-image
       - name: Build frontend and test browser logic
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: |
-          docker buildx build --load --platform "$PLATFORM" --target web-builder -t pcap-hunter:web-test .
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/tests:/web/tests:ro" \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/scripts:/web/scripts:ro" \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/worker:/web/worker:ro" \
-            -v "$GITHUB_WORKSPACE/prototype-friendly-ui/.openai:/web/.openai:ro" \
-            --entrypoint sh pcap-hunter:web-test -c 'npm run build && npm run test:ui && npm audit --omit=dev'
+        run: sh scripts/ci_native_acceptance.sh test-web-builder
       - name: Build runtime candidate
         env:
           PLATFORM: ${{ matrix.platform }}
           ZEEK_BUILD_JOBS: ${{ steps.build-jobs.outputs.zeek }}
-        run: |
-          # Match the test build arg so native layers are reused.
-          docker buildx build --load --platform "$PLATFORM" --target runtime \
-            --build-arg "ZEEK_BUILD_JOBS=$ZEEK_BUILD_JOBS" -t pcap-hunter:candidate .
+        run: sh scripts/ci_native_acceptance.sh build-runtime-candidate
       - name: Real per-job filesystem, process and network isolation controls
-        run: |
-          socket_gid=$(stat -c '%g' /var/run/docker.sock)
-          docker run --rm --network none --group-add "$socket_gid" \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro \
-            -e PCAP_HUNTER_TEST_IMAGE=pcap-hunter:candidate \
-            --entrypoint python pcap-hunter:test tests/acceptance/worker_isolation.py
+        run: sh scripts/ci_native_acceptance.sh worker-isolation
       - name: Verify patched native and bundled components
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: |
-          test "$(docker image inspect pcap-hunter:candidate --format '{{.Os}}/{{.Architecture}}')" = "$PLATFORM"
-          docker image inspect pcap-hunter:candidate --format '{{.Id}}' > .ci-evidence/runtime-image.txt
-          docker run --rm --network none pcap-hunter:candidate python /usr/share/pcap-hunter/verify_runtime.py > .ci-evidence/native-runtime.json
-          cat .ci-evidence/native-runtime.json
+        run: sh scripts/ci_native_acceptance.sh verify-runtime
       - name: Actual offline parser, chart and PDF controls
-        run: |
-          docker run --rm --init --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 \
-            --cap-drop ALL --security-opt no-new-privileges:true \
-            -v "$GITHUB_WORKSPACE/tests/fixtures:/fixtures:ro" \
-            -v "$GITHUB_WORKSPACE/tests/acceptance/native_runtime.py:/native-runtime.py:ro" \
-            --entrypoint python pcap-hunter:candidate /native-runtime.py > .ci-evidence/native-controls.json
-          cat .ci-evidence/native-controls.json
+        run: sh scripts/ci_native_acceptance.sh native-controls
       - name: Scan resolved runtime and generate SBOM
-        run: |
-          set -euo pipefail
-          cp docker/native-components.json .ci-evidence/
-          TRIVY_IMAGE=aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" -v "$PWD/.ci-evidence:/results" "$TRIVY_IMAGE" image --scanners vuln,secret,misconfig --image-config-scanners misconfig,secret --format json --output /results/runtime-scan.json pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" -v "$PWD/.ci-evidence:/results" "$TRIVY_IMAGE" image --format cyclonedx --output /results/sbom.json pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners secret --exit-code 1 pcap-hunter:candidate
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${{ runner.temp }}/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image --scanners misconfig --image-config-scanners misconfig --severity HIGH,CRITICAL --exit-code 1 pcap-hunter:candidate
+        run: sh scripts/ci_native_acceptance.sh trivy-scan
       - name: Require complete release evidence
-        run: |
-          for file in runner.txt tested-commit.txt runtime-image.txt native-runtime.json native-controls.json runtime-scan.json sbom.json native-components.json; do
-            test -s ".ci-evidence/$file"
-          done
-          python3 -c 'import json; assert json.load(open(".ci-evidence/sbom.json"))["bomFormat"] == "CycloneDX"'
-          # actions/attest accepts a JSON SBOM up to 16 MiB; fail before publishing.
-          test "$(wc -c < .ci-evidence/sbom.json)" -le 16777216
+        run: sh scripts/ci_native_acceptance.sh require-evidence
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:

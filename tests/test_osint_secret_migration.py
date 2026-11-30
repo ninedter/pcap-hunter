@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,6 +26,13 @@ def _seed_legacy_row(repo: CaseRepository) -> None:
             osint={"shodan": {"8.8.8.8": {"_error": _LEAKED_ERROR, "source": "shodan"}}},
         )
     )
+    # Recreate a pre-redaction on-disk blob. Current save_analysis already
+    # filters new writes, so legacy fixtures must bypass that write path.
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE analyses SET osint_json=? WHERE id='legacy-analysis'",
+            (repo._compress_json({"shodan": {"8.8.8.8": {"_error": _LEAKED_ERROR, "source": "shodan"}}}),),
+        )
 
 
 def test_startup_migrates_legacy_osint_error_blob_once(tmp_path):
@@ -202,3 +210,65 @@ def test_legacy_redaction_retries_blob_changed_during_processing(tmp_path, monke
         )
     assert replaced
     assert "SECRET" not in stored["_error"]
+
+
+@pytest.mark.parametrize("update_existing", [False, True])
+def test_save_analysis_redacts_osint_before_storing_it(tmp_path, update_existing):
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="save-osint", title="save osint"))
+    analysis = Analysis(id="save-osint-analysis", case_id="save-osint", pcap_path="capture.pcap")
+    if update_existing:
+        repo.save_analysis(analysis)
+    repo.save_analysis(replace(analysis, osint={"provider": {"_error": _LEAKED_ERROR}}))
+
+    with repo._get_conn() as conn:
+        blob = conn.execute("SELECT osint_json FROM analyses WHERE id=?", (analysis.id,)).fetchone()[0]
+    stored = repo._decompress_json(blob)
+    assert "SECRET" not in stored["provider"]["_error"]
+    assert "key=" in stored["provider"]["_error"]
+
+
+def test_migration_cannot_leave_new_osint_behind_its_rowid_cursor(tmp_path, monkeypatch):
+    from app.database import repository
+
+    db_path = tmp_path / "cases.db"
+    repo = CaseRepository(db_path=str(db_path))
+    repo.create_case(Case(id="interleaved", title="migration interleaving"))
+    early = Analysis(id="early-null", case_id="interleaved", pcap_path="capture.pcap")
+    repo.save_analysis(early)
+    with repo._get_conn() as conn:
+        conn.execute(
+            "INSERT INTO analyses (id, case_id, pcap_path, osint_json) VALUES (?,?,?,?)",
+            (
+                "later-legacy",
+                "interleaved",
+                "capture.pcap",
+                repo._compress_json({"marker": "later", "_error": _LEAKED_ERROR}),
+            ),
+        )
+        conn.execute("PRAGMA user_version=0")
+        assert (
+            conn.execute("SELECT rowid FROM analyses WHERE id='early-null'").fetchone()[0]
+            < conn.execute("SELECT rowid FROM analyses WHERE id='later-legacy'").fetchone()[0]
+        )
+
+    original_redact = repository._redact_stored_osint
+    interleaved = False
+
+    def save_while_later_row_is_processed(value):
+        nonlocal interleaved
+        if isinstance(value, dict) and value.get("marker") == "later" and not interleaved:
+            interleaved = True
+            repo.save_analysis(replace(early, osint={"_error": _LEAKED_ERROR}))
+        return original_redact(value)
+
+    monkeypatch.setattr(repository, "_redact_stored_osint", save_while_later_row_is_processed)
+    CaseRepository(db_path=str(db_path))
+
+    with repo._get_conn() as conn:
+        blob = conn.execute("SELECT osint_json FROM analyses WHERE id='early-null'").fetchone()[0]
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    assert interleaved
+    assert version == 1
+    assert blob is not None
+    assert "SECRET" not in repo._decompress_json(blob)["_error"]

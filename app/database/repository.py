@@ -724,7 +724,7 @@ class CaseRepository:
         try:
             # Compress JSON fields
             features_json = self._compress_json(analysis.features) if analysis.features else None
-            osint_json = self._compress_json(analysis.osint) if analysis.osint else None
+            osint_json = self._compress_json(_redact_stored_osint(analysis.osint)) if analysis.osint else None
             yara_json = self._compress_json(analysis.yara_results) if analysis.yara_results else None
             dns_json = self._compress_json(analysis.dns_analysis) if analysis.dns_analysis else None
             tls_json = self._compress_json(analysis.tls_analysis) if analysis.tls_analysis else None

@@ -251,6 +251,8 @@ def _prepare_capture_worker() -> None:
 
     if capture_execution() == "container":
         _recover_capture_workers()
+    else:
+        logger.warning("In-process capture parsing is enabled without container isolation.")
 
 
 def _recover_capture_workers() -> None:

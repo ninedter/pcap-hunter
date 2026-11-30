@@ -60,8 +60,8 @@ make run-api       # 127.0.0.1:8000
 make run-api-dev   # --reload + debug logging
 ```
 
-These socket-free host examples enable parsing in the worker process. The default
-uses a network-disabled Docker parser per capture. See the jobs configuration for
+These host development examples explicitly enable parsing in the worker process without container isolation.
+The default uses a network-disabled Docker parser per capture. See the jobs configuration for
 standalone Docker workers. [Running the Jobs Service](../README.md#running-the-jobs-service)
 
 Or with Docker Compose (the `pcap-hunter-api` service binds `127.0.0.1:8000` on the host):
@@ -1322,7 +1322,7 @@ curl http://localhost:8000/api/v1/jobs/j_7d4e9f21/result \
 
 New jobs reach `done` only after saving an analysis. The saved IOCs feed the [IOC Feed](#ioc-feed) endpoints. If persistence fails, the worker records `evidence_persistence_failed`. Historical results may still carry a null `analysis_id` and `analysis_persistence_failed`.
 
-New results include the execution mode under `capture_metrics.egress.capture_execution` (`container` or `in-process`). The saved analysis also records the input SHA-256 and byte count for isolated parsing. When available, `capture_metrics.perf` contains versioned stage measurements (wall time, child CPU, RSS high-water marks, byte counts and partial flags). Group CPU measurements can cover overlapping stages, so individual stage measurements are not additive. Historical analyses and partial jobs may have fewer measurements. [Benchmark metrics](benchmarks/README.md)
+New results include the execution mode under `capture_metrics.egress.capture_execution` (`container` or `in-process`). In-process results set `capture_metrics.egress.isolation` to `none`. The saved analysis also records the input SHA-256 and byte count for isolated parsing. When available, `capture_metrics.perf` contains versioned stage measurements (wall time, child CPU, RSS high-water marks, byte counts and partial flags). Group CPU measurements can cover overlapping stages, so individual stage measurements are not additive. Historical analyses and partial jobs may have fewer measurements. [Benchmark metrics](benchmarks/README.md)
 
 **Worker warning codes** (in `warnings`):
 
@@ -2242,7 +2242,7 @@ All settings are read from environment variables at startup. Defaults are suitab
 |----------|---------|-------------|
 | `PCAP_HUNTER_API_HOST` | `127.0.0.1` | Bind address setting. Note: the bundled launchers (`make run-api`, compose) pass `--host` explicitly to uvicorn — set both if you change one |
 | `PCAP_HUNTER_API_PORT` | `8000` | Bind port setting (same caveat as host) |
-| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Parser execution mode on the jobs worker. `in-process` is available for socket-free host development. The worker rejects in-process mode when a Docker socket is configured or present and rechecks before parsing. See `capture_metrics.egress.capture_execution` in the result. |
+| `PCAP_HUNTER_CAPTURE_EXECUTION` | `container` | Set `in-process` explicitly for host development without container isolation, including on hosts with a Docker socket. Containers with a configured or mounted Docker socket reject in-process parsing and recheck before each parser command. See `capture_metrics.egress` in the result. |
 | `PCAP_HUNTER_JOB_IMAGE` | Set by Compose | Trusted local runtime image used for parser containers. A standalone Docker worker must set it. |
 | `PCAP_HUNTER_JOB_STAGING` | Set by Compose | Private parser-result staging directory accessible to the local Docker daemon. A standalone Docker worker must set it. |
 | `PCAP_HUNTER_JOB_INPUT_STAGING` | Same as result staging for a standalone worker | Alternate directory for the per-capture snapshot. Compose uses a separate disk-backed input volume. |
@@ -2406,7 +2406,7 @@ Compose runs one `pcap-hunter-jobs` service for workbench and Integrations API a
 4. Validates bounded outputs and saves the evidence. Isolated jobs discard the full raw Zeek logs and persist bounded samples and derived evidence. Workbench jobs can generate an optional report. Integrations API jobs can perform policy-permitted PTR and OSINT after parsing.
 5. Stores the result JSON and marks the job complete. A parser startup failure never falls back to in-process execution.
 
-The explicit `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` mode runs on a socket-free development host.
+For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation. The jobs service logs a warning at startup and for each capture job in this mode.
 
 SQLite retains queued jobs across restarts. The jobs service claims available work in submission order, including eligible legacy workbench and API rows. Each claim gets a new internal lease token. If a capture or analysis input is missing when a job is claimed, the job fails with `input_missing_after_restart`.
 

@@ -1065,6 +1065,8 @@ export interface components {
         UiEgressReceipt: {
             /** Capture Execution */
             capture_execution?: ("container" | "in-process") | null;
+            /** Isolation */
+            isolation?: "none" | null;
             llm?: components["schemas"]["UiLlmReceipt"] | null;
             /** Osint Requests */
             osint_requests?: {

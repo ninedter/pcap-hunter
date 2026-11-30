@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
+from logging import WARNING
 from pathlib import Path
 from unittest.mock import patch
 
@@ -94,8 +95,10 @@ def test_workbench_and_api_enqueue_to_one_pool(repo, monkeypatch, tmp_path):
             assert job.status == JobStatus.DONE, job.error_detail
             result = json.loads(job.result_json)
             assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
+            assert result["capture_metrics"]["egress"]["isolation"] == "none"
             saved = repo.get_analysis(result["analysis_id"])
             assert saved.session_artifacts["evidence_provenance"]["egress"]["capture_execution"] == "in-process"
+            assert saved.session_artifacts["evidence_provenance"]["egress"]["isolation"] == "none"
     finally:
         for getter in (deps.get_repo, deps.get_queue, deps.get_settings, deps.get_key_repo):
             getter.cache_clear()
@@ -174,6 +177,7 @@ def test_worker_persists_partial_result_at_deadline(repo):
     result = json.loads(job.result_json)
     assert "job_deadline" in result["warnings"]
     assert result["capture_metrics"]["egress"]["capture_execution"] == "in-process"
+    assert result["capture_metrics"]["egress"]["isolation"] == "none"
     assert repo.analysis_exists(result["analysis_id"])
 
 
@@ -311,14 +315,46 @@ def test_container_configuration_failure_is_actionable(
     assert job.result_json is None
 
 
-def test_external_startup_refuses_in_process_with_docker_socket(monkeypatch, tmp_path):
+def test_external_startup_refuses_in_process_with_docker_socket_in_container(monkeypatch, tmp_path):
     socket = tmp_path / "docker.sock"
     socket.touch()
+    monkeypatch.setattr("app.security.capture_guard._running_in_container", lambda: True, raising=False)
     monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     monkeypatch.setattr(jobs, "configured_worker_count", lambda: pytest.fail("worker pool must not start"))
     with pytest.raises(ValueError, match="Docker socket"):
         jobs.main()
+
+
+def test_host_startup_warns_about_unisolated_parsing_with_docker_socket(monkeypatch, caplog):
+    monkeypatch.setattr("app.security.capture_guard._running_in_container", lambda: False, raising=False)
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: True)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+
+    jobs._prepare_capture_worker()
+
+    assert ("app.services.jobs", WARNING, "In-process capture parsing is enabled without container isolation.") in (
+        caplog.record_tuples
+    )
+
+
+def test_host_job_warns_about_unisolated_parsing(repo, monkeypatch, caplog):
+    from app.services import job_worker
+
+    monkeypatch.setattr("app.security.capture_guard._running_in_container", lambda: False, raising=False)
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: True)
+    job_id = enqueue(repo)
+    job = repo.get_job(job_id)
+    lease = jobs.claim_job(repo, job_id, expected_owner=job.owner_token)
+
+    job_worker._worker_run(job_id, str(repo._db_path), job.pcap_path, job_worker._job_options(job), lease=lease)
+
+    assert repo.get_job(job_id).status == JobStatus.DONE
+    assert (
+        "app.services.job_worker",
+        WARNING,
+        f"Job {job_id}: running in-process capture parsing without container isolation.",
+    ) in caplog.record_tuples
 
 
 def test_container_worker_reconciles_on_startup(monkeypatch):
@@ -340,6 +376,7 @@ def test_dispatch_selects_current_capture_mode_without_allowing_socket_fallback(
     service = jobs.JobsService(repo, 2)
     service._executor = Executor()
     socket = False
+    monkeypatch.setattr("app.security.capture_guard._running_in_container", lambda: True, raising=False)
     monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: socket)
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
     enqueue(repo)

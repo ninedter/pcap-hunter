@@ -1359,7 +1359,8 @@ def _worker_run(
                     heartbeat=lambda: repo.touch_job_heartbeat(job_id),
                 )
             else:
-                with guarded_parser_commands():
+                logger.warning("Job %s: running in-process capture parsing without container isolation.", job_id)
+                with guarded_parser_commands(allow_host_socket=True):
                     result = run_pipeline(
                         pcap_path=pcap_path,
                         case_id=job.case_id,
@@ -1371,8 +1372,10 @@ def _worker_run(
             result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
-            _egress_metrics(result, options.egress_policy)["capture_execution"] = execution
+            receipt = _egress_metrics(result, options.egress_policy)
+            receipt["capture_execution"] = execution
             if execution == "in-process":
+                receipt["isolation"] = "none"
                 yara_enabled = bool(opts.get("do_yara", True) and result.carved_items)
                 with result.time_optional_stage("yara_scan", enabled=yara_enabled) as mark_partial:
                     if _deadline_reached(result, mark_partial):

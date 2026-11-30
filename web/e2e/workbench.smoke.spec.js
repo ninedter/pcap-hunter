@@ -62,7 +62,10 @@ test.describe("workbench smokes", () => {
     expect(bootstrap.ok()).toBeTruthy();
     const body = await bootstrap.json();
     expect(body.active_analysis_id).toBeTruthy();
+    expect(body.dashboard.egress).toMatchObject({ capture_execution: "in-process", isolation: "none" });
     uploadedAnalysisId = body.active_analysis_id;
+    await page.goto("/reports");
+    await expect(page.getByText("In process · No container isolation")).toBeVisible();
   });
 
   test("findings and evidence render on a new page", async ({ page }) => {

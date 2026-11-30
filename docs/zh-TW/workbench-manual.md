@@ -29,7 +29,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 3. 透過本機連接埠轉送開啟該網址。伺服器會將權杖交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie，並從網址列移除權杖；之後所有 `/api/ui/*` 請求都需要該 Cookie。
 4. **重複使用與輪替：** 交換 Cookie 並**不會**消耗該權杖——只要該金鑰仍有效，啟動網址即可**重複使用**，因此請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重新啟動或重建 `pcap-hunter-ui` 都會產生新的隨機啟動權杖；使用 `PCAP_HUNTER_UI_TOKEN` 時，啟動金鑰會維持不變，直到修改環境變數並執行 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，內部工作階段 Cookie 金鑰都會在每次 UI 重啟時輪替）。
 
-若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再於無 Docker socket 的主機執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台，並在工作行程內解析擷取檔。`make run` 啟動的是舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
+若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台，並明確啟用工作行程內的擷取解析。`make run` 可在沒有 Docker socket 的主機啟動舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
 
 ## 使用內附擷取檔完成第一次分析
 
@@ -72,7 +72,9 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ### 擷取解析隔離
 
-預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析子程序的環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。無 Docker socket 的開發環境可明確選用行程內模式。代理程式擷取分析使用獨立的離線啟動器。
+預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析子程序的環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。代理程式擷取分析使用獨立的離線啟動器。
+
+在主機上開發時，可明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`，啟用無容器隔離的行程內解析。主機裝有 Docker 時也可使用。工作服務會在啟動時及執行每筆擷取分析時記錄警告。已設定或掛載 Docker socket 的容器會拒絕此模式。分析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → Network egress**。
 
 ### 封包深度設定、工作期限與涵蓋範圍
 

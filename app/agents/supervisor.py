@@ -260,9 +260,12 @@ class Supervisor:
                     atomic_json(output, payload)
             for cached in output_root().iterdir():
                 job_id = cached.name.split(".", 1)[0]
-                if JOB.fullmatch(job_id) and not (input_root() / job_id).exists():
-                    if time.time() - cached.lstat().st_mtime > 60:
-                        cached.unlink(missing_ok=True)
+                if (
+                    JOB.fullmatch(job_id)
+                    and not (input_root() / job_id).exists()
+                    and time.time() - cached.lstat().st_mtime > 60
+                ):
+                    cached.unlink(missing_ok=True)
             if not self.stopping.is_set():
                 self.failures = {job_id: state for job_id, state in self.failures.items() if job_id in present}
             self.stopping.wait(self.poll)

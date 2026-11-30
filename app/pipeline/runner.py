@@ -33,18 +33,19 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from threading import Barrier
-from typing import Callable
+from typing import cast
 
 import pandas as pd
 
 from app import config as C
 from app.analysis.visibility import build_capture_metrics
 from app.contracts.analysis import CaptureInput
+from app.contracts.blobs import JsonValue
 from app.contracts.perf import attach_perf
 from app.detectors.profiles import load_detection_profile
 from app.pipeline.beacon import rank_beaconing
@@ -218,7 +219,9 @@ class PipelineResult:
             for key in ("stages", "parallel_groups"):
                 original = previous.get(key)
                 if isinstance(original, dict):
-                    block[key] = {**original, **block[key]}
+                    # Both entries are mappings in every block from the collector.
+                    current = cast("dict[str, JsonValue]", block[key])
+                    block[key] = {**original, **current}
         attach_perf(self.capture_metrics, block)
 
     def to_dict(self) -> dict:
@@ -353,8 +356,8 @@ def run_pipeline(
     paths = DataPaths.resolve()
     # Preserve the C.*_DIR patch points while the older stage tests and
     # callers transition. Unpatched aliases leave the dynamic data root in use.
-    zeek_base = pathlib.Path(C.ZEEK_DIR).resolve() if C.ZEEK_DIR != C._DATA_PATHS.zeek else paths.zeek
-    carve_base = pathlib.Path(C.CARVE_DIR).resolve() if C.CARVE_DIR != C._DATA_PATHS.carved else paths.carved
+    zeek_base = pathlib.Path(C.ZEEK_DIR).resolve() if C._DATA_PATHS.zeek != C.ZEEK_DIR else paths.zeek
+    carve_base = pathlib.Path(C.CARVE_DIR).resolve() if C._DATA_PATHS.carved != C.CARVE_DIR else paths.carved
     zeek_run_dir = DataPaths._run_child(zeek_base, run_id)
     carve_run_dir = DataPaths._run_child(carve_base, run_id)
     # JA3 rows are persisted before cleanup, so saved cases can outlive raw logs.
@@ -449,7 +452,9 @@ def run_pipeline(
             )
             if not features.get("flows") and not any(features.get("artifacts", {}).values()):
                 warnings.append(WARNING_PYSHARK_NO_DATA)
-            parse_stats = features.get("parse_stats") if isinstance(features.get("parse_stats"), dict) else {}
+            parse_stats = features.get("parse_stats")
+            if not isinstance(parse_stats, dict):
+                parse_stats = {}
             if parse_stats.get("scan_complete") is True:
                 sample.set_bytes(read=pcap_bytes)
             elif parse_stats.get("timed_out") or parse_stats.get("limit_reached"):
@@ -531,7 +536,7 @@ def run_pipeline(
         if parse_stage_checkpoint is None or stage not in stages_run:
             return
         packet_stage = stage == "pyshark_pass"
-        stage_features = features if packet_stage else {"coverage": {"zeek": zeek_coverage}}
+        stage_features: dict = features if packet_stage else {"coverage": {"zeek": zeek_coverage}}
         parse_stats = stage_features.get("parse_stats", {})
         parse_stage_checkpoint(
             stage,
@@ -796,13 +801,13 @@ def run_pipeline(
             with parallel, ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="analysis") as pool:
                 # ThreadPoolExecutor does not copy contextvars. Both stages must see the session.
                 try:
-                    futures = [pool.submit(contextvars.copy_context().run, fn, h) for fn, h in jobs]
+                    analysis_futures = [pool.submit(contextvars.copy_context().run, fn, h) for fn, h in jobs]
                 except BaseException:
                     # Do not leave one worker waiting if its peer could not be submitted.
                     if fused_timers_ready is not None:
                         fused_timers_ready.abort()
                     raise
-                for fut in as_completed(futures):
+                for fut in as_completed(analysis_futures):
                     fut.result()
         finally:
             if fused_token is not None:

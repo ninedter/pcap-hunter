@@ -576,7 +576,9 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
         # Cross a second boundary on every render without slowing the test down.
         for second, analysis in enumerate(analyses):
             with patch.object(pdf_generator, "datetime", wraps=datetime) as report_clock:
-                report_clock.now.side_effect = lambda tz=None: datetime(2026, 1, 1, second=second, tzinfo=tz)
+                report_clock.now.side_effect = lambda tz=None, *, second=second: datetime(
+                    2026, 1, 1, second=second, tzinfo=tz
+                )
                 response = build_case_report_response(analysis.case_id, repo)
             assert Path(response.path).read_bytes() == b"%PDF-test"
 

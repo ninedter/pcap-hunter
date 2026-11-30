@@ -70,9 +70,11 @@ def capture_provenance(job, options, *, input_bytes=None, staged_rules_sha256=No
         )
         for directory in directories:
             if directory.is_dir():
-                for rule in sorted(directory.rglob("*")):
-                    if not rule.is_symlink() and rule.suffix.lower() in {".yar", ".yara"} and rule.is_file():
-                        rule_hashes.append(hashlib.sha256(rule.read_bytes()).hexdigest())
+                rule_hashes.extend(
+                    hashlib.sha256(rule.read_bytes()).hexdigest()
+                    for rule in sorted(directory.rglob("*"))
+                    if not rule.is_symlink() and rule.suffix.lower() in {".yar", ".yara"} and rule.is_file()
+                )
     try:
         saved_settings = get_config_manager().load_saved()
     except (OSError, ValueError):

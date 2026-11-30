@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import math
 import os
@@ -42,6 +43,8 @@ from app.api.queue import (
 )
 from app.api.routers.cases import build_case_report_response
 from app.api.validation import is_valid_pcap_magic
+from app.contracts.blobs import JsonValue as StoredJsonValue
+from app.contracts.blobs import normalize_json
 from app.contracts.ui import (
     UiBootstrapResponse,
     UiCaseDetail,
@@ -481,7 +484,7 @@ def _pipeline_options(include_llm: bool, egress_policy: EgressPolicy | str | Non
 
 
 def _json_safe_whois(value: Any) -> Any:
-    """Convert python-whois/RDAP values to a bounded JSON-friendly shape."""
+    """Convert python-whois/RDAP values to a JSON-friendly shape."""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     if isinstance(value, (date, datetime)):
@@ -491,6 +494,16 @@ def _json_safe_whois(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [_json_safe_whois(item) for item in value]
     return str(value)
+
+
+def _bounded_whois_record(value: dict[str, Any]) -> dict[str, StoredJsonValue]:
+    """Cap this standalone projection with an explicit HTTP response."""
+    normalized = normalize_json(_json_safe_whois(value))
+    if not isinstance(normalized, dict):
+        raise HTTPException(status_code=502, detail="invalid_whois_record")
+    if len(json.dumps(normalized, ensure_ascii=True, allow_nan=False).encode()) > 4 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="whois_record_exceeds_response_limit")
+    return normalized
 
 
 def _allowed_capture_path(value: str) -> pathlib.Path:
@@ -598,7 +611,7 @@ def create_app() -> FastAPI:
             record = dict(info)
         except (TypeError, ValueError):
             record = {"raw": getattr(info, "text", str(info))}
-        return {"target": normalized, "kind": kind, "record": _json_safe_whois(record)}
+        return {"target": normalized, "kind": kind, "record": _bounded_whois_record(record)}
 
     @app.post("/api/ui/cases", status_code=201, response_model=UiIdResponse)
     async def create_case_record(request: Request) -> dict[str, Any]:
@@ -746,7 +759,20 @@ def create_app() -> FastAPI:
         responses={422: {"model": UiSettingsError}},
     )
     async def save_ui_settings(request: Request) -> dict[str, Any] | JSONResponse:
-        payload = await _json_object(request, detail="settings_object_required")
+        try:
+            payload = await _json_object(request, detail="settings_object_required")
+        except HTTPException as exc:
+            if exc.status_code != 422:
+                raise
+            return JSONResponse(
+                UiSettingsError.model_validate(
+                    {
+                        "detail": str(exc.detail),
+                        "errors": [{"field": "body", "message": "must be a JSON object"}],
+                    }
+                ).model_dump(),
+                status_code=422,
+            )
 
         def _save() -> tuple[dict[str, str], list[str]]:
             manager = get_config_manager()

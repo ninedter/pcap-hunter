@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 from fastapi.routing import APIRoute
@@ -141,6 +142,7 @@ def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tm
     assert bootstrap.json()["dashboard"]["egress"]["rdns"]["lookups"] == 2
     page = UiEvidencePage.model_validate(first.json())
     assert page.returned_count == 1
+    assert page.items[0].schema_version == 1
     assert page.total_matching >= 2
     assert page.next_cursor
     second = client.get("/api/ui/analyses/analysis-ui/evidence", params={"limit": 1, "cursor": page.next_cursor})
@@ -152,11 +154,100 @@ def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tm
     )
     assert detail.status_code == 200
     assert detail.json()["id"] == page.items[0].id
+    assert detail.json()["schema_version"] == 1
 
     flows = client.get("/api/ui/analyses/analysis-ui/evidence", params={"kind": "flows"})
     flow_page = UiEvidencePage.validate_kind(flows.json(), "flows")
     assert flow_page.total_matching == 1
+    assert flow_page.items[0].schema_version == 1
     assert flow_page.items[0].src == "10.0.0.1"
+    flow_detail = client.get(
+        f"/api/ui/analyses/analysis-ui/evidence/{flow_page.items[0].id}",
+        params={"snapshot_id": flow_page.snapshot_id},
+    )
+    assert flow_detail.status_code == 200
+    assert flow_detail.json()["schema_version"] == 1
+    assert flow_detail.json()["src"] == "10.0.0.1"
+
+
+def test_legacy_evidence_record_keeps_its_original_wire_shape(monkeypatch, tmp_path):
+    from app.agents.evidence import EvidenceService
+
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    repo.create_case(Case(id="case-ui", title="Legacy evidence"))
+    repo.save_analysis(
+        Analysis(
+            id="analysis-ui",
+            case_id="case-ui",
+            features={"flows": [{"src": "10.0.0.1", "dst": "8.8.8.8", "proto": "TCP", "count": 1}]},
+            iocs=[IOC(ioc_type=IOCType.DOMAIN, value="example.test", severity=Severity.LOW)],
+        )
+    )
+    original = EvidenceService.query
+    original_record = EvidenceService.record
+
+    def old_page(self, *args, **kwargs):
+        page = original(self, *args, **kwargs)
+        for item in page["items"]:
+            item.pop("schema_version")
+        return page
+
+    monkeypatch.setattr(EvidenceService, "query", old_page)
+    response = client.get("/api/ui/analyses/analysis-ui/evidence")
+    assert response.status_code == 200
+    assert "schema_version" not in response.json()["items"][0]
+
+    def old_record(self, *args, **kwargs):
+        record = original_record(self, *args, **kwargs)
+        record.pop("schema_version")
+        return record
+
+    monkeypatch.setattr(EvidenceService, "record", old_record)
+    detail = client.get(
+        f"/api/ui/analyses/analysis-ui/evidence/{response.json()['items'][0]['id']}",
+        params={"snapshot_id": response.json()["snapshot_id"]},
+    )
+    assert detail.status_code == 200
+    assert "schema_version" not in detail.json()
+
+    old_flow_page = client.get("/api/ui/analyses/analysis-ui/evidence", params={"kind": "flows"})
+    assert old_flow_page.status_code == 200
+    assert "schema_version" not in old_flow_page.json()["items"][0]
+    old_flow_detail = client.get(
+        f"/api/ui/analyses/analysis-ui/evidence/{old_flow_page.json()['items'][0]['id']}",
+        params={"snapshot_id": old_flow_page.json()["snapshot_id"]},
+    )
+    assert old_flow_detail.status_code == 200
+    assert "schema_version" not in old_flow_detail.json()
+
+
+def test_production_sized_saved_case_and_bootstrap_remain_available(monkeypatch, tmp_path):
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    repo.create_case(Case(id="large-case", title="Large saved capture"))
+    flows = [
+        {
+            "src": "10.0.0.1",
+            "dst": "8.8.8.8",
+            "sport": 40_000 + i % 20_000,
+            "dport": 443,
+            "proto": "TCP",
+            "count": 2,
+            "bytes": 1200,
+            "first_ts": 1_780_000_000 + i,
+            "last_ts": 1_780_000_001 + i,
+        }
+        for i in range(35_000)
+    ]
+    features = {"flows": flows}
+    assert len(json.dumps(features).encode()) > 4 * 1024 * 1024
+    repo.save_analysis(Analysis(id="large-analysis", case_id="large-case", packet_count=70_000, features=features))
+
+    detail = client.get("/api/ui/cases/large-case")
+    assert detail.status_code == 200
+    assert len(detail.json()["analyses"][0]["features"]["flows"]) == len(flows)
+    bootstrap = client.get("/api/ui/bootstrap")
+    assert bootstrap.status_code == 200
+    assert bootstrap.json()["dashboard"]["flows"] == len(flows)
 
 
 def test_settings_projection_never_exposes_saved_unknown_or_sensitive_keys(monkeypatch, tmp_path):
@@ -182,6 +273,28 @@ def test_settings_endpoint_does_not_build_bootstrap_or_read_cases(monkeypatch, t
     monkeypatch.setattr(web_app, "get_repo", lambda: 1 / 0)
 
     assert client.get("/api/ui/settings").status_code == 200
+
+
+def test_settings_validation_errors_follow_the_declared_schema(monkeypatch, tmp_path):
+    from app.contracts.ui import UiSettingsError
+
+    client, _, _ = _client(monkeypatch, tmp_path)
+    non_object = client.put("/api/ui/settings", json=[])
+    out_of_range = client.put("/api/ui/settings", json={"cfg_osint_top_ips": 1001})
+
+    assert non_object.status_code == out_of_range.status_code == 422
+    assert UiSettingsError.model_validate(non_object.json()).errors[0].field == "body"
+    assert UiSettingsError.model_validate(out_of_range.json()).errors[0].field == "cfg_osint_top_ips"
+
+
+def test_oversized_whois_projection_returns_an_intentional_error(monkeypatch, tmp_path):
+    client, _, _ = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr(web_app, "get_whois_info", lambda target: {"raw": "x" * (4 * 1024 * 1024)})
+
+    response = client.get("/api/ui/whois", params={"target": "example.com"})
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "whois_record_exceeds_response_limit"}
 
 
 def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_path):

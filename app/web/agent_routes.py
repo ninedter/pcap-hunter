@@ -31,7 +31,7 @@ def revoke_agent(actor_id: str, repo=Depends(get_repo)):
     registry.audit("local-analyst", "revoke_agent", None, 204, "local-ui")
 
 
-@router.get("/analyses/{analysis_id}/evidence", response_model=UiEvidencePage)
+@router.get("/analyses/{analysis_id}/evidence", response_model=UiEvidencePage, response_model_exclude_unset=True)
 def evidence(analysis_id: str, request: Request, repo=Depends(get_repo)):
     analysis = analysis_ref(repo, analysis_id)
     if not analysis:
@@ -46,7 +46,9 @@ def evidence(analysis_id: str, request: Request, repo=Depends(get_repo)):
     )
 
 
-@router.get("/analyses/{analysis_id}/evidence/{evidence_id}", response_model=UiEvidenceDetail)
+@router.get(
+    "/analyses/{analysis_id}/evidence/{evidence_id}", response_model=UiEvidenceDetail, response_model_exclude_unset=True
+)
 def detail(analysis_id: str, evidence_id: str, snapshot_id: str = Query(max_length=64), repo=Depends(get_repo)):
     analysis = analysis_ref(repo, analysis_id)
     if not analysis:

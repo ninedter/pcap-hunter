@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, field_validator, model_validator
@@ -55,13 +54,6 @@ PROVIDER_FLAG_KEYS = frozenset(
         "cfg_anthropic_key",
     }
 )
-
-
-def _bounded_json(value: JsonValue) -> JsonValue:
-    """Bound opaque detector or WHOIS documents before serializing a response."""
-    if len(json.dumps(value, ensure_ascii=True, allow_nan=False).encode()) > 4 * 1024 * 1024:
-        raise ValueError("nested UI document exceeds the 4 MiB response field limit")
-    return value
 
 
 class UiNote(UiModel):
@@ -419,11 +411,6 @@ class UiDashboard(UiModel):
     traffic_replay: UiTrafficReplay
     home: UiHome
 
-    @field_validator("attack_mapping", "dns_analysis", "tls_analysis", "yara_results")
-    @classmethod
-    def _bounded_detector(cls, value: JsonValue) -> JsonValue:
-        return _bounded_json(value)
-
 
 class UiBootstrapResponse(UiModel):
     version: str
@@ -468,20 +455,6 @@ class UiAnalysisDetail(UiModel):
     session_artifacts: dict[str, JsonValue] | None
     iocs: list[UiIOC]
     report_updated_at: str | None
-
-    @field_validator(
-        "features",
-        "osint",
-        "yara_results",
-        "dns_analysis",
-        "tls_analysis",
-        "attack_mapping",
-        "capture_metrics",
-        "session_artifacts",
-    )
-    @classmethod
-    def _bounded_analysis_part(cls, value: JsonValue) -> JsonValue:
-        return _bounded_json(value)
 
 
 class UiCaseDetail(UiModel):
@@ -530,11 +503,6 @@ class UiWhoisResponse(UiModel):
     target: str
     kind: Literal["IP", "Domain"]
     record: dict[str, JsonValue]
-
-    @field_validator("record")
-    @classmethod
-    def _bounded_record(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        return _bounded_json(value)
 
 
 class UiModelsResponse(UiModel):
@@ -593,6 +561,7 @@ class EvidenceCoverage(UiModel):
 
 
 class EvidenceRecord(UiModel):
+    schema_version: Literal[1] = 1
     id: str
     analysis_id: str
     snapshot_id: str
@@ -603,13 +572,9 @@ class EvidenceRecord(UiModel):
     context: JsonValue
     severity: str
 
-    @field_validator("context")
-    @classmethod
-    def _bounded_context(cls, value: JsonValue) -> JsonValue:
-        return _bounded_json(value)
-
 
 class FlowRecord(UiModel):
+    schema_version: Literal[1] = 1
     id: str
     analysis_id: str
     snapshot_id: str

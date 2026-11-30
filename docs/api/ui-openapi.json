@@ -179,6 +179,12 @@
             "title": "Investigate Url",
             "type": "string"
           },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
           "severity": {
             "title": "Severity",
             "type": "string"
@@ -315,6 +321,12 @@
               }
             ],
             "title": "Proto"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
           },
           "snapshot_id": {
             "title": "Snapshot Id",

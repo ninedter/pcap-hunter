@@ -474,6 +474,12 @@ export interface components {
             id: string;
             /** Investigate Url */
             investigate_url: string;
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
             /** Severity */
             severity: string;
             /** Snapshot Id */
@@ -507,6 +513,12 @@ export interface components {
             last_ts: number | null;
             /** Proto */
             proto: string | null;
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
             /** Snapshot Id */
             snapshot_id: string;
             /** Source Artifact Sha256 */

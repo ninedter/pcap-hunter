@@ -109,6 +109,8 @@ RUN apk add --no-cache py3.13-pip
 COPY requirements-test.lock /tmp/requirements-test.lock
 RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-test.lock
 COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject.toml Makefile ./
+COPY --chown=runner:runner README.md CHANGELOG.md LICENSE ./
+COPY --chown=runner:runner docs/ ./docs/
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 # Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.

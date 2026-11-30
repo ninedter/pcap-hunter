@@ -16,6 +16,7 @@ from app.security.egress import EgressKind, EgressPolicy, allows
 from app.utils.config_manager import usable_stored_provider_key
 
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
+_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _KEY_WITHHELD_WARNING = "llm_env_key_withheld_base_url_changed"
 _ORDER = {"offline": 0, "intel-only": 1, "full": 2}
 
@@ -243,25 +244,27 @@ class RunSettings:
         else:
             if provider == "openai":
                 env_default = llm_environ.get("OPENAI_BASE_URL") or _OPENAI_BASE_URL
-                endpoint = _endpoint(
+                configured_endpoint = _endpoint(
                     llm_pick("llm_endpoint", "cfg_openai_base_url", "OPENAI_BASE_URL", ""), allow_blank=True
                 )
-                binding_endpoint = endpoint or env_default
+                endpoint = _endpoint(configured_endpoint or env_default, allow_blank=False)
+                binding_endpoint = endpoint
                 key_name, key_env = "cfg_openai_cloud_key", "OPENAI_API_KEY"
                 model = str(llm_pick("llm_model", "cfg_openai_model", "OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT))
             elif provider == "anthropic":
                 if "llm_endpoint" in llm_explicit and llm_explicit["llm_endpoint"] not in {None, ""}:
                     raise ValueError("Anthropic does not accept a custom API endpoint")
-                endpoint = ""
-                binding_endpoint = ""
-                env_default = ""
+                env_default = _endpoint(llm_environ.get("ANTHROPIC_BASE_URL") or _ANTHROPIC_BASE_URL, allow_blank=False)
+                endpoint = env_default
+                binding_endpoint = endpoint
                 key_name, key_env = "cfg_anthropic_key", "ANTHROPIC_API_KEY"
                 model = str(llm_pick("llm_model", "cfg_anthropic_model", "ANTHROPIC_MODEL", C.ANTHROPIC_MODEL_DEFAULT))
             else:
                 env_default = llm_environ.get("LMSTUDIO_BASE_URL") or llm_environ.get("LM_BASE_URL") or C.LM_BASE_URL
-                endpoint = _endpoint(
-                    llm_pick("llm_endpoint", "cfg_llm_endpoint", "LMSTUDIO_BASE_URL", env_default), allow_blank=False
+                configured_endpoint = _endpoint(
+                    llm_pick("llm_endpoint", "cfg_llm_endpoint", "LMSTUDIO_BASE_URL", env_default), allow_blank=True
                 )
+                endpoint = _endpoint(configured_endpoint or env_default, allow_blank=False)
                 binding_endpoint = endpoint
                 key_name, key_env = "cfg_openai_key", "LMSTUDIO_API_KEY"
                 model = str(llm_pick("llm_model", "cfg_llm_model", "LMSTUDIO_MODEL", C.LM_MODEL))

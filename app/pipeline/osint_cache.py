@@ -6,9 +6,10 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, cast
 
 from app.contracts.blobs import decode_blob, encode_blob
 from app.database.connection import connect_sqlite
@@ -88,7 +89,7 @@ class OSINTCache:
         self._init_db()
 
     @contextmanager
-    def _get_conn(self) -> Generator[sqlite3.Connection, None, None]:
+    def _get_conn(self) -> Generator[sqlite3.Connection]:
         """
         Get thread-safe database connection.
 
@@ -122,7 +123,7 @@ class OSINTCache:
     def __del__(self) -> None:
         self.close()
 
-    def __enter__(self) -> "OSINTCache":
+    def __enter__(self) -> OSINTCache:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -194,7 +195,8 @@ class OSINTCache:
 
             if row:
                 try:
-                    return decode_blob("osint_cache", row[0])
+                    # The blob codec enforces object shape for the osint_cache kind.
+                    return cast("dict[str, Any] | None", decode_blob("osint_cache", row[0]))
                 except (TypeError, ValueError):
                     conn.execute(
                         "DELETE FROM osint_cache WHERE indicator=? AND provider=? AND data=?",

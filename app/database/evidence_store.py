@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlencode
 
 from app.contracts.blobs import encode_blob
@@ -28,7 +28,7 @@ def digest(value) -> str:
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def detector_parts(value, locator=""):

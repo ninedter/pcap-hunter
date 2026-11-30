@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import socket
 import subprocess
 import time
+from typing import Literal, TypedDict
 
 from app.security.parser_exec import parser_command
 from app.utils.common import find_bin
@@ -13,8 +15,15 @@ from app.utils.logger import log_runtime_error
 _LAUNCH_TIMEOUT_SECONDS = 10
 
 
-def _launch_capture(cmd: list[str]) -> tuple[subprocess.Popen, bool]:
-    options = {
+class _CaptureOptions(TypedDict):
+    stdout: int
+    stderr: int
+    text: Literal[True]
+    start_new_session: bool
+
+
+def _launch_capture(cmd: list[str]) -> tuple[subprocess.Popen[str], bool]:
+    options: _CaptureOptions = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
@@ -35,10 +44,8 @@ def _launch_capture(cmd: list[str]) -> tuple[subprocess.Popen, bool]:
         try:
             return proc, bool(status.recv(1))
         except OSError as exc:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
             proc.communicate()
             raise RuntimeError(f"Could not verify Tshark launch: {exc}") from exc
 
@@ -49,7 +56,7 @@ class LiveCapture:
     def __init__(self, interface: str, output_path: str):
         self.interface = interface
         self.output_path = output_path
-        self.process: subprocess.Popen | None = None
+        self.process: subprocess.Popen[str] | None = None
         self.start_time: float = 0
 
     @staticmethod

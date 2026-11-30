@@ -75,10 +75,8 @@ def test_low_ttl_fixed_pool_stays_fast_flux_and_a_high_ttl_pool_does_not():
 
     fixed_rows = []
     pool = [f"203.0.113.{i + 1}" for i in range(16)]
-    for i in range(8):
-        fixed_rows.append((float(i), pool[i * 2 : i * 2 + 2], 30))
-    for i in range(8):
-        fixed_rows.append((float(8 + i), pool[i * 2 : i * 2 + 2], 30))
+    fixed_rows.extend((float(i), pool[i * 2 : i * 2 + 2], 30) for i in range(8))
+    fixed_rows.extend((float(8 + i), pool[i * 2 : i * 2 + 2], 30) for i in range(8))
     fixed = detect_fast_flux(records("pool.flux.test", fixed_rows), "pool.flux.test")
     assert fixed.is_fast_flux is True
     assert "stable address pool" in fixed.reason

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import base64
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
-from typing_extensions import Annotated
 
 from app import __version__
 from app.agents.client import AgentClient

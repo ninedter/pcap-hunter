@@ -40,7 +40,7 @@ class APISettings:
     cors_origins: list[str]
 
     @classmethod
-    def from_env(cls) -> "APISettings":
+    def from_env(cls) -> APISettings:
         main = os.environ.get("PCAP_HUNTER_API_KEY") or None
         feed = os.environ.get("PCAP_HUNTER_FEED_KEY") or None
         # Env-var keys are optional when DB-backed keys exist.

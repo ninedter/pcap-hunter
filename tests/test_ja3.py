@@ -264,7 +264,7 @@ class TestExtractJA3FromMultipleRuns:
 class TestKnownFingerprints:
     def test_fingerprints_have_required_fields(self):
         """All fingerprints have required fields."""
-        for ja3_hash, info in KNOWN_JA3_FINGERPRINTS.items():
+        for _ja3_hash, info in KNOWN_JA3_FINGERPRINTS.items():
             assert "client" in info
             assert "malware" in info
             assert isinstance(info["malware"], bool)

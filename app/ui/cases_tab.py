@@ -385,7 +385,7 @@ def restore_analyses_to_session(analyses: list[Analysis]) -> None:
     }
     reports = [
         f"# {result.filename}\n\n{analysis.report}"
-        for result, analysis in zip(batch_result.pcap_results, analyses)
+        for result, analysis in zip(batch_result.pcap_results, analyses, strict=False)
         if analysis.report
     ]
     st.session_state["report"] = "\n\n---\n\n".join(reports) or None
@@ -514,18 +514,18 @@ def _render_case_list():
 
     # Case table
     rows = []
-    for case in cases:
-        rows.append(
-            {
-                "ID": case.id,
-                "Title": case.title,
-                "Status": case.status.value.title(),
-                "Severity": case.severity.value.title(),
-                "Analyses": case.analysis_count,
-                "Tags": ", ".join(case.tags),
-                "Updated": case.updated_at.strftime("%Y-%m-%d %H:%M") if case.updated_at else "",
-            }
-        )
+    rows.extend(
+        {
+            "ID": case.id,
+            "Title": case.title,
+            "Status": case.status.value.title(),
+            "Severity": case.severity.value.title(),
+            "Analyses": case.analysis_count,
+            "Tags": ", ".join(case.tags),
+            "Updated": case.updated_at.strftime("%Y-%m-%d %H:%M") if case.updated_at else "",
+        }
+        for case in cases
+    )
 
     df = pd.DataFrame(rows)
 
@@ -733,16 +733,16 @@ def _render_case_iocs(case: Case):
     """Render IOCs section."""
     all_iocs = []
     for analysis in case.analyses:
-        for ioc in analysis.iocs:
-            all_iocs.append(
-                {
-                    "Type": ioc.ioc_type.value.upper(),
-                    "Value": ioc.value,
-                    "Context": ioc.context,
-                    "Severity": ioc.severity.value.title(),
-                    "Analysis": analysis.id,
-                }
-            )
+        all_iocs.extend(
+            {
+                "Type": ioc.ioc_type.value.upper(),
+                "Value": ioc.value,
+                "Context": ioc.context,
+                "Severity": ioc.severity.value.title(),
+                "Analysis": analysis.id,
+            }
+            for ioc in analysis.iocs
+        )
 
     if not all_iocs:
         st.info("No IOCs extracted from analyses.")
@@ -825,9 +825,7 @@ def _render_case_form(case_id: str | None = None):
 
         # Validate and clean tags (strip whitespace, remove empty)
         tags = [t.strip() for t in tags if t and t.strip()]
-        for tag in tags:
-            if error := _validate_length(tag, MAX_TAG_LENGTH, f"Tag '{tag}'"):
-                errors.append(error)
+        errors.extend(error for tag in tags if (error := _validate_length(tag, MAX_TAG_LENGTH, f"Tag '{tag}'")))
 
         if errors:
             for error in errors:

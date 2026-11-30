@@ -5,8 +5,9 @@ from __future__ import annotations
 import pathlib
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import BinaryIO, Iterable
+from typing import BinaryIO
 
 from app import config as C
 from app.services.paths import DataPaths

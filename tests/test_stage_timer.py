@@ -96,16 +96,14 @@ def test_timer_error_is_logged_and_dropped(monkeypatch: pytest.MonkeyPatch, capl
     monkeypatch.setattr("app.pipeline.perf.child_cpu_seconds", explode)
     collector = PerfCollector()
     ran = False
-    with caplog.at_level(logging.WARNING):
-        with collector.stage("zeek"):
-            ran = True
+    with caplog.at_level(logging.WARNING), collector.stage("zeek"):
+        ran = True
     assert ran is True
     assert collector.to_block()["stages"] == {}
     assert "zeek" in caplog.text
 
-    with pytest.raises(RuntimeError, match="detector failed"):
-        with collector.stage("dns_analysis"):
-            raise RuntimeError("detector failed")
+    with pytest.raises(RuntimeError, match="detector failed"), collector.stage("dns_analysis"):
+        raise RuntimeError("detector failed")
 
 
 def test_real_peak_rss_read_is_nonnegative() -> None:
@@ -714,9 +712,8 @@ def test_parallel_cpu_is_measured_once_and_labelled_shared(monkeypatch):
     monkeypatch.setattr("app.pipeline.perf.child_cpu_seconds", lambda: cpu)
     monkeypatch.setattr("app.pipeline.perf.peak_rss_bytes", lambda: None)
     collector = PerfCollector()
-    with collector.parallel("post_parse"):
-        with collector.stage("dns_analysis"), collector.stage("tls_certs"):
-            cpu += 0.125
+    with collector.parallel("post_parse"), collector.stage("dns_analysis"), collector.stage("tls_certs"):
+        cpu += 0.125
     block = upgrade_perf(collector.to_block())
     assert block["child_cpu_scope"] == "process_wide_interval"
     assert block["rss_scope"] == "process_and_children_high_water"

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app import __version__
@@ -50,7 +50,7 @@ class CEFEvent:
     name: str
     severity: int
     extensions: dict[str, str] = field(default_factory=dict)
-    timestamp: datetime = field(default_factory=lambda: datetime.now(tz=timezone.utc))
+    timestamp: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
 
     def to_cef(self) -> str:
         """Render as a CEF-formatted string (without syslog header)."""
@@ -169,21 +169,21 @@ def _events_from_dns(dns_analysis: dict | None) -> list[CEFEvent]:
         return events
 
     # DGA detections
-    for d in dns_analysis.get("dga_detections", []):
-        events.append(
-            CEFEvent(
-                signature_id="DNS-DGA-001",
-                name="DGA Domain Detected",
-                severity=7,
-                extensions={
-                    "dhost": str(d.get("domain", "")),
-                    "cfp1Label": "EntropyScore",
-                    "cfp1": f"{d.get('score', 0):.2f}",
-                    "cs1Label": "Reason",
-                    "cs1": str(d.get("reason", "")),
-                },
-            )
+    events.extend(
+        CEFEvent(
+            signature_id="DNS-DGA-001",
+            name="DGA Domain Detected",
+            severity=7,
+            extensions={
+                "dhost": str(d.get("domain", "")),
+                "cfp1Label": "EntropyScore",
+                "cfp1": f"{d.get('score', 0):.2f}",
+                "cs1Label": "Reason",
+                "cs1": str(d.get("reason", "")),
+            },
         )
+        for d in dns_analysis.get("dga_detections", [])
+    )
 
     # Tunneling
     for t in dns_analysis.get("tunneling_suspects", []):

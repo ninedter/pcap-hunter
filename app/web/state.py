@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import math
 import os
 import shutil
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -439,7 +440,7 @@ def _flow_minute(flow: dict[str, Any]) -> int | None:
         if not math.isfinite(value):
             return None
         minute = int(value // 60) * 60
-        datetime.fromtimestamp(minute, timezone.utc)  # reject values outside the platform's range
+        datetime.fromtimestamp(minute, UTC)  # reject values outside the platform's range
     except (OSError, OverflowError, TypeError, ValueError):
         return None
     return minute
@@ -456,11 +457,11 @@ def _time_labeler(flows: list[dict[str, Any]]) -> Callable[[int], str]:
     """
     days = {minute // 86400 for flow in flows if (minute := _flow_minute(flow)) is not None}
     pattern = "%Y-%m-%d %H:%M" if len(days) > 1 else "%H:%M"
-    return lambda minute: datetime.fromtimestamp(minute, timezone.utc).strftime(pattern)
+    return lambda minute: datetime.fromtimestamp(minute, UTC).strftime(pattern)
 
 
 def _minute_iso(minute: int) -> str:
-    return datetime.fromtimestamp(minute, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(minute, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _traffic_rows(flows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -654,7 +655,7 @@ def _analysis_rdns_map(analysis: Analysis) -> dict[str, str]:
                 if cleaned:
                     rdns_map[ip] = cleaned
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Could not read cached reverse DNS names for the workbench")
     return rdns_map
 
 
@@ -708,7 +709,7 @@ def _raw_flow_rows(flows: list[dict[str, Any]], limit: int = 250) -> list[dict[s
         times = _sample_sequence(flow.get("pkt_times"))
         timestamp = flow.get("first_ts") or (times[0] if times else None)
         try:
-            first_seen = datetime.fromtimestamp(float(timestamp), timezone.utc).strftime("%H:%M:%S")
+            first_seen = datetime.fromtimestamp(float(timestamp), UTC).strftime("%H:%M:%S")
         except (OSError, OverflowError, TypeError, ValueError):
             first_seen = "—"
         proto = str(flow.get("proto") or "Unknown").upper()

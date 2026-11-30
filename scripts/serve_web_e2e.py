@@ -49,9 +49,13 @@ def storage_override_keys(source: str) -> list[str]:
     """
     keys: list[str] = []
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and _ENV_KEY.fullmatch(node.value):
-            if node.value not in keys:
-                keys.append(node.value)
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _ENV_KEY.fullmatch(node.value)
+            and node.value not in keys
+        ):
+            keys.append(node.value)
     if "PCAP_HUNTER_DATA_DIR" not in keys or "PCAP_HUNTER_API_DB_PATH" not in keys:
         raise RuntimeError("DataPaths source did not enumerate its storage overrides")
     return keys

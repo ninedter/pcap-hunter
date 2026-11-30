@@ -57,10 +57,7 @@ def _draw_logo(size: int, *, dark: bool = False, transparent: bool = True) -> Im
     S = size * scale
     unit = S / 256.0  # pixels per SVG unit
 
-    if transparent:
-        bg = TRANSPARENT
-    else:
-        bg = DARK_BG if dark else WHITE
+    bg = TRANSPARENT if transparent else DARK_BG if dark else WHITE
     img = Image.new("RGBA", (S, S), bg)
     d = ImageDraw.Draw(img)
 

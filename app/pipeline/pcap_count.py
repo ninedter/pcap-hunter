@@ -21,8 +21,7 @@ def count_packets_fast(pcap_path: str, *, on_incomplete_timeout: Callable[[], No
             proc = subprocess.run(
                 argv,
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=True,
                 timeout=C.PCAP_COUNT_TIMEOUT_SECONDS,
@@ -46,8 +45,7 @@ def count_packets_fast(pcap_path: str, *, on_incomplete_timeout: Callable[[], No
             proc = subprocess.run(
                 argv,
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=True,
                 timeout=C.PCAP_COUNT_TIMEOUT_SECONDS,

@@ -120,7 +120,7 @@ def _iter_rows(frame: pd.DataFrame | None):
         return
     subset = frame.loc[:, columns]
     for values in subset.itertuples(index=False, name=None):
-        yield dict(zip(columns, values))
+        yield dict(zip(columns, values, strict=False))
 
 
 def _endpoint(row: dict[str, Any], key: str) -> str:

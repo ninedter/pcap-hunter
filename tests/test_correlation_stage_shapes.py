@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import io
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pandas as pd
@@ -33,7 +33,7 @@ from app.threat_intel.attack_mapping import ATTACKMapper
 pytestmark = pytest.mark.skipif(not tls_mod.HAS_CRYPTOGRAPHY, reason="cryptography not installed")
 
 T0 = 1568538830.0  # 2019-09-15, an old capture
-CAPTURE_TIME = datetime.fromtimestamp(T0, tz=timezone.utc)
+CAPTURE_TIME = datetime.fromtimestamp(T0, tz=UTC)
 CLIENT = "192.168.1.50"
 # Globally routable addresses (documentation ranges are not "public" to ipaddress)
 C2_IP = "93.184.216.34"
@@ -499,4 +499,4 @@ class TestRealYaraScanCarriesCarveContext:
 
         timeline = AttackNarrator().create_timeline(yara_results=today)
         assert len(timeline) == 1
-        assert timeline[0].timestamp == datetime.fromtimestamp(T0 + 300, tz=timezone.utc)
+        assert timeline[0].timestamp == datetime.fromtimestamp(T0 + 300, tz=UTC)

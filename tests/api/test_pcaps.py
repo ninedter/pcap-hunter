@@ -174,14 +174,13 @@ def test_queue_initialization_failure_cleans_upload_and_case(client, monkeypatch
 
     monkeypatch.setattr("app.api.routers.pcaps.get_queue", boom)
 
-    with FIXTURE.open("rb") as f:
-        with pytest.raises(RuntimeError, match="queue init failed"):
-            client.post(
-                "/api/v1/pcaps",
-                headers={"Authorization": "Bearer MAIN"},
-                files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
-                data={"osint_enabled": "false"},
-            )
+    with FIXTURE.open("rb") as f, pytest.raises(RuntimeError, match="queue init failed"):
+        client.post(
+            "/api/v1/pcaps",
+            headers={"Authorization": "Bearer MAIN"},
+            files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
+            data={"osint_enabled": "false"},
+        )
 
     from app.api.deps import get_repo
 
@@ -199,14 +198,13 @@ def test_case_persistence_failure_cleans_upload(client, monkeypatch):
 
     monkeypatch.setattr(CaseRepository, "create_case", boom)
 
-    with FIXTURE.open("rb") as f:
-        with pytest.raises(RuntimeError, match="case save failed"):
-            client.post(
-                "/api/v1/pcaps",
-                headers={"Authorization": "Bearer MAIN"},
-                files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
-                data={"osint_enabled": "false"},
-            )
+    with FIXTURE.open("rb") as f, pytest.raises(RuntimeError, match="case save failed"):
+        client.post(
+            "/api/v1/pcaps",
+            headers={"Authorization": "Bearer MAIN"},
+            files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
+            data={"osint_enabled": "false"},
+        )
 
     from app.api.deps import get_repo
 

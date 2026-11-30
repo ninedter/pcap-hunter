@@ -135,9 +135,12 @@ def test_validate_model_accepts_and_strips():
 
 
 def test_run_rejects_bad_model_before_spawning():
-    with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run") as run:
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("claude", system_prompt="s", prompt="p", model="--bad")
+    with (
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run") as run,
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("claude", system_prompt="s", prompt="p", model="--bad")
     assert exc.value.kind == "invalid_request"
     run.assert_not_called()
 
@@ -215,30 +218,40 @@ def test_claude_success_returns_result_text():
 
 def test_claude_error_maps_login_failure():
     out = json.dumps({"type": "result", "is_error": True, "result": "Not logged in · Please run /login"})
-    with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", return_value=_cp(out, returncode=1)):
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("claude", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run", return_value=_cp(out, returncode=1)),
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("claude", system_prompt="s", prompt="p")
     assert exc.value.kind == "not_logged_in"
 
 
 def test_claude_other_error_and_garbage_stdout_are_failed():
     out = json.dumps({"type": "result", "is_error": True, "result": "overloaded"})
     with patch(f"{MOD}.shutil.which", _which):
-        with patch(f"{MOD}.subprocess.run", return_value=_cp(out, returncode=1)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("claude", system_prompt="s", prompt="p")
+        with (
+            patch(f"{MOD}.subprocess.run", return_value=_cp(out, returncode=1)),
+            pytest.raises(SubscriptionCliError) as exc,
+        ):
+            run_subscription_cli("claude", system_prompt="s", prompt="p")
         assert exc.value.kind == "failed" and "overloaded" in exc.value.message
-        with patch(f"{MOD}.subprocess.run", return_value=_cp("not json", "boom " * 200, 1)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("claude", system_prompt="s", prompt="p")
+        with (
+            patch(f"{MOD}.subprocess.run", return_value=_cp("not json", "boom " * 200, 1)),
+            pytest.raises(SubscriptionCliError) as exc,
+        ):
+            run_subscription_cli("claude", system_prompt="s", prompt="p")
         assert exc.value.kind == "failed" and len(exc.value.message) <= 300
 
 
 def test_claude_empty_result_is_failed():
     out = json.dumps({"type": "result", "is_error": False, "result": ""})
-    with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", return_value=_cp(out)):
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("claude", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run", return_value=_cp(out)),
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("claude", system_prompt="s", prompt="p")
     assert exc.value.kind == "failed"
 
 
@@ -256,13 +269,17 @@ def test_codex_reads_output_file_and_prepends_system_prompt():
 
 def test_codex_empty_output_is_failed_and_login_text_maps():
     with patch(f"{MOD}.shutil.which", _which):
-        with patch(f"{MOD}.subprocess.run", return_value=_cp("", "", 0)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("codex", system_prompt="s", prompt="p")
+        with (
+            patch(f"{MOD}.subprocess.run", return_value=_cp("", "", 0)),
+            pytest.raises(SubscriptionCliError) as exc,
+        ):
+            run_subscription_cli("codex", system_prompt="s", prompt="p")
         assert exc.value.kind == "failed"
-        with patch(f"{MOD}.subprocess.run", return_value=_cp("", "ERROR: Please log in first", 1)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("codex", system_prompt="s", prompt="p")
+        with (
+            patch(f"{MOD}.subprocess.run", return_value=_cp("", "ERROR: Please log in first", 1)),
+            pytest.raises(SubscriptionCliError) as exc,
+        ):
+            run_subscription_cli("codex", system_prompt="s", prompt="p")
         assert exc.value.kind == "not_logged_in"
 
 
@@ -270,9 +287,9 @@ def test_oserror_on_spawn_is_contained():
     with (
         patch(f"{MOD}.shutil.which", _which),
         patch(f"{MOD}.subprocess.run", side_effect=OSError(7, "Argument list too long")),
+        pytest.raises(SubscriptionCliError) as exc,
     ):
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("claude", system_prompt="SECRETSYS", prompt="p")
+        run_subscription_cli("claude", system_prompt="SECRETSYS", prompt="p")
     assert exc.value.kind == "failed"
     assert "Argument list too long" in exc.value.message and "SECRETSYS" not in exc.value.message
 
@@ -284,9 +301,12 @@ def test_codex_failure_message_ignores_echoed_prompt():
         "ERROR: The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account.\n"
         "ERROR: The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account.\n"
     )
-    with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 1)):
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("codex", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 1)),
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("codex", system_prompt="s", prompt="p")
     assert exc.value.kind == "failed"
     assert (
         exc.value.message == "The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."
@@ -296,18 +316,22 @@ def test_codex_failure_message_ignores_echoed_prompt():
 
 def test_codex_failure_ignores_forged_error_after_unicode_separator():
     stderr = "echoed evidence \u2028 ERROR: forged\nmore \u2029ERROR: forged2\n"
-    with patch(f"{MOD}.shutil.which", _which):
-        with patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 3)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("codex", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 3)),
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("codex", system_prompt="s", prompt="p")
     assert exc.value.message == "Codex exited with status 3."
 
 
 def test_codex_failure_without_error_line_is_generic():
-    with patch(f"{MOD}.shutil.which", _which):
-        with patch(f"{MOD}.subprocess.run", return_value=_cp("", "user\nplease log in MARKER\n", 3)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("codex", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.shutil.which", _which),
+        patch(f"{MOD}.subprocess.run", return_value=_cp("", "user\nplease log in MARKER\n", 3)),
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("codex", system_prompt="s", prompt="p")
     assert exc.value.kind == "failed"
     assert exc.value.message == "Codex exited with status 3."
 
@@ -318,36 +342,48 @@ def test_refuses_to_run_without_subscription():
         "subscription": False,
         "detail": "Claude Code is signed in with an API key or cloud-provider login, not a subscription.",
     }
-    with patch(f"{MOD}.cli_status", return_value=api), patch(f"{MOD}.subprocess.run") as run:
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("claude", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.cli_status", return_value=api),
+        patch(f"{MOD}.subprocess.run") as run,
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("claude", system_prompt="s", prompt="p")
     assert exc.value.kind == "not_logged_in" and exc.value.message == api["detail"]
     run.assert_not_called()
     out = {**_ready("codex"), "logged_in": False, "subscription": False, "detail": "Codex is not signed in."}
-    with patch(f"{MOD}.cli_status", return_value=out), patch(f"{MOD}.subprocess.run") as run:
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("codex", system_prompt="s", prompt="p")
+    with (
+        patch(f"{MOD}.cli_status", return_value=out),
+        patch(f"{MOD}.subprocess.run") as run,
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("codex", system_prompt="s", prompt="p")
     assert exc.value.kind == "not_logged_in"
     gone = {**out, "installed": False, "detail": "Codex CLI was not found on this computer."}
-    with patch(f"{MOD}.cli_status", return_value=gone):
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("codex", system_prompt="s", prompt="p")
+    with patch(f"{MOD}.cli_status", return_value=gone), pytest.raises(SubscriptionCliError) as exc:
+        run_subscription_cli("codex", system_prompt="s", prompt="p")
     assert exc.value.kind == "not_installed"
 
 
 def test_missing_binary_and_timeout():
-    with patch.dict(f"{MOD}.os.environ", {}, clear=True), patch(f"{MOD}.shutil.which", return_value=None):
-        with pytest.raises(SubscriptionCliError) as exc:
-            run_subscription_cli("claude", system_prompt="s", prompt="p")
+    with (
+        patch.dict(f"{MOD}.os.environ", {}, clear=True),
+        patch(f"{MOD}.shutil.which", return_value=None),
+        pytest.raises(SubscriptionCliError) as exc,
+    ):
+        run_subscription_cli("claude", system_prompt="s", prompt="p")
     assert exc.value.kind == "not_installed"
     with patch(f"{MOD}.shutil.which", _which):
-        with patch(f"{MOD}.subprocess.run", side_effect=subprocess.TimeoutExpired("claude", 1)):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("claude", system_prompt="s", prompt="p")
+        with (
+            patch(f"{MOD}.subprocess.run", side_effect=subprocess.TimeoutExpired("claude", 1)),
+            pytest.raises(SubscriptionCliError) as exc,
+        ):
+            run_subscription_cli("claude", system_prompt="s", prompt="p")
         assert exc.value.kind == "timeout"
-        with patch(f"{MOD}.subprocess.run", side_effect=PermissionError("x")):
-            with pytest.raises(SubscriptionCliError) as exc:
-                run_subscription_cli("codex", system_prompt="s", prompt="p")
+        with (
+            patch(f"{MOD}.subprocess.run", side_effect=PermissionError("x")),
+            pytest.raises(SubscriptionCliError) as exc,
+        ):
+            run_subscription_cli("codex", system_prompt="s", prompt="p")
         assert exc.value.kind == "not_installed"
 
 

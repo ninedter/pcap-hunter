@@ -10,9 +10,9 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator
 
 from app.database.connection import connect_sqlite
 from app.services.paths import DataPaths
@@ -73,7 +73,7 @@ class RDNSCache:
         self._init_db()
 
     @contextmanager
-    def _get_conn(self) -> Generator[sqlite3.Connection, None, None]:
+    def _get_conn(self) -> Generator[sqlite3.Connection]:
         if not hasattr(self._local, "conn") or self._local.conn is None:
             self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
         try:
@@ -83,7 +83,7 @@ class RDNSCache:
             try:
                 self._local.conn.close()
             except Exception:
-                pass
+                logger.debug("Could not close reverse DNS cache after a SQLite error")
             self._local.conn = None
             raise
 
@@ -92,13 +92,13 @@ class RDNSCache:
             try:
                 self._local.conn.close()
             except Exception:
-                pass
+                logger.debug("Could not close reverse DNS cache connection")
             self._local.conn = None
 
     def __del__(self) -> None:
         self.close()
 
-    def __enter__(self) -> "RDNSCache":
+    def __enter__(self) -> RDNSCache:
         return self
 
     def __exit__(self, *exc: object) -> None:

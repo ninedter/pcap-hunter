@@ -9,7 +9,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -86,7 +86,7 @@ def process(job_id):
     if yara_results is not None:
         data["yara_results"] = yara_results
     provenance = capture_provenance(SimpleNamespace(id=job_id, pcap_path=str(capture)), options)
-    provenance["completed_at"] = datetime.now(timezone.utc).isoformat()
+    provenance["completed_at"] = datetime.now(UTC).isoformat()
     with capture.open("rb") as source:
         input_hash = hashlib.file_digest(source, "sha256").hexdigest()
     # Strict JSON has no NaN/Infinity; a stray non-finite metric must not fail the whole job.

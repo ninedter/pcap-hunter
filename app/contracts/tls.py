@@ -35,20 +35,20 @@ def _certificate_alerts_for(cert: dict[str, Any]) -> list[dict[str, Any]]:
     server_ips = cert.get("server_ips") or [cert.get("server_ip") or cert.get("dst_ip") or ""]
     alerts = []
     for alert_type, severity in kinds:
-        for ip in server_ips:
-            alerts.append(
-                {
-                    "type": alert_type,
-                    "severity": severity,
-                    "cert": label or "unknown",
-                    "dst_ip": ip,
-                    "dst_port": cert.get("server_port", cert.get("dst_port", 0)),
-                    "server_name": cert.get("server_name", ""),
-                    "fingerprint_sha256": cert.get("fingerprint_sha256", ""),
-                    "timestamp": cert.get("observed_at") or None,
-                    "source": "tshark",
-                }
-            )
+        alerts.extend(
+            {
+                "type": alert_type,
+                "severity": severity,
+                "cert": label or "unknown",
+                "dst_ip": ip,
+                "dst_port": cert.get("server_port", cert.get("dst_port", 0)),
+                "server_name": cert.get("server_name", ""),
+                "fingerprint_sha256": cert.get("fingerprint_sha256", ""),
+                "timestamp": cert.get("observed_at") or None,
+                "source": "tshark",
+            }
+            for ip in server_ips
+        )
     return alerts
 
 

@@ -313,7 +313,10 @@ def baseline_payload(cases: list[CaseResult], root: Path = CORPUS_ROOT) -> dict[
         "cases": [case.case_id for case in cases],
         "metrics": metrics(cases),
         "case_counts": {
-            case.case_id: {detector: dict(zip(("tp", "fp", "fn"), case.confusion(detector))) for detector in DETECTORS}
+            case.case_id: {
+                detector: dict(zip(("tp", "fp", "fn"), case.confusion(detector), strict=False))
+                for detector in DETECTORS
+            }
             for case in cases
         },
         "observed_true_positives": {

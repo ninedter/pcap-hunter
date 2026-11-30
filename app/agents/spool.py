@@ -12,8 +12,8 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import closing
-from datetime import datetime, timezone
+from contextlib import closing, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 from app.agents.provenance import selected_options
@@ -257,10 +257,8 @@ def _latest(now, *moments):
 def launcher_last_seen(results):
     """Latest trusted sign that the launcher is working: its own or any job's heartbeat."""
     seen = [_mtime(results / LAUNCHER_HEARTBEAT)]
-    try:
+    with suppress(OSError):
         seen.extend(_mtime(path) for path in results.glob("j_*.heartbeat"))
-    except OSError:
-        pass
     return max((moment for moment in seen if moment is not None), default=None)
 
 
@@ -336,7 +334,7 @@ def completion_time(repo, analysis_id, case_id):
     stored for this analysis keeps the replayed snapshot identical, and capping
     it at the current time repairs a stamp an older build took from the parser.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     with closing(repo._get_conn()) as conn:
         row = conn.execute(
             "SELECT analyzed_at FROM analyses WHERE id=? AND case_id=?", (analysis_id, case_id)
@@ -347,8 +345,8 @@ def completion_time(repo, analysis_id, case_id):
         except ValueError:
             return now
         if stored.tzinfo is None:
-            stored = stored.replace(tzinfo=timezone.utc)
-        return min(stored.astimezone(timezone.utc), now)
+            stored = stored.replace(tzinfo=UTC)
+        return min(stored.astimezone(UTC), now)
     return now
 
 

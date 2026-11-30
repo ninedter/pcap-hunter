@@ -4,9 +4,12 @@ import logging
 import pathlib
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from app.utils.common import make_slug
+
+if TYPE_CHECKING:
+    from streamlit.delta_generator import DeltaGenerator
 
 
 class _LazyStreamlit:
@@ -80,7 +83,7 @@ class PipelineTimer:
         self._start = time.time()
 
     class _StageContext:
-        def __init__(self, timer: "PipelineTimer", name: str):
+        def __init__(self, timer: PipelineTimer, name: str):
             self._timer = timer
             self._name = name
             self._start = 0.0
@@ -164,10 +167,11 @@ def end_run():
 
 
 class PhaseTracker:
-    def __init__(self, total_phases: int, progress_container: st.delta_generator.DeltaGenerator | None = None):
+    def __init__(self, total_phases: int, progress_container: DeltaGenerator | None = None):
         self.total_phases = max(total_phases, 1)
         self.done_phases = 0
-        self._pc = progress_container or st
+        # The optional Streamlit module is accessed through a dynamic proxy.
+        self._pc = cast(Any, progress_container or st)
         with self._pc:
             self.overall_bar = st.progress(0)
             self.overall_text = st.empty()
@@ -327,14 +331,14 @@ class _ThreadSafePhaseHandle:
             self._attach_ctx()
             self._inner.set(pct, msg)
         except Exception:
-            pass  # UI update failed from thread — analysis continues
+            logger.debug("Could not update Streamlit pipeline progress from the worker thread")
 
     def done(self, msg: str = "Done") -> None:
         try:
             self._attach_ctx()
             self._inner.done(msg)
         except Exception:
-            pass
+            logger.debug("Could not complete Streamlit pipeline progress from the worker thread")
 
     def should_skip(self) -> bool:
         try:

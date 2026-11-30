@@ -37,7 +37,7 @@ def _threat_score_color(score: float) -> str:
 
 def plot_world_map(
     ip_data: list[dict[str, Any]],
-    flows: list[dict[str, Any]] = None,
+    flows: list[dict[str, Any]] | None = None,
     home_loc: tuple[float, float] = (0.0, 0.0),
     threat_scores: dict[str, float] | None = None,
 ) -> go.Figure:
@@ -342,11 +342,11 @@ def plot_top_n_charts(data: dict[str, int], title: str, count_label: str = "Flow
     values = list(data.values())
 
     # Sort for display
-    sorted_items = sorted(zip(labels, values), key=lambda x: x[1], reverse=True)[:10]  # Top 10 focus
+    sorted_items = sorted(zip(labels, values, strict=False), key=lambda x: x[1], reverse=True)[:10]  # Top 10 focus
     if not sorted_items:
         return go.Figure()
 
-    labels, values = zip(*sorted_items)
+    labels, values = zip(*sorted_items, strict=False)
 
     fig = px.bar(
         x=values,
@@ -714,12 +714,9 @@ def build_sankey_html(
 
     # --- Step 3: build ECharts nodes ---
     nodes: list[dict] = []
-    for item in top_cli:
-        nodes.append({"name": f"C_{item}", "depth": 0, "itemStyle": {"color": "#4A90E2"}})
-    for item in top_svc:
-        nodes.append({"name": f"S_{item}", "depth": 1, "itemStyle": {"color": "#FFA94D"}})
-    for item in top_srv:
-        nodes.append({"name": f"D_{item}", "depth": 2, "itemStyle": {"color": "#51CF66"}})
+    nodes.extend({"name": f"C_{item}", "depth": 0, "itemStyle": {"color": "#4A90E2"}} for item in top_cli)
+    nodes.extend({"name": f"S_{item}", "depth": 1, "itemStyle": {"color": "#FFA94D"}} for item in top_svc)
+    nodes.extend({"name": f"D_{item}", "depth": 2, "itemStyle": {"color": "#51CF66"}} for item in top_srv)
 
     # --- Step 4: build links ---
     links: list[dict] = []

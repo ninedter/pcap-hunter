@@ -16,6 +16,7 @@ imports this module with a bare system Python that has no project dependencies.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
@@ -118,11 +119,32 @@ def validate_model(model: str | None) -> str:
 
 # Environment variables the CLIs may see. API-key variables are deliberately absent so a run
 # bills the analyst's subscription, never an API account.
-_ENV_ALLOWLIST = (
-    "PATH HOME USER LOGNAME SHELL LANG LC_ALL LC_CTYPE TMPDIR TERM XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME "
-    "CLAUDE_CONFIG_DIR CODEX_HOME CLAUDE_CODE_OAUTH_TOKEN SSL_CERT_FILE NODE_EXTRA_CA_CERTS "
-    "HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy"
-).split()
+_ENV_ALLOWLIST = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+]
 
 _CODEX_DISABLED_FEATURES = (
     "shell_tool",
@@ -291,10 +313,8 @@ def run_subscription_cli(
         if cli == CLI_CLAUDE:
             return _claude_result(proc)
         text = ""
-        try:
+        with contextlib.suppress(OSError):
             text = Path(output_file).read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            pass
         if text:
             return text
         raise _codex_failure(proc)

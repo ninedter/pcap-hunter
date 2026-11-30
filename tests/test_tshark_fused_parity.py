@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from datetime import UTC
 from errno import EIO, EPERM
 from pathlib import Path
 from unittest.mock import patch
@@ -49,7 +50,7 @@ def test_fused_command_reads_the_capture_once_and_keeps_the_launcher():
 
 def test_fused_line_demux_matches_the_legacy_parsers(tmp_path, monkeypatch):
     """One quoted fused line feeds the existing certificate and carve parsers."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -58,7 +59,7 @@ def test_fused_line_demux_matches_the_legacy_parsers(tmp_path, monkeypatch):
 
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "fused.example")])
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     der = (
         x509.CertificateBuilder()
         .subject_name(name)

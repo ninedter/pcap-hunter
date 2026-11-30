@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import uuid
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.contracts.blobs import (
@@ -173,7 +173,7 @@ class AnalysisStore:
                 analysis.detection_profile_hash,
                 # Bound to the DO UPDATE branch only: a first insert leaves
                 # report_updated_at NULL ("no rewrite since analysis").
-                datetime.now(timezone.utc).isoformat(),
+                datetime.now(UTC).isoformat(),
             )
             self.assert_job_lease_for_analysis(conn)
             conn.execute(
@@ -406,7 +406,7 @@ class AnalysisStore:
             pcap_path=row.get("pcap_path") or "",
             pcap_hash=row.get("pcap_hash") or "",
             packet_count=row.get("packet_count") or 0,
-            analyzed_at=analyzed_at or datetime.now(timezone.utc),
+            analyzed_at=analyzed_at or datetime.now(UTC),
             features=features,
             bootstrap_charts=bootstrap_charts,
             osint=osint,

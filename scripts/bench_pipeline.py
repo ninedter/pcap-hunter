@@ -19,6 +19,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import logging
 import math
 import os
 import platform
@@ -29,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -202,7 +203,7 @@ class _MemorySampler:
                     rss = sum(process.memory_info().rss for process in processes if process.is_running())
                     self.peak = max(self.peak, rss)
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Could not sample benchmark process-tree memory")
                 self.stop_event.wait(0.05)
 
         self.thread = threading.Thread(target=sample, name="benchmark-rss", daemon=True)
@@ -576,7 +577,7 @@ def main() -> int:
             benchmarks[label] = benchmark_capture(capture, runs=count, packet_limit=args.packet_limit)
     report = {
         "schema_version": SCHEMA_VERSION,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "generator_seed": args.seed if args.size else None,
         "hardware": _hardware(),
         "tools": {

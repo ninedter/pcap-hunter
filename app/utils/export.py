@@ -74,7 +74,7 @@ def export_to_csv(data: list[dict], filename: str | None = None) -> bytes:
     # Get all unique keys
     all_keys: list[str] = []
     for row in sanitized_data:
-        for key in row.keys():
+        for key in row:
             if key not in all_keys:
                 all_keys.append(key)
 

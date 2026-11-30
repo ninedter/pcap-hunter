@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import logging
 import re
 import sys
 import time
@@ -230,7 +231,7 @@ def run_extract_analyze(page: Page, wait_for_llm: bool = False, timeout_s: int =
                 print(f"  pipeline finished (llm_done={status.get('llm_done')})")
                 return
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Could not read pipeline progress while capturing screenshots")
         page.wait_for_timeout(3_000)
     print("  WARNING: pipeline timeout — taking screenshots with current state")
 

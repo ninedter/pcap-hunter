@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
@@ -63,7 +63,7 @@ def parse_observed_time(value: Any) -> datetime | None:
         elif isinstance(value, (int, float)):
             if value <= 0 or value != value:  # zero/negative epoch or NaN: not an observation
                 return None
-            parsed = datetime.fromtimestamp(float(value), tz=timezone.utc)
+            parsed = datetime.fromtimestamp(float(value), tz=UTC)
         elif isinstance(value, str):
             text = value.strip()
             try:
@@ -76,7 +76,7 @@ def parse_observed_time(value: Any) -> datetime | None:
             return None
     except (ValueError, OverflowError, OSError):
         return None
-    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 # Prompt template for attack narrative
@@ -433,7 +433,7 @@ class AttackNarrator:
         tls_analysis: dict | None = None,
         yara_results: dict | None = None,
         beacon_results: list | None = None,
-        attack_mapping: "AttackMapping | None" = None,
+        attack_mapping: AttackMapping | None = None,
         language: str = "English",
         llm_config: dict | None = None,
     ) -> str:
@@ -513,7 +513,7 @@ class AttackNarrator:
     def _generate_basic_narrative(
         self,
         timeline: list[TimelineEvent],
-        attack_mapping: "AttackMapping | None",
+        attack_mapping: AttackMapping | None,
         features: dict | None,
     ) -> str:
         """Generate basic narrative without LLM."""
@@ -530,20 +530,17 @@ class AttackNarrator:
 
         if critical:
             lines.append("### Critical Findings\n")
-            for event in critical[:3]:
-                lines.append(f"- **{event.event_type}**: {event.description}")
+            lines.extend(f"- **{event.event_type}**: {event.description}" for event in critical[:3])
             lines.append("")
 
         if high:
             lines.append("### High Priority Findings\n")
-            for event in high[:3]:
-                lines.append(f"- **{event.event_type}**: {event.description}")
+            lines.extend(f"- **{event.event_type}**: {event.description}" for event in high[:3])
             lines.append("")
 
         if medium:
             lines.append("### Notable Observations\n")
-            for event in medium[:3]:
-                lines.append(f"- {event.event_type}: {event.description}")
+            lines.extend(f"- {event.event_type}: {event.description}" for event in medium[:3])
             lines.append("")
 
         # Add ATT&CK summary

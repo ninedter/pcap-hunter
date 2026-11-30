@@ -41,14 +41,29 @@ _LOW_PREFIXES = ("CaptureLoss::", "PacketFilter::", "Weird::")
 
 ACTIONABLE_SEVERITIES = frozenset({"critical", "high", "medium"})
 
-# Zeek's notice model does not say which endpoint is at fault. These families
-# do: scanners and "*Attacker" notices are the originator; certificate and
-# "*Victim" notices describe the responder. Everything else is context and
-# must not add a threat score to both addresses.
-_ACTOR_PREFIXES = ("Scan::",)
-_ACTOR_TOKENS = ("attacker", "bruteforc", "password_guess", "heartbleed")
-_VICTIM_PREFIXES = ("SSL::", "TLS::")
-_VICTIM_TOKENS = ("victim", "certificate")
+# Zeek's notice model does not say which endpoint is at fault, and a prefix
+# or a substring does not either: ``Scan::Scan_Victim`` puts the victim in
+# ``src``. Only notice types whose field assignment is known are scored.
+# ``subject`` is the finding field that holds that endpoint. Anything absent
+# from this map keeps both endpoints as context and scores neither.
+# (role, subject field)
+_NOTICE_ATTRIBUTION: dict[str, tuple[str, str]] = {
+    "Scan::Address_Scan": ("actor", "src"),
+    "Scan::Port_Scan": ("actor", "src"),
+    "HTTP::SQL_Injection_Attacker": ("actor", "src"),
+    "SSH::Password_Guessing": ("actor", "src"),
+    "Heartbleed::SSL_Heartbeat_Attack": ("actor", "src"),
+    "Heartbleed::SSL_Heartbeat_Attack_Success": ("actor", "src"),
+    # Zeek's own header: attacker is always ``src``, victim is always ``dst``.
+    "HTTP::SQL_Injection_Victim": ("victim", "dst"),
+    "SSL::Invalid_Server_Cert": ("victim", "dst"),
+    "SSL::Certificate_Expired": ("victim", "dst"),
+    "SSL::Certificate_Expires_Soon": ("victim", "dst"),
+    "SSL::Certificate_Not_Valid_Yet": ("victim", "dst"),
+    "SSL::Weak_Key": ("victim", "dst"),
+    "SSL::Weak_Cipher": ("victim", "dst"),
+    "SSL::Old_Version": ("victim", "dst"),
+}
 
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -77,6 +92,20 @@ def notice_severity(note: str) -> str:
     return "info"
 
 
+def notice_attribution(note: str) -> tuple[str, str]:
+    """Return ``(role, subject field)`` for one notice type.
+
+    Args:
+        note: ``note`` field from notice.log.
+
+    Returns:
+        ``actor`` or ``victim`` plus ``src`` or ``dst`` when this type is in
+        the explicit map. Unknown types, including a victim-naming variant
+        this map does not list, return ``("contextual", "")``.
+    """
+    return _NOTICE_ATTRIBUTION.get(str(note or "").strip(), ("contextual", ""))
+
+
 def notice_role(note: str) -> str:
     """Attribute a notice to the actor, the affected endpoint, or neither.
 
@@ -84,18 +113,21 @@ def notice_role(note: str) -> str:
         note: ``note`` field from notice.log.
 
     Returns:
-        ``actor`` (score the originator), ``victim`` (score the responder),
-        or ``contextual`` (keep the finding, do not score either address).
+        ``actor``, ``victim``, or ``contextual``.
     """
-    text = str(note or "").strip()
-    lowered = text.lower()
-    if not text:
-        return "contextual"
-    if text.startswith(_ACTOR_PREFIXES) or any(token in lowered for token in _ACTOR_TOKENS):
-        return "actor"
-    if text.startswith(_VICTIM_PREFIXES) or any(token in lowered for token in _VICTIM_TOKENS):
-        return "victim"
-    return "contextual"
+    return notice_attribution(note)[0]
+
+
+def notice_subject(note: str) -> str:
+    """Return the finding field that holds the scored endpoint, or ``""``.
+
+    Args:
+        note: ``note`` field from notice.log.
+
+    Returns:
+        ``src``, ``dst``, or an empty string when neither endpoint is scored.
+    """
+    return notice_attribution(note)[1]
 
 
 def _blank(value: Any) -> bool:
@@ -153,6 +185,7 @@ def analyze_notices(notice_log: pd.DataFrame | None) -> dict[str, Any]:
                 "note": note,
                 "severity": notice_severity(note),
                 "role": notice_role(note),
+                "subject": notice_subject(note),
                 "src": src,
                 "dst": dst,
                 "uid": _text(row.get("uid")),

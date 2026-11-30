@@ -176,13 +176,14 @@ TUNNELING_MIN_SUBDOMAINS = 5
 FAST_FLUX_SCORE_THRESHOLD = 0.2
 FAST_FLUX_CONFIRMED_THRESHOLD = 0.5
 # A quiet second half is not proof of a CDN. Malware can introduce a fixed
-# proxy set and then stop. Late novelty is recorded as context on every such
-# series. The score is discounted only when that quiet half also shows reuse:
-# unique addresses are at most half the responses, so the pool was visited
-# again rather than enumerated once. Eight responses put four in the second
-# half, so "no new addresses" is not a one-response fluke. 0.25 pulls a mild
-# 0.55 score under the 0.5 gate. A single pass keeps its full score, including
-# a low-TTL pass. The name whitelist still multiplies on its own when it matches.
+# proxy set and then stop, and a large pool that keeps being answered makes
+# the novelty *ratio* fall just because the denominator grew. The discount
+# needs all three: the second half stopped introducing addresses, the pool
+# is bounded by the many-IP threshold (default 10, not a 16-address
+# rotation), and those addresses were visited again (unique <= half the
+# responses). Eight responses put four in the second half. 0.25 pulls a mild
+# 0.55 score under the 0.5 gate. A single pass keeps its full score. The
+# name whitelist still multiplies on its own when it matches.
 STABLE_POOL_MIN_RESPONSES = 8
 STABLE_POOL_LATE_NOVELTY = 0.25
 STABLE_POOL_PENALTY = 0.25
@@ -796,9 +797,10 @@ def detect_fast_flux(
     # Scoring
     score = 0.0
     reasons = []
+    many_ip_limit = profile.get("fast_flux_unique_ips") if profile else 10
 
     # Many unique IPs
-    if unique_ips > (profile.get("fast_flux_unique_ips") if profile else 10):
+    if unique_ips > many_ip_limit:
         score += 0.3
         reasons.append(f"{unique_ips} unique IPs")
     elif unique_ips > 5:
@@ -822,14 +824,16 @@ def detect_fast_flux(
         elif changes_per_minute > 0.5:
             score += 0.1
 
-    # Late novelty is context. Reuse is the benign evidence: a round-robin
-    # that revisits its pool, not a set that was introduced once and then
-    # repeated. TTL is not that evidence — a CDN and a fixed proxy can share it.
+    # Late novelty is context. A falling ratio is not benign evidence: the
+    # pool also has to be bounded by the many-IP threshold and actually
+    # revisited. A 16-address low-TTL rotation that continues to 32 or 40
+    # answers stays fast flux. TTL is not that evidence.
     late_novelty = _late_address_novelty(response_sets)
+    bounded = unique_ips <= many_ip_limit
     reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
     if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
         reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
-        if reused:
+        if bounded and reused:
             score *= STABLE_POOL_PENALTY
             reasons.append("address pool reused")
 

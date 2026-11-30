@@ -432,7 +432,10 @@ def run_pipeline(
                     zeek_full[name] = df
                 zeek_coverage[name] = _zeek_row_accounting(df, zeek_tables[name], analyzed_log=analyzed_log)
                 del df
-            scrub_password_logs(zeek_log_paths)
+            for failed_log in scrub_password_logs(zeek_log_paths):
+                # An unscrubbed file must not stay on the result. The analyzer
+                # already ran against the in-memory frame.
+                zeek_log_paths.pop(failed_log, None)
             if any(entry["analysis_truncated"] for entry in zeek_coverage.values()):
                 warnings.append(WARNING_ZEEK_ROWS_CAPPED)
             if any(entry["bad_lines"] for entry in zeek_coverage.values()):
@@ -671,11 +674,19 @@ def run_pipeline(
 
     # Carve hash-backfill (moved out of the worker so no thread mutates `features`).
     if carved:
+        carved_digests: list[str] = []
         for item in carved:
             sha = item.get("sha256")
             if sha:
                 features["artifacts"]["hashes"].append(sha)
+                text = str(sha).strip().lower()
+                if text:
+                    carved_digests.append(text)
         features["artifacts"]["hashes"] = uniq_sorted(features["artifacts"]["hashes"])
+        if carved_digests:
+            # Separate from the union list so a Zeek md5 in ``hashes`` is not
+            # treated as a carved body.
+            features["artifacts"]["carved_sha256"] = uniq_sorted(carved_digests)
     if zeek_file_hashes:
         artifacts = features.setdefault("artifacts", {})
         hashes = list(artifacts.get("hashes") or [])

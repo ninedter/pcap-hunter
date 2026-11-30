@@ -55,7 +55,9 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         warnings.append(WARNING_JA3_UNAVAILABLE)
     flows = features.get("flows") or []
     zeek_tables = redact_zeek_tables(source.zeek_tables)
-    scrub_password_logs(source.zeek_log_paths)
+    zeek_log_paths = dict(source.zeek_log_paths or {})
+    for failed_log in scrub_password_logs(zeek_log_paths):
+        zeek_log_paths.pop(failed_log, None)
     if isinstance(features.get("http_exfil_rows"), list):
         features["http_exfil_rows"] = redact_zeek_tables({"http.log": features["http_exfil_rows"]})["http.log"]
 
@@ -153,7 +155,7 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         raise ValueError("invalid JA3 coverage")
     artifacts = {
         "zeek_tables": zeek_tables,
-        "zeek_log_paths": dict(source.zeek_log_paths or {}),
+        "zeek_log_paths": zeek_log_paths,
         "carved": list(source.carved_items or []),
         "beacon_records": beacons,
         "ja3_records": list(source.ja3.records),

@@ -12,7 +12,7 @@ from typing import Any
 
 from app.contracts.tls import certificate_alerts_from_analysis
 from app.pipeline.http_analysis import host_is_ip_literal
-from app.pipeline.zeek_notice import notice_role
+from app.pipeline.zeek_notice import notice_subject
 from app.utils.network_utils import is_public_ip
 
 logger = logging.getLogger(__name__)
@@ -476,8 +476,9 @@ def _http_domain_signals(domain_norm: str, indexes: dict[str, dict]) -> list[Cor
 def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
     """Map each attributed public endpoint to its scored notices.
 
-    Actor notices score ``src`` only. Victim notices score ``dst`` only.
-    Contextual notices stay on the finding and add no threat score.
+    The finding's ``subject`` field names the scored endpoint. Actor and
+    victim are not implied by which side of the connection it is. Contextual
+    notices stay on the finding and add no threat score.
     """
     by_ip: dict[str, list[tuple[str, float]]] = {}
     seen: dict[str, set[str]] = {}
@@ -488,13 +489,14 @@ def _notice_index(notice_analysis: dict) -> dict[str, list[tuple[str, float]]]:
         score = _NOTICE_SCORES.get(str(row.get("severity") or ""), 0.0)
         if not note or score <= 0:
             continue
-        role = str(row.get("role") or "") or notice_role(note)
-        if role == "actor":
-            ip = str(row.get("src") or "")
-        elif role == "victim":
-            ip = str(row.get("dst") or "")
-        else:
+        # Role does not imply a field. Unknown types store an empty subject
+        # and must not be scored on either endpoint.
+        subject = row.get("subject")
+        if not subject:
+            subject = notice_subject(note)
+        if subject not in {"src", "dst"}:
             continue
+        ip = str(row.get(subject) or "")
         if not ip or note in seen.setdefault(ip, set()):
             continue
         seen[ip].add(note)

@@ -112,17 +112,26 @@ def _bridge_request(method: str, url: str, *, timeout: httpx.Timeout, **kwargs: 
     return response
 
 
-def generate(cli: str, *, system_prompt: str, prompt: str, model: str = "") -> str:
+def generate(
+    cli: str, *, system_prompt: str, prompt: str, model: str = "", timeout_seconds: float | None = None
+) -> str:
     """Run one report turn through ``cli`` (``claude`` / ``codex``), locally or via the bridge.
 
     Raises:
         SubscriptionCliError: for every failure, with a message safe to show the analyst.
     """
     base = bridge_url()
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        raise SubscriptionCliError(subscription_cli.ERR_TIMEOUT, "The job deadline was reached.")
     if not base:
-        return subscription_cli.run_subscription_cli(cli, system_prompt=system_prompt, prompt=prompt, model=model)
+        timeout_options = {"timeout": timeout_seconds} if timeout_seconds is not None else {}
+        return subscription_cli.run_subscription_cli(
+            cli, system_prompt=system_prompt, prompt=prompt, model=model, **timeout_options
+        )
 
     payload = {"cli": cli, "model": model, "system_prompt": system_prompt, "prompt": prompt}
+    if timeout_seconds is not None:
+        payload["timeout_seconds"] = timeout_seconds
     # Worst case: wait out the bridge queue, run the pre-run status checks, then the report itself.
     read_budget = (
         subscription_cli.SUBSCRIPTION_TIMEOUT_SECONDS
@@ -130,7 +139,9 @@ def generate(cli: str, *, system_prompt: str, prompt: str, model: str = "") -> s
         + subscription_cli.BRIDGE_QUEUE_TIMEOUT_SECONDS
         + 30
     )
-    timeout = httpx.Timeout(read_budget, connect=_CONNECT_TIMEOUT_SECONDS)
+    if timeout_seconds is not None:
+        read_budget = min(read_budget, timeout_seconds)
+    timeout = httpx.Timeout(read_budget, connect=min(_CONNECT_TIMEOUT_SECONDS, read_budget))
     response = _bridge_request("POST", f"{base}/v1/generate", timeout=timeout, json=payload)
     if response.status_code != 200:
         raise _error_from_response(response)

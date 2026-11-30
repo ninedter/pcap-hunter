@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -237,10 +238,15 @@ def run_subscription_cli(
     """
     if cli not in CLI_PROVIDERS:
         raise SubscriptionCliError(ERR_INVALID_REQUEST, f"Unknown CLI: {cli!r}")
+    started = time.monotonic()
+    if timeout <= 0:
+        raise SubscriptionCliError(ERR_TIMEOUT, "The job deadline was reached.")
     model = validate_model(model)
     label = CLI_LABELS[cli]
     # Subscription billing is enforced: refuse API-key / Console logins so a run never bills an API account.
-    status = cli_status(cli)
+    status = cli_status(cli, timeout=min(STATUS_TIMEOUT_SECONDS, timeout / 2))
+    if timeout - (time.monotonic() - started) <= 0:
+        raise SubscriptionCliError(ERR_TIMEOUT, "The job deadline was reached.")
     if not status["installed"]:
         raise SubscriptionCliError(ERR_NOT_INSTALLED, status["detail"])
     if not status["logged_in"] or not status["subscription"]:
@@ -257,6 +263,9 @@ def run_subscription_cli(
         else:
             argv = build_codex_argv(binary, model=model, workdir=workdir, output_file=output_file)
             stdin_text = system_prompt + "\n\n" + prompt
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise SubscriptionCliError(ERR_TIMEOUT, "The job deadline was reached.")
         try:
             proc = subprocess.run(
                 argv,
@@ -265,7 +274,7 @@ def run_subscription_cli(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout,
+                timeout=remaining,
                 cwd=workdir,
                 env=scrubbed_env(),
                 check=False,

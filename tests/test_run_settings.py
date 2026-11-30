@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import UploadFile
+from fastapi.testclient import TestClient
 
 from app.services.settings import RunSettings, effective_option_snapshot, run_profile
 
@@ -54,13 +52,15 @@ def test_agent_offline_run_does_not_depend_on_unrelated_llm_configuration():
     assert settings.llm.api_key is None
 
 
-def test_api_ingress_keeps_llm_opt_in_even_when_full_egress_is_selected(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("packet_limit", "expected_limit"), [(None, 200000), (-1, 0)])
+def test_api_ingress_keeps_llm_opt_in_even_when_full_egress_is_selected(
+    tmp_path, monkeypatch, packet_limit, expected_limit
+):
+    from app.api.app import create_app
+    from app.api.deps import get_key_repo, get_queue, get_repo, get_settings
     from app.api.routers import pcaps
-    from app.database.repository import CaseRepository
-    from app.security.egress import EgressPolicy
 
     fixture = Path(__file__).parent / "fixtures" / "tiny.pcap"
-    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     submissions = []
 
     class Queue:
@@ -74,25 +74,42 @@ def test_api_ingress_keeps_llm_opt_in_even_when_full_egress_is_selected(tmp_path
         "get_config_manager",
         lambda: SimpleNamespace(load_saved=lambda: {"cfg_llm_enabled": True, "cfg_llm_provider": "bad-old-value"}),
     )
-    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
-    upload = UploadFile(file=BytesIO(fixture.read_bytes()), filename="tiny.pcap")
-
-    asyncio.run(
-        pcaps.submit_pcap(
-            pcap=upload,
-            name="example",
-            tags=None,
-            severity_hint=None,
-            osint_enabled=None,
-            egress_policy=EgressPolicy.FULL,
-            pyshark_packet_limit=None,
-            _scope=None,
-            repo=repo,
-            settings=SimpleNamespace(max_pcap_bytes=1024 * 1024),
-        )
-    )
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "MAIN")
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "cases.db"))
+    data_root = tmp_path / "custom-data"
+    working_dir = tmp_path / "operator"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(data_root))
+    monkeypatch.delenv("PCAP_HUNTER_API_UPLOADS_DIR", raising=False)
+    get_settings.cache_clear()
+    get_repo.cache_clear()
+    get_key_repo.cache_clear()
+    get_queue.cache_clear()
+    try:
+        client = TestClient(create_app())
+        with fixture.open("rb") as capture:
+            response = client.post(
+                "/api/v1/pcaps",
+                headers={"Authorization": "Bearer MAIN"},
+                files={"pcap": ("tiny.pcap", capture, "application/vnd.tcpdump.pcap")},
+                data={
+                    "name": "example",
+                    "egress_policy": "full",
+                    **({"pyshark_packet_limit": str(packet_limit)} if packet_limit is not None else {}),
+                },
+            )
+        assert response.status_code == 202, response.text
+    finally:
+        get_settings.cache_clear()
+        get_repo.cache_clear()
+        get_key_repo.cache_clear()
+        get_queue.cache_clear()
     assert len(submissions) == 1
     assert submissions[0].options["llm_enabled"] is False
+    assert submissions[0].options["pyshark_packet_limit"] == expected_limit
+    assert Path(submissions[0].pcap_path).parent == (data_root / "api_uploads").resolve()
+    assert Path(submissions[0].pcap_path).exists()
 
 
 def test_environment_key_is_withheld_for_changed_origin():
@@ -144,6 +161,37 @@ def test_run_profile_is_stable_and_never_serializes_keys():
     snapshot = json.dumps(effective_option_snapshot(settings))
     assert "stored-secret" not in snapshot
     assert "vt-secret-key" not in snapshot
+
+
+def test_effective_snapshot_and_profile_distinguish_endpoint_paths_without_exposing_them():
+    def settings_for(path):
+        return RunSettings.resolve(
+            explicit={
+                "llm_enabled": True,
+                "llm_provider": "openai",
+                "llm_endpoint": f"https://proxy.example/v1/{path}",
+                "llm_language": "Traditional Chinese",
+                "llm_context_window": 64000,
+                "llm_unlimited_context": True,
+            },
+            saved={},
+            environ={},
+        )
+
+    tenant_a = settings_for("tenant-a-secret")
+    tenant_b = settings_for("tenant-b-secret")
+    first = effective_option_snapshot(tenant_a)
+    second = effective_option_snapshot(tenant_b)
+    assert first["_llm_language"] == "Traditional Chinese"
+    assert first["_llm_context_window"] == 64000
+    assert first["_llm_unlimited_context"] is True
+    assert first["_llm_endpoint_identity"] != second["_llm_endpoint_identity"]
+    assert (
+        run_profile(tenant_a, tool_versions={}, rules_sha256=None)["profile_sha256"]
+        != run_profile(tenant_b, tool_versions={}, rules_sha256=None)["profile_sha256"]
+    )
+    assert "tenant-a-secret" not in json.dumps(first)
+    assert "tenant-a-secret" not in json.dumps(run_profile(tenant_a, tool_versions={}, rules_sha256=None))
 
 
 @pytest.mark.parametrize(

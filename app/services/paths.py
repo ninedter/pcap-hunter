@@ -35,6 +35,22 @@ def _override(environ: Mapping[str, str], key: str, fallback: Path) -> Path:
     return Path(value).expanduser().resolve() if value else fallback
 
 
+def _leaf(parent: Path, name: str) -> Path:
+    """Resolve the parent while retaining the final component for no-follow opens."""
+    resolved_parent = parent.resolve()
+    if not resolved_parent.is_relative_to(parent):
+        raise ValueError(f"{name} parent resolves outside the configured data root")
+    return resolved_parent / name
+
+
+def _override_leaf(environ: Mapping[str, str], key: str, fallback: Path) -> Path:
+    value = environ.get(key)
+    if not value:
+        return fallback
+    path = Path(value).expanduser()
+    return path.parent.resolve() / path.name
+
+
 def _has_rows(path: Path, tables: tuple[str, ...]) -> bool:
     """Inspect a database read-only; errors are surfaced, never treated as empty."""
     if not path.exists():
@@ -80,7 +96,7 @@ class DataPaths:
             Normalized paths without creating files or directories.
         """
         env = os.environ if environ is None else environ
-        selected_root = Path(root) if root is not None else Path(env.get("PCAP_HUNTER_DATA_DIR") or _PROJECT_DATA)
+        selected_root = Path(root) if root is not None else Path(env.get("PCAP_HUNTER_DATA_DIR") or "data")
         selected_root = selected_root.expanduser().resolve()
         db_override = env.get("PCAP_HUNTER_API_DB_PATH")
         shared_db = Path(db_override).expanduser().resolve() if db_override else None
@@ -104,10 +120,10 @@ class DataPaths:
             agent_spool=spool,
             agent_input=_override(env, "PCAP_HUNTER_AGENT_INPUT", _child(spool, "inbox")),
             agent_output=_override(env, "PCAP_HUNTER_AGENT_OUTPUT", _child(spool, "results")),
-            subscription_bridge_token=_override(
+            subscription_bridge_token=_override_leaf(
                 env,
                 "PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE",
-                _child(selected_root, ".subscription-bridge-token"),
+                _leaf(selected_root, ".subscription-bridge-token"),
             ),
         )
 
@@ -168,10 +184,18 @@ class DataPaths:
 
     def legacy_locations(self, *, legacy_root: Path | None = None) -> dict[str, Path]:
         """Report existing old writable directories for a deliberate migration."""
-        previous = Path(legacy_root or _PROJECT_DATA).resolve()
+        previous_roots = (
+            [Path(legacy_root).resolve()]
+            if legacy_root is not None
+            else list(dict.fromkeys((Path(_PROJECT_DATA).resolve(), (Path.cwd() / "data").resolve())))
+        )
         candidates = {"uploads": "api_uploads", "zeek": "zeek", "carved": "carved", "reports": "reports"}
-        return {
-            label: path
-            for label, name in candidates.items()
-            if (path := (previous / name).resolve()).exists() and path != getattr(self, label)
-        }
+        found: dict[str, Path] = {}
+        for previous in previous_roots:
+            for label, name in candidates.items():
+                path = (previous / name).resolve()
+                if not path.exists() or path == getattr(self, label):
+                    continue
+                key = f"cwd_{label}" if label in found and found[label] != path else label
+                found[key] = path
+        return found

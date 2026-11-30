@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -10,6 +11,7 @@ from openai import OpenAI
 
 from app import config as C
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
+from app.llm.deadline import ReportFailure, call_until_deadline
 from app.security.egress import EgressPolicy, egress_denial, policy_http_client
 
 logger = logging.getLogger(__name__)
@@ -1187,6 +1189,7 @@ def generate_report(
     context: dict[str, Any],
     language: str = "US English",
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
+    deadline_monotonic: float | None = None,
     egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """
@@ -1409,23 +1412,32 @@ def generate_report(
     if lang_instruction:
         msg_system += f"\n\n{lang_instruction}"
 
+    remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+    if remaining <= 0:
+        return ""
     http_client = policy_http_client(egress_policy)
+    client_options: dict[str, Any] = {
+        "base_url": _normalize_base_url(base_url, local_compatible=True),
+        "api_key": api_key,
+        "timeout": min(120.0, remaining),
+        "http_client": http_client,
+    }
+    if deadline_monotonic is not None or EgressPolicy(egress_policy) is not EgressPolicy.FULL:
+        client_options["max_retries"] = 0
     try:
-        client = OpenAI(
-            base_url=_normalize_base_url(base_url, local_compatible=True),
-            api_key=api_key,
-            timeout=120.0,
-            http_client=http_client,
-            **({"max_retries": 0} if EgressPolicy(egress_policy) is not EgressPolicy.FULL else {}),
-        )
+        client = OpenAI(**client_options)
     except Exception:
         http_client.close()
         raise
 
     # --- Generate each section ---
     full_report_parts = []
+    generated_sections = 0
 
     for title, instruction, max_tokens in sections:
+        remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+        if remaining <= 0:
+            break
         # Translate title and instructions if available
         lang_data = t_map.get(title, {})
         display_title = lang_data.get("title", title)
@@ -1483,30 +1495,46 @@ def generate_report(
                     fitted.estimated_tokens,
                     fitted.max_input_tokens,
                 )
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": fitted.system},
-                    {"role": "user", "content": fitted.user},
-                ],
-                max_tokens=output_token_budget(context_window_tokens, max_tokens),
-                temperature=0.0,
+            remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+            if remaining <= 0:
+                break
+            request_options = {"timeout": min(120.0, remaining)} if deadline_monotonic is not None else {}
+            resp = call_until_deadline(
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": fitted.system},
+                        {"role": "user", "content": fitted.user},
+                    ],
+                    max_tokens=output_token_budget(context_window_tokens, max_tokens),
+                    temperature=0.0,
+                    **request_options,
+                ),
+                deadline_monotonic,
+                close=getattr(client, "close", http_client.close),
             )
             content = resp.choices[0].message.content if resp and resp.choices else ""
             if content:
                 content = _strip_duplicate_heading(content, title_aliases)
                 full_report_parts.append(f"## {display_title}\n\n{content}")
+                generated_sections += 1
+        except TimeoutError:
+            break
         except Exception as e:
             denied = egress_denial(e)
             if denied is not None:
                 http_client.close()
                 raise denied from e
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             logger.error("LLM section '%s' failed: %s", display_title, e)
             full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
 
     http_client.close()
-    if not full_report_parts:
-        return "_No content returned from the model._"
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic and not generated_sections:
+        return ""
+    if not generated_sections:
+        return ReportFailure("\n\n".join(full_report_parts) or "_No content returned from the model._")
 
     return "\n\n".join(full_report_parts)
 

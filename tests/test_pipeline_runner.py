@@ -6,6 +6,56 @@ from __future__ import annotations
 from app.pipeline.runner import PipelineOptions, PipelineResult
 
 
+def test_expired_job_deadline_skips_carve_and_returns_partial_result(monkeypatch, tmp_path):
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress, JobDeadline
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+    def unexpected_carve(*args, **kwargs):
+        raise AssertionError("carve must not start after the deadline")
+
+    monkeypatch.setattr(R, "carve_http_payloads", unexpected_carve)
+    result = R.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(
+            pre_count=False,
+            do_pyshark=False,
+            do_zeek=False,
+            do_carve=True,
+            deadline=JobDeadline.after(0),
+        ),
+        CallbackProgress(lambda _event: None),
+    )
+    assert "job_deadline" in result.warnings
+    assert "carve" not in result.stages_run
+    assert result.analysis_id is None
+
+
+def test_carve_cap_warning_reaches_pipeline_result(monkeypatch, tmp_path):
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+    def capped_carve(_pcap, _dir, phase=None, warnings=None):
+        warnings.append("carve_truncated")
+        return []
+
+    monkeypatch.setattr(R, "carve_http_payloads", capped_carve)
+    result = R.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, do_carve=True),
+        CallbackProgress(lambda _event: None),
+    )
+    assert "carve" in result.stages_run
+    assert result.warnings == ["carve_truncated"]
+
+
 def test_pipeline_options_defaults():
     opts = PipelineOptions()
     assert opts.osint_enabled is True
@@ -318,7 +368,7 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
         captured["zeek_dirs"].append(d)
         return dict(zeek_logs or {})
 
-    def _fake_carve(p, d, phase=None):
+    def _fake_carve(p, d, phase=None, warnings=None):
         captured["carve_dirs"].append(d)
         return []
 
@@ -354,6 +404,32 @@ def test_run_pipeline_uses_custom_data_root_without_reimport(monkeypatch, tmp_pa
     from pathlib import Path
 
     assert Path(seen[0]).parent == (tmp_path / "custom" / "zeek").resolve()
+
+
+def test_run_pipeline_honors_legacy_directory_monkeypatches(monkeypatch, tmp_path):
+    """Stage calls must use patched compatibility aliases, not real data paths."""
+    from pathlib import Path
+
+    from app import config as C
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    captured = _stub_stage_dirs(monkeypatch, tmp_path / "configured")
+    patched_zeek = tmp_path / "patched-zeek"
+    patched_carved = tmp_path / "patched-carved"
+    monkeypatch.setattr(C, "ZEEK_DIR", patched_zeek)
+    monkeypatch.setattr(C, "CARVE_DIR", patched_carved)
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        _zeek_carve_only_options(),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert Path(captured["zeek_dirs"][0]).parent == patched_zeek
+    assert Path(captured["carve_dirs"][0]).parent == patched_carved
 
 
 def _zeek_carve_only_options():

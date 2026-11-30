@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -35,6 +39,42 @@ def test_data_paths_follow_one_root_and_existing_overrides(tmp_path):
     assert paths.subscription_bridge_token == (tmp_path / "private-token").resolve()
     assert paths.zeek_run("case_1234") == (root / "zeek" / "case_1234").resolve()
     assert paths.carved_run("case_1234") == (tmp_path / "carve-override" / "case_1234").resolve()
+
+
+def test_default_data_root_tracks_the_working_directory(tmp_path, monkeypatch):
+    working_dir = tmp_path / "operator"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    paths = DataPaths.resolve(environ={})
+    assert paths.root == (working_dir / "data").resolve()
+    assert paths.uploads == paths.root / "api_uploads"
+    assert paths.cases_db == paths.root / "cases.db"
+
+
+@pytest.mark.parametrize("custom_root", [False, True])
+def test_config_aliases_match_the_resolver_from_another_working_directory(tmp_path, custom_root):
+    working_dir = tmp_path / "operator"
+    working_dir.mkdir()
+    root = tmp_path / "custom-data" if custom_root else working_dir / "data"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    if custom_root:
+        env["PCAP_HUNTER_DATA_DIR"] = str(root)
+    else:
+        env.pop("PCAP_HUNTER_DATA_DIR", None)
+    env.pop("PCAP_HUNTER_API_ARTIFACTS_DIR", None)
+    script = (
+        "import json; from app import config as C; from app.services.paths import DataPaths; "
+        "p=DataPaths.resolve(); print(json.dumps([str(C.DATA_DIR), str(C.ZEEK_DIR), "
+        "str(C.CARVE_DIR), str(C.ALLOWED_PCAP_DIRS[0]), str(p.root), str(p.zeek), str(p.carved)]))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=working_dir, env=env, capture_output=True, text=True, check=True
+    )
+    data_dir, zeek_dir, carve_dir, allowed_dir, path_root, path_zeek, path_carved = json.loads(result.stdout)
+    assert data_dir == path_root == allowed_dir == str(root.resolve())
+    assert zeek_dir == path_zeek == str((root / "zeek").resolve())
+    assert carve_dir == path_carved == str((root / "carved").resolve())
 
 
 @pytest.mark.parametrize("run_id", ["../outside", "a/b", "..", ".", ""])
@@ -119,6 +159,32 @@ def test_existing_legacy_directories_are_discoverable(tmp_path):
     }
 
 
+def test_legacy_locations_include_cwd_data_with_a_custom_root(tmp_path, monkeypatch):
+    from app.services import paths as paths_module
+
+    checkout_data = tmp_path / "checkout" / "data"
+    checkout_data.mkdir(parents=True)
+    working_dir = tmp_path / "operator"
+    old_uploads = working_dir / "data" / "api_uploads"
+    old_uploads.mkdir(parents=True)
+    monkeypatch.setattr(paths_module, "_PROJECT_DATA", checkout_data)
+    monkeypatch.chdir(working_dir)
+
+    paths = DataPaths.resolve(root=tmp_path / "custom", environ={})
+    assert paths.legacy_locations()["uploads"] == old_uploads.resolve()
+
+
+def test_api_upload_path_uses_cwd_data_when_no_root_override(tmp_path, monkeypatch):
+    from app.api.routers.pcaps import _uploads_dir
+
+    working_dir = tmp_path / "operator"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    monkeypatch.delenv("PCAP_HUNTER_DATA_DIR", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_API_UPLOADS_DIR", raising=False)
+    assert _uploads_dir() == (working_dir / "data" / "api_uploads").resolve()
+
+
 def test_api_dependencies_use_custom_root_for_both_databases(tmp_path, monkeypatch):
     from app.api import deps
     from app.services import paths as paths_module
@@ -184,6 +250,38 @@ def test_bridge_token_existing_file_is_private_and_symlink_is_rejected(tmp_path)
     link.symlink_to(token)
     with pytest.raises(ValueError, match="symlink"):
         ensure_token(link)
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_bridge_main_rejects_token_symlink_from_default_and_env_paths(tmp_path, monkeypatch, override):
+    from app.llm import subscription_bridge
+
+    root = tmp_path / "data"
+    root.mkdir()
+    target = root / "target-token"
+    target.write_text("existing-token\n", encoding="utf-8")
+    target.chmod(0o644)
+    link = tmp_path / "override-token" if override else root / ".subscription-bridge-token"
+    link.symlink_to(target)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root))
+    if override:
+        monkeypatch.setenv("PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE", str(link))
+    else:
+        monkeypatch.delenv("PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE", raising=False)
+
+    class Server:
+        server_address = ("127.0.0.1", 28765)
+
+        def serve_forever(self):
+            return None
+
+        def server_close(self):
+            return None
+
+    monkeypatch.setattr(subscription_bridge, "make_server", lambda host, port, token: Server())
+    with pytest.raises(ValueError, match="symlink"):
+        subscription_bridge.main([])
+    assert target.stat().st_mode & 0o777 == 0o644
 
 
 def test_bridge_transport_reads_token_from_current_data_root(tmp_path, monkeypatch):

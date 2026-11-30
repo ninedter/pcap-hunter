@@ -70,13 +70,17 @@ def _boolean(value: object, name: str) -> bool:
     raise ValueError(f"{name} must be a boolean")
 
 
-def _nonnegative_int(value: object, name: str) -> int:
+def _integer(value: object, name: str) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be an integer")
     try:
-        parsed = int(value)  # type: ignore[arg-type]
+        return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be an integer") from exc
+
+
+def _nonnegative_int(value: object, name: str) -> int:
+    parsed = _integer(value, name)
     if parsed < 0:
         raise ValueError(f"{name} must be nonnegative")
     return parsed
@@ -111,6 +115,18 @@ def _origin(value: str) -> tuple[str, str, int]:
         str(parsed.hostname).lower().rstrip("."),
         parsed.port or {"http": 80, "https": 443}[parsed.scheme.lower()],
     )
+
+
+def endpoint_identity(value: str) -> dict[str, str | int]:
+    """Identify an endpoint including its path without serializing path secrets."""
+    scheme, host, port = _origin(value)
+    path = urlsplit(value).path
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "path_sha256": hashlib.sha256(path.encode("utf-8")).hexdigest(),
+    }
 
 
 def _case_ceiling(policy: CasePolicy | EgressPolicy | str | Mapping[str, object] | None) -> EgressPolicy | None:
@@ -179,7 +195,7 @@ class RunSettings:
             do_yara=_boolean(pick("do_yara", "cfg_do_yara", None, True), "do_yara"),
             pre_count=_boolean(pick("pre_count", "cfg_pre_count", None, C.PRECNT_DEFAULT), "pre_count"),
             pyshark_packet_limit=resolve_packet_limit(
-                _nonnegative_int(
+                _integer(
                     pick(
                         "pyshark_packet_limit",
                         "cfg_pyshark_limit",
@@ -346,7 +362,7 @@ def run_profile(
         "egress_policy": settings.egress_policy,
         "llm": {
             "provider": settings.llm.provider,
-            "endpoint_origin": _origin(settings.llm.endpoint) if settings.llm.endpoint else None,
+            "endpoint_identity": endpoint_identity(settings.llm.endpoint) if settings.llm.endpoint else None,
             "model": settings.llm.model,
             "language": settings.llm.language,
             "context_window": settings.llm.context_window,
@@ -385,6 +401,10 @@ def effective_option_snapshot(settings: RunSettings) -> dict[str, object]:
         "osint_cache_enabled": settings.osint_cache_enabled,
         "_llm_provider": settings.llm.provider,
         "_llm_model": settings.llm.model,
+        "_llm_language": settings.llm.language,
+        "_llm_context_window": settings.llm.context_window,
+        "_llm_unlimited_context": settings.llm.unlimited_context,
         "_llm_auth_mode": settings.llm.auth_mode,
         "_llm_endpoint_origin": _origin(settings.llm.endpoint) if settings.llm.endpoint else None,
+        "_llm_endpoint_identity": endpoint_identity(settings.llm.endpoint) if settings.llm.endpoint else None,
     }

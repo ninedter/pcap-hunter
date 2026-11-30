@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import json
 import logging
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -12,9 +14,10 @@ from typing import Any
 from urllib.parse import quote
 
 from app import config as C
+from app.llm.deadline import call_until_deadline
 from app.pipeline.geoip import GeoIP
 from app.pipeline.osint_cache import get_osint_cache
-from app.pipeline.progress import PhaseHandle
+from app.pipeline.progress import JobDeadline, PhaseHandle
 from app.security.opsec import hardened_session
 from app.utils.common import resolve_ip
 from app.utils.logger import streamlit_script_context_active, streamlit_session_state
@@ -132,6 +135,53 @@ def _get_session():
     return _thread_local.session
 
 
+def _track_request_sockets(session: Any, register_socket: Callable[[socket.socket], None]) -> None:
+    """Expose a deadline-bound Requests session's active sockets for cancellation.
+
+    Closing a Requests session clears its connection pools but does not close a
+    socket still waiting for response headers. A private pool class records
+    each socket before the blocking header read so the deadline can shut it
+    down. Fake sessions used by tests keep their own behavior.
+    """
+    from requests import Session
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    if not isinstance(session, Session):
+        return
+
+    class TrackedHTTPConnection(HTTPConnection):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            register_socket(sock)
+            return sock
+
+    class TrackedHTTPSConnection(HTTPSConnection):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            register_socket(sock)
+            return sock
+
+        def connect(self):
+            super().connect()
+            if self.sock is not None:
+                register_socket(self.sock)
+
+    class TrackedHTTPPool(HTTPConnectionPool):
+        ConnectionCls = TrackedHTTPConnection
+
+    class TrackedHTTPSPool(HTTPSConnectionPool):
+        ConnectionCls = TrackedHTTPSConnection
+
+    for scheme, pool_class in (("http", TrackedHTTPPool), ("https", TrackedHTTPSPool)):
+        adapter = session.get_adapter(f"{scheme}://")
+        if isinstance(adapter, HTTPAdapter):
+            manager = adapter.poolmanager
+            manager.pool_classes_by_scheme = dict(manager.pool_classes_by_scheme)
+            manager.pool_classes_by_scheme[scheme] = pool_class
+
+
 # Global cache instance (lazy loaded)
 _cache = None
 
@@ -226,6 +276,7 @@ class ProviderGuard:
         *,
         sleep_budget: float | None = None,
         should_skip: Callable[[], bool] | None = None,
+        deadline: JobDeadline | None = None,
         on_request: Callable[[str], None] | None = None,
     ) -> None:
         """Create the guard for one enrichment run.
@@ -235,12 +286,14 @@ class ProviderGuard:
             sleep_budget: Total backoff seconds one provider may cost this run
                 (default ``C.OSINT_PROVIDER_SLEEP_BUDGET_SECONDS``).
             should_skip: The phase's skip check; lets a backoff sleep be interrupted.
+            deadline: Absolute job deadline for this enrichment run.
             on_request: Called for each provider request attempt, including retries.
         """
         self.threshold = max(1, int(threshold if threshold is not None else C.OSINT_BREAKER_THRESHOLD))
         budget = C.OSINT_PROVIDER_SLEEP_BUDGET_SECONDS if sleep_budget is None else sleep_budget
         self.sleep_budget = max(0.0, float(budget))
         self.should_skip = should_skip
+        self.deadline = deadline
         self.on_request = on_request
         self._slept: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -330,6 +383,8 @@ class ProviderGuard:
 
     def skip_requested(self) -> bool:
         """Whether the analyst asked to skip the phase (never raises)."""
+        if self.deadline is not None and self.deadline.expired():
+            return True
         if self.should_skip is None:
             return False
         try:
@@ -400,9 +455,19 @@ def _j_with_retry(url, headers=None, params=None, *, provider: str = "", guard: 
     max_wait = float(C.OSINT_RETRY_AFTER_MAX_SECONDS)
     attempt = 0
     while True:
+        if guard is not None and guard.skip_requested():
+            return {"_error": "job deadline or phase skip reached", "_skipped": True}
+        remaining = guard.deadline.remaining_seconds() if guard is not None and guard.deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            return {"_error": "job deadline reached", "_skipped": True}
         if guard is not None:
             guard.note_call(provider)
-        result = _j(url, headers=headers, params=params)
+        request_options = {"timeout": min(12.0, remaining), "deadline": guard.deadline} if remaining is not None else {}
+        result = _j(url, headers=headers, params=params, **request_options)
+        if guard is not None and guard.skip_requested():
+            return {"_error": "job deadline or phase skip reached", "_skipped": True}
+        if isinstance(result, dict) and result.get("_skipped"):
+            return result
         status = result.get("_status") if isinstance(result, dict) else None
         throttled = status == 429
         server_error = isinstance(status, int) and 500 <= status < 600
@@ -446,7 +511,7 @@ def _backoff_sleep(delay: float, guard: ProviderGuard) -> bool:
     Returns:
         False when the phase was skipped before the full delay had passed.
     """
-    if guard.should_skip is None:
+    if guard.should_skip is None and guard.deadline is None:
         _sleep(delay)
         return True
     step = max(0.05, float(C.OSINT_SLEEP_SLICE_SECONDS))
@@ -454,21 +519,65 @@ def _backoff_sleep(delay: float, guard: ProviderGuard) -> bool:
     while remaining > 0:
         if guard.skip_requested():
             return False
-        chunk = min(step, remaining)
+        budget = guard.deadline.remaining_seconds() if guard.deadline is not None else remaining
+        if budget <= 0:
+            return False
+        chunk = min(step, remaining, budget)
         _sleep(chunk)
         remaining -= chunk
     return not guard.skip_requested()
 
 
-def _j(url, headers=None, params=None):
-    session = _get_session()
+def _read_deadline_response(response, deadline: JobDeadline) -> bytes:
+    """Consume a streamed provider body while enforcing one absolute deadline."""
+    body = bytearray()
+    # A one-byte chunk makes each successful socket read observable even if a
+    # provider trickles data faster than requests' per-read inactivity timeout.
+    for chunk in response.iter_content(chunk_size=1):
+        if deadline.expired():
+            raise TimeoutError("job deadline reached while reading provider response")
+        body.extend(chunk)
+    if deadline.expired():
+        raise TimeoutError("job deadline reached while reading provider response")
+    return bytes(body)
+
+
+def _j_once(
+    url,
+    headers=None,
+    params=None,
+    *,
+    session,
+    timeout: float | None = None,
+    deadline: JobDeadline | None = None,
+    on_response: Callable[[Any], None] | None = None,
+):
+    """Perform one provider request and consume its body in the calling thread."""
+    r = None
     try:
-        r = session.get(url, headers=headers or {}, params=params or {})
-        if r.status_code == 200:
+        request_options = {"timeout": timeout} if timeout is not None else {}
+        if deadline is not None:
+            request_options["stream"] = True
+        r = session.get(url, headers=headers or {}, params=params or {}, **request_options)
+        if on_response is not None:
+            on_response(r)
+        parsed_body = None
+        body_text = None
+        if deadline is not None:
+            body_bytes = _read_deadline_response(r, deadline)
             try:
-                result = r.json()
-            except Exception:
-                result = {"_raw": r.text}
+                parsed_body = json.loads(body_bytes)
+            except (ValueError, UnicodeDecodeError):
+                pass
+            body_text = body_bytes.decode(getattr(r, "encoding", None) or "utf-8", errors="replace")
+        if r.status_code == 200:
+            if deadline is not None:
+                result = parsed_body if parsed_body is not None else {"_raw": body_text}
+            else:
+                try:
+                    result = r.json()
+                except Exception:
+                    result = {"_raw": r.text}
         elif r.status_code == 404:
             # Normal negative result — Shodan returns 404 for IPs it has never
             # scanned, VT/OTX return 404 for unknown domains. The provider is
@@ -479,7 +588,11 @@ def _j(url, headers=None, params=None):
         elif r.status_code == 429:
             result = {
                 "_error": "rate limited",
-                "_detail": _rate_limit_detail(r),
+                "_detail": (
+                    _rate_limit_detail(r, parsed_body=parsed_body, body_text=body_text)
+                    if deadline is not None
+                    else _rate_limit_detail(r)
+                ),
                 "_url": url,
                 "_status": 429,
                 "_retry_after": _retry_after_seconds(r),
@@ -494,8 +607,97 @@ def _j(url, headers=None, params=None):
     except Exception as e:
         # requests.ConnectionError includes the full URL. Shodan's key is a query
         # parameter, so str(e) would otherwise be stored on the case as _error.
-        result = {"_error": str(e), "_url": url}
+        result = (
+            {"_error": "job deadline reached", "_skipped": True}
+            if deadline is not None and deadline.expired()
+            else {"_error": str(e), "_url": url}
+        )
+    finally:
+        if deadline is not None and r is not None:
+            r.close()
     return _redact_provider_payload(result, headers, params)
+
+
+def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline: JobDeadline | None = None):
+    """Bound the entire provider request, including response headers, by the job deadline."""
+    if deadline is None:
+        return _j_once(url, headers, params, session=_get_session(), timeout=timeout)
+
+    active: dict[str, Any] = {"session": None, "response": None, "sockets": []}
+    active_lock = threading.Lock()
+    cancelled = threading.Event()
+
+    def close_socket(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def register_socket(sock: socket.socket) -> None:
+        with active_lock:
+            active["sockets"].append(sock)
+            expired = cancelled.is_set()
+        if expired:
+            close_socket(sock)
+
+    def close_active() -> None:
+        cancelled.set()
+        with active_lock:
+            sockets = list(active["sockets"])
+            response, session = active["response"], active["session"]
+        for sock in sockets:
+            close_socket(sock)
+        for resource in (response, session):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug("Could not close expired OSINT request resource", exc_info=False)
+
+    def on_response(response: Any) -> None:
+        with active_lock:
+            active["response"] = response
+            expired = cancelled.is_set()
+        if expired:
+            response.close()
+
+    def consume() -> dict:
+        session = _get_session()
+        with active_lock:
+            active["session"] = session
+            expired = cancelled.is_set()
+        if expired:
+            close_active()
+            return {"_error": "job deadline reached", "_skipped": True}
+        _track_request_sockets(session, register_socket)
+        if cancelled.is_set():
+            close_active()
+            return {"_error": "job deadline reached", "_skipped": True}
+        try:
+            return _j_once(
+                url,
+                headers,
+                params,
+                session=session,
+                timeout=timeout,
+                deadline=deadline,
+                on_response=on_response,
+            )
+        finally:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+
+    try:
+        return call_until_deadline(consume, deadline.expires_at, close=close_active, name="osint-deadline")
+    except TimeoutError:
+        cancelled.set()
+        return {"_error": "job deadline reached", "_skipped": True}
 
 
 def _cached_query(indicator: str, provider: str, query_fn) -> dict:
@@ -696,18 +898,21 @@ _PROVIDER_DISPLAY_NAMES = {
 }
 
 
-def _rate_limit_detail(response) -> str:
+def _rate_limit_detail(response, *, parsed_body=None, body_text: str | None = None) -> str:
     """Extract plan/quota text from a 429 body for display (e.g. GreyNoise plan info)."""
-    try:
-        body = response.json()
-    except Exception:
-        body = None
+    if body_text is None:
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+    else:
+        body = parsed_body
     if isinstance(body, dict):
         parts = [str(body[k]) for k in ("message", "plan", "rate_limit") if body.get(k)]
         if parts:
             return "; ".join(parts)[:300]
         return str(body)[:300]
-    text = (getattr(response, "text", "") or "").strip()
+    text = (body_text if body_text is not None else getattr(response, "text", "") or "").strip()
     return text[:300] or "HTTP 429"
 
 
@@ -924,6 +1129,7 @@ def enrich(
     max_domains: int | None = None,
     priority_domains: Iterable[str] | None = None,
     dns_analysis: Mapping[str, Any] | None = None,
+    deadline: JobDeadline | None = None,
     resolve_ptr: bool = True,
     on_request: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -953,8 +1159,9 @@ def enrich(
         'limits' (what the domain cap left out), 'provider_health' (providers that
         were throttled / disabled mid-run) and 'warnings' (human-readable notes).
     """
-    if phase and phase.should_skip():
-        phase.done("OSINT skipped.")
+    if (phase and phase.should_skip()) or (deadline is not None and deadline.expired()):
+        if phase:
+            phase.done("OSINT skipped.")
         return {"ips": {}, "domains": {}, "ja3": {}}
 
     # Resolve the cache setting once, on the calling thread — provider pool
@@ -1010,7 +1217,7 @@ def enrich(
     doms = new_doms
     total = len(ips) + len(doms)
     done = 0
-    guard = ProviderGuard(should_skip=phase.should_skip if phase else None, on_request=on_request)
+    guard = ProviderGuard(should_skip=phase.should_skip if phase else None, deadline=deadline, on_request=on_request)
 
     # Start with previous results so deduped indicators are preserved
     res: dict[str, Any] = {"ips": dict(prev_ips), "domains": dict(prev_doms), "ja3": {}}
@@ -1025,14 +1232,14 @@ def enrich(
         phase.set(5, f"Querying {len(ips)} IPs and {len(doms)} domains…")
 
     for ip in ips:
-        if phase and phase.should_skip():
+        if guard.skip_requested():
             break
 
         calls_before = guard.network_calls
         obj, cache_hits = _query_providers(ip, _IP_PROVIDERS, keys, guard=guard)
 
         # Reverse DNS (not cached - fast local operation)
-        ptr = resolve_ip(ip) if resolve_ptr else None
+        ptr = resolve_ip(ip) if resolve_ptr and not guard.skip_requested() else None
         if ptr:
             obj["ptr"] = ptr
 
@@ -1048,10 +1255,10 @@ def enrich(
 
         # Only throttle if we made actual API calls
         if cache_hits == 0 and guard.network_calls > calls_before:
-            time.sleep(throttle)
+            time.sleep(min(throttle, deadline.remaining_seconds()) if deadline is not None else throttle)
 
     for dom in doms:
-        if phase and phase.should_skip():
+        if guard.skip_requested():
             break
 
         calls_before = guard.network_calls
@@ -1063,7 +1270,7 @@ def enrich(
 
         # Only throttle if we made actual API calls
         if cache_hits == 0 and guard.network_calls > calls_before:
-            time.sleep(throttle)
+            time.sleep(min(throttle, deadline.remaining_seconds()) if deadline is not None else throttle)
 
     # MAC Manufacturer Lookup
     macs = artifacts.get("macs", [])

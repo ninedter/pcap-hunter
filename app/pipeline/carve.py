@@ -8,6 +8,18 @@ from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
 
 WRAPPED_CARVE_HEADER = b"PCAP-HUNTER-CARVED\x00\x01"
 WARNING_CARVE_TRUNCATED = "carve_truncated"
+_MAX_CARVE_METADATA_CHARS = 4096
+
+
+def _bounded_tshark_lines(stdout, max_chars: int):
+    """Yield complete lines using bounded reads, draining lines above the cap."""
+    while chunk := stdout.readline(max_chars + 1):
+        if len(chunk) > max_chars:
+            while chunk and not chunk.endswith(("\n", "\r")):
+                chunk = stdout.readline(max_chars + 1)
+            yield None
+        else:
+            yield chunk
 
 
 class CarveError(Exception):
@@ -147,12 +159,32 @@ def carve_http_payloads(
         if len(results) >= C.CARVE_MAX_FILES:
             truncated = True
             return
-        line = raw_line.rstrip("\r\n")
-        parts = line.split("\t")
-        if len(parts) < 5:
+        line_end = len(raw_line)
+        while line_end and raw_line[line_end - 1] in "\r\n":
+            line_end -= 1
+        cursor = 0
+        for _ in range(4):
+            end = raw_line.find("\t", cursor, line_end)
+            if end < 0:
+                return
+            if end - cursor > _MAX_CARVE_METADATA_CHARS:
+                truncated = True
+                return
+            cursor = end + 1
+        body_end = raw_line.find("\t", cursor, line_end)
+        if body_end < 0:
+            body_end = line_end
+        separators = raw_line.count(":", cursor, body_end) + raw_line.count(" ", cursor, body_end)
+        if body_end - cursor - separators > 2 * C.CARVE_MAX_FILE_BYTES or separators > C.CARVE_MAX_FILE_BYTES:
+            truncated = True
             return
+        line = raw_line[:line_end]
+        parts = line.split("\t", 8)
         ts, stream_id, ctype, clen, body = parts[:5]
         extra = parts[5:9] + [""] * 4
+        if any(len(field) > _MAX_CARVE_METADATA_CHARS for field in extra[:4]):
+            truncated = True
+            return
         # Tunnelled frames list several addresses comma-joined; the first is the outer header.
         src_ip = (extra[0] or extra[2]).split(",")[0].strip()
         dst_ip = (extra[1] or extra[3]).split(",")[0].strip()
@@ -219,8 +251,8 @@ def carve_http_payloads(
     timed_out = threading.Event()
 
     try:
-        # Stream stdout line by line instead of buffering every carved body in
-        # RAM at once — this is a full-file tshark pass with no upfront size cap.
+        # Read complete lines with a cap so a single HTTP body cannot force an
+        # unbounded allocation before the per-file limit is checked.
         # stderr is never read here: DEVNULL it so a chatty tshark can't fill the
         # OS pipe buffer and deadlock the stage.
         argv, env = parser_command(cmd)
@@ -245,8 +277,9 @@ def carve_http_payloads(
         watchdog.start()
 
         unterminated_fragment: str | None = None
+        max_line_chars = 3 * C.CARVE_MAX_FILE_BYTES + 8 * _MAX_CARVE_METADATA_CHARS + 10
         try:
-            for raw_line in proc.stdout:
+            for raw_line in _bounded_tshark_lines(proc.stdout, max_line_chars):
                 if phase and phase.should_skip():
                     skipped_early = True
                     break
@@ -254,6 +287,10 @@ def carve_http_payloads(
                     truncated = True
                     skipped_early = True
                     break
+                if raw_line is None:
+                    lines_read += 1
+                    truncated = True
+                    continue
                 if not raw_line.endswith(("\n", "\r")):
                     # Hold an unterminated trailing fragment until we know tshark
                     # exited cleanly; if killed mid-line on timeout, discard it so

@@ -523,6 +523,54 @@ def test_report_only_job_skips_llm_after_deadline(tmp_path, monkeypatch):
     assert repo.get_analysis(analysis_id).report == "# Old report"
 
 
+def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_path, monkeypatch):
+    import app.llm.providers as provider_mod
+
+    monkeypatch.setattr(queue_mod.C, "JOB_DEADLINE_SECONDS", 1.0)
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("anthropic", "", "test-key", "test-model", "US English", 32_000, False, "api_key"),
+    )
+    called = []
+
+    def expires_during_call(*args, **kwargs):
+        called.append(True)
+        remaining = kwargs["deadline_monotonic"] - time.monotonic()
+        assert remaining > 0
+        time.sleep(remaining + 0.01)
+        return "_Anthropic report generation failed: Job deadline reached_"
+
+    monkeypatch.setattr(provider_mod, "synthesize_report", expires_during_call)
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="report-only", status=CaseStatus.IN_PROGRESS))
+    analysis_id = repo.save_analysis(
+        Analysis(
+            case_id=case_id,
+            pcap_path=str(pcap),
+            report="# Good old report",
+            session_artifacts={"pipeline_stages": ["pyshark_pass"]},
+        )
+    )
+    options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True}
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options)))
+
+    _worker_run(job_id, db, str(pcap), options)
+
+    assert called
+    job = repo.get_job(job_id)
+    result = json.loads(job.result_json)
+    persisted = repo.get_analysis(analysis_id)
+    assert job.status == JobStatus.DONE
+    assert "job_deadline" in result["warnings"]
+    assert "llm" not in result["stages_run"]
+    assert persisted.report == "# Good old report"
+    assert "llm" not in persisted.session_artifacts["pipeline_stages"]
+
+
 # ---------------------------------------------------------------------------
 # Task 3: progress reconciliation on completion
 # ---------------------------------------------------------------------------

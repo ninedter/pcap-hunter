@@ -26,6 +26,7 @@ from app import config as C
 from app.llm import client as _client
 from app.llm import subscription, subscription_cli
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
+from app.llm.deadline import ReportFailure, call_until_deadline
 from app.llm.subscription_cli import CLI_FOR_PROVIDER, CLI_LABELS, SubscriptionCliError
 
 logger = logging.getLogger(__name__)
@@ -440,9 +441,13 @@ def _synthesize_openai(
     # base_url blank → OpenAI cloud default. A provided base_url is normalized
     # the same way the LM Studio path normalizes it.
     normalized = _client._normalize_base_url(base_url, local_compatible=local_compatible) if base_url else None
+    try:
+        timeout = _remaining_timeout(deadline_monotonic, float(C.LM_TIMEOUT_SECONDS))
+    except TimeoutError:
+        return ""
     kwargs: dict[str, Any] = {
         "api_key": api_key,
-        "timeout": _remaining_timeout(deadline_monotonic, float(C.LM_TIMEOUT_SECONDS)),
+        "timeout": timeout,
     }
     if deadline_monotonic is not None:
         kwargs["max_retries"] = 0
@@ -450,20 +455,29 @@ def _synthesize_openai(
         kwargs["base_url"] = normalized
     oai = OpenAI(**kwargs)
 
-    resp = oai.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": fitted.system},
-            {"role": "user", "content": fitted.user},
-        ],
-        max_tokens=output_token_budget(
-            context_window_tokens,
-            _SINGLE_SHOT_MAX_TOKENS,
-            unlimited_context=unlimited_context,
-        ),
-        temperature=0.0,
-    )
+    try:
+        resp = call_until_deadline(
+            lambda: oai.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": fitted.system},
+                    {"role": "user", "content": fitted.user},
+                ],
+                max_tokens=output_token_budget(
+                    context_window_tokens,
+                    _SINGLE_SHOT_MAX_TOKENS,
+                    unlimited_context=unlimited_context,
+                ),
+                temperature=0.0,
+            ),
+            deadline_monotonic,
+            close=oai.close,
+        )
+    except TimeoutError:
+        return ""
     content = resp.choices[0].message.content if resp and resp.choices else ""
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return ""
     return _postprocess_single_shot(content)
 
 
@@ -515,33 +529,41 @@ def _synthesize_anthropic(
         if deadline_monotonic is not None:
             client_options["max_retries"] = 0
         cli = anthropic.Anthropic(**client_options)
-        with cli.messages.stream(
-            model=model,
-            max_tokens=output_token_budget(
-                context_window_tokens,
-                _SINGLE_SHOT_MAX_TOKENS,
-                unlimited_context=unlimited_context,
-            ),
-            system=fitted.system,
-            messages=[{"role": "user", "content": fitted.user}],
-            output_config={"effort": "high"},
-            thinking={"type": "adaptive"},
-        ) as stream:
-            msg = stream.get_final_message()
+
+        def consume_stream():
+            with cli.messages.stream(
+                model=model,
+                max_tokens=output_token_budget(
+                    context_window_tokens,
+                    _SINGLE_SHOT_MAX_TOKENS,
+                    unlimited_context=unlimited_context,
+                ),
+                system=fitted.system,
+                messages=[{"role": "user", "content": fitted.user}],
+                output_config={"effort": "high"},
+                thinking={"type": "adaptive"},
+            ) as stream:
+                return stream.get_final_message()
+
+        msg = call_until_deadline(consume_stream, deadline_monotonic, close=cli.close)
         text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return ""
         return _postprocess_single_shot(text)
+    except TimeoutError:
+        return ""
     except anthropic.AuthenticationError as e:
         logger.error("Anthropic authentication failed: %s", e)
-        return f"_Anthropic authentication failed — check the API key. ({e})_"
+        return ReportFailure(f"_Anthropic authentication failed — check the API key. ({e})_")
     except anthropic.RateLimitError as e:
         logger.error("Anthropic rate limited: %s", e)
-        return f"_Anthropic rate limit hit — retry shortly. ({e})_"
+        return ReportFailure(f"_Anthropic rate limit hit — retry shortly. ({e})_")
     except (anthropic.APIStatusError, anthropic.APIError) as e:
         logger.error("Anthropic API error: %s", e)
-        return f"_Anthropic API error: {e}_"
+        return ReportFailure(f"_Anthropic API error: {e}_")
     except Exception as e:  # never crash the pipeline on an unexpected SDK error
         logger.error("Anthropic call failed: %s", e)
-        return f"_Anthropic report generation failed: {e}_"
+        return ReportFailure(f"_Anthropic report generation failed: {e}_")
 
 
 # ---------------------------------------------------------------------------
@@ -593,10 +615,10 @@ def _synthesize_subscription(
         return _postprocess_single_shot(text)
     except SubscriptionCliError as exc:
         logger.error("%s subscription report failed: %s", label, exc.kind)
-        return f"_{label} subscription report failed: {exc.message}_"
+        return ReportFailure(f"_{label} subscription report failed: {exc.message}_")
     except Exception:  # never crash the pipeline on an unexpected failure
         logger.exception("%s subscription report failed", label)
-        return f"_{label} subscription report failed._"
+        return ReportFailure(f"_{label} subscription report failed._")
 
 
 # ---------------------------------------------------------------------------

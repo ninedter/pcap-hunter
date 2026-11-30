@@ -675,9 +675,10 @@ def _run_llm_stage(
             "osint_top_n": opts.get("osint_top_n", C.OSINT_TOP_IPS_DEFAULT),
         },
     }
+    stage_message = "No threat narrative generated"
     try:
         report_options = {"deadline_monotonic": result.deadline.expires_at} if result.deadline is not None else {}
-        result.summary_narrative = llm_providers.synthesize_report(
+        narrative = llm_providers.synthesize_report(
             provider,
             base_url=base_url,
             api_key=api_key,
@@ -689,14 +690,22 @@ def _run_llm_stage(
             auth_mode=auth_mode,
             **report_options,
         )
-        _deadline_reached(result)
-        if result.summary_narrative:
-            result.stages_run.append("llm")
+        if _deadline_reached(result):
+            stage_message = "Skipped: job deadline reached"
+        elif narrative and not isinstance(narrative, llm_providers.ReportFailure):
+            result.summary_narrative = narrative
+            if "llm" not in result.stages_run:
+                result.stages_run.append("llm")
+            stage_message = "Threat narrative saved"
+        elif WARNING_LLM_FAILED not in result.warnings:
+            result.warnings.append(WARNING_LLM_FAILED)
     except Exception:
-        if not _deadline_reached(result):
+        if _deadline_reached(result):
+            stage_message = "Skipped: job deadline reached"
+        else:
             logger.exception("Job %s: LLM stage failed", job_id)
             result.warnings.append(WARNING_LLM_FAILED)
-    _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Threat narrative saved")
+    _update_manual_stage(repo, job_id, "LLM report", completed=True, message=stage_message)
 
 
 def _persist_analysis(

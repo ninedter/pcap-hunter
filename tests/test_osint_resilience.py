@@ -47,6 +47,14 @@ class FakeResponse:
             raise ValueError("no json body")
         return self._body
 
+    def iter_content(self, chunk_size=1):
+        body = self.text.encode()
+        for offset in range(0, len(body), chunk_size):
+            yield body[offset : offset + chunk_size]
+
+    def close(self):
+        self.closed = True
+
 
 class Router:
     """Thread-safe fake session.get that routes on URL substring and records calls."""
@@ -99,6 +107,52 @@ def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result
     assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
     assert calls[1][1] is not None and 0 < calls[1][1] <= 0.05
     assert deadline.expired()
+
+
+def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_result(monkeypatch):
+    class TrickleResponse(FakeResponse):
+        def __init__(self):
+            super().__init__(200, {"reputation": "too late"})
+            self.closed = False
+
+        def iter_content(self, chunk_size=1):
+            for char in self.text.encode():
+                time.sleep(0.025)
+                yield bytes([char])
+
+        def json(self):
+            return json.loads(b"".join(self.iter_content()).decode())
+
+    slow = TrickleResponse()
+
+    class Session:
+        def get(self, url, **kwargs):
+            if "8.8.8.8" in url:
+                return FakeResponse(200, {"reputation": "known"})
+            return slow
+
+    cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
+    monkeypatch.setattr(osint, "_get_cache", lambda: cache)
+    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn: query_fn())
+    monkeypatch.setattr(osint, "_get_session", Session)
+    monkeypatch.setattr(osint, "_IP_PROVIDERS", [osint._IP_PROVIDERS[0]])
+    monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
+    monkeypatch.setattr(osint, "resolve_ip", lambda ip: None)
+    monkeypatch.setattr(osint.GeoIP, "lookup", classmethod(lambda cls, ip: None))
+    deadline = JobDeadline.after(0.09)
+    started = time.monotonic()
+
+    result = enrich(
+        {"ips": ["8.8.8.8", "1.1.1.1"], "domains": []},
+        {"GREYNOISE_KEY": "example-key"},
+        throttle=0,
+        deadline=deadline,
+    )
+
+    assert result["ips"]["8.8.8.8"]["greynoise"]["reputation"] == "known"
+    assert result["ips"]["1.1.1.1"]["greynoise"]["_skipped"] is True
+    assert slow.closed
+    assert time.monotonic() - started < 0.3
 
 
 def test_expired_osint_budget_without_phase_returns_empty_evidence():

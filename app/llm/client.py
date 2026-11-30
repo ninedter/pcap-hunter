@@ -11,6 +11,7 @@ from openai import OpenAI
 
 from app import config as C
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
+from app.llm.deadline import ReportFailure, call_until_deadline
 
 logger = logging.getLogger(__name__)
 
@@ -1423,6 +1424,7 @@ def generate_report(
 
     # --- Generate each section ---
     full_report_parts = []
+    generated_sections = 0
 
     for title, instruction, max_tokens in sections:
         remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
@@ -1489,28 +1491,37 @@ def generate_report(
             if remaining <= 0:
                 break
             request_options = {"timeout": min(120.0, remaining)} if deadline_monotonic is not None else {}
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": fitted.system},
-                    {"role": "user", "content": fitted.user},
-                ],
-                max_tokens=output_token_budget(context_window_tokens, max_tokens),
-                temperature=0.0,
-                **request_options,
+            resp = call_until_deadline(
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": fitted.system},
+                        {"role": "user", "content": fitted.user},
+                    ],
+                    max_tokens=output_token_budget(context_window_tokens, max_tokens),
+                    temperature=0.0,
+                    **request_options,
+                ),
+                deadline_monotonic,
+                close=client.close,
             )
             content = resp.choices[0].message.content if resp and resp.choices else ""
             if content:
                 content = _strip_duplicate_heading(content, title_aliases)
                 full_report_parts.append(f"## {display_title}\n\n{content}")
+                generated_sections += 1
+        except TimeoutError:
+            break
         except Exception as e:
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
             logger.error("LLM section '%s' failed: %s", display_title, e)
             full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
 
-    if not full_report_parts:
-        return "_No content returned from the model._"
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic and not generated_sections:
+        return ""
+    if not generated_sections:
+        return ReportFailure("\n\n".join(full_report_parts) or "_No content returned from the model._")
 
     return "\n\n".join(full_report_parts)
 

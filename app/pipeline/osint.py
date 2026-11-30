@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -399,8 +400,12 @@ def _j_with_retry(url, headers=None, params=None, *, provider: str = "", guard: 
         remaining = guard.deadline.remaining_seconds() if guard is not None and guard.deadline is not None else None
         if remaining is not None and remaining <= 0:
             return {"_error": "job deadline reached", "_skipped": True}
-        request_options = {"timeout": min(12.0, remaining)} if remaining is not None else {}
+        request_options = {"timeout": min(12.0, remaining), "deadline": guard.deadline} if remaining is not None else {}
         result = _j(url, headers=headers, params=params, **request_options)
+        if guard is not None and guard.skip_requested():
+            return {"_error": "job deadline or phase skip reached", "_skipped": True}
+        if isinstance(result, dict) and result.get("_skipped"):
+            return result
         status = result.get("_status") if isinstance(result, dict) else None
         throttled = status == 429
         server_error = isinstance(status, int) and 500 <= status < 600
@@ -461,16 +466,45 @@ def _backoff_sleep(delay: float, guard: ProviderGuard) -> bool:
     return not guard.skip_requested()
 
 
-def _j(url, headers=None, params=None, *, timeout: float | None = None):
+def _read_deadline_response(response, deadline: JobDeadline) -> bytes:
+    """Consume a streamed provider body while enforcing one absolute deadline."""
+    body = bytearray()
+    # A one-byte chunk makes each successful socket read observable even if a
+    # provider trickles data faster than requests' per-read inactivity timeout.
+    for chunk in response.iter_content(chunk_size=1):
+        if deadline.expired():
+            raise TimeoutError("job deadline reached while reading provider response")
+        body.extend(chunk)
+    if deadline.expired():
+        raise TimeoutError("job deadline reached while reading provider response")
+    return bytes(body)
+
+
+def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline: JobDeadline | None = None):
     session = _get_session()
+    r = None
     try:
         request_options = {"timeout": timeout} if timeout is not None else {}
+        if deadline is not None:
+            request_options["stream"] = True
         r = session.get(url, headers=headers or {}, params=params or {}, **request_options)
-        if r.status_code == 200:
+        parsed_body = None
+        body_text = None
+        if deadline is not None:
+            body_bytes = _read_deadline_response(r, deadline)
             try:
-                result = r.json()
-            except Exception:
-                result = {"_raw": r.text}
+                parsed_body = json.loads(body_bytes)
+            except (ValueError, UnicodeDecodeError):
+                pass
+            body_text = body_bytes.decode(getattr(r, "encoding", None) or "utf-8", errors="replace")
+        if r.status_code == 200:
+            if deadline is not None:
+                result = parsed_body if parsed_body is not None else {"_raw": body_text}
+            else:
+                try:
+                    result = r.json()
+                except Exception:
+                    result = {"_raw": r.text}
         elif r.status_code == 404:
             # Normal negative result — Shodan returns 404 for IPs it has never
             # scanned, VT/OTX return 404 for unknown domains. The provider is
@@ -481,7 +515,11 @@ def _j(url, headers=None, params=None, *, timeout: float | None = None):
         elif r.status_code == 429:
             result = {
                 "_error": "rate limited",
-                "_detail": _rate_limit_detail(r),
+                "_detail": (
+                    _rate_limit_detail(r, parsed_body=parsed_body, body_text=body_text)
+                    if deadline is not None
+                    else _rate_limit_detail(r)
+                ),
                 "_url": url,
                 "_status": 429,
                 "_retry_after": _retry_after_seconds(r),
@@ -496,7 +534,14 @@ def _j(url, headers=None, params=None, *, timeout: float | None = None):
     except Exception as e:
         # requests.ConnectionError includes the full URL. Shodan's key is a query
         # parameter, so str(e) would otherwise be stored on the case as _error.
-        result = {"_error": str(e), "_url": url}
+        result = (
+            {"_error": "job deadline reached", "_skipped": True}
+            if deadline is not None and deadline.expired()
+            else {"_error": str(e), "_url": url}
+        )
+    finally:
+        if deadline is not None and r is not None:
+            r.close()
     return _redact_provider_payload(result, headers, params)
 
 
@@ -698,18 +743,21 @@ _PROVIDER_DISPLAY_NAMES = {
 }
 
 
-def _rate_limit_detail(response) -> str:
+def _rate_limit_detail(response, *, parsed_body=None, body_text: str | None = None) -> str:
     """Extract plan/quota text from a 429 body for display (e.g. GreyNoise plan info)."""
-    try:
-        body = response.json()
-    except Exception:
-        body = None
+    if body_text is None:
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+    else:
+        body = parsed_body
     if isinstance(body, dict):
         parts = [str(body[k]) for k in ("message", "plan", "rate_limit") if body.get(k)]
         if parts:
             return "; ".join(parts)[:300]
         return str(body)[:300]
-    text = (getattr(response, "text", "") or "").strip()
+    text = (body_text if body_text is not None else getattr(response, "text", "") or "").strip()
     return text[:300] or "HTTP 429"
 
 

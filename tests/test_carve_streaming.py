@@ -29,6 +29,34 @@ from app.pipeline.progress import JobDeadline
 CARVE_LINE = "1700000000.0\t3\ttext/html\t5\thello\n"
 
 
+class FakePipe:
+    """Text pipe with the bounded ``readline(size)`` behavior of Popen.stdout."""
+
+    def __init__(self, lines):
+        self._lines = iter(lines)
+        self._pending = ""
+
+    def readline(self, size=-1):
+        if not self._pending:
+            try:
+                self._pending = next(self._lines)
+            except StopIteration:
+                return ""
+        if size < 0:
+            size = len(self._pending)
+        chunk, self._pending = self._pending[:size], self._pending[size:]
+        return chunk
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+
 class FakePopen:
     """Minimal Popen stand-in whose stdout is iterable line by line.
 
@@ -45,9 +73,9 @@ class FakePopen:
                     time.sleep(line_delay)
                     yield ln
 
-            self.stdout = _slow()
+            self.stdout = FakePipe(_slow())
         else:
-            self.stdout = iter(list(lines))
+            self.stdout = FakePipe(lines)
         self.stderr = io.StringIO("")
         self.returncode = None
         self.killed = False
@@ -327,6 +355,40 @@ class TestCarveStreaming:
         assert results[0]["sha256"] == expected_sha
         assert read_carved(carved) == payload
 
+    def test_oversized_encoded_body_is_drained_before_decode(self, tmp_path, monkeypatch):
+        from app import config as C
+        from app.pipeline import carve as carve_mod
+
+        monkeypatch.setattr(C, "CARVE_MAX_FILE_BYTES", 5)
+        oversized_line = "1\t1\ttext/plain\t50000\t" + "a" * 100_000 + "\n"
+        encoded_over_cap = "2\t2\ttext/plain\t6\t68656c6c6f21\n"
+
+        class BoundedPipe(io.StringIO):
+            def readline(self, size=-1):
+                assert 0 < size < 100_000, "carve must use bounded reads"
+                return super().readline(size)
+
+        fake = FakePopen([])
+        fake.stdout = BoundedPipe(oversized_line + encoded_over_cap + CARVE_LINE)
+        decoded_fields = []
+
+        def decode_limited(value):
+            assert len(value) <= 2 * C.CARVE_MAX_FILE_BYTES
+            decoded_fields.append(value)
+            return _decode_tshark_file_data(value)
+
+        warnings = []
+        with (
+            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
+            patch("subprocess.Popen", return_value=fake),
+            patch.object(carve_mod, "_decode_tshark_file_data", side_effect=decode_limited),
+        ):
+            results = carve_http_payloads("dummy.pcap", str(tmp_path), warnings=warnings)
+
+        assert [row["tcp_stream"] for row in results] == ["3"]
+        assert decoded_fields == ["hello"]
+        assert warnings == ["carve_truncated"]
+
     def test_carve_timeout_keeps_partial_results_and_flags_timeout(self, tmp_path, monkeypatch):
         """Watchdog timeout kills tshark, retains already-carved files, and marks timed_out."""
         monkeypatch.setattr("app.config.CARVE_TIMEOUT_SECONDS", 0.05)
@@ -339,7 +401,7 @@ class TestCarveStreaming:
         class _SlowSecondPopen(FakePopen):
             def __init__(self):
                 super().__init__([])
-                self.stdout = self._gen()
+                self.stdout = FakePipe(self._gen())
 
             def _gen(self):
                 yield line_with_ips
@@ -482,7 +544,7 @@ class TestCarveStreaming:
                     yield CARVE_LINE
                     self._stopped.wait(1)
 
-                self.stdout = lines()
+                self.stdout = FakePipe(lines())
 
             def kill(self):
                 super().kill()

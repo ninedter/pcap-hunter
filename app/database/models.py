@@ -421,7 +421,7 @@ class Job:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Job":
+    def from_dict(cls, data: dict, *, decode_result: bool = False) -> "Job":
         options_json = data.get("options_json")
         invalid_options = False
         if options_json:
@@ -432,7 +432,7 @@ class Job:
             except (TypeError, ValueError):
                 invalid_options = True  # Keep malformed historical options visible, but never dispatch them.
         result_json = data.get("result_json")
-        if result_json:
+        if result_json and decode_result:
             result = decode_blob("job_result", result_json)
             if "schema_version" in json.loads(result_json):
                 result.pop("kind", None)

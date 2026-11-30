@@ -70,11 +70,14 @@ def parser_environment() -> dict[str, str]:
     return env
 
 
-def parser_command(command: Sequence[str | os.PathLike[str]]) -> tuple[list[str], dict[str, str]]:
+def parser_command(
+    command: Sequence[str | os.PathLike[str]], *, exec_status_fd: int | None = None
+) -> tuple[list[str], dict[str, str]]:
     """Wrap one parser command without ``preexec_fn`` or a shell.
 
     Args:
         command: Executable and arguments already resolved by the caller.
+        exec_status_fd: Optional descriptor inherited by the launcher to signal exec failure.
 
     Returns:
         ``(argv, env)`` suitable for ``subprocess.run`` or ``Popen``.
@@ -94,7 +97,8 @@ def parser_command(command: Sequence[str | os.PathLike[str]]) -> tuple[list[str]
         str(C.PARSER_RLIMIT_NOFILE),
         "--core",
         "0",
-        "--",
-        *(os.fspath(part) for part in command),
     ]
+    if exec_status_fd is not None:
+        argv.extend(("--exec-status-fd", str(exec_status_fd)))
+    argv.extend(("--", *(os.fspath(part) for part in command)))
     return argv, parser_environment()

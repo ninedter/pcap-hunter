@@ -85,7 +85,12 @@ def test_whois_route_returns_json_safe_domain_record(monkeypatch, tmp_path):
     monkeypatch.setattr(
         web_app,
         "get_whois_info",
-        lambda target: {"domain_name": target, "creation_date": datetime(1995, 8, 14), "name_servers": {"A", "B"}},
+        lambda target: {
+            "domain_name": target,
+            "creation_date": datetime(1995, 8, 14),
+            "name_servers": {"A", "B"},
+            "registrar_lookup_status": "failed",
+        },
     )
 
     response = client.get("/api/ui/whois", params={"target": "Example.com."})
@@ -94,6 +99,7 @@ def test_whois_route_returns_json_safe_domain_record(monkeypatch, tmp_path):
     assert response.json()["target"] == "example.com"
     assert response.json()["record"]["creation_date"] == "1995-08-14T00:00:00"
     assert sorted(response.json()["record"]["name_servers"]) == ["A", "B"]
+    assert response.json()["record"]["registrar_lookup_status"] == "failed"
 
 
 @pytest.mark.parametrize("saved_policy", [None, "offline"])

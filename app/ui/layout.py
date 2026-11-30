@@ -436,6 +436,9 @@ def show_whois_dialog(target: str):
         st.error(str(info))
         return
 
+    if info.get("registrar_lookup_status") == "failed":
+        st.warning("Registrar lookup failed. Showing the registry record.")
+
     # Helper to safely get string or first item of list
     def _s(val):
         if isinstance(val, list):

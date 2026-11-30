@@ -185,6 +185,24 @@ def test_load_config_applies_other_settings_when_profile_is_invalid(tmp_path, mo
     assert any("Using the default detection profile." in warning.value for warning in at.warning) is warns
 
 
+def test_legacy_whois_dialog_shows_registry_result_with_registrar_warning(monkeypatch, manager):
+    manager.set("cfg_egress_policy", "intel-only")
+    lookup = MagicMock(
+        return_value={
+            "domain_name": "example.com",
+            "registrar": "Example Registrar",
+            "registrar_lookup_status": "failed",
+        }
+    )
+    monkeypatch.setattr("app.utils.common.get_whois_info", lookup)
+
+    at = AppTest.from_function(_whois_app, default_timeout=30).run()
+
+    assert not at.exception
+    assert any("Registrar lookup failed" in message.value for message in at.warning)
+    assert next(field.value for field in at.text_input if field.label == "Registrar") == "Example Registrar"
+
+
 class TestOpenAIModelPicker:
     def test_fetch_populates_openai_picker(self):
         at = _make_app()

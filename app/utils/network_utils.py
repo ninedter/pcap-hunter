@@ -190,10 +190,28 @@ def _lookup_domain_whois(target: str) -> dict:
             return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
     domain = extract_domain(target).encode("idna").decode("ascii")
-    text = DirectWhoisClient().whois_lookup(None, domain, 0, quiet=True, ignore_socket_errors=False, timeout=10)
-    if not text:
+    client = DirectWhoisClient()
+    lookup_options = {"quiet": True, "ignore_socket_errors": False, "timeout": 10}
+    registry_host = client.choose_server(domain)
+    if not registry_host:
         raise ValueError("WHOIS server returned no record")
-    return WhoisEntry.load(domain, text)
+    registry_text = client.whois(domain, registry_host, 0, **lookup_options)
+    if not registry_text:
+        raise ValueError("WHOIS server returned no record")
+
+    registrar_host = client.findwhois_server(registry_text, registry_host, domain)
+    registrar_text = ""
+    if registrar_host:
+        try:
+            registrar_text = client.whois(domain, registrar_host, 0, **lookup_options)
+        except OSError:
+            # A registrar outage should leave the registry response available.
+            pass
+
+    record = WhoisEntry.load(domain, registry_text + registrar_text)
+    if registrar_host and not registrar_text:
+        record["registrar_lookup_status"] = "failed"
+    return record
 
 
 def get_whois_info(target: str) -> dict | str:

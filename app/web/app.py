@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from app import config as C
@@ -39,7 +39,7 @@ from app.api.queue import (
     resolve_llm_api_key,
     url_origin,
 )
-from app.api.routers.cases import build_case_report_response
+from app.api.routers.cases import build_case_report_html, build_case_report_response
 from app.api.routers.findings import SuppressionRequest, create_suppression, finding_payload
 from app.api.upload_stream import stream_capture_multipart
 from app.contracts.blobs import JsonValue as StoredJsonValue
@@ -586,6 +586,11 @@ def create_app() -> FastAPI:
     @app.get("/api/ui/cases/{case_id}/report.pdf")
     def case_report_pdf(case_id: str) -> FileResponse:
         return build_case_report_response(case_id, get_repo())
+
+    @app.get("/api/ui/cases/{case_id}/report.html", response_class=HTMLResponse)
+    def case_report_html(case_id: str) -> HTMLResponse:
+        # LocalWorkbenchMiddleware gives this document its own sandboxed, script-free policy.
+        return build_case_report_html(case_id, get_repo())
 
     @app.get("/api/ui/geo/continents", response_model=UiItemsResponse)
     def geo_continents() -> dict[str, Any]:

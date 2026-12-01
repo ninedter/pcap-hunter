@@ -42,14 +42,14 @@ def test_all_workbench_json_success_operations_have_response_schemas():
                 if (
                     not status.startswith("2")
                     or status == "204"
-                    or path.endswith("report.pdf")
+                    or path.endswith(("report.pdf", "report.html"))
                     or path.endswith("supporting.zip")
                 ):
                     continue
                 assert "schema" in response["content"]["application/json"], (method, path, status)
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/ui/"):
-            if route.path.endswith(("report.pdf", "supporting.zip")) or route.status_code == 204:
+            if route.path.endswith(("report.pdf", "report.html", "supporting.zip")) or route.status_code == 204:
                 continue
             assert route.response_model is not None, route.path
 

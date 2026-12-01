@@ -121,6 +121,39 @@ if MARKDOWN_AVAILABLE:
             md.treeprocessors.register(_SafeReportLinks(md), "safe_report_links", 1)
 
 
+# Screen-only overrides for the HTML report view. The print rules (A4 pages, cm
+# sizes, an absolutely positioned cover footer) stay in effect for printing.
+_SCREEN_STYLES = """
+@media screen {
+    html { background: #eef1f6; }
+    body {
+        max-width: 960px;
+        margin: 24px auto;
+        padding: 40px 48px;
+        background: #fff;
+        border-radius: 8px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+        font-size: 14px;
+    }
+    .cover-page { padding-top: 8px; }
+    .cover-page .classification { margin-bottom: 20px; }
+    .cover-page .cover-logo { width: 96px; height: 96px; margin-bottom: 12px; }
+    .cover-page .report-title { font-size: 28px; }
+    .cover-page .cover-tagline { margin-bottom: 16px; }
+    .cover-page .metadata { margin-top: 24px; }
+    .cover-page .classification-footer { position: static; margin-top: 24px; }
+    .toc { margin-top: 24px; }
+    .page-break { height: 0; margin: 32px 0; border-top: 1px solid #e3e7ee; }
+    .chart-block svg.report-chart { max-width: 100%; height: auto; }
+    table { max-width: 100%; }
+    td, th { overflow-wrap: anywhere; }
+}
+@media screen and (max-width: 720px) {
+    body { margin: 0; padding: 20px; border-radius: 0; box-shadow: none; }
+}
+"""
+
+
 @dataclass
 class ReportConfig:
     """Configuration for PDF report generation."""
@@ -301,6 +334,49 @@ class PDFReportGenerator:
             logger.error("PDF generation failed: %s", e)
             return None
 
+    def render_html_document(
+        self,
+        report_md: str,
+        features: dict,
+        osint: dict | None = None,
+        yara_results: dict | None = None,
+        dns_analysis: dict | None = None,
+        tls_analysis: dict | None = None,
+        case_info: dict | None = None,
+        beacon_df: pd.DataFrame | None = None,
+        correlations: list | None = None,
+        geoip_data: list | None = None,
+        attack_timeline: list | None = None,
+        cited_report: dict | None = None,
+    ) -> str:
+        """Render the PDF's report as one standalone HTML page for on-screen reading.
+
+        The page and the PDF share ``_build_html()``, so they carry the same sections.
+        The print stylesheet is embedded with screen-only overrides. Rendering needs
+        neither WeasyPrint nor network access: charts are inline SVG and the logo is
+        a ``data:`` URI. Callers must serve the page with a script-free, sandboxed
+        policy because the content is capture-derived.
+        """
+        document = self._build_html(
+            report_md=report_md,
+            features=features,
+            osint=osint,
+            yara_results=yara_results,
+            dns_analysis=dns_analysis,
+            tls_analysis=tls_analysis,
+            case_info=case_info,
+            beacon_df=beacon_df,
+            correlations=correlations,
+            geoip_data=geoip_data,
+            attack_timeline=attack_timeline,
+            cited_report=cited_report,
+        )
+        head = (
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"<style>\n{self._get_styles()}\n{_SCREEN_STYLES}</style>\n"
+        )
+        return document.replace("</head>", f"{head}</head>", 1)
+
     def _build_html(
         self,
         report_md: str,
@@ -392,10 +468,10 @@ class PDFReportGenerator:
         # Build full HTML
         body = "\n".join(sections)
         return f"""<!DOCTYPE html>
-<html lang="{self.config.language}">
+<html lang="{self._escape(self.config.language)}">
 <head>
     <meta charset="UTF-8">
-    <title>{self.config.title}</title>
+    <title>{self._escape(self.config.title)}</title>
 </head>
 <body>
 {body}

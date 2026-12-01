@@ -4701,6 +4701,45 @@
         "summary": "Add Case Note"
       }
     },
+    "/api/ui/cases/{case_id}/report.html": {
+      "get": {
+        "operationId": "case_report_html_api_ui_cases__case_id__report_html_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Case Report Html"
+      }
+    },
     "/api/ui/cases/{case_id}/report.pdf": {
       "get": {
         "operationId": "case_report_pdf_api_ui_cases__case_id__report_pdf_get",

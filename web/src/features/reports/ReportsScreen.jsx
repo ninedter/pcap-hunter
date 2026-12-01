@@ -1,11 +1,14 @@
 // @ts-check
-import { lazy, Suspense, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useState } from "react";
 import {
+  ArrowClockwise,
+  ArrowSquareOut,
   Brain,
   CheckCircle,
   ClockCounterClockwise,
   DownloadSimple,
   FileArrowDown,
+  FileText,
   Sparkle,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -27,11 +30,65 @@ import { ReportClaims } from "./ReportClaims.jsx";
 
 const ReportMarkdown = lazy(() => import("../../ReportMarkdown.jsx"));
 
+/**
+ * The PDF's content as a page in the workbench. The server sends the document with a
+ * script-free, sandboxed policy; the frame adds sandbox="" so it also gets no permissions here.
+ */
+function FullReportView({ caseId, hasAnalysis, privacyMode, onDownloadPdf }) {
+  const [revision, setRevision] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  const src = caseId ? `/api/ui/cases/${encodeURIComponent(caseId)}/report.html${revision ? `?render=${revision}` : ""}` : "";
+  useEffect(() => { setLoaded(false); }, [src]);
+
+  let body;
+  if (!caseId || !hasAnalysis) {
+    body = <p className="report-frame-empty">Analyze a capture to generate the full report.</p>;
+  } else if (privacyMode) {
+    body = <p className="report-frame-empty">The full report shows capture IPs, hostnames and case details, so it is hidden in privacy view.</p>;
+  } else {
+    body = (
+      <div className="report-frame-wrap" aria-busy={!loaded}>
+        {!loaded && <div className="report-frame-loading" role="status">Rendering report…</div>}
+        <iframe key={src} title="Full analysis report" src={src} sandbox="" referrerPolicy="same-origin" className="report-frame" onLoad={() => setLoaded(true)} />
+      </div>
+    );
+  }
+  const ready = Boolean(caseId && hasAnalysis && !privacyMode);
+
+  return (
+    <section className="panel full-report">
+      <div className="report-head">
+        <div>
+          <span className="eyebrow">Same content as the PDF</span>
+          <h2>Full analysis report</h2>
+          <p>The latest analysis in this case: narrative, cited claims, charts, indicators, OSINT, DNS, TLS, YARA, beacons and flows.</p>
+        </div>
+        <div className="report-actions">
+          <button type="button" className="button secondary" disabled={!ready} onClick={() => setRevision((value) => value + 1)}>
+            <ArrowClockwise size={17} /> Re-render
+          </button>
+          {ready ? (
+            <a className="button secondary" href={src} target="_blank" rel="noopener noreferrer">
+              <ArrowSquareOut size={17} /> Open in new tab
+            </a>
+          ) : (
+            <button type="button" className="button secondary" disabled><ArrowSquareOut size={17} /> Open in new tab</button>
+          )}
+          <button type="button" className="button primary" disabled={!caseId} onClick={onDownloadPdf}>
+            <FileArrowDown size={17} /> Download PDF
+          </button>
+        </div>
+      </div>
+      {body}
+    </section>
+  );
+}
+
 export function ReportsScreen({ workbench }) {
   const tabsId = useId();
   const [exportError, setExportError] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
-  const [tab, setTab] = useState("report");
+  const [tab, setTab] = useState("full");
 
   const exportSaved = async (format) => {
     setExportError("");
@@ -111,14 +168,26 @@ export function ReportsScreen({ workbench }) {
         )}
       />
       <SegmentedTabs
-        items={[{ id: "report", label: "AI threat report", icon: Brain }, { id: "exports", label: "Exports", icon: DownloadSimple }]}
+        items={[
+          { id: "full", label: "Full report", icon: FileText },
+          { id: "report", label: "AI threat report", icon: Brain },
+          { id: "exports", label: "Exports", icon: DownloadSimple },
+        ]}
         active={tab}
         onChange={setTab}
         label="Report workspace"
         idPrefix={tabsId}
       />
       <TabPanel idPrefix={tabsId} id={tab}>
-      {tab === "report" ? (
+      {tab === "full" && (
+        <FullReportView
+          caseId={workbench.active_case_id}
+          hasAnalysis={Boolean(workbench.analysis_complete || workbench.active_analysis_id)}
+          privacyMode={isPrivacyMode(window.location.search)}
+          onDownloadPdf={downloadPdf}
+        />
+      )}
+      {tab === "report" && (
         <div className="report-layout">
           <article className="panel report-document">
             <div className="report-head">
@@ -192,7 +261,8 @@ export function ReportsScreen({ workbench }) {
             </section>
           </aside>
         </div>
-      ) : (
+      )}
+      {tab === "exports" && (
         <div className="export-grid">
           {exportItems.map(([title, copy, action]) => (
             <article className="panel export-card" key={title}>

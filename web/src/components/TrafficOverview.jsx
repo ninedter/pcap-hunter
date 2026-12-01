@@ -49,7 +49,7 @@ export function TrafficOverview({
   const hasLinkedFilter = Boolean(selectedProtocol || activeTime);
   const selectProtocol = (name) => onProtocolSelect?.(activeProtocol === name ? "All" : name);
   const interactiveCopy = contextMode === "workspace"
-    ? "All-capture flow context; replay filters are applied above."
+    ? "All-capture flow context; replay filters and widgets follow below."
     : filterTarget === "map"
       ? "Click a protocol or time point to filter the world map"
       : "Click a protocol or time point to filter this traffic overview";
@@ -103,7 +103,7 @@ export function TrafficOverview({
                 className="donut-wrap"
                 aria-label={
                   contextMode === "workspace"
-                    ? "All-capture protocol counts; selecting a protocol filters replay widgets above"
+                    ? "All-capture protocol counts; selecting a protocol filters the replay widgets below"
                     : onProtocolSelect
                       ? "Interactive protocol distribution"
                       : "Protocol distribution"

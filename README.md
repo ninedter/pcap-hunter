@@ -678,7 +678,7 @@ starting the new services so their queues can be adopted safely.
 
 ### Reviewing and Refreshing Reports
 
-Open **Reports → AI threat report** to view the saved narrative, evidence-coverage breakdown, and egress receipt. **Refresh** reloads saved state from the backend — it does **not** start a new LLM job. To generate a report with a different LLM provider, model, language, or egress policy, update **Settings → LLM & reports** (and save) before submitting a new analysis run. Deterministic evidence, PDFs, and structured exports remain available without an LLM.
+Open **Reports → Full report** to read the same report as the PDF inside the workbench, with **Download PDF** beside it. Open **Reports → AI threat report** to view the saved narrative, evidence-coverage breakdown, and egress receipt. **Refresh** reloads saved state from the backend — it does **not** start a new LLM job. To generate a report with a different LLM provider, model, language, or egress policy, update **Settings → LLM & reports** (and save) before submitting a new analysis run. Deterministic evidence, PDFs, and structured exports remain available without an LLM.
 
 ### Data Management
 

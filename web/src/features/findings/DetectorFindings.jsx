@@ -5,6 +5,7 @@ import { lineageQueryFromRecord } from "../../lib/lineage.js";
 import { responseJson } from "../../workbench.js";
 import { LineageDialog } from "../investigate/LineageDialog.jsx";
 import { findingPath } from "./dispositions.js";
+import { SEVERITY_COLORS, normalizeSeverity, summarizeFindings } from "./findingsSummary.js";
 import { SuppressionDialog } from "./SuppressionDialog.jsx";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiFinding"]} Finding */
@@ -15,6 +16,8 @@ export function DetectorFindings({ analysisId }) {
   const filterRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
   const [findings, setFindings] = useState(/** @type {Finding[]} */ ([]));
   const [filter, setFilter] = useState("all");
+  const [severityFilter, setSeverityFilter] = useState("");
+  const [detectorFilter, setDetectorFilter] = useState("");
   const [selected, setSelected] = useState(/** @type {Finding | null} */ (null));
   const [lineage, setLineage] = useState(/** @type {Finding | null} */ (null));
   const [revision, setRevision] = useState(0);
@@ -53,7 +56,14 @@ export function DetectorFindings({ analysisId }) {
     requestAnimationFrame(() => filterRef.current?.focus());
   }
 
-  const visible = findings.filter((finding) => filter === "all" || finding.suppressed === (filter === "suppressed"));
+  const statusScoped = findings.filter((finding) => filter === "all" || finding.suppressed === (filter === "suppressed"));
+  const summary = summarizeFindings(statusScoped);
+  const busiestDetector = Math.max(0, ...summary.byDetector.map((row) => row.count));
+  const visible = statusScoped.filter((finding) => (
+    (!severityFilter || normalizeSeverity(finding.severity) === severityFilter)
+    && (!detectorFilter || finding.detector === detectorFilter)
+  ));
+  const chartFiltered = Boolean(severityFilter || detectorFilter);
 
   return (
     <section className="panel detector-findings" aria-labelledby={headingId} aria-busy={loading}>
@@ -75,7 +85,64 @@ export function DetectorFindings({ analysisId }) {
           {error} <button type="button" className="text-button" onClick={() => setRevision((value) => value + 1)}>Retry</button>
         </div>
       )}
-      {!loading && !error && !visible.length && <p>{filter === "all" ? "No detector findings." : `No ${filter} findings.`}</p>}
+      {!loading && !error && summary.total > 0 && (
+        <div className="findings-overview">
+          <div className="findings-overview-block">
+            <h3>By severity</h3>
+            <div className="findings-severity-stack" aria-hidden="true">
+              {summary.bySeverity.map((row) => (
+                <i
+                  key={row.severity}
+                  className={severityFilter && severityFilter !== row.severity ? "dimmed" : ""}
+                  style={{ width: `${(row.count / summary.total) * 100}%`, background: SEVERITY_COLORS[row.severity] }}
+                />
+              ))}
+            </div>
+            <ul className="findings-severity-legend" aria-label="Filter findings by severity">
+              {summary.bySeverity.map((row) => {
+                const active = severityFilter === row.severity;
+                return (
+                  <li key={row.severity}>
+                    <button type="button" className={active ? "active" : ""} aria-pressed={active} onClick={() => setSeverityFilter(active ? "" : row.severity)}>
+                      <span className="legend-dot" style={{ background: SEVERITY_COLORS[row.severity] }} aria-hidden="true" />
+                      <span className="findings-legend-name">{row.severity}</span>
+                      <b>{row.count}</b>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+          <div className="findings-overview-block">
+            <h3>By detector</h3>
+            <ul className="findings-detector-bars" aria-label="Filter findings by detector">
+              {summary.byDetector.slice(0, 6).map((row) => {
+                const active = detectorFilter === row.detector;
+                return (
+                  <li key={row.detector}>
+                    <button type="button" className={active ? "active" : ""} aria-pressed={active} onClick={() => setDetectorFilter(active ? "" : row.detector)}>
+                      <span className="findings-detector-name">{row.detector}</span>
+                      <b>{row.count}</b>
+                      <span className="findings-detector-meter" aria-hidden="true">
+                        <i style={{ width: `${busiestDetector ? Math.max(4, (row.count / busiestDetector) * 100) : 0}%`, background: SEVERITY_COLORS[row.worst] }} />
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+            {summary.byDetector.length > 6 && <p className="findings-overview-note">{summary.byDetector.length - 6} more detectors in the list below.</p>}
+          </div>
+        </div>
+      )}
+      {!loading && !error && chartFiltered && (
+        <p className="findings-filter-note">
+          Showing {visible.length} of {statusScoped.length} findings
+          {severityFilter && ` · ${severityFilter} severity`}{detectorFilter && ` · ${detectorFilter}`}
+          {" "}<button type="button" className="text-button" onClick={() => { setSeverityFilter(""); setDetectorFilter(""); }}>Clear chart filters</button>
+        </p>
+      )}
+      {!loading && !error && !visible.length && <p>{chartFiltered ? "No findings match the chart filters." : filter === "all" ? "No detector findings." : `No ${filter} findings.`}</p>}
       {!loading && !error && visible.map((finding) => {
         const item = privateView ? sanitizeWorkbenchPayload(finding) : finding;
         return (

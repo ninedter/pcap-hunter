@@ -18,7 +18,6 @@ import {
 import { PIPELINE_STAGES as pipelineStages, summarizeStageCoverage } from "../../progress.js";
 import { deriveFindingsVerdict, describeEgressSkippedStages, summarizeIndicatorCount } from "../../verdict.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { TrafficOverview } from "../../components/TrafficOverview.jsx";
 import { DetectorFindings } from "./DetectorFindings.jsx";
 import { SearchPanel } from "./SearchPanel.jsx";
 
@@ -143,7 +142,6 @@ export function FindingsScreen({ onNavigate, workbench }) {
           </article>
         </div>
       </section>
-      <TrafficOverview data={dashboard} />
     </div>
   );
 }

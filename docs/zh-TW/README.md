@@ -475,7 +475,7 @@ Compose 的工作台與整合 API 都以 `PCAP_HUNTER_JOBS_MODE=external` 將工
 
 ### 檢視與重新整理報告
 
-開啟 **Reports → AI threat report** 可檢視已保存的威脅敘事、證據涵蓋率摘要與對外連線收據。**Refresh** 會從後端重新載入已保存的狀態——並**不會**啟動新的 LLM 工作。若要改用不同的 LLM 供應商、模型、報告語言或對外連線政策產生報告，請先在 **Settings → LLM & reports** 更新並儲存設定，再提交新的分析工作。即使不使用 LLM，確定性證據、PDF 與結構化匯出依然可用。
+開啟 **Reports → Full report** 可在工作台內閱讀與 PDF 相同的報告，旁邊即可 **Download PDF**。開啟 **Reports → AI threat report** 可檢視已保存的威脅敘事、證據涵蓋率摘要與對外連線收據。**Refresh** 會從後端重新載入已保存的狀態——並**不會**啟動新的 LLM 工作。若要改用不同的 LLM 供應商、模型、報告語言或對外連線政策產生報告，請先在 **Settings → LLM & reports** 更新並儲存設定，再提交新的分析工作。即使不使用 LLM，確定性證據、PDF 與結構化匯出依然可用。
 
 WHOIS／RDAP 查詢、舊版介面的情資供應商測試、模型清單與訂閱檢查會使用已儲存的對外連線政策。未儲存時依序採用 `PCAP_HUNTER_EGRESS_POLICY` 與 **Offline**。**Intel only** 允許 WHOIS／RDAP 查詢、情資供應商測試及本機模型探測。雲端模型探測與訂閱檢查需要 **Full**。
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from urllib.parse import urlsplit
 
@@ -59,11 +60,32 @@ CONTENT_SECURITY_POLICY = "; ".join(
 )
 
 
-def _harden(response: Response, *, api: bool) -> Response:
+# The HTML case report shown inside the Reports screen. Its sections are
+# capture-derived and attacker-influenced, so the document gets a stricter
+# policy than the workbench: no script and no network at all, a sandboxed
+# opaque origin, and framing only by this workbench. Inline styles and the
+# data: logo are its only allowances. The parent page frames it with
+# sandbox="" as well; the workbench policy (frame-src via default-src 'self')
+# also blocks the frame from navigating to another origin.
+REPORT_DOCUMENT_POLICY = "; ".join(
+    (
+        "default-src 'none'",
+        "style-src 'unsafe-inline'",
+        "img-src data:",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'self'",
+        "sandbox",
+    )
+)
+_REPORT_DOCUMENT_PATH = re.compile(r"/api/ui/cases/[^/]+/report\.html")
+
+
+def _harden(response: Response, *, api: bool, report_document: bool = False) -> Response:
     """Attach the browser-hardening headers to any response this app sends."""
-    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    response.headers["Content-Security-Policy"] = REPORT_DOCUMENT_POLICY if report_document else CONTENT_SECURITY_POLICY
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN" if report_document else "DENY"
     response.headers["Referrer-Policy"] = "same-origin"
     if api:
         response.headers["Cache-Control"] = "no-store"
@@ -175,4 +197,10 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
             logger.exception("Unhandled error in %s %s", request.method, request.url.path)
             failure = JSONResponse({"detail": "internal_server_error"}, status_code=500)
             return _harden(failure, api=True)  # an error page is never cacheable
-        return _harden(response, api=api)
+        report_document = (
+            response.status_code == 200
+            and request.method in {"GET", "HEAD"}
+            and _REPORT_DOCUMENT_PATH.fullmatch(path) is not None
+            and response.headers.get("content-type", "").startswith("text/html")
+        )
+        return _harden(response, api=api, report_document=report_document)

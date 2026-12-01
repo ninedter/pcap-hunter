@@ -434,6 +434,45 @@ class TestFullPDFGeneration:
         # YARA match rendering
         assert "CobaltStrike_Beacon" in html
 
+    def test_html_document_carries_the_pdf_sections_with_screen_styles(
+        self,
+        realistic_features,
+        realistic_correlations,
+        realistic_beacon_df,
+        realistic_osint,
+        realistic_dns_analysis,
+        realistic_tls_analysis,
+        realistic_yara_results,
+        realistic_geoip_data,
+    ):
+        """The on-screen HTML report renders the same sections as the PDF body, without script."""
+        gen = PDFReportGenerator(ReportConfig(title='Case <script>alert("t")</script>'))
+        inputs = {
+            "report_md": "# Findings\n\nBeacon <script>alert(1)</script> observed.",
+            "features": realistic_features,
+            "osint": realistic_osint,
+            "yara_results": realistic_yara_results,
+            "dns_analysis": realistic_dns_analysis,
+            "tls_analysis": realistic_tls_analysis,
+            "case_info": None,
+            "beacon_df": realistic_beacon_df,
+            "correlations": realistic_correlations,
+            "geoip_data": realistic_geoip_data,
+        }
+
+        document = gen.render_html_document(**inputs)
+        pdf_html = gen._build_html(**inputs)
+
+        section_ids = re.findall(r'<section id="([^"]+)"', pdf_html)
+        assert section_ids
+        assert re.findall(r'<section id="([^"]+)"', document) == section_ids
+        assert "<script" not in document.lower()
+        assert "<title>Case &lt;script&gt;" in document
+        head = document.split("</head>", 1)[0]
+        assert '<meta name="viewport"' in head
+        assert "@page" in head and "@media screen" in head
+        assert "<svg " in document
+
     def test_pdf_without_charts_still_works(self, realistic_features):
         """include_charts=False skips the section cleanly."""
         gen = PDFReportGenerator(ReportConfig(include_charts=False))

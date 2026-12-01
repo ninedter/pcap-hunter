@@ -14,7 +14,7 @@ import tempfile
 from itertools import islice
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from app.api.deps import get_repo, require_full_scope
 from app.api.queue import cancel_queued_job
@@ -85,6 +85,82 @@ def _findings_cache_key(analysis) -> str | None:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+def _no_analysis_error() -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail={
+            "code": "report_no_analysis",
+            "title": "Not Found",
+            "detail": "Case has no persisted analysis to render.",
+        },
+    )
+
+
+def _report_inputs(case_id: str, latest) -> dict:
+    """Collect the saved analysis inputs that both the PDF and the HTML report render."""
+    import pandas as pd
+
+    beacon_records = (
+        (latest.features or {}).get("beacon_records") or (latest.session_artifacts or {}).get("beacon_records") or []
+    )
+    beacon_df = None
+    if beacon_records:
+        try:
+            beacon_df = pd.DataFrame.from_records(beacon_records)
+        except Exception as exc:
+            logger.warning("Malformed beacon_records for case %s; omitting beacon table: %s", case_id, exc)
+    geoip_data = []
+    try:
+        from app.pipeline.geoip import GeoIP
+
+        for ip in _public_report_ips(latest):
+            location = GeoIP.lookup(ip)
+            if location:
+                geoip_data.append(location)
+    except Exception as exc:
+        logger.warning("GeoIP lookup for case %s report failed: %s", case_id, exc)
+    return {
+        "report_md": latest.report or "",
+        "cited_report": (latest.session_artifacts or {}).get("llm_report"),
+        "features": latest.features or {},
+        "osint": latest.osint or None,
+        "yara_results": latest.yara_results,
+        "dns_analysis": latest.dns_analysis,
+        "tls_analysis": latest.tls_analysis,
+        "beacon_df": beacon_df,
+        "correlations": latest.correlations or None,
+        "geoip_data": geoip_data or None,
+        "attack_timeline": latest.attack_timeline or None,
+    }
+
+
+def build_case_report_html(case_id: str, repo) -> HTMLResponse:
+    """Render the latest analysis report as a standalone HTML page with the PDF's sections."""
+    case = repo.get_case(case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="case_not_found")
+    latest = max(case.analyses, key=lambda a: a.sort_timestamp) if case.analyses else None
+    if latest is None:
+        raise _no_analysis_error()
+
+    from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
+
+    generator = PDFReportGenerator(ReportConfig(title=f"PCAP Analysis Report — {case.title}"))
+    try:
+        document = generator.render_html_document(**_report_inputs(case_id, latest))
+    except Exception:
+        logger.exception("HTML report render failed for case %s", case_id)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "report_render_failed",
+                "title": "Internal Server Error",
+                "detail": "Report render failed.",
+            },
+        ) from None
+    return HTMLResponse(document)
+
+
 def build_case_report_response(case_id: str, repo) -> FileResponse:
     """Build or return the cached PDF for any trusted local/API caller."""
     case = repo.get_case(case_id)
@@ -106,14 +182,7 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
         if latest is None:
             # No analysis to render. A pre-existing cached file (orphaned by
             # analysis deletion) still serves above via cache_fresh.
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "code": "report_no_analysis",
-                    "title": "Not Found",
-                    "detail": "Case has no persisted analysis to render.",
-                },
-            )
+            raise _no_analysis_error()
 
         # Lazy import — keeps the weasyprint stack off the API boot path (cold path only).
         from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
@@ -128,42 +197,7 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
                     "detail": "PDF rendering libraries (weasyprint/pango) are not installed on this host.",
                 },
             )
-        import pandas as pd
-
-        beacon_records = (
-            (latest.features or {}).get("beacon_records")
-            or (latest.session_artifacts or {}).get("beacon_records")
-            or []
-        )
-        beacon_df = None
-        if beacon_records:
-            try:
-                beacon_df = pd.DataFrame.from_records(beacon_records)
-            except Exception as exc:
-                logger.warning("Malformed beacon_records for case %s; omitting beacon table: %s", case_id, exc)
-        geoip_data = []
-        try:
-            from app.pipeline.geoip import GeoIP
-
-            for ip in _public_report_ips(latest):
-                location = GeoIP.lookup(ip)
-                if location:
-                    geoip_data.append(location)
-        except Exception as exc:
-            logger.warning("GeoIP lookup for case %s report failed: %s", case_id, exc)
-        report = generator.generate(
-            report_md=latest.report or "",
-            cited_report=(latest.session_artifacts or {}).get("llm_report"),
-            features=latest.features or {},
-            osint=latest.osint or None,
-            yara_results=latest.yara_results,
-            dns_analysis=latest.dns_analysis,
-            tls_analysis=latest.tls_analysis,
-            beacon_df=beacon_df,
-            correlations=latest.correlations or None,
-            geoip_data=geoip_data or None,
-            attack_timeline=latest.attack_timeline or None,
-        )
+        report = generator.generate(**_report_inputs(case_id, latest))
         if report is None:
             raise HTTPException(
                 status_code=500,

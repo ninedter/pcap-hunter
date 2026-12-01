@@ -155,3 +155,68 @@ def test_built_shell_needs_nothing_the_policy_forbids(shell):
     for url in re.findall(r"""(?:src|href)=["']([^"']+)["']""", html):
         assert url.startswith("/") and not url.startswith("//"), f"non same-origin asset: {url}"
     assert not re.search(r"\son[a-z]+\s*=", html), "inline event handlers would be blocked"
+
+
+def test_html_report_gets_a_sandboxed_script_free_policy(workbench):
+    """The on-screen report is capture-derived: no script, no network, opaque origin, framed only here."""
+    from app.database.models import Analysis, Case
+    from app.web.security import REPORT_DOCUMENT_POLICY
+
+    client, repo = workbench
+    case_id = repo.create_case(Case(id="htmlcase", title='Case <script>alert("t")</script>'))
+    repo.save_analysis(
+        Analysis(
+            case_id=case_id,
+            pcap_path="capture.pcap",
+            report="## Summary\n\nBeacon <script>alert(1)</script> observed.",
+            features={"flows": [], "artifacts": {"ips": []}},
+        )
+    )
+
+    response = client.get(f"/api/ui/cases/{case_id}/report.html")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["content-security-policy"] == REPORT_DOCUMENT_POLICY
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+    directives = _directives(REPORT_DOCUMENT_POLICY)
+    assert directives["default-src"] == ["'none'"]
+    assert "script-src" not in directives and "connect-src" not in directives
+    assert directives["sandbox"] == []
+    assert directives["frame-ancestors"] == ["'self'"]
+    assert directives["img-src"] == ["data:"]
+    body = response.text
+    assert "<script" not in body.lower()
+    assert 'id="summary"' in body
+    assert "@media screen" in body
+
+
+def test_html_report_errors_keep_the_workbench_policy(workbench):
+    from app.database.models import Case
+
+    client, repo = workbench
+    repo.create_case(Case(id="emptycase", title="t"))
+    for path in ("/api/ui/cases/missing/report.html", "/api/ui/cases/emptycase/report.html"):
+        response = client.get(path)
+        assert response.status_code == 404
+        assert response.headers["content-security-policy"] == EXPECTED_POLICY
+        assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_only_the_report_route_is_frameable():
+    app = FastAPI()
+    app.add_middleware(LocalWorkbenchMiddleware)
+
+    @app.get("/api/ui/cases/{case_id}/notes.html")
+    def lookalike(case_id: str):
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse("<p>x</p>")
+
+    client = TestClient(app, base_url="http://127.0.0.1:8501")
+    response = client.get("/api/ui/cases/a/notes.html")
+    assert response.status_code == 200
+    assert response.headers["content-security-policy"] == EXPECTED_POLICY
+    assert response.headers["x-frame-options"] == "DENY"

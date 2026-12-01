@@ -9,12 +9,12 @@ import { CaptureMetricCards, CaptureScope, EndpointRanking } from "../../compone
 import { ProtocolByteDistribution } from "../../components/ProtocolByteDistribution.jsx";
 import { TrafficOverview } from "../../components/TrafficOverview.jsx";
 
-export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab }) {
+export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initialIp = "" }) {
   const [filterMode, setFilterMode] = useState(() => (
-    window.history.state?.trafficIp ? "ip" : window.history.state?.trafficProtocol ? "protocol" : "all"
+    initialIp || window.history.state?.trafficIp ? "ip" : window.history.state?.trafficProtocol ? "protocol" : "all"
   ));
-  const [ipQuery, setIpQuery] = useState(() => window.history.state?.trafficIp || "");
-  const [protocol, setProtocol] = useState(() => window.history.state?.trafficProtocol || "All");
+  const [ipQuery, setIpQuery] = useState(() => initialIp || window.history.state?.trafficIp || "");
+  const [protocol, setProtocol] = useState(() => (initialIp ? "All" : window.history.state?.trafficProtocol || "All"));
   const [timeBucket, setTimeBucket] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -75,6 +75,25 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab }) {
 
   return (
     <div className="workspace-stack">
+      <TrafficOverview
+        expanded
+        data={data}
+        activeProtocol={protocol}
+        activeTime={timeBucket}
+        onProtocolSelect={selectProtocol}
+        onTimeSelect={(value) => {
+          if (!value) return clearFilters();
+          setTimeBucket(value);
+          setIpQuery("");
+          setProtocol("All");
+          setFrom("");
+          setTo("");
+          setFilterMode("time");
+        }}
+        onClearFilters={clearFilters}
+        filterTarget="workspace"
+        contextMode="workspace"
+      />
       <CaptureScope summary={data.capture_summary} replay={data.traffic_replay} />
       <CaptureMetricCards
         replayScope={{
@@ -154,25 +173,6 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab }) {
         replay={data.traffic_replay}
         filters={replayFilters}
         onFilterChange={({ protocol: value }) => value !== undefined && selectProtocol(value || "All")}
-      />
-      <TrafficOverview
-        expanded
-        data={data}
-        activeProtocol={protocol}
-        activeTime={timeBucket}
-        onProtocolSelect={selectProtocol}
-        onTimeSelect={(value) => {
-          if (!value) return clearFilters();
-          setTimeBucket(value);
-          setIpQuery("");
-          setProtocol("All");
-          setFrom("");
-          setTo("");
-          setFilterMode("time");
-        }}
-        onClearFilters={clearFilters}
-        filterTarget="workspace"
-        contextMode="workspace"
       />
       <EndpointRanking
         endpoints={scopedReplay.endpoint_ranking}

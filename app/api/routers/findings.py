@@ -8,6 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.analysis.process_correlation import correlate_finding_processes
 from app.api.deps import get_repo, require_full_scope
 from app.contracts.ui import UiFindingsResponse, UiSuppressionCreated
 
@@ -24,20 +25,21 @@ class SuppressionRequest(BaseModel):
     expires_at: datetime | None = None
 
 
-def finding_payload(repo, analysis_id: str, suppressed: bool | None = None) -> dict:
+def finding_payload(repo, analysis_id: str, suppressed: bool | None = None, *, include_processes: bool = False) -> dict:
     """Read current dispositions without mutating the saved verdict blob."""
     analysis = repo.get_analysis(analysis_id)
     if analysis is None:
         raise HTTPException(status_code=404, detail="analysis_not_found")
-    findings = [
-        finding.to_dict() for finding in analysis.findings if suppressed is None or finding.suppressed == suppressed
-    ]
-    return {
+    findings = [f for f in analysis.findings if suppressed is None or f.suppressed == suppressed]
+    payload = {
         "analysis_id": analysis.id,
-        "findings": findings,
+        "findings": [f.to_dict() for f in findings],
         "detector_versions": analysis.detector_versions,
         "detection_profile_hash": analysis.detection_profile_hash,
     }
+    if include_processes:
+        payload["process_correlations"] = correlate_finding_processes(analysis.features or {}, findings)
+    return payload
 
 
 def create_suppression(repo, analysis_id: str, finding_id: str, body: SuppressionRequest, actor: str) -> dict:

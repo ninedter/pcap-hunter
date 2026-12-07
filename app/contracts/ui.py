@@ -477,6 +477,33 @@ class UiFindingsResponse(UiModel):
     detection_profile_hash: str | None
 
 
+class FindingProcessSupport(UiModel):
+    finding_id: str
+    frames: list[int]
+    shared_frames: list[int]
+    sampled: bool
+
+
+class FindingProcessLink(UiModel):
+    name: str | None
+    pid: int
+    start_time: str
+    section: int
+    interface: int
+    left: FindingProcessSupport
+    right: FindingProcessSupport
+
+
+class FindingProcessLinks(UiModel):
+    links: list[FindingProcessLink]
+    limited: bool
+    legacy_observations: bool
+
+
+class UiWorkbenchFindingsResponse(UiFindingsResponse):
+    process_correlations: FindingProcessLinks | None = None
+
+
 class UiSuppressionCreated(UiModel):
     id: int
     scope: str
@@ -671,6 +698,7 @@ class FlowProcess(UiModel):
     interface: int | None
     count: int
     frames: list[int]
+    single_frames: list[int] | None = None
 
 
 class FlowRecord(UiModel):

@@ -92,8 +92,15 @@ def _record_packet(packet: ET.Element, targets: dict[int, dict | None], summary:
             candidates.add(_candidate(tree, DARWIN, ".pid", ".pname", "darwin"))
             candidates.add(_candidate(tree, DARWIN, ".epid", ".epname", "darwin_effective"))
     identities = {c for c in candidates if c is not None}
-    if frame.find(".//field[@name='frame.process.too_many']") is not None:
+    overflow = frame.find(".//field[@name='frame.process.too_many']") is not None
+    if overflow:
         summary["partial"] = True
+    # Certify individual frames before the per-flow and per-process retention caps.
+    single_native = (
+        not overflow
+        and len(frame.findall(f"field[@name='{NATIVE}']")) == 1
+        and frame.find(f"field[@name='{DARWIN}']") is None
+    )
     if identities:
         summary["identified_frames"] += 1
     if len(identities) > 1:
@@ -109,11 +116,13 @@ def _record_packet(packet: ET.Element, targets: dict[int, dict | None], summary:
                 summary["partial"] = True
                 flow["processes_truncated"] = True
                 continue
-            row = {**identity, "count": 0, "frames": []}
+            row = {**identity, "count": 0, "frames": [], "single_frames": []}
             rows.append(row)
         row["count"] += 1
         if len(row["frames"]) < MAX_PROCESS_FRAMES:
             row["frames"].append(number)
+            if single_native:
+                row["single_frames"].append(number)
 
 
 def read_processes(

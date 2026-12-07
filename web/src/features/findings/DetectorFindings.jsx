@@ -1,5 +1,5 @@
 // @ts-check
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "../../privacy.js";
 import { lineageQueryFromRecord } from "../../lib/lineage.js";
 import { responseJson } from "../../workbench.js";
@@ -7,9 +7,11 @@ import { LineageDialog } from "../investigate/LineageDialog.jsx";
 import { findingPath } from "./dispositions.js";
 import { SEVERITY_COLORS, normalizeSeverity, summarizeFindings } from "./findingsSummary.js";
 import { SuppressionDialog } from "./SuppressionDialog.jsx";
+import { FindingProcessEvidence } from "./FindingProcessEvidence.jsx";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiFinding"]} Finding */
-/** @typedef {import("../../generated/ui-api").components["schemas"]["UiFindingsResponse"]} FindingsResponse */
+/** @typedef {import("../../generated/ui-api").components["schemas"]["UiWorkbenchFindingsResponse"]} FindingsResponse */
+/** @typedef {import("../../generated/ui-api").components["schemas"]["FindingProcessLink"]} ProcessLink */
 
 export function DetectorFindings({ analysisId }) {
   const headingId = useId();
@@ -19,7 +21,9 @@ export function DetectorFindings({ analysisId }) {
   const [severityFilter, setSeverityFilter] = useState("");
   const [detectorFilter, setDetectorFilter] = useState("");
   const [selected, setSelected] = useState(/** @type {Finding | null} */ (null));
-  const [lineage, setLineage] = useState(/** @type {Finding | null} */ (null));
+  const [lineage, setLineage] = useState(/** @type {Finding | {lineage: {frames: number[]}} | null} */ (null));
+  const [processes, setProcesses] = useState(/** @type {FindingsResponse["process_correlations"]} */ (null));
+  const [expanded, setExpanded] = useState("");
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -30,10 +34,14 @@ export function DetectorFindings({ analysisId }) {
     const controller = new AbortController();
     setLoading(true);
     setError("");
-    fetch(findingPath(analysisId), { cache: "no-store", signal: controller.signal })
+    const path = findingPath(analysisId) + (privateView ? "" : "?include_processes=true");
+    fetch(path, { cache: "no-store", signal: controller.signal })
       .then(responseJson)
       .then((/** @type {FindingsResponse} */ payload) => {
-        if (!controller.signal.aborted) setFindings(payload.findings);
+        if (!controller.signal.aborted) {
+          setFindings(payload.findings);
+          setProcesses(privateView ? null : payload.process_correlations);
+        }
       })
       .catch(() => {
         if (!controller.signal.aborted) setError("Could not load detector findings.");
@@ -42,7 +50,27 @@ export function DetectorFindings({ analysisId }) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [analysisId, revision]);
+  }, [analysisId, revision, privateView]);
+
+  const linksByFinding = useMemo(() => {
+    const index = /** @type {Map<string, ProcessLink[]>} */ (new Map());
+    for (const link of processes?.links || []) {
+      for (const id of [link.left.finding_id, link.right.finding_id]) {
+        if (!index.has(id)) index.set(id, []);
+        index.get(id).push(link);
+      }
+    }
+    return index;
+  }, [processes]);
+  const byId = useMemo(() => new Map(findings.map(f => [f.id, f])), [findings]);
+
+  function openRelated(target) {
+    if (filter !== "all" && target.suppressed !== (filter === "suppressed")) setFilter("all");
+    if (severityFilter !== normalizeSeverity(target.severity)) setSeverityFilter("");
+    if (detectorFilter !== target.detector) setDetectorFilter("");
+    setExpanded(target.id);
+    requestAnimationFrame(() => document.getElementById(`process-evidence-${target.id}`)?.focus());
+  }
 
   async function save(body) {
     await responseJson(await fetch(findingPath(analysisId, selected.id), {
@@ -79,6 +107,8 @@ export function DetectorFindings({ analysisId }) {
         </label>
       </div>
       <div role="status">{notice}</div>
+      {!privateView && processes?.legacy_observations && <p>Reanalyze the original capture to check process links for older packet observations.</p>}
+      {!privateView && processes?.limited && <p>Process links are limited for this analysis. Additional pairs may exist.</p>}
       {loading && <p>Loading findings…</p>}
       {error && (
         <div className="error-notice" role="alert">
@@ -151,6 +181,10 @@ export function DetectorFindings({ analysisId }) {
               <h3>{item.title}</h3>
               <p className="detector-finding-meta">{item.severity} · {item.detector}</p>
               <p>{item.summary}</p>
+              {!privateView && linksByFinding.has(item.id) && <FindingProcessEvidence
+                id={item.id} links={linksByFinding.get(item.id)} byId={byId} expanded={expanded === item.id}
+                onToggle={() => setExpanded(expanded === item.id ? "" : item.id)} onRelated={openRelated}
+                onFrames={frames => setLineage({ lineage: { frames } })} />}
               {item.suppressed && (
                 <p><strong>Suppressed</strong>{item.suppression_reason && (privateView ? " · Reason hidden in privacy view" : ` · ${item.suppression_reason}`)}</p>
               )}

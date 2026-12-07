@@ -616,6 +616,41 @@ export interface components {
             /** Value */
             value: string;
         };
+        /** FindingProcessLink */
+        FindingProcessLink: {
+            /** Interface */
+            interface: number;
+            left: components["schemas"]["FindingProcessSupport"];
+            /** Name */
+            name: string | null;
+            /** Pid */
+            pid: number;
+            right: components["schemas"]["FindingProcessSupport"];
+            /** Section */
+            section: number;
+            /** Start Time */
+            start_time: string;
+        };
+        /** FindingProcessLinks */
+        FindingProcessLinks: {
+            /** Legacy Observations */
+            legacy_observations: boolean;
+            /** Limited */
+            limited: boolean;
+            /** Links */
+            links: components["schemas"]["FindingProcessLink"][];
+        };
+        /** FindingProcessSupport */
+        FindingProcessSupport: {
+            /** Finding Id */
+            finding_id: string;
+            /** Frames */
+            frames: number[];
+            /** Sampled */
+            sampled: boolean;
+            /** Shared Frames */
+            shared_frames: number[];
+        };
         /**
          * FlowLineage
          * @description Packet lineage that is available on newer saved flows.
@@ -668,6 +703,8 @@ export interface components {
             role: "native" | "darwin" | "darwin_effective";
             /** Section */
             section: number | null;
+            /** Single Frames */
+            single_frames?: number[] | null;
             /** Start Time */
             start_time: string | null;
         };
@@ -1269,19 +1306,6 @@ export interface components {
             /** Title */
             title: string;
         };
-        /** UiFindingsResponse */
-        UiFindingsResponse: {
-            /** Analysis Id */
-            analysis_id: string;
-            /** Detection Profile Hash */
-            detection_profile_hash: string | null;
-            /** Detector Versions */
-            detector_versions: {
-                [key: string]: string;
-            };
-            /** Findings */
-            findings: components["schemas"]["UiFinding"][];
-        };
         /** UiGeoLocation */
         UiGeoLocation: {
             /** Latitude */
@@ -1865,6 +1889,20 @@ export interface components {
             /** Target */
             target: string;
         };
+        /** UiWorkbenchFindingsResponse */
+        UiWorkbenchFindingsResponse: {
+            /** Analysis Id */
+            analysis_id: string;
+            /** Detection Profile Hash */
+            detection_profile_hash: string | null;
+            /** Detector Versions */
+            detector_versions: {
+                [key: string]: string;
+            };
+            /** Findings */
+            findings: components["schemas"]["UiFinding"][];
+            process_correlations?: components["schemas"]["FindingProcessLinks"] | null;
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -2038,6 +2076,7 @@ export interface operations {
         parameters: {
             query?: {
                 suppressed?: boolean | null;
+                include_processes?: boolean;
             };
             header?: never;
             path: {
@@ -2053,7 +2092,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UiFindingsResponse"];
+                    "application/json": components["schemas"]["UiWorkbenchFindingsResponse"];
                 };
             };
             /** @description Validation Error */

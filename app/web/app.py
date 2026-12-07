@@ -47,7 +47,6 @@ from app.contracts.blobs import normalize_json
 from app.contracts.ui import (
     UiBootstrapResponse,
     UiCaseDetail,
-    UiFindingsResponse,
     UiGeoLocation,
     UiIdResponse,
     UiItemsResponse,
@@ -61,6 +60,7 @@ from app.contracts.ui import (
     UiSubscriptionStatus,
     UiSuppressionCreated,
     UiWhoisResponse,
+    UiWorkbenchFindingsResponse,
 )
 from app.database.models import Case, CaseStatus, Severity
 from app.llm import subscription
@@ -571,9 +571,15 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="case_not_found")
         return case.to_dict()
 
-    @app.get("/api/ui/analyses/{analysis_id}/findings", response_model=UiFindingsResponse)
-    def analysis_findings(analysis_id: str, suppressed: bool | None = None) -> dict[str, Any]:
-        return finding_payload(get_repo(), analysis_id, suppressed)
+    @app.get(
+        "/api/ui/analyses/{analysis_id}/findings",
+        response_model=UiWorkbenchFindingsResponse,
+        response_model_exclude_unset=True,
+    )
+    def analysis_findings(
+        analysis_id: str, suppressed: bool | None = None, include_processes: bool = False
+    ) -> dict[str, Any]:
+        return finding_payload(get_repo(), analysis_id, suppressed, include_processes=include_processes)
 
     @app.post(
         "/api/ui/analyses/{analysis_id}/findings/{finding_id}/suppress",

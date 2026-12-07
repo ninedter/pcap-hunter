@@ -135,6 +135,7 @@ _PROCESS = _row(
         "interface": _nullable(_uint),
         "count": _frame,
         "frames": _array(_frame, MAX_PROCESS_FRAMES),
+        "single_frames": _array(_frame, MAX_PROCESS_FRAMES),
     },
     "role pid name start_time section interface count frames",
 )
@@ -399,6 +400,7 @@ class EvidenceValidator:
                     and (p["pid"] or p["name"])
                     and 0 < len(p["frames"]) <= p["count"]
                     and p["frames"] == sorted(set(p["frames"]))
+                    and set(p.get("single_frames", ())).issubset(p["frames"])
                     and all(
                         row.get("frame_min", 1) <= frame <= row.get("frame_max", 2**32 - 1) for frame in p["frames"]
                     )

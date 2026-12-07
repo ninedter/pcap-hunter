@@ -2486,6 +2486,8 @@ button.table-row:hover { background: #f8fafc; }
 .detector-finding > div { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
 .detector-finding p { margin: 4px 0 0; }
 .detector-finding-meta { color: var(--muted); }
+.finding-process-evidence { margin-top: 6px; }
+.process-finding-pair { margin-top: 8px; padding-left: 10px; border-left: 2px solid var(--line); }
 .finding-disposition-form { display: grid; gap: 14px; }
 .finding-disposition-form label { display: grid; gap: 6px; font-weight: 700; }
 .finding-disposition-form input,

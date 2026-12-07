@@ -13,7 +13,7 @@ from pathlib import Path
 from app import config as C
 from app.contracts.analysis import Ja3Evidence
 from app.contracts.perf import attach_perf
-from app.pipeline.process_info import MAX_FLOW_PROCESSES
+from app.pipeline.process_info import MAX_FLOW_PROCESSES, MAX_PROCESS_FRAMES
 from app.pipeline.progress import Progress, ProgressEvent
 from app.services.capture_schema import MAX_EVIDENCE_REFS, MAX_STRING, EvidenceValidator, _number, _uint
 from app.services.job_container import read_job_result
@@ -139,6 +139,7 @@ def preflight_result(raw: bytes, limits: TransferLimits = DEFAULT_LIMITS, *, ret
     section_limits = _ARRAY_LIMITS | {
         "flows": limits.flow_rows,
         "processes": MAX_FLOW_PROCESSES,
+        "single_frames": MAX_PROCESS_FRAMES,
         "pkt_times": limits.samples_per_flow,
         "pkt_lens": limits.samples_per_flow,
         "frames": limits.samples_per_flow,

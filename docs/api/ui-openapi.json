@@ -302,6 +302,117 @@
         "title": "EvidenceRecord",
         "type": "object"
       },
+      "FindingProcessLink": {
+        "additionalProperties": false,
+        "properties": {
+          "interface": {
+            "title": "Interface",
+            "type": "integer"
+          },
+          "left": {
+            "$ref": "#/components/schemas/FindingProcessSupport"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "pid": {
+            "title": "Pid",
+            "type": "integer"
+          },
+          "right": {
+            "$ref": "#/components/schemas/FindingProcessSupport"
+          },
+          "section": {
+            "title": "Section",
+            "type": "integer"
+          },
+          "start_time": {
+            "title": "Start Time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "pid",
+          "start_time",
+          "section",
+          "interface",
+          "left",
+          "right"
+        ],
+        "title": "FindingProcessLink",
+        "type": "object"
+      },
+      "FindingProcessLinks": {
+        "additionalProperties": false,
+        "properties": {
+          "legacy_observations": {
+            "title": "Legacy Observations",
+            "type": "boolean"
+          },
+          "limited": {
+            "title": "Limited",
+            "type": "boolean"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/FindingProcessLink"
+            },
+            "title": "Links",
+            "type": "array"
+          }
+        },
+        "required": [
+          "links",
+          "limited",
+          "legacy_observations"
+        ],
+        "title": "FindingProcessLinks",
+        "type": "object"
+      },
+      "FindingProcessSupport": {
+        "additionalProperties": false,
+        "properties": {
+          "finding_id": {
+            "title": "Finding Id",
+            "type": "string"
+          },
+          "frames": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Frames",
+            "type": "array"
+          },
+          "sampled": {
+            "title": "Sampled",
+            "type": "boolean"
+          },
+          "shared_frames": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Shared Frames",
+            "type": "array"
+          }
+        },
+        "required": [
+          "finding_id",
+          "frames",
+          "shared_frames",
+          "sampled"
+        ],
+        "title": "FindingProcessSupport",
+        "type": "object"
+      },
       "FlowLineage": {
         "additionalProperties": false,
         "description": "Packet lineage that is available on newer saved flows.\n\n``frames`` is a sample when ``frames_sampled`` is true. ``frames_cap`` is the\nmaximum stored sample. ``transport`` is the L4 protocol; ``FlowRecord.proto``\nstays the highest layer.",
@@ -453,6 +564,20 @@
               }
             ],
             "title": "Section"
+          },
+          "single_frames": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Single Frames"
           },
           "start_time": {
             "anyOf": [
@@ -2523,48 +2648,6 @@
         "title": "UiFinding",
         "type": "object"
       },
-      "UiFindingsResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "analysis_id": {
-            "title": "Analysis Id",
-            "type": "string"
-          },
-          "detection_profile_hash": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Detection Profile Hash"
-          },
-          "detector_versions": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "title": "Detector Versions",
-            "type": "object"
-          },
-          "findings": {
-            "items": {
-              "$ref": "#/components/schemas/UiFinding"
-            },
-            "title": "Findings",
-            "type": "array"
-          }
-        },
-        "required": [
-          "analysis_id",
-          "findings",
-          "detector_versions",
-          "detection_profile_hash"
-        ],
-        "title": "UiFindingsResponse",
-        "type": "object"
-      },
       "UiGeoLocation": {
         "additionalProperties": false,
         "properties": {
@@ -4255,6 +4338,58 @@
         "title": "UiWhoisResponse",
         "type": "object"
       },
+      "UiWorkbenchFindingsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "analysis_id": {
+            "title": "Analysis Id",
+            "type": "string"
+          },
+          "detection_profile_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detection Profile Hash"
+          },
+          "detector_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Detector Versions",
+            "type": "object"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/UiFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "process_correlations": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FindingProcessLinks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "analysis_id",
+          "findings",
+          "detector_versions",
+          "detection_profile_hash"
+        ],
+        "title": "UiWorkbenchFindingsResponse",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -4529,6 +4664,16 @@
               ],
               "title": "Suppressed"
             }
+          },
+          {
+            "in": "query",
+            "name": "include_processes",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Processes",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -4536,7 +4681,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UiFindingsResponse"
+                  "$ref": "#/components/schemas/UiWorkbenchFindingsResponse"
                 }
               }
             },

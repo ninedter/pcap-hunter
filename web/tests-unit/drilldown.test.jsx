@@ -109,7 +109,7 @@ describe("findings chart", () => {
       { id: "f2", title: "Second beacon", detector: "beacon", severity: "high", summary: "Periodic callbacks" },
       { id: "f3", title: "Odd DNS", detector: "dns", severity: "low", summary: "Long labels" },
     ];
-    const { user } = await renderWorkbench(completedAnalysis(), ({ url }) => (url.endsWith("/findings") ? jsonResponse({ findings }) : undefined));
+    const { user } = await renderWorkbench(completedAnalysis(), ({ url }) => (url.endsWith("/findings?include_processes=true") ? jsonResponse({ findings }) : undefined));
     await user.click(screen.getByRole("button", { name: "Findings" }));
 
     const severity = await screen.findByRole("list", { name: "Filter findings by severity" });

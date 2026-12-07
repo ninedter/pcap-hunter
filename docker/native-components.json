@@ -24,9 +24,9 @@
     },
     {
       "name": "tshark",
-      "version": "4.6.9",
-      "source": "https://www.wireshark.org/download/src/all-versions/wireshark-4.6.9.tar.xz",
-      "sha256": "d062d416a1ab3a49975aafe3a671c882dde0562ccd71b078808ceb59d465fc0f",
+      "version": "5.0.0",
+      "source": "https://www.wireshark.org/download/src/all-versions/wireshark-5.0.0.tar.xz",
+      "sha256": "59d896be406d75f1d2e43d461f9804ffcba6218242a8a1fd4bb2cfda3f1e2b8a",
       "license": "GPL-2.0-or-later"
     }
   ]

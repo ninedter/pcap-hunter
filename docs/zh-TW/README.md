@@ -562,7 +562,7 @@ make verify     # 格式檢查 + lint + 完整測試套件
 
 ### 容器安全維護
 
-執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node 建置階段，這些作業系統不會被複製進執行階段。TShark 4.6.9 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
+執行階段使用公開 Wolfi 套件庫的已簽署套件。Debian 只用於隔離的 Node 建置階段，這些作業系統不會被複製進執行階段。TShark 5.0.0 與 Zeek 9.0.1 LTS 是從以校驗碼固定的上游原始碼編譯而成。原生元件的版本、原始碼網址與雜湊記錄在 [`docker/native-components.json`](../../docker/native-components.json)。
 
 映像檔建置時會以 `docker/verify_runtime.py` 檢查 TShark 是否連結至已修補的系統 XML 函式庫、元件最低版本，以及已移除的套件家族。執行階段的 Python／測試／建置相依套件各有獨立的雜湊鎖定檔。編譯器與測試相依套件不會進入執行階段。
 

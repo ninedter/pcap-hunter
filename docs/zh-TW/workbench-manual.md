@@ -50,6 +50,12 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 - **格式驗證與失敗回滾：** 系統會檢查每個檔案的 `.pcap`／`.pcapng` magic bytes；若串流寫入、大小或數量驗證、magic bytes 檢查或排入佇列失敗，該批次已建立的檔案會一併刪除，暫時建立的案件也會移除。加入多個檔案時，系統會建立一個批次案件，並為每個檔案建立工作；如果部分工作失敗，只有已完成的工作會提供結果。
 - **容器內路徑：** 也可以輸入**容器內路徑**並選取 **Add path**。在標準 Docker 設定中，請把擷取檔放在主機掛載的 `./data` 目錄下，然後使用其 `/app/data/...` 路徑；伺服器只接受允許的擷取目錄內、可讀取的 PCAP/PCAPNG 檔案。上傳檔案與容器路徑必須分批提交。未掛載到容器的主機路徑無法直接使用。
 
+### 查看擷取主機的程序名稱
+
+在 Windows、Linux 或 macOS 端點上執行 Wireshark 5 的 `dumpcap -D` 列出介面，將 `dumpcap -i 1 --process-info=basic -w endpoint.pcapng` 中的 1 換成所選的介面編號後開始擷取。上傳檔案並啟用封包解析，開啟 **Investigate → Raw data**，選取流量紀錄後，即可在 **Processes on capture host** 查看程序名稱與 PID。按下 **View frames** 可查看該程序對應的封包。
+
+同一個封包可能對應多個程序。權限不足或連線時間過短，都可能使部分封包缺少程序資訊。舊版 macOS 的 Darwin 程序註記也受支援。一般 PCAP 無法還原未記錄的程序名稱。下載佐證封包時，系統會移除 PCAPNG 的程序中繼資料，保留原始上傳檔。
+
 ## 設定並執行分析
 
 **Run setup** 摘要列出已保存的分析設定、對外連線政策、執行與略過的階段、OSINT 數量上限與自動儲存方式。要修改預設設定，先選取 **Edit settings**，並在開始分析前選取 **Save changes**。**Generate AI threat report** 只控制這次提交是否產生選用的文字報告。

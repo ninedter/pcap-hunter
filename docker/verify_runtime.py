@@ -97,7 +97,7 @@ def verify():
     require(tuple(map(int, tiff.split("."))) >= (4, 7, 2), f"Old bundled TIFF library: {tiff}")
     tools = {}
     linkage = {}
-    for name, minimum in {"tshark": (4, 6, 9), "zeek": (9, 0, 1)}.items():
+    for name, minimum in {"tshark": (5, 0, 0), "zeek": (9, 0, 1)}.items():
         executable = shutil.which(name)
         require(executable is not None, f"Missing runtime parser: {name}")
         linkage[name] = linkage_output(executable)
@@ -105,6 +105,13 @@ def verify():
         version = tuple(map(int, re.search(r"\b(\d+)\.(\d+)\.(\d+)", text).groups()))
         require(version >= minimum, f"Old {name}: {version}")
         tools[name] = ".".join(map(str, version))
+    fields = subprocess.check_output(["tshark", "-G", "fields,frame."], text=True, timeout=20)
+    process_fields = {line.split("\t")[0] for line in fields.splitlines()}
+    require({"frame.process.name", "frame.darwin.process_info.pname"} <= process_fields, "Missing process name fields")
+    require(
+        "--discard-process-info" in subprocess.check_output(["editcap", "--help"], text=True, timeout=20),
+        "Missing editcap process metadata removal",
+    )
     require(importlib.util.find_spec("kaleido") is None, "Kaleido must not be installed in runtime")
     require(
         "BROWSER_PATH" not in os.environ

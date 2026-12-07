@@ -69,7 +69,7 @@ function useIndicatorFlows(analysisId, value, enabled) {
  * Drill-down for one evidence value: what the capture says about it, the flows it took
  * part in, detections that name it, and the next places to look.
  */
-export function IndicatorDrilldown({ analysisId, indicator, dashboard, lookupWhois, onClose, onOpenTraffic, onSelectIndicator }) {
+export function IndicatorDrilldown({ analysisId, indicator, dashboard, lookupWhois, onClose, onOpenTraffic, onSelectIndicator, onSelectFlow }) {
   const headingId = useId();
   const panelRef = useRef(/** @type {HTMLElement | null} */ (null));
   const [whoisOpen, setWhoisOpen] = useState(false);
@@ -215,7 +215,7 @@ export function IndicatorDrilldown({ analysisId, indicator, dashboard, lookupWho
                           </span>
                         </td>
                         <td className="mono drilldown-ports-cell">{`${flow.sport ?? "—"} → ${flow.dport ?? "—"}`}</td>
-                        <td>{flow.proto || "—"}</td>
+                        <td>{onSelectFlow ? <button type="button" className="link-button" onClick={() => onSelectFlow(flow)} aria-label={`Open saved flow to ${peer || "unknown peer"}`}>{flow.proto || "Unknown"}</button> : flow.proto || "Unknown"}</td>
                         <td className="drilldown-traffic-cell">
                           <strong>{flow.bytes === null || flow.bytes === undefined ? "—" : formatTrafficBytes(flow.bytes)}</strong>
                           <small>{Number(flow.count || 0).toLocaleString()} pkts</small>
@@ -262,7 +262,7 @@ export function IndicatorDrilldown({ analysisId, indicator, dashboard, lookupWho
 /** Detail for one saved flow from the Raw data tab, with each endpoint one click from its drill-down. */
 export function FlowDrilldown({ analysisId, flow, onClose, onSelectIndicator }) {
   const headingId = useId();
-  const [lineageOpen, setLineageOpen] = useState(false);
+  const [lineageRecord, setLineageRecord] = useState(null);
   const lineage = flow.analysis_id === analysisId ? lineageQueryFromRecord(flow) : null;
   /** @type {Array<[string, string]>} */
   const facts = [
@@ -284,16 +284,32 @@ export function FlowDrilldown({ analysisId, flow, onClose, onSelectIndicator }) 
       <div className="drilldown-actions">
         {flow.src && <button type="button" className="button secondary" onClick={() => onSelectIndicator({ value: flow.src, type: "ip" })}>Drill into source {flow.src}</button>}
         {flow.dst && <button type="button" className="button secondary" onClick={() => onSelectIndicator({ value: flow.dst, type: "ip" })}>Drill into destination {flow.dst}</button>}
-        {lineage && <button type="button" className="button secondary" aria-haspopup="dialog" onClick={() => setLineageOpen(true)}>Packet lineage</button>}
+        {lineage && <button type="button" className="button secondary" aria-haspopup="dialog" onClick={() => setLineageRecord(flow)}>Packet lineage</button>}
       </div>
       <dl className="drilldown-facts">
         {facts.map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text}</dd></div>)}
       </dl>
+      {!!flow.processes?.length && <section className="drilldown-section" aria-label="Processes on capture host">
+        <h3>Processes on capture host</h3>
+        <ul>{flow.processes.map((proc, index) => (
+          <li key={index}>
+            <strong>{proc.name || "Name unavailable"}</strong>{proc.pid != null && ` · PID ${proc.pid}`}
+            {proc.role === "darwin_effective" && " · effective process"}
+            {proc.start_time && ` · started ${proc.start_time}`}
+            {" · "}{proc.count} {proc.count === 1 ? "frame" : "frames"}{" · "}
+            <button type="button" className="link-button" aria-haspopup="dialog"
+              onClick={() => setLineageRecord({ lineage: { frames: proc.frames, frames_sampled: proc.count > proc.frames.length } })}>
+              View {proc.frames.length === proc.count ? "frames" : `${proc.frames.length} sampled frames`}
+            </button>
+          </li>
+        ))}</ul>
+      </section>}
+      {flow.processes_truncated && <p>Process observations for this flow are partial.</p>}
       <details className="drilldown-raw">
         <summary>Saved flow record</summary>
         <pre>{JSON.stringify(flow, null, 2)}</pre>
       </details>
-      {lineageOpen && lineage && <LineageDialog analysisId={analysisId} record={flow} onClose={() => setLineageOpen(false)} />}
+      {lineageRecord && <LineageDialog analysisId={analysisId} record={lineageRecord} onClose={() => setLineageRecord(null)} />}
     </section>
   );
 }

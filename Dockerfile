@@ -46,10 +46,10 @@ RUN --mount=type=cache,id=pcap-zeek-9.0.1-${TARGETARCH}-${WOLFI_TOOLCHAIN_ID},ta
  && cmake --install /tmp/zeek-build
 
 FROM native-base AS wireshark-builder
-RUN curl -fsSL https://www.wireshark.org/download/src/all-versions/wireshark-4.6.9.tar.xz -o /tmp/wireshark.tar.xz \
- && echo 'd062d416a1ab3a49975aafe3a671c882dde0562ccd71b078808ceb59d465fc0f  /tmp/wireshark.tar.xz' | sha256sum -c - \
+RUN curl -fsSL https://www.wireshark.org/download/src/all-versions/wireshark-5.0.0.tar.xz -o /tmp/wireshark.tar.xz \
+ && echo '59d896be406d75f1d2e43d461f9804ffcba6218242a8a1fd4bb2cfda3f1e2b8a  /tmp/wireshark.tar.xz' | sha256sum -c - \
  && tar -xJf /tmp/wireshark.tar.xz -C /tmp \
- && cmake -S /tmp/wireshark-4.6.9 -B /tmp/wireshark-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/wireshark -DCMAKE_INSTALL_LIBDIR=lib \
+ && cmake -S /tmp/wireshark-5.0.0 -B /tmp/wireshark-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/wireshark -DCMAKE_INSTALL_LIBDIR=lib \
  -DBUILD_wireshark=OFF -DBUILD_tshark=ON -DBUILD_dumpcap=OFF -DBUILD_extcap=OFF -DENABLE_LTO=OFF -DENABLE_DOCS=OFF -DBUILD_TESTING=OFF \
  && cmake --build /tmp/wireshark-build --parallel 2 \
  && cmake --install /tmp/wireshark-build
@@ -94,7 +94,7 @@ COPY --from=wireshark-builder /opt/wireshark /opt/wireshark
 # dropped the transitive provider that used to satisfy libzstd.so.1 for tshark and zeek.
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && apk add --no-cache so:liblz4.so.1 so:libzstd.so.1
-COPY --from=wireshark-builder /tmp/wireshark-4.6.9/COPYING /usr/share/licenses/pcap-hunter/tshark-COPYING
+COPY --from=wireshark-builder /tmp/wireshark-5.0.0/COPYING /usr/share/licenses/pcap-hunter/tshark-COPYING
 COPY --from=zeek-builder /tmp/zeek-9.0.1/COPYING /usr/share/licenses/pcap-hunter/zeek-COPYING
 FROM native-runtime AS runtime
 ARG WOLFI_TOOLCHAIN_ID=unpinned

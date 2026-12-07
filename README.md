@@ -825,7 +825,7 @@ builds and runs the Dockerfile's `test` stage.
 
 The runtime uses signed packages from the public Wolfi repository. Debian is
 used only in the isolated Node build stage; its operating system is
-not copied into the runtime. TShark 4.6.9 and Zeek 9.0.1 LTS are compiled from
+not copied into the runtime. TShark 5.0.0 and Zeek 9.0.1 LTS are compiled from
 checksum-pinned upstream sources. Native versions, source URLs and hashes are in
 [`docker/native-components.json`](docker/native-components.json).
 

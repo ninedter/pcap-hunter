@@ -104,6 +104,7 @@ export function sanitizeWorkbenchPayload(payload) {
   const visit = (value, path = []) => {
     const key = path.at(-1) || "";
 
+    if (key === "processes" && Array.isArray(value)) return [];
     if (Array.isArray(value)) {
       // GeoJSON-style [lon, lat] pairs would otherwise plot markers at true positions.
       if (key === "coordinates") return value.map((item) => (typeof item === "number" ? 0 : visit(item, [...path, "coordinates"])));

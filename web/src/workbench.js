@@ -496,7 +496,12 @@ export function useWorkbench() {
     }, { snapshotId });
     const evidence = await collect("evidence");
     const flows = await collect("flows", evidence.snapshot_id);
-    const payload = { ...evidence, raw_flows: flows.items, flow_count: flows.total_matching };
+    const rawFlows = flows.items.map((item) => {
+      if (!("src" in item)) return item;
+      const { processes, processes_truncated, ...flow } = item;
+      return flow;
+    });
+    const payload = { ...evidence, raw_flows: rawFlows, flow_count: flows.total_matching };
     return privacyMode ? sanitizeWorkbenchPayload(payload) : payload;
   }, [privacyMode]);
 

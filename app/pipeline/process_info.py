@@ -1,0 +1,168 @@
+"""Associate capture-host process annotations with exact frames from the packet pass."""
+
+from __future__ import annotations
+
+import functools
+import os
+import subprocess
+import threading
+import time
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterator
+from typing import cast
+
+from app.security.parser_exec import parser_command
+
+NATIVE = "frame.process"
+DARWIN = "frame.darwin.process_info"
+MAX_MARKED_FRAMES = 8192
+MAX_FLOW_PROCESSES = 32
+MAX_PROCESS_FRAMES = 128
+_MAX_XML_BYTES = 64 * 1024 * 1024
+
+
+@functools.lru_cache(maxsize=8)
+def _markers(binary: str, modified: int) -> tuple[str, ...]:
+    argv, env = parser_command([binary, "-G", "fields,frame."])
+    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
+    fields = {part for line in result.stdout.decode("utf-8", "replace").splitlines() for part in line.split("\t")[:3]}
+    return tuple(name for name in (NATIVE, DARWIN) if name in fields)
+
+
+def process_markers(binary: str, capture: str) -> tuple[tuple[str, ...], str]:
+    try:
+        with open(capture, "rb") as source:
+            magic = source.read(4)
+            if magic in (
+                bytes.fromhex("d4c3b2a1"),
+                bytes.fromhex("a1b2c3d4"),
+                bytes.fromhex("4d3cb2a1"),
+                bytes.fromhex("a1b23c4d"),
+            ):
+                return (), "unannotated_format"
+            if magic != b"\x0a\x0d\x0d\x0a":
+                return (), "unsupported"
+        fields = _markers(binary, os.stat(binary).st_mtime_ns)
+    except (OSError, subprocess.SubprocessError):
+        return (), "unsupported"
+    if NATIVE in fields:
+        return fields, "available"
+    return fields, "darwin_only" if DARWIN in fields else "unsupported"
+
+
+def _number(value: str | None) -> int | None:
+    if not value or not value.isascii() or not value.isdecimal() or len(value) > 10:
+        return None
+    number = int(value)
+    return number if 0 <= number <= 0xFFFFFFFF else None
+
+
+def _value(tree: ET.Element, name: str) -> str | None:
+    node = tree.find(f"field[@name='{name}']")
+    return node.get("show") if node is not None else None
+
+
+def _candidate(tree: ET.Element, prefix: str, pid_field: str, name_field: str, role: str) -> tuple | None:
+    pid = _number(_value(tree, prefix + pid_field)) or None
+    name = _value(tree, prefix + name_field)
+    if name and (len(name) > 256 or not name.isprintable()):
+        name = None
+    if pid is None and not name:
+        return None
+    started = _value(tree, NATIVE + ".start_time") if prefix == NATIVE else None
+    return role, pid, name, started if started and len(started) <= 96 else None
+
+
+def _record_packet(packet: ET.Element, targets: dict[int, dict | None], summary: dict) -> None:
+    frame = packet.find("proto[@name='frame']")
+    if frame is None:
+        return
+    number = _number(_value(frame, "frame.number"))
+    if number is None or number not in targets:
+        return
+    flow = targets.pop(number)
+    section = _number(_value(frame, "frame.section_number"))
+    interface = _number(_value(frame, "frame.interface_id"))
+    candidates = set()
+    for tree in frame.findall("field"):
+        prefix = tree.get("name")
+        if prefix == NATIVE:
+            candidates.add(_candidate(tree, NATIVE, ".pid", ".name", "native"))
+        elif prefix == DARWIN:
+            candidates.add(_candidate(tree, DARWIN, ".pid", ".pname", "darwin"))
+            candidates.add(_candidate(tree, DARWIN, ".epid", ".epname", "darwin_effective"))
+    identities = {c for c in candidates if c is not None}
+    if frame.find(".//field[@name='frame.process.too_many']") is not None:
+        summary["partial"] = True
+    if identities:
+        summary["identified_frames"] += 1
+    if len(identities) > 1:
+        summary["multiple_frames"] += 1
+    if flow is None:
+        return
+    for role, pid, name, started in sorted(identities, key=lambda c: (c[0], c[1] or 0, c[2] or "", c[3] or "")):
+        identity = dict(role=role, pid=pid, name=name, start_time=started, section=section, interface=interface)
+        rows = flow.setdefault("processes", [])
+        row = next((r for r in rows if all(r[k] == v for k, v in identity.items())), None)
+        if row is None:
+            if len(rows) >= MAX_FLOW_PROCESSES:
+                summary["partial"] = True
+                flow["processes_truncated"] = True
+                continue
+            row = {**identity, "count": 0, "frames": []}
+            rows.append(row)
+        row["count"] += 1
+        if len(row["frames"]) < MAX_PROCESS_FRAMES:
+            row["frames"].append(number)
+
+
+def read_processes(
+    binary: str,
+    capture: str,
+    fields: tuple[str, ...],
+    targets: dict[int, dict | None],
+    summary: dict,
+    deadline: float,
+    should_skip: Callable[[], bool],
+) -> None:
+    """Stream grouped PDML only for an annotated window. Raw metadata never leaves the pipe."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or should_skip():
+        summary["partial"] = True
+        return
+    argv, env = parser_command(
+        [binary, "-n", "-r", capture, "-c", str(max(targets)), "-Y", " || ".join(fields), "-T", "pdml", "-J", "frame"]
+    )
+    env["TZ"] = "UTC"
+    try:
+        with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            timer = threading.Timer(remaining, proc.kill)
+            timer.daemon = True
+            timer.start()
+            try:
+                assert proc.stdout is not None
+                xml: ET.XMLPullParser[ET.Element] = ET.XMLPullParser(("start", "end"))
+                root = None
+                size = 0
+                while chunk := proc.stdout.read(65536):
+                    size += len(chunk)
+                    if size > _MAX_XML_BYTES or should_skip():
+                        summary["partial"] = True
+                        return
+                    xml.feed(chunk)
+                    # Only start/end events were subscribed, so every event carries an Element.
+                    for event, elem in cast("Iterator[tuple[str, ET.Element]]", xml.read_events()):
+                        if root is None:
+                            root = elem
+                        if event == "end" and elem.tag == "packet":
+                            _record_packet(elem, targets, summary)
+                            root.remove(elem)
+                xml.close()
+                if proc.wait() or targets:
+                    summary["partial"] = True
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+    except (OSError, subprocess.SubprocessError, ET.ParseError):
+        summary["partial"] = True

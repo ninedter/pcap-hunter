@@ -70,6 +70,7 @@ class EvidenceService:
         cursor=None,
         snapshot_id=None,
         order_by_severity=False,
+        include_processes=False,
         **filters,
     ):
         if kind not in {"evidence", "flows"} or not 1 <= limit <= 200:
@@ -138,7 +139,7 @@ class EvidenceService:
                 if not items:
                     raise HTTPException(413, "evidence_record_exceeds_response_limit")
                 break
-            items.append(self._decode_record(row[0]))
+            items.append(self._decode_record(row[0], include_processes=include_processes))
         next_cursor = None
         if offset + len(items) < total:
             encoded = base64.urlsafe_b64encode(
@@ -185,7 +186,7 @@ class EvidenceService:
                 raise HTTPException(503, "evidence_query_time_budget_exceeded") from None
             raise
 
-    def record(self, analysis, record_id, snapshot_id=None):
+    def record(self, analysis, record_id, snapshot_id=None, *, include_processes=False):
         manifest = self.manifest(analysis, snapshot_id)
         with self.registry.connection() as conn:
             row = conn.execute(
@@ -196,11 +197,14 @@ class EvidenceService:
             raise HTTPException(404, "evidence_not_found")
         if len(row[0].encode()) > _MAX_RESPONSE_BYTES:
             raise HTTPException(413, "evidence_record_exceeds_response_limit")
-        return self._decode_record(row[0])
+        return self._decode_record(row[0], include_processes=include_processes)
 
     @staticmethod
-    def _decode_record(raw):
+    def _decode_record(raw, *, include_processes=False):
         payload = json.loads(raw)
+        if not include_processes:
+            payload.pop("processes", None)
+            payload.pop("processes_truncated", None)
         if "lineage" in payload:
             lineage = read_flow_lineage(payload.pop("lineage"))
             if lineage is not None:

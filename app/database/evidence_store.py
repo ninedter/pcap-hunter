@@ -161,6 +161,10 @@ class EvidenceStore:
         flows = []
         for flow in source_flows:
             row = safe_data({key: flow.get(key) for key in _FLOW_FIELDS})
+            if flow.get("processes"):
+                row["processes"] = safe_data(flow["processes"])
+            if flow.get("processes_truncated"):
+                row["processes_truncated"] = True
             if lineage := flow_lineage_payload(flow):
                 row["lineage"] = json.loads(encode_blob("flow_lineage", lineage))
             flows.append(row)
@@ -180,6 +184,8 @@ class EvidenceStore:
             "parser_limit": provenance.get("options", {}).get("pyshark_packet_limit"),
             "provenance": "ingest_receipt" if provenance else "legacy_saved_analysis",
         }
+        if process_info := (features.get("parse_stats") or {}).get("process_info"):
+            coverage["process_info"] = safe_data(process_info)
         manifest = {
             "schema_version": "1",
             "analysis_id": analysis.id,

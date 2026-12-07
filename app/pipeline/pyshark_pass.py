@@ -4,9 +4,11 @@ import logging
 import os
 import subprocess
 import threading
+import time
 from typing import IO, Any, cast
 
 from app import config as C
+from app.pipeline.process_info import MAX_MARKED_FRAMES, process_markers, read_processes
 from app.pipeline.progress import PhaseHandle
 from app.security.parser_exec import parser_command
 from app.utils.common import find_bin, uniq_sorted
@@ -98,6 +100,18 @@ def parse_pcap_pyshark(
         log_runtime_error("Tshark binary not found. Analysis may fail.")
         return _empty_features(limit=limit_packets, error="tshark_not_found")
 
+    deadline = time.monotonic() + C.PYSHARK_TIMEOUT_SECONDS
+    markers, reader = process_markers(tshark_path, pcap_path)
+    targets: dict[int, dict | None] = {}
+    process_summary: dict[str, Any] = {
+        "reader": reader,
+        "examined": 0,
+        "marked": 0,
+        "identified_frames": 0,
+        "multiple_frames": 0,
+        "partial": False,
+    }
+
     # Fields to extract (from config)
     cmd = [
         tshark_path,
@@ -114,6 +128,9 @@ def parse_pcap_pyshark(
     # Length, then frame number. Appended after TSHARK_FIELDS so older 13-field
     # lines still parse; a bad frame number must not drop the packet.
     cmd.extend(["-e", "frame.len", "-e", "frame.number"])
+
+    for marker in markers:
+        cmd.extend(["-e", marker])
 
     # Tell tshark to stop after N packets (avoids reading entire PCAP when limited)
     if limit_packets:
@@ -222,6 +239,14 @@ def parse_pcap_pyshark(
                 continue
             frame_number = _frame_number(parts)
 
+            marked = bool(markers and any(parts[14:]))
+            if marked:
+                process_summary["marked"] += 1
+                if frame_number is not None and len(targets) < MAX_MARKED_FRAMES:
+                    targets[frame_number] = None
+                else:
+                    process_summary["partial"] = True
+
             # Determine src/dst/proto
             src = ip_src or ipv6_src
             dst = ip_dst or ipv6_dst
@@ -277,6 +302,12 @@ def parse_pcap_pyshark(
                 flow_index[key] = idx
 
             flow = flows[idx]
+            if marked and frame_number is not None:
+                if frame_number in targets:
+                    targets[frame_number] = flow
+                else:
+                    process_summary["partial"] = True
+                    flow["processes_truncated"] = True
             if flow["transport"] != transport:
                 # Preserve legacy flow grouping for scoring, while avoiding a
                 # transport or Zeek session claim for a mixed group.
@@ -345,6 +376,27 @@ def parse_pcap_pyshark(
         log_runtime_error(f"Tshark failed (rc={proc.returncode}): {stderr_text or 'no stderr output'}")
 
     stats["scan_complete"] = not stopped_early and not stats["timed_out"] and proc.returncode == 0
+
+    process_summary["examined"] = n
+    process_summary["partial"] |= (
+        not stats["scan_complete"]
+        or bool(skipped)
+        or bool(stats["limit_reached"] and (total_packets is None or total_packets > n))
+    )
+    if targets:
+        read_processes(
+            tshark_path,
+            pcap_path,
+            markers,
+            targets,
+            process_summary,
+            deadline,
+            lambda: bool(phase and phase.should_skip()),
+        )
+    for unfinished_flow in targets.values():
+        if unfinished_flow is not None:
+            unfinished_flow["processes_truncated"] = True
+    stats["process_info"] = process_summary
 
     if skipped:
         log_runtime_error(f"Tshark parse skipped {skipped:,} malformed line(s) out of {n:,}.")

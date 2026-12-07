@@ -1,0 +1,179 @@
+"""Process evidence remains attached to the exact frames that supplied it."""
+
+import hashlib
+import json
+import shutil
+import struct
+import subprocess
+import zipfile
+
+import pytest
+
+from app.agents.evidence import EvidenceService
+from app.database.models import Analysis, Case
+from app.database.repository import CaseRepository
+from app.pipeline.process_info import NATIVE, process_markers
+from app.pipeline.pyshark_pass import parse_pcap_pyshark
+from app.services.capture_schema import EvidenceValidator
+from app.services.lineage import LineageQuery, export_supporting_zip
+
+
+def _block(kind, data):
+    length = len(data) + 12
+    return struct.pack("<II", kind, length) + data + struct.pack("<I", length)
+
+
+def _option(code, data):
+    return struct.pack("<HH", code, len(data)) + data + bytes(-len(data) % 4)
+
+
+def _capture():
+    ethernet = bytes.fromhex("0000000000020000000000010800")
+    ipv4 = bytes.fromhex("4500001c0001000040110000c0000201c0000202")
+    packet = ethernet + ipv4 + struct.pack(">HHHH", 46000, 46001, 8, 0)
+    data = _block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    data += _block(1, struct.pack("<HHI", 1, 0, 65535))
+    # The first process has no name. The comma in the second name is literal.
+    for pid, name in [(10, None), (20, b"test,receiver"), (30, b"other")]:
+        entry = struct.pack("<I", pid)
+        if name:
+            entry += _option(2, name)
+        entry += _option(4, b"fixture-only-private-argument") + bytes(4)
+        data += _block(0xBAD, struct.pack("<III", 32622, 3, len(entry)) + entry)
+    for frame, candidates in enumerate(((10, 20, 30), (20,)), 1):
+        header = struct.pack("<IIIII", 0, 0, frame, len(packet), len(packet))
+        options = b"".join(_option(8, struct.pack("<II", pid, 0)) for pid in candidates)
+        data += _block(6, header + packet + bytes(-len(packet) % 4) + options + bytes(4))
+    return data, packet
+
+
+def test_processes_survive_case_reopen_and_are_removed_from_supporting_zip(tmp_path, monkeypatch):
+    capture = tmp_path / "endpoint.pcapng"
+    data, packet = _capture()
+    capture.write_bytes(data)
+    reader = shutil.which("tshark")
+    if not reader or NATIVE not in process_markers(reader, str(capture))[0]:
+        pytest.skip("Requires TShark native process fields")
+    features = parse_pcap_pyshark(str(capture), None, None, 2)
+    validator = EvidenceValidator(2, 20)
+    validator._features({"features": features})
+    assert validator.dropped == 0
+    (flow,) = features["flows"]
+    assert flow["count"] == 2 and flow["bytes"] == 2 * len(packet)
+    processes = flow["processes"]
+    assert [(p["pid"], p["name"], p["count"], p["frames"]) for p in processes] == [
+        (10, None, 1, [1]),
+        (20, "test,receiver", 2, [1, 2]),
+        (30, "other", 1, [1]),
+    ]
+    assert features["parse_stats"]["process_info"] == {
+        "reader": "available",
+        "examined": 2,
+        "marked": 2,
+        "identified_frames": 2,
+        "multiple_frames": 1,
+        "partial": False,
+    }
+    assert "fixture-only-private-argument" not in json.dumps(features)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path))
+    db = tmp_path / "cases.db"
+    repo = CaseRepository(str(db))
+    repo.create_case(Case(id="process-case", title="Process observations"))
+    analysis = Analysis(
+        id="process-run",
+        case_id="process-case",
+        pcap_path=str(capture),
+        pcap_hash=hashlib.sha256(data).hexdigest(),
+        features=features,
+    )
+    repo.save_analysis(analysis)
+    service = EvidenceService(CaseRepository(str(db)))
+    page = service.query(analysis, "local-analyst", kind="flows", include_processes=True)
+    (item,) = page["items"]
+    assert item["processes"] == processes
+    assert page["coverage"]["process_info"]["multiple_frames"] == 1
+    assert "processes" not in service.record(analysis, item["id"], page["snapshot_id"])
+    assert "processes" not in service.query(analysis, "test-agent", kind="flows")["items"][0]
+
+    bundle = export_supporting_zip(analysis, LineageQuery(frames=processes[1]["frames"]))
+    try:
+        with zipfile.ZipFile(bundle) as z:
+            cleaned = z.read("supporting.pcapng")
+            manifest = json.loads(z.read("manifest.json"))
+        assert manifest["process_metadata"] == "removed"
+        assert manifest["packet_count"] == 2 and manifest["byte_count"] == len(cleaned)
+        assert b"fixture-only-private-argument" not in cleaned and b"test,receiver" not in cleaned
+        assert cleaned.count(packet) == 2 and capture.read_bytes() == data
+        stripped = tmp_path / "shared.pcapng"
+        stripped.write_bytes(cleaned)
+        checked = subprocess.check_output(
+            [reader, "-n", "-r", str(stripped), "-Y", "frame.process", "-T", "fields", "-e", "frame.number"]
+        )
+        assert not checked.strip()
+    finally:
+        shutil.rmtree(bundle.parent)
+
+
+def test_grouped_identity_preserves_pid_reuse_and_effective_process():
+    from xml.etree import ElementTree as ET
+
+    from app.pipeline.process_info import _record_packet
+
+    flow = {}
+    targets = dict.fromkeys([1, 2, 3], flow)
+    summary = {"identified_frames": 0, "multiple_frames": 0}
+    for number, start in enumerate(["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z"], 1):
+        packet = ET.fromstring(f'''<packet><proto name="frame"><field name="frame.number" show="{number}"/>
+          <field name="frame.process"><field name="frame.process.pid" show="500"/>
+          <field name="frame.process.name" show="worker"/><field name="frame.process.start_time" show="{start}"/>
+          </field></proto></packet>''')
+        _record_packet(packet, targets, summary)
+    darwin = ET.fromstring("""<packet><proto name="frame"><field name="frame.number" show="3"/>
+        <field name="frame.darwin.process_info"><field name="frame.darwin.process_info.pid" show="501"/>
+        <field name="frame.darwin.process_info.pname" show="service"/>
+        <field name="frame.darwin.process_info.epid" show="1"/>
+        <field name="frame.darwin.process_info.epname" show="launchd"/></field></proto></packet>""")
+    _record_packet(darwin, targets, summary)
+    assert [(p["pid"], p["role"], p["frames"]) for p in flow["processes"]] == [
+        (500, "native", [1]),
+        (500, "native", [2]),
+        (501, "darwin", [3]),
+        (1, "darwin_effective", [3]),
+    ]
+    assert summary == {"identified_frames": 3, "multiple_frames": 1}
+    assert not targets
+
+
+def test_damaged_optional_process_evidence_preserves_the_flow():
+    flow = dict(
+        src="192.0.2.1",
+        dst="192.0.2.2",
+        sport="1234",
+        dport="80",
+        proto="tcp",
+        count=1,
+        bytes=50,
+        processes=[{"cmdline": "fixture-only-private-argument"}],
+    )
+    features = {"flows": [flow]}
+    validator = EvidenceValidator(1, 1)
+    validator._features({"features": features})
+    assert features["flows"] == [flow] and flow["count"] == 1
+    assert flow["processes_truncated"] and "processes" not in flow and validator.dropped == 1
+
+
+def test_process_budget_preserves_network_totals(tmp_path, monkeypatch):
+    import app.pipeline.pyshark_pass as packet_pass
+
+    capture = tmp_path / "endpoint.pcapng"
+    capture.write_bytes(_capture()[0])
+    reader = shutil.which("tshark")
+    if not reader or NATIVE not in process_markers(reader, str(capture))[0]:
+        pytest.skip("Requires TShark native process fields")
+    monkeypatch.setattr(packet_pass, "MAX_MARKED_FRAMES", 1)
+    parsed = parse_pcap_pyshark(str(capture), None, None, 2)
+    (flow,) = parsed["flows"]
+    assert flow["count"] == 2 and flow["processes_truncated"]
+    assert [p["frames"] for p in flow["processes"]] == [[1], [1], [1]]
+    assert parsed["parse_stats"]["process_info"]["partial"]
+    assert parsed["parse_stats"]["process_info"]["marked"] == 2

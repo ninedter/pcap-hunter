@@ -39,10 +39,15 @@ def evidence(analysis_id: str, request: Request, repo=Depends(get_repo)):
     params = dict(request.query_params)
     kind = params.pop("kind", "evidence")
     limit = params.pop("limit", "100")
+    if "include_processes" in params:
+        raise HTTPException(422, "unknown_evidence_filter")
     if not limit.isdigit():
         raise HTTPException(422, "invalid_evidence_limit")
     return UiEvidencePage.validate_kind(
-        EvidenceService(repo).query(analysis, "local-analyst", kind=kind, limit=int(limit), **params), kind
+        EvidenceService(repo).query(
+            analysis, "local-analyst", kind=kind, limit=int(limit), include_processes=True, **params
+        ),
+        kind,
     )
 
 
@@ -53,4 +58,6 @@ def detail(analysis_id: str, evidence_id: str, snapshot_id: str = Query(max_leng
     analysis = analysis_ref(repo, analysis_id)
     if not analysis:
         raise HTTPException(404, "analysis_not_found")
-    return UiEvidenceDetail.model_validate(EvidenceService(repo).record(analysis, evidence_id, snapshot_id))
+    return UiEvidenceDetail.model_validate(
+        EvidenceService(repo).record(analysis, evidence_id, snapshot_id, include_processes=True)
+    )

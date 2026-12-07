@@ -615,7 +615,7 @@ def _display_filter(query: LineageQuery) -> str | None:
     if query.t1 is not None:
         clauses.append(f"frame.time_epoch <= {_outward_time(query.t1, upper=True)}")
     if frames:
-        return _bounded_filter("frame.number in {" + " ".join(str(frame) for frame in frames) + "}")
+        return _bounded_filter("frame.number in {" + ", ".join(str(frame) for frame in frames) + "}")
     if not clauses:
         if query.uid and query.log:
             return None
@@ -657,6 +657,7 @@ class _BoundedWrite(NamedTuple):
     byte_count: int
     packet_blocks: int
     truncated: bool
+    may_have_process_info: bool = False
 
 
 def _configured_capture_roots() -> list[Path]:
@@ -907,6 +908,34 @@ def _read_stream(stream: Any, size: int) -> bytes:
     return b"".join(chunks)
 
 
+def _may_have_process_info(block_type: int, body: bytes) -> bool:
+    """Inspect the little-endian pcapng emitted by our TShark writer."""
+    if block_type == 0x80000001:  # Darwin process information block
+        return True
+    if block_type in (0x00000BAD, 0x40000BAD):
+        # Wireshark PEN and process-information entry, including unreferenced descriptions.
+        return len(body) >= 12 and struct.unpack_from("<II", body) == (32622, 3)
+    if block_type not in (2, 6):
+        return False
+    if len(body) < 24:
+        raise LineageError(422, "supporting_export_failed")
+    captured = struct.unpack_from("<I", body, 12)[0]
+    end = len(body) - 4  # trailing block length
+    offset = 20 + ((captured + 3) & ~3)
+    if offset > end:
+        raise LineageError(422, "supporting_export_failed")
+    while offset < end:
+        if offset + 4 > end:
+            raise LineageError(422, "supporting_export_failed")
+        option, size = struct.unpack_from("<HH", body, offset)
+        if option in (8, 32769, 32771):  # epb_processid_threadid and Darwin process references
+            return True
+        offset += 4 + ((size + 3) & ~3)
+        if offset > end:
+            raise LineageError(422, "supporting_export_failed")
+    return False
+
+
 def _copy_bounded_pcapng(stream: Any, dest: BinaryIO, max_bytes: int, max_packets: int) -> _BoundedWrite:
     """Copy complete pcapng blocks that fit under both caps.
 
@@ -915,6 +944,7 @@ def _copy_bounded_pcapng(stream: Any, dest: BinaryIO, max_bytes: int, max_packet
     """
     written = 0
     packets = 0
+    may_have_process_info = False
     while True:
         header = _read_stream(stream, 8)
         if not header:
@@ -928,16 +958,17 @@ def _copy_bounded_pcapng(stream: Any, dest: BinaryIO, max_bytes: int, max_packet
         if (is_packet and packets >= max_packets) or written + block_len > max_bytes:
             if written + block_len > max_bytes and packets == 0:
                 raise LineageError(413, "supporting_pcap_too_large")
-            return _BoundedWrite(written, packets, True)
+            return _BoundedWrite(written, packets, True, may_have_process_info)
         body = _read_stream(stream, block_len - 8)
         if len(body) != block_len - 8:
             raise LineageError(422, "supporting_export_failed")
+        may_have_process_info |= _may_have_process_info(block_type, body)
         dest.write(header)
         dest.write(body)
         written += block_len
         if is_packet:
             packets += 1
-    return _BoundedWrite(written, packets, False)
+    return _BoundedWrite(written, packets, False, may_have_process_info)
 
 
 def _spawn_parser(
@@ -1053,6 +1084,34 @@ def _write_supporting_capture(
     return stats, incomplete
 
 
+def _strip_process_info(output: Path) -> None:
+    tool = find_bin("editcap")
+    if not tool:
+        raise LineageError(503, "process_redaction_unavailable")
+    clean = output.with_name("process-redacted.pcapng")
+    argv, env = parser_command([tool, "--discard-process-info", str(output), str(clean)])
+    try:
+        result = subprocess.run(
+            argv,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_EXPORT_PARSER_TIMEOUT,
+            check=False,
+        )
+        if result.returncode or not clean.is_file():
+            raise LineageError(503, "process_redaction_unavailable")
+        if clean.stat().st_size > MAX_EXPORT_BYTES:
+            raise LineageError(413, "supporting_pcap_too_large")
+        with clean.open("rb") as source, open(os.devnull, "wb") as discard:
+            checked = _copy_bounded_pcapng(source, discard, MAX_EXPORT_BYTES, MAX_EXPORT_PACKETS)
+        if checked.truncated or checked.may_have_process_info:
+            raise LineageError(503, "process_redaction_unavailable")
+        clean.replace(output)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LineageError(503, "process_redaction_unavailable") from exc
+
+
 def _verified_packet_count(output: Path, expected: int) -> int:
     args = ["-n", "-r", str(output), "-T", "fields", "-e", "frame.number"]
     with _running_parser(args) as (proc, stderr):
@@ -1098,12 +1157,15 @@ def export_supporting_zip(analysis: Any, query: LineageQuery) -> Path:
             )
         if output.stat().st_size != stats.byte_count or stats.byte_count > MAX_EXPORT_BYTES:
             raise LineageError(413, "supporting_pcap_too_large")
+        if stats.may_have_process_info:
+            _strip_process_info(output)
         packet_count = _verified_packet_count(output, stats.packet_blocks)
         manifest = {
             "filter": commands.filter,
             "capture_sha256": digest,
             "packet_count": packet_count,
-            "byte_count": stats.byte_count,
+            "byte_count": output.stat().st_size,
+            "process_metadata": "removed" if stats.may_have_process_info else "absent",
             "truncated": stats.truncated,
             "incomplete_search": incomplete,
             "tshark": commands.tshark,

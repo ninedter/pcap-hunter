@@ -50,6 +50,12 @@ Drag `.pcap` or `.pcapng` files onto **Analyze**, or use its file picker.
 - **Validation and rollback:** Each file is checked for valid `.pcap`/`.pcapng` magic bytes; if streaming, size/count validation, magic-byte checking, or job queueing fails, already-written files from that batch are unlinked and any provisional case is removed. Multiple files create one batch case with a job for each capture; only completed jobs contribute results when a batch finishes with problems.
 - **Container paths:** Alternatively, type a **container path** and select **Add path**. In the standard Docker setup, place a capture under the mounted `./data` directory and use its `/app/data/...` path; the server accepts only readable PCAP/PCAPNG files in its allowed capture directories. Uploads and paths must be submitted as separate batches. A host path outside the container mount is not a valid container path.
 
+### Capture-host process names
+
+On a Windows, Linux or macOS endpoint with Wireshark 5, list interfaces with `dumpcap -D`, then capture with `dumpcap -i 1 --process-info=basic -w endpoint.pcapng` (substitute the chosen interface number). Upload the file with packet parsing enabled. Open **Investigate → Raw data**, select a saved flow, and use **Processes on capture host → View frames**. From **Investigate → Evidence**, select an IP and follow the protocol link in Related flows.
+
+One frame can list several local processes. The counts describe frames on which each identity was observed. Permissions and short-lived sockets can leave gaps. PCAP Hunter also reads legacy macOS Darwin process annotations. Ordinary PCAPs and captures taken on another host generally lack this endpoint evidence. The workbench stores names, PIDs and available start times. Full capture command lines, paths and user names are excluded from the process records. Shared supporting packet downloads strip PCAPNG process metadata. The original upload retains the metadata recorded at collection.
+
 ## Configure and run analysis
 
 **Run setup** summarizes the saved profile, network egress policy, active and skipped stages, OSINT limit, and autosave behavior. Select **Edit settings** to change saved defaults, then **Save changes** before starting a run. **Generate AI threat report** controls only the optional narrative stage for that submission.

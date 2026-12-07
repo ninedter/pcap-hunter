@@ -81,6 +81,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
   if (!analysisId) return <section className="panel"><p>Select a completed analysis to inspect saved evidence.</p></section>;
   const visible = privateView && page ? sanitizeWorkbenchPayload(page) : page;
   const rows = visible?.items || [];
+  const processInfo = visible?.coverage?.process_info;
   const openRow = (index) => {
     if (privateView) { setFocus(PRIVACY_NOTICE); return; }
     const item = page.items[index];
@@ -101,14 +102,21 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
         <label>{kind === "flows" ? "Protocol" : "Evidence type"}{kind === "flows" ? <input value={type} onChange={(e) => setType(e.target.value)} maxLength={32} placeholder="TCP, DNS, TLS…" /> : <select value={type} onChange={(e) => setType(e.target.value)}>{["", "ip", "domain", "url", "hash", "ja3", "mac", "dns", "tls", "yara", "beacon", "http", "notice", "files", "attack_mapping"].map((item) => <option key={item} value={item}>{item || "All types"}</option>)}</select>}</label>
         <button className="button secondary" disabled={busy}>Search saved data</button><button type="button" className="button secondary" onClick={() => { setValue(""); setType(""); setQuery({ value: "", type: "" }); setCursor(null); setPrevious([]); }}>Clear</button>
       </form>
+      {kind === "flows" && page && <p className="evidence-coverage">{!processInfo ? "Process metadata was not examined."
+        : processInfo.reader === "unsupported" ? "Process metadata unavailable with this reader."
+        : processInfo.reader === "unannotated_format" ? "Classic PCAP has no PCAPNG process annotations."
+        : `Process metadata on ${processInfo.marked.toLocaleString()} of ${processInfo.examined.toLocaleString()} examined frames.${processInfo.reader === "darwin_only" ? " Reader supports Darwin annotations only." : ""}${processInfo.partial ? " Coverage is partial." : ""}`}</p>}
       <p className="evidence-coverage">Saved inventory: complete · Packet parse: {page?.coverage?.packet_parse || "unknown"}. Select a record to drill into it. No match does not establish that a threat is absent.</p>
       {error && <div className="error-notice" role="alert">{error}</div>}
       <div className="evidence-records" aria-busy={busy}>{rows.map((row, index) => {
         const hostname = hostnameFor(row);
+        const processNames = [...new Set((row.processes || []).map((proc) => proc.name || `PID ${proc.pid}`))];
         return <button type="button" className={`evidence-record${isSelected(row) ? " selected" : ""}`} aria-pressed={isSelected(row)} key={`${cursor}-${index}`} onClick={() => openRow(index)}>
           <strong>{kind === "flows" ? `${row.src || "Unknown"} → ${row.dst || "Unknown"}` : hostname || row.value}{hostname && <em className="mono">{row.value}</em>}</strong>
           <span>{kind === "flows" ? `${row.proto || "Unknown"} · ${row.count || 0} packets` : `${row.type} · ${row.severity}`}</span>
-          <small>{typeof row.context === "string" ? row.context : kind === "flows" ? "Open for ports, timing and both endpoints" : "Structured detector evidence · open for details"}</small>
+          <small>{processNames.length > 0
+            ? `Capture host · ${processNames.slice(0, 3).join(", ")}${processNames.length > 3 ? ` (+${processNames.length - 3})` : ""}`
+            : typeof row.context === "string" ? row.context : kind === "flows" ? "Open for ports, timing and both endpoints" : "Structured detector evidence · open for details"}</small>
         </button>;
       })}{!busy && !rows.length && <p>No matching saved records.</p>}</div>
       <div className="evidence-pagination"><button className="button secondary" disabled={busy || !previous.length} onClick={() => { const history = [...previous]; setCursor(history.pop()); setPrevious(history); }}>Previous page</button><button className="button secondary" disabled={busy || !page?.next_cursor} onClick={() => { setPrevious([...previous, cursor]); setCursor(page.next_cursor); }}>Next page</button></div>
@@ -124,6 +132,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
         lookupWhois={workbench.lookupWhois}
         onClose={() => setFocus(null)}
         onOpenTraffic={(ip) => onOpenTraffic?.(ip)}
+        onSelectFlow={(flow) => setFocus(privateView ? PRIVACY_NOTICE : { flow })}
         onSelectIndicator={selectIndicator}
       />
     )}

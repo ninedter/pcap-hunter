@@ -200,6 +200,16 @@
             "title": "Pipeline Stages",
             "type": "array"
           },
+          "process_info": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProcessCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "provenance": {
             "title": "Provenance",
             "type": "string"
@@ -377,6 +387,98 @@
         "title": "FlowLineage",
         "type": "object"
       },
+      "FlowProcess": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "frames": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Frames",
+            "type": "array"
+          },
+          "interface": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interface"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pid"
+          },
+          "role": {
+            "enum": [
+              "native",
+              "darwin",
+              "darwin_effective"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "section": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Section"
+          },
+          "start_time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Time"
+          }
+        },
+        "required": [
+          "role",
+          "pid",
+          "name",
+          "start_time",
+          "section",
+          "interface",
+          "count",
+          "frames"
+        ],
+        "title": "FlowProcess",
+        "type": "object"
+      },
       "FlowRecord": {
         "additionalProperties": false,
         "properties": {
@@ -470,6 +572,18 @@
                 "type": "null"
               }
             ]
+          },
+          "processes": {
+            "items": {
+              "$ref": "#/components/schemas/FlowProcess"
+            },
+            "title": "Processes",
+            "type": "array"
+          },
+          "processes_truncated": {
+            "default": false,
+            "title": "Processes Truncated",
+            "type": "boolean"
           },
           "proto": {
             "anyOf": [
@@ -745,6 +859,51 @@
           }
         },
         "title": "LineageQuery",
+        "type": "object"
+      },
+      "ProcessCoverage": {
+        "additionalProperties": false,
+        "properties": {
+          "examined": {
+            "title": "Examined",
+            "type": "integer"
+          },
+          "identified_frames": {
+            "title": "Identified Frames",
+            "type": "integer"
+          },
+          "marked": {
+            "title": "Marked",
+            "type": "integer"
+          },
+          "multiple_frames": {
+            "title": "Multiple Frames",
+            "type": "integer"
+          },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "reader": {
+            "enum": [
+              "available",
+              "darwin_only",
+              "unsupported",
+              "unannotated_format"
+            ],
+            "title": "Reader",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reader",
+          "partial",
+          "examined",
+          "marked",
+          "identified_frames",
+          "multiple_frames"
+        ],
+        "title": "ProcessCoverage",
         "type": "object"
       },
       "ResolvedClaim": {

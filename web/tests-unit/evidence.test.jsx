@@ -8,10 +8,29 @@ import { renderWorkbench } from "./render.jsx";
 
 const FIRST = evidenceRecord({ id: "ev-1", value: "203.0.113.10" });
 const SECOND = evidenceRecord({ id: "ev-2", value: "c2.example.test", type: "domain", severity: "medium" });
-const FLOW = flowRecord();
+const FLOW = flowRecord({ processes: [{
+  pid: 20, name: "test receiver", count: 2, frames: [1, 2], role: "native", section: 1, interface: 0, start_time: null,
+}] });
 const FLOW_PAGE_2 = flowRecord({ id: "flow-2", src: "10.0.0.9", dst: "198.51.100.20", count: 3 });
 
 describe("evidence pagination and export", () => {
+  it("opens the exact original frames for a selected capture-host process", async () => {
+    const { user, calls } = await renderWorkbench(completedAnalysis(), (call) => {
+      if (call.method === "GET" && call.url.includes("kind=flows")) return jsonResponse(evidencePage({ items: [FLOW] }));
+      if (call.url.endsWith("/lineage-filters")) return jsonResponse({ filter: "frame.number in {1, 2}" });
+      return undefined;
+    });
+    await user.click(screen.getByRole("button", { name: "Investigate" }));
+    await user.click(await screen.findByRole("tab", { name: "Raw data" }));
+    await user.click(await screen.findByRole("button", { name: /10\.0\.0\.8.*203\.0\.113\.10/ }));
+    const group = await screen.findByRole("region", { name: "Processes on capture host" });
+    expect(group).toHaveTextContent("test receiver");
+    expect(group).toHaveTextContent("PID 20");
+    await user.click(within(group).getByRole("button", { name: "View frames" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Packet lineage");
+    await waitFor(() => expect(calls.find((call) => call.url.endsWith("/lineage-filters"))?.body).toBe(JSON.stringify({ frames: [1, 2] })));
+  });
+
   it("pages the saved inventory and downloads the complete evidence and flow export", async () => {
     const blobs = [];
     const downloads = [];
@@ -88,6 +107,7 @@ describe("evidence pagination and export", () => {
         expect.objectContaining({ src: "10.0.0.9", dst: "198.51.100.20" }),
       ]);
       expect(payload.flow_count).toBe(2);
+      expect(payload.raw_flows[0]).not.toHaveProperty("processes");
       const evidenceExport = calls.filter((call) => call.url.includes("kind=evidence") && call.url.includes("limit=200"));
       const flowExport = calls.filter((call) => call.url.includes("kind=flows") && call.url.includes("limit=200"));
       expect(evidenceExport.map((call) => new URL(call.url, "http://127.0.0.1").searchParams.get("cursor"))).toEqual([null, "export-2"]);

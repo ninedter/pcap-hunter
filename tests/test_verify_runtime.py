@@ -66,7 +66,7 @@ def test_verify_checks_linkage_before_running_each_parser(monkeypatch, missing_p
     monkeypatch.setattr(verify_runtime.shutil, "which", lambda name: f"/usr/bin/{name}" if name in versions else None)
     monkeypatch.setattr(features, "version", lambda name: "4.7.2")
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "=")
-    versions = {"tshark": "TShark 4.6.9", "zeek": "zeek 9.0.1"}
+    versions = {"tshark": "TShark 5.0.0", "zeek": "zeek 9.0.1"}
 
     def run(argv, **kwargs):
         name = verify_runtime.Path(argv[0]).name

@@ -582,6 +582,7 @@ export interface components {
             parser_limit: number | null;
             /** Pipeline Stages */
             pipeline_stages: string[];
+            process_info?: components["schemas"]["ProcessCoverage"] | null;
             /** Provenance */
             provenance: string;
             /** Sampled Packets */
@@ -648,6 +649,28 @@ export interface components {
             /** Uid */
             uid?: string | null;
         };
+        /** FlowProcess */
+        FlowProcess: {
+            /** Count */
+            count: number;
+            /** Frames */
+            frames: number[];
+            /** Interface */
+            interface: number | null;
+            /** Name */
+            name: string | null;
+            /** Pid */
+            pid: number | null;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "native" | "darwin" | "darwin_effective";
+            /** Section */
+            section: number | null;
+            /** Start Time */
+            start_time: string | null;
+        };
         /** FlowRecord */
         FlowRecord: {
             /** Analysis Id */
@@ -669,6 +692,13 @@ export interface components {
             /** Last Ts */
             last_ts: number | null;
             lineage?: components["schemas"]["FlowLineage"] | null;
+            /** Processes */
+            processes?: components["schemas"]["FlowProcess"][];
+            /**
+             * Processes Truncated
+             * @default false
+             */
+            processes_truncated: boolean;
             /** Proto */
             proto: string | null;
             /**
@@ -731,6 +761,24 @@ export interface components {
             t1?: number | null;
             /** Uid */
             uid?: string | null;
+        };
+        /** ProcessCoverage */
+        ProcessCoverage: {
+            /** Examined */
+            examined: number;
+            /** Identified Frames */
+            identified_frames: number;
+            /** Marked */
+            marked: number;
+            /** Multiple Frames */
+            multiple_frames: number;
+            /** Partial */
+            partial: boolean;
+            /**
+             * Reader
+             * @enum {string}
+             */
+            reader: "available" | "darwin_only" | "unsupported" | "unannotated_format";
         };
         /** ResolvedClaim */
         ResolvedClaim: {

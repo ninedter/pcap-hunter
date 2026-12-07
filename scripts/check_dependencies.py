@@ -101,10 +101,18 @@ REQUIRED_BINARIES = [
     BinaryCheck(
         name="tshark",
         required=True,
-        purpose="Packet parsing (the entire pipeline depends on it)",
+        purpose="Packet parsing. TShark 5.0+ reads capture-host process annotations",
         install_macos="brew install wireshark",
         install_linux="sudo apt install -y tshark",
         install_windows="winget install WiresharkFoundation.Wireshark  (or: choco install wireshark)",
+    ),
+    BinaryCheck(
+        name="editcap",
+        required=False,
+        purpose="Remove capture-host process metadata from supporting packet downloads (Wireshark 5.0+)",
+        install_macos="brew install wireshark",
+        install_linux="Install Wireshark 5.0 or newer",
+        install_windows="winget install WiresharkFoundation.Wireshark",
     ),
     BinaryCheck(
         name="capinfos",

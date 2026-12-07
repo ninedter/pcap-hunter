@@ -603,7 +603,17 @@ class UiAgentCreated(UiModel):
     expires_at: str
 
 
+class ProcessCoverage(UiModel):
+    reader: Literal["available", "darwin_only", "unsupported", "unannotated_format"]
+    partial: bool
+    examined: int
+    marked: int
+    identified_frames: int
+    multiple_frames: int
+
+
 class EvidenceCoverage(UiModel):
+    process_info: ProcessCoverage | None = None
     saved_evidence: str
     packet_parse: str
     packet_count: int
@@ -652,7 +662,20 @@ class FlowLineage(UiModel):
         return value
 
 
+class FlowProcess(UiModel):
+    role: Literal["native", "darwin", "darwin_effective"]
+    pid: int | None
+    name: str | None
+    start_time: str | None
+    section: int | None
+    interface: int | None
+    count: int
+    frames: list[int]
+
+
 class FlowRecord(UiModel):
+    processes: list[FlowProcess] = Field(default_factory=list)
+    processes_truncated: bool = False
     schema_version: Literal[1] = 1
     id: str
     analysis_id: str

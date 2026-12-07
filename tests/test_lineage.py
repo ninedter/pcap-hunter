@@ -1107,8 +1107,8 @@ def test_filters_are_built_only_from_validated_fields(tmp_path):
     pcap.write_bytes(b"pcap")
     analysis = Analysis(pcap_path=str(pcap), pcap_hash="ab" * 32)
     frames = build_lineage_filters(analysis, LineageQuery(frames=[3, 1, 2, 2], uid="Cabc123", log="conn.log"))
-    assert frames.filter == "frame.number in {1 2 3}"
-    assert frames.tshark == "tshark -r demo.pcap -n -Y 'frame.number in {1 2 3}'"
+    assert frames.filter == "frame.number in {1, 2, 3}"
+    assert frames.tshark == "tshark -r demo.pcap -n -Y 'frame.number in {1, 2, 3}'"
     assert frames.jq == "jq -c --arg uid Cabc123 'select(.uid == $uid)' conn.log"
     assert frames.zeek_cut == (
         "zeek-cut uid id.orig_h id.orig_p id.resp_h id.resp_p proto ts duration < conn.log | "
@@ -1323,7 +1323,7 @@ def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
         argv, env, pass_fds = calls[0]
         assert any(str(part).endswith("rlimit_exec.py") for part in argv)
         assert "-n" in argv
-        assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
+        assert argv[argv.index("-Y") + 1] == "frame.number in {4, 5}"
         assert argv[argv.index("-w") + 1] == "-"
         assert "-c" not in argv
         assert pass_fds
@@ -1331,7 +1331,7 @@ def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
         with zipfile.ZipFile(zip_path) as bundle:
             manifest = json.loads(bundle.read("manifest.json"))
             assert "supporting.pcapng" in bundle.namelist()
-        assert manifest["filter"] == "frame.number in {4 5}"
+        assert manifest["filter"] == "frame.number in {4, 5}"
         assert manifest["capture_sha256"] == _sha256(payload)
         assert manifest["packet_count"] == 2
         assert manifest["byte_count"] == len(_pcapng(2))
@@ -1723,11 +1723,11 @@ def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_c
     assert response.headers["content-type"].startswith("application/zip")
     argv, env, _pass_fds = calls[0]
     assert any(str(part).endswith("rlimit_exec.py") for part in argv)
-    assert argv[argv.index("-Y") + 1] == "frame.number in {4 5}"
+    assert argv[argv.index("-Y") + 1] == "frame.number in {4, 5}"
     assert "PCAP_HUNTER_API_KEY" not in env
     with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
         manifest = json.loads(bundle.read("manifest.json"))
-    assert manifest["filter"] == "frame.number in {4 5}"
+    assert manifest["filter"] == "frame.number in {4, 5}"
 
     analysis = repo.get_analysis("analysis1")
     analysis.pcap_path = "/etc/passwd"
@@ -1749,7 +1749,7 @@ def test_integrations_api_requires_full_scope_and_rejects_filter_injection(api_c
     ok = client.post(route, json={"frames": [4, 5], "uid": "Cabc123", "log": "ssl.log"}, headers=headers)
     assert ok.status_code == 200
     body = ok.json()
-    assert body["filter"] == "frame.number in {4 5}"
+    assert body["filter"] == "frame.number in {4, 5}"
     assert "ssl.log" in body["jq"]
 
     analysis = repo.get_analysis("analysis1")

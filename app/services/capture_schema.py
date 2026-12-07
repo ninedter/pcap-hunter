@@ -12,6 +12,7 @@ from app import config as C
 from app.contracts.tls import MAX_CERTIFICATE_ALERTS
 from app.pipeline.dns_analysis import MAX_DGA_RESULTS, MAX_FAST_FLUX_RESULTS, MAX_TOP_QUERIED, MAX_TUNNELING_RESULTS
 from app.pipeline.http_analysis import MAX_HTTP_FINDINGS
+from app.pipeline.process_info import MAX_FLOW_PROCESSES, MAX_PROCESS_FRAMES
 from app.pipeline.tls_certs import MAX_CERT_OBSERVATIONS, MAX_SERVER_IPS_PER_CERT, MAX_ZEEK_SSL_ENTRIES
 
 MAX_STRING = 64 * 1024
@@ -124,6 +125,24 @@ _EVIDENCE_REF = _row(
 )
 _EVIDENCE = {"evidence": _array(_EVIDENCE_REF, MAX_EVIDENCE_REFS), "evidence_sampled": _boolean}
 _ENDPOINTS = _group(_SHORT, "src dst")
+_PROCESS = _row(
+    {
+        "role": lambda v: v in ("native", "darwin", "darwin_effective"),
+        "pid": _nullable(_frame),
+        "name": _nullable(_SHORT),
+        "start_time": _nullable(_text(96)),
+        "section": _nullable(_uint),
+        "interface": _nullable(_uint),
+        "count": _frame,
+        "frames": _array(_frame, MAX_PROCESS_FRAMES),
+    },
+    "role pid name start_time section interface count frames",
+)
+_PROCESS_COVERAGE = _row(
+    _group(_uint, "examined marked identified_frames multiple_frames")
+    | {"reader": lambda v: v in ("available", "darwin_only", "unsupported", "unannotated_format"), "partial": _boolean},
+    "reader partial examined marked identified_frames multiple_frames",
+)
 _FLOW = _row(
     {
         **_ENDPOINTS,
@@ -133,6 +152,7 @@ _FLOW = _row(
         **_group(_nullable(_number), "first_ts last_ts"),
         **_EVIDENCE,
         "transport": lambda value: value in (None, "", "tcp", "udp"),
+        "processes_truncated": _boolean,
         "pkt_times": _array(_number, C.MAX_FLOW_SAMPLES),
         "pkt_lens": _array(_uint, C.MAX_FLOW_SAMPLES),
         "frames": _array(_frame, C.MAX_FLOW_SAMPLES),
@@ -369,8 +389,25 @@ class EvidenceValidator:
 
         def check_flow(row: Any) -> bool:
             nonlocal parsed_packets
+            # Process evidence is optional. Reject a malformed sidecar without losing network totals.
+            processes = row.pop("processes", None) if isinstance(row, dict) else None
             if not _FLOW(row):
                 return False
+            if processes is not None:
+                if _array(_PROCESS, MAX_FLOW_PROCESSES)(processes) and all(
+                    p["count"] <= row["count"]
+                    and (p["pid"] or p["name"])
+                    and 0 < len(p["frames"]) <= p["count"]
+                    and p["frames"] == sorted(set(p["frames"]))
+                    and all(
+                        row.get("frame_min", 1) <= frame <= row.get("frame_max", 2**32 - 1) for frame in p["frames"]
+                    )
+                    for p in processes
+                ):
+                    row["processes"] = processes
+                else:
+                    row["processes_truncated"] = True
+                    self.dropped += 1
             times, lengths, frames = (row.get(key, []) for key in ("pkt_times", "pkt_lens", "frames"))
             samples = max(len(times), len(frames))
             if len(times) != len(lengths) or samples > row["count"] or parsed_packets + row["count"] > self.flow_rows:
@@ -393,7 +430,7 @@ class EvidenceValidator:
             stats,
             _group(_uint, "lines_read skipped_lines")
             | _group(_boolean, "limit_reached timed_out scan_complete")
-            | {"packet_limit": _nullable(_uint), "error": _nullable(_LONG)},
+            | {"packet_limit": _nullable(_uint), "error": _nullable(_LONG), "process_info": _PROCESS_COVERAGE},
         )
         coverage = self._object(self._object(features, "coverage"), "zeek")
         self._fields(

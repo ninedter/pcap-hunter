@@ -4,6 +4,7 @@ import { Bell, Check, CheckCircle, DownloadSimple, MagnifyingGlass, Play, Pulse,
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { PIPELINE_STAGES as pipelineStages, summarizeStageCoverage } from "../../progress.js";
 import { describeMappedDestinations } from "../../verdict.js";
+import { isPrivacyMode } from "../../privacy.js";
 import { filterDashboardMapFlows } from "../../dashboardFilters.js";
 import { getTrafficViewTool } from "../../trafficViews.js";
 import { downloadText } from "../../lib/download.js";
@@ -19,8 +20,16 @@ const loadWorldFlowMap = () => import("./WorldFlowMap.jsx");
 
 export function DashboardScreen({ workbench, onNavigate }) {
   const [WorldFlowMapComponent, setWorldFlowMapComponent] = useState(() => lazy(loadWorldFlowMap));
-  const [query, setQuery] = useState("");
-  const [protocol, setProtocol] = useState("All");
+  const analysisId = workbench.activeResourceId?.();
+  const privateView = isPrivacyMode(window.location.search);
+  const savedMap = !privateView && window.history.state?.destinationMap;
+  const restore = savedMap && savedMap.analysisId === analysisId ? savedMap : null;
+  const [query, setQuery] = useState(restore?.query || "");
+  const [protocol, setProtocol] = useState(restore?.protocol || "All");
+  function pivot(endpoint, screen, state) {
+    if (!privateView) window.history.replaceState({ ...window.history.state, destinationMap: { analysisId, endpoint, query, protocol } }, "");
+    onNavigate(screen, state);
+  }
   const [topMode, setTopMode] = useState("IP");
   const focusTarget = getTrafficViewTool(window.location.hash.slice(1))?.target || "";
   const dashboard = workbench.dashboard;
@@ -116,7 +125,13 @@ export function DashboardScreen({ workbench, onNavigate }) {
             flows={mapFlows}
             home={dashboard.home}
             autoFocus={focusTarget === "world-flow-map"}
-            onOpenFlows={(flow) => (flow?.ip ? openIndicator(flow.ip) : onNavigate("investigate", { investigateTab: "evidence" }))}
+            analysisId={privateView ? "" : analysisId}
+            protocol={protocol === "All" ? "" : protocol}
+            initialIp={restore?.endpoint || ""}
+            onOpenFlows={scope => privateView ? openIndicator(scope.endpoint) : pivot(scope.endpoint, "investigate", {
+              investigateTab: "raw", mapFlows: { analysisId, ...scope },
+            })}
+            onOpenFinding={(endpoint, findingId) => pivot(endpoint, "findings", { mapFinding: { analysisId, findingId } })}
           />
         </Suspense>
       </ChunkErrorBoundary>

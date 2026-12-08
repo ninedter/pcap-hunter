@@ -285,3 +285,31 @@ def test_native_capture_correlates_real_detectors_after_case_reopen(tmp_path, mo
     supports = {ids[s["finding_id"]]: s for s in [link["left"], link["right"]]}
     assert supports["beacon"]["frames"] == [1, 3] and supports["beacon"]["shared_frames"] == [2]
     assert supports["flow_exfil"]["frames"] == [25, 26]
+
+    from app.api.deps import get_repo
+
+    client.app.dependency_overrides[get_repo] = lambda: repo
+    base = f"/api/ui/analyses/{saved.id}"
+    params = {"endpoint": "192.0.2.17", "protocol": "udp"}
+    dest = client.get(base + "/destination-processes", params=params)
+    assert dest.status_code == 200, dest.text
+    payload = dest.json()
+    rows = {p["name"]: p for p in payload["processes"]}
+    assert {ids[f["id"]]: f["basis"] for f in rows["capture-worker"]["findings"]} == {
+        "beacon": "direct",
+        "flow_exfil": "related",
+    }
+    assert {ids[f["id"]]: f["basis"] for f in rows["socket-broker"]["findings"]} == {"beacon": "shared"}
+    page = client.get(
+        base + "/evidence",
+        params={
+            **params,
+            "kind": "flows",
+            "snapshot_id": payload["snapshot_id"],
+            "process_key": rows["capture-worker"]["key"],
+        },
+    )
+    assert page.status_code == 200, page.text
+    assert page.json()["total_matching"] == 1
+    assert page.json()["items"][0]["dst"] == params["endpoint"]
+    assert client.get(base + "/destination-processes", params={**params, "protocol": "TCP"}).json()["processes"] == []

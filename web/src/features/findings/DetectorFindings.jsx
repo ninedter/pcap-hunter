@@ -23,7 +23,10 @@ export function DetectorFindings({ analysisId }) {
   const [selected, setSelected] = useState(/** @type {Finding | null} */ (null));
   const [lineage, setLineage] = useState(/** @type {Finding | {lineage: {frames: number[]}} | null} */ (null));
   const [processes, setProcesses] = useState(/** @type {FindingsResponse["process_correlations"]} */ (null));
-  const [expanded, setExpanded] = useState("");
+  const mapFinding = window.history.state?.mapFinding;
+  const requestedId = mapFinding?.analysisId === analysisId && !isPrivacyMode(window.location.search) ? mapFinding.findingId : "";
+  const [expanded, setExpanded] = useState(requestedId || "");
+  const focusedRequest = useRef("");
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -63,6 +66,15 @@ export function DetectorFindings({ analysisId }) {
     return index;
   }, [processes]);
   const byId = useMemo(() => new Map(findings.map(f => [f.id, f])), [findings]);
+
+  useEffect(() => {
+    if (!requestedId || loading || focusedRequest.current === requestedId || !byId.has(requestedId)) return;
+    const card = document.getElementById(`finding-card-${requestedId}`);
+    if (card) {
+      card.focus();
+      focusedRequest.current = requestedId;
+    }
+  }, [byId, loading, requestedId]);
 
   function openRelated(target) {
     if (filter !== "all" && target.suppressed !== (filter === "suppressed")) setFilter("all");
@@ -109,6 +121,7 @@ export function DetectorFindings({ analysisId }) {
       <div role="status">{notice}</div>
       {!privateView && processes?.legacy_observations && <p>Reanalyze the original capture to check process links for older packet observations.</p>}
       {!privateView && processes?.limited && <p>Process links are limited for this analysis. Additional pairs may exist.</p>}
+      {!loading && !error && requestedId && !byId.has(requestedId) && <p role="status">The selected finding is no longer available in this analysis.</p>}
       {loading && <p>Loading findings…</p>}
       {error && (
         <div className="error-notice" role="alert">
@@ -176,7 +189,7 @@ export function DetectorFindings({ analysisId }) {
       {!loading && !error && visible.map((finding) => {
         const item = privateView ? sanitizeWorkbenchPayload(finding) : finding;
         return (
-          <article className="detector-finding" key={finding.id}>
+          <article className="detector-finding" id={`finding-card-${finding.id}`} tabIndex={-1} key={finding.id}>
             <div>
               <h3>{item.title}</h3>
               <p className="detector-finding-meta">{item.severity} · {item.detector}</p>

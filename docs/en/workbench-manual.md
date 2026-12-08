@@ -58,6 +58,8 @@ One frame can list several local processes. The counts describe frames on which 
 
 In **Findings → Detector findings**, expand **Related by process** to see another finding involving the same capture-host process. Each side needs a cited frame that records one candidate with the same PID, recorded start time, section and interface. The findings must come from different detector families. Their cited frame numbers and any recorded Zeek connection IDs must be disjoint. Select either set of frame numbers to open **Packet lineage**, or select the related finding title to review its verdict. Shared-candidate frames are listed separately. The links use retained evidence and are hidden in privacy view. If an older analysis shows a reanalysis prompt, run the original capture again to check which packets had a single process candidate.
 
+On **Dashboard**, select a destination on the world map or in the region list. Under **Processes on capture host**, expand a name to open its matching flows in **Investigate → Raw data**, or select a finding title to open its card in **Findings**. The map uses the active protocol and includes traffic in either direction. A shared candidate appeared on a frame cited by the finding. **Linked by process** points to a second finding with independent evidence for the same process instance. Use your browser’s Back button to return to the selection.
+
 ## Configure and run analysis
 
 **Run setup** summarizes the saved profile, network egress policy, active and skipped stages, OSINT limit, and autosave behavior. Select **Edit settings** to change saved defaults, then **Save changes** before starting a run. **Generate AI threat report** controls only the optional narrative stage for that submission.

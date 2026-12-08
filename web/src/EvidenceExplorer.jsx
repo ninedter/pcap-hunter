@@ -29,6 +29,9 @@ function indicatorFromRecord(record) {
 export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined }) {
   const analysisId = workbench.activeResourceId?.();
   const privateView = isPrivacyMode(window.location.search);
+  const [requestedScope] = useState(() => window.history.state?.mapFlows);
+  const [clearedScope, setClearedScope] = useState(false);
+  const scope = !privateView && !clearedScope && kind === "flows" && requestedScope?.analysisId === analysisId ? requestedScope : null;
   const [page, setPage] = useState(/** @type {UiEvidencePage | null} */ (null));
   const [value, setValue] = useState("");
   const [type, setType] = useState("");
@@ -50,17 +53,23 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
   }, [analysisId, kind, privateView]);
   useEffect(() => {
     if (!analysisId) { setPage(null); return; }
-    const controller = new AbortController(); setBusy(true); setError("");
+    const controller = new AbortController(); setBusy(true); setError(""); setPage(null);
     const params = new URLSearchParams({ kind, limit: "100" });
+    if (scope) {
+      params.set("endpoint", scope.endpoint);
+      if (scope.protocol) params.set("protocol", scope.protocol);
+      if (scope.snapshotId) params.set("snapshot_id", scope.snapshotId);
+      if (scope.processKey) params.set("process_key", scope.processKey);
+    }
     if (cursor) params.set("cursor", cursor);
     if (query.value) params.set(kind === "flows" ? "source" : "value", query.value);
     if (query.type) params.set(kind === "flows" ? "protocol" : "type", query.type);
     fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/evidence?${params}`, { signal: controller.signal, cache: "no-store" }).then(async (response) => {
       const payload = await response.json(); if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "Evidence query failed.");
-      setPage(/** @type {UiEvidencePage} */ (payload));
+      if (!controller.signal.aborted) setPage(/** @type {UiEvidencePage} */ (payload));
     }).catch((e) => { if (e.name !== "AbortError") setError(e.message); }).finally(() => { if (!controller.signal.aborted) setBusy(false); });
     return () => controller.abort();
-  }, [analysisId, kind, cursor, query]);
+  }, [analysisId, kind, cursor, query, scope]);
   // An indicator opened from another screen picks up its saved record once a page lists it.
   useEffect(() => {
     if (!page || !focus || !("value" in focus) || focus.record) return;
@@ -87,6 +96,15 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
     const item = page.items[index];
     setFocus(kind === "flows" ? { flow: item } : indicatorFromRecord(item));
   };
+  function clearQuery() {
+    if (scope) {
+      const { mapFlows, ...rest } = window.history.state || {};
+      window.history.replaceState(rest, "");
+      setClearedScope(true);
+      setFocus(null);
+    }
+    setValue(""); setType(""); setQuery({ value: "", type: "" }); setCursor(null); setPrevious([]);
+  }
   const selectIndicator = (indicator) => setFocus(privateView ? PRIVACY_NOTICE : { ...indicator });
   const isSelected = (row) => {
     if (!focus || privateView) return false;
@@ -97,10 +115,11 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
 
   return <div className={`evidence-explorer${focus ? " has-focus" : ""}`}>
     <section className="panel evidence-inventory"><header className="panel-title"><div><h2>{kind === "flows" ? "Complete saved flow inventory" : "Complete saved evidence inventory"}</h2><p>{page?.total_matching?.toLocaleString() || 0} matching records · {rows.length} on this page</p></div></header>
+      {scope && <p className="evidence-coverage">Destination {scope.endpoint}{scope.name && ` · ${scope.name}`}{scope.protocol && ` · ${scope.protocol}`}</p>}
       <form className="evidence-query" onSubmit={(e) => { e.preventDefault(); setCursor(null); setPrevious([]); setQuery({ value: value.trim(), type: type.trim() }); }}>
         <label>{kind === "flows" ? "Source IP (exact)" : "Indicator value (exact)"}<input value={value} onChange={(e) => setValue(e.target.value)} maxLength={512} /></label>
-        <label>{kind === "flows" ? "Protocol" : "Evidence type"}{kind === "flows" ? <input value={type} onChange={(e) => setType(e.target.value)} maxLength={32} placeholder="TCP, DNS, TLS…" /> : <select value={type} onChange={(e) => setType(e.target.value)}>{["", "ip", "domain", "url", "hash", "ja3", "mac", "dns", "tls", "yara", "beacon", "http", "notice", "files", "attack_mapping"].map((item) => <option key={item} value={item}>{item || "All types"}</option>)}</select>}</label>
-        <button className="button secondary" disabled={busy}>Search saved data</button><button type="button" className="button secondary" onClick={() => { setValue(""); setType(""); setQuery({ value: "", type: "" }); setCursor(null); setPrevious([]); }}>Clear</button>
+        <label>{kind === "flows" ? "Protocol" : "Evidence type"}{kind === "flows" ? <input value={scope?.protocol || type} disabled={Boolean(scope?.protocol)} onChange={(e) => setType(e.target.value)} maxLength={32} placeholder="TCP, DNS, TLS…" /> : <select value={type} onChange={(e) => setType(e.target.value)}>{["", "ip", "domain", "url", "hash", "ja3", "mac", "dns", "tls", "yara", "beacon", "http", "notice", "files", "attack_mapping"].map((item) => <option key={item} value={item}>{item || "All types"}</option>)}</select>}</label>
+        <button className="button secondary" disabled={busy}>Search saved data</button><button type="button" className="button secondary" onClick={clearQuery}>Clear</button>
       </form>
       {kind === "flows" && page && <p className="evidence-coverage">{!processInfo ? "Process metadata was not examined."
         : processInfo.reader === "unsupported" ? "Process metadata unavailable with this reader."

@@ -2668,3 +2668,11 @@ a.button { text-decoration: none; }
   .glance-legend { grid-template-columns: minmax(0, 1fr); }
   .report-frame { height: 70vh; }
 }
+
+.destination-processes { grid-column: 2; flex: 0 1 auto; max-height: 180px; overflow: auto; margin: 0 0 10px; padding: 4px 1px; color: #dfeafa; font-size: 12px; overflow-wrap: anywhere; }
+.destination-processes h3 { margin: 0 0 4px; font-size: 12px; color: #dfeafa; }
+.destination-processes p, .destination-processes ul { margin: 4px 0; color: #b9c9dc; }
+.destination-processes ul { padding-inline-start: 16px; }
+.destination-processes summary { padding: 4px 0; cursor: pointer; }
+.destination-processes button { padding: 3px 1px; border: 0; background: none; color: #91cfff; font: inherit; text-align: left; text-decoration: underline; cursor: pointer; }
+.detector-finding:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 2px; }

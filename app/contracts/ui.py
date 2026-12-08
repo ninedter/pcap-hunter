@@ -701,6 +701,31 @@ class FlowProcess(UiModel):
     single_frames: list[int] | None = None
 
 
+class DestinationFinding(UiModel):
+    id: str
+    title: str
+    basis: Literal["direct", "shared", "observed", "related"]
+
+
+class DestinationProcess(UiModel):
+    key: str
+    role: Literal["native", "darwin", "darwin_effective"]
+    section: int | None
+    interface: int | None
+    pid: int | None
+    name: str | None
+    start_time: str | None
+    flow_count: int
+    findings: list[DestinationFinding]
+
+
+class UiDestinationProcesses(UiModel):
+    snapshot_id: str
+    processes: list[DestinationProcess]
+    partial: bool
+    findings_limited: bool
+
+
 class FlowRecord(UiModel):
     processes: list[FlowProcess] = Field(default_factory=list)
     processes_truncated: bool = False

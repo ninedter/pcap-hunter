@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from urllib.parse import urlencode
 
-from app.contracts.blobs import encode_blob
+from app.analysis.destination_processes import destination_processes
+from app.contracts.blobs import decode_blob, encode_blob
+from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts
 from app.services.lineage import flow_lineage_payload
 from app.utils.ioc_export import file_hash_contexts
@@ -252,6 +255,71 @@ class EvidenceStore:
             )
             conn.executemany("INSERT INTO evidence_records VALUES (?,?,?,?,?,?,?,?,?,?,?)", records)
         return manifest
+
+    @staticmethod
+    def _annotated_flows(conn: sqlite3.Connection, analysis_id: str, snapshot_id: str, endpoint="", protocol=""):
+        clauses = ["analysis_id=?", "snapshot_id=?", "kind='flows'"]
+        params = [analysis_id, snapshot_id]
+        if endpoint:
+            clauses.append("(source=? OR destination=?)")
+            params.extend([endpoint, endpoint])
+        if protocol == "UNKNOWN":
+            clauses.append("protocol IN ('', 'UNKNOWN')")
+        elif protocol:
+            clauses.append("protocol=?")
+            params.append(protocol)
+        clauses.append("json_type(record,'$.processes')='array'")
+        rows = conn.execute(
+            "SELECT position,json_extract(record,'$.processes') AS processes,"
+            "json_extract(record,'$.processes_truncated') AS partial FROM evidence_records WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY position",
+            params,
+        )
+        return [
+            {
+                "position": row["position"],
+                "processes": json.loads(row["processes"]),
+                "processes_truncated": bool(row["partial"]),
+            }
+            for row in rows
+        ]
+
+    def destination_processes(self, analysis_id: str, endpoint: str, protocol: str):
+        # Read the finding citations and flow observations from one database revision.
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            snapshots = conn.execute(
+                "SELECT snapshot_id,manifest FROM evidence_snapshots WHERE analysis_id=? "
+                "ORDER BY created_at DESC,rowid DESC LIMIT 2",
+                (analysis_id,),
+            ).fetchall()
+            if not snapshots:
+                return None
+            manifest = json.loads(snapshots[0]["manifest"])
+            if len(snapshots) > 1:
+                # Saving A, then B, then A reuses A's immutable snapshot without changing creation order.
+                row = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+                analysis = self.repo._row_to_analysis(dict(row), conn)
+                provenance = (analysis.session_artifacts or {}).get("evidence_provenance")
+                manifest = self.prepare(analysis, provenance=provenance)[0]
+                if not conn.execute(
+                    "SELECT 1 FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?",
+                    (analysis_id, manifest["snapshot_id"]),
+                ).fetchone():
+                    return None
+            snapshot_id = manifest["snapshot_id"]
+            coverage = manifest["coverage"].get("process_info") or {}
+            flows, findings = [], []
+            if coverage.get("identified_frames") != 0:
+                flows = self._annotated_flows(conn, analysis_id, snapshot_id, endpoint, protocol)
+            if flows:
+                row = conn.execute("SELECT findings_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+                findings = [Finding.from_dict(f) for f in decode_blob("findings", row[0]) or []]
+            evidence = destination_processes(
+                flows, findings, coverage, lambda: self._annotated_flows(conn, analysis_id, snapshot_id)
+            )
+            return {"snapshot_id": snapshot_id, **evidence}
 
     def capture(self, analysis, *, provenance=None, connection=None):
         prepared = self.prepare(analysis, provenance=provenance)

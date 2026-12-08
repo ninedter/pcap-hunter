@@ -23,7 +23,7 @@ class _Instance(NamedTuple):
     start_time: str
 
 
-def _instance(row: dict) -> _Instance | None:
+def process_instance(row: dict) -> _Instance | None:
     if row.get("role") != "native":
         return None
     section, interface, pid, start = (row.get(key) for key in ("section", "interface", "pid", "start_time"))
@@ -67,7 +67,7 @@ def _index_frames(features: dict) -> _Index:
         if not rows or not all(isinstance(r, dict) and isinstance(r.get("frames"), list) for r in rows):
             continue
         for row in rows:
-            instance = _instance(row)
+            instance = process_instance(row)
             frames = row.get("frames", [])
             # Earlier readers discarded unidentified candidates before saving their rows.
             # Even an unsampled legacy row cannot certify an exclusive frame.

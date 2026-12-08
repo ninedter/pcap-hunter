@@ -39,6 +39,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/analyses/{analysis_id}/destination-processes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Map Destination Processes */
+        get: operations["map_destination_processes_api_ui_analyses__analysis_id__destination_processes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/analyses/{analysis_id}/evidence": {
         parameters: {
             query?: never;
@@ -563,6 +580,42 @@ export interface components {
              * @default 60
              */
             requests_per_minute: number;
+        };
+        /** DestinationFinding */
+        DestinationFinding: {
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "direct" | "shared" | "observed" | "related";
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+        };
+        /** DestinationProcess */
+        DestinationProcess: {
+            /** Findings */
+            findings: components["schemas"]["DestinationFinding"][];
+            /** Flow Count */
+            flow_count: number;
+            /** Interface */
+            interface: number | null;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string | null;
+            /** Pid */
+            pid: number | null;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "native" | "darwin" | "darwin_effective";
+            /** Section */
+            section: number | null;
+            /** Start Time */
+            start_time: string | null;
         };
         /**
          * EgressPolicy
@@ -1162,6 +1215,17 @@ export interface components {
             yara_results: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+        };
+        /** UiDestinationProcesses */
+        UiDestinationProcesses: {
+            /** Findings Limited */
+            findings_limited: boolean;
+            /** Partial */
+            partial: boolean;
+            /** Processes */
+            processes: components["schemas"]["DestinationProcess"][];
+            /** Snapshot Id */
+            snapshot_id: string;
         };
         /** UiEgressReceipt */
         UiEgressReceipt: {
@@ -1995,6 +2059,40 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    map_destination_processes_api_ui_analyses__analysis_id__destination_processes_get: {
+        parameters: {
+            query: {
+                endpoint: string;
+                protocol?: string;
+            };
+            header?: never;
+            path: {
+                analysis_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiDestinationProcesses"];
+                };
             };
             /** @description Validation Error */
             422: {

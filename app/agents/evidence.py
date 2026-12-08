@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from datetime import datetime
 from fastapi import HTTPException
 
 from app.agents.registry import AgentRegistry, canonical, digest
+from app.analysis.destination_processes import observation_key
 from app.database.evidence_store import EvidenceStore
 from app.database.evidence_store import safe_data as safe_data
 from app.services.lineage import read_flow_lineage
@@ -84,11 +86,18 @@ class EvidenceService:
             "start": "json_extract(record, '$.first_ts')",
             "end": "json_extract(record, '$.first_ts')",
         }
-        if set(filters) - set(columns):
+        allowed = set(columns)
+        if include_processes and kind == "flows":
+            allowed.update(("endpoint", "process_key"))
+        if set(filters) - allowed:
             raise HTTPException(422, "unknown_evidence_filter")
         filters = {k: str(v) for k, v in filters.items() if v is not None and v != ""}
         if any(len(v) > 512 for v in filters.values()):
             raise HTTPException(422, "evidence_filter_too_long")
+        if "process_key" in filters and (
+            not re.fullmatch(r"[0-9a-f]{32}", filters["process_key"]) or not filters.get("endpoint") or not snapshot_id
+        ):
+            raise HTTPException(422, "invalid_destination_process_filter")
         if "protocol" in filters:
             filters["protocol"] = filters["protocol"].upper()
         for name in ("start", "end"):
@@ -127,11 +136,32 @@ class EvidenceService:
         clauses = ["analysis_id=?", "snapshot_id=?", "kind=?"]
         params = [analysis.id, manifest["snapshot_id"], kind]
         for name, value in filters.items():
+            if name == "protocol" and value == "UNKNOWN" and "endpoint" in filters:
+                clauses.append("protocol IN ('', 'UNKNOWN')")
+                continue
+            if name == "endpoint":
+                clauses.append("(source=? OR destination=?)")
+                params.extend([value, value])
+                continue
+            if name == "process_key":
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(record, '$.processes') p "
+                    "WHERE observation_key(p.value, position)=?)"
+                )
+                params.append(value)
+                continue
             operator = ">=" if name == "start" else "<=" if name == "end" else "="
             clauses.append(columns[name] + operator + "?")
             params.append(value)
         where = " AND ".join(clauses)
-        total, rows = self._page(where, params, limit, offset, order_by_severity=order_by_severity)
+        total, rows = self._page(
+            where,
+            params,
+            limit,
+            offset,
+            order_by_severity=order_by_severity,
+            filter_by_process="process_key" in filters,
+        )
         items, size = [], 0
         for row in rows:
             size += len(row[0].encode())
@@ -163,7 +193,7 @@ class EvidenceService:
             "untrusted_data": True,
         }
 
-    def _page(self, where, params, limit, offset, *, order_by_severity=False):
+    def _page(self, where, params, limit, offset, *, order_by_severity=False, filter_by_process=False):
         order = "position"
         if order_by_severity:
             order = (
@@ -173,6 +203,10 @@ class EvidenceService:
             )
         try:
             with self.registry.connection() as conn:
+                if filter_by_process:
+                    conn.create_function(
+                        "observation_key", 2, lambda raw, pos: observation_key(json.loads(raw), pos), deterministic=True
+                    )
                 deadline = time.monotonic() + 3
                 conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
                 total = conn.execute("SELECT count(*) FROM evidence_records WHERE " + where, params).fetchone()[0]

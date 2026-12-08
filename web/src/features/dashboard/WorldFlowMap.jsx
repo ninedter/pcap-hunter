@@ -19,11 +19,12 @@ import {
   getNextMapZoom,
 } from "../../mapAggregation.js";
 import { getScrollBehavior } from "../../lib/motion.js";
+import { DestinationProcesses } from "./DestinationProcesses.jsx";
 import { FlowDestinationTree } from "./FlowDestinationTree.jsx";
 
-export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, autoFocus = false }) {
+export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, onOpenFinding, analysisId = "", protocol = "", initialIp = "", autoFocus = false }) {
   const sectionRef = useRef(/** @type {HTMLElement | null} */ (null));
-  const [selectedIp, setSelectedIp] = useState(flows[0]?.ip || "");
+  const [selectedIp, setSelectedIp] = useState(initialIp || flows[0]?.ip || "");
   const [position, setPosition] = useState({ coordinates: createCoordinates(0, 8), zoom: 1 });
   const selected = flows.find((flow) => flow.ip === selectedIp) || flows[0];
   const homePoint = createCoordinates(home.lon || 0, home.lat || 0);
@@ -172,9 +173,12 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                 <div><span>Traffic</span><strong>{selected.bytes}</strong></div>
                 <div className="protocol-stat"><span>Protocols</span><strong>{selected.protocols.join(" · ")}</strong></div>
               </div>
-              <button type="button" className="button secondary full" onClick={() => onOpenFlows?.(selected)}>
+              {analysisId ? <DestinationProcesses key={JSON.stringify([analysisId, selected.ip, protocol])}
+                analysisId={analysisId} endpoint={selected.ip} protocol={protocol} onFlows={onOpenFlows}
+                onFinding={id => onOpenFinding(selected.ip, id)} /> :
+              <button type="button" className="button secondary full" onClick={() => onOpenFlows?.({ endpoint: selected.ip, protocol })}>
                 Open matching flows <ArrowRight size={16} />
-              </button>
+              </button>}
             </>
           ) : (
             <div className="map-empty-copy">

@@ -124,6 +124,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/analyses/{analysis_id}/flows/{flow_id}/frames/{frame}/candidates/{index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Frame Candidate */
+        get: operations["frame_candidate_api_ui_analyses__analysis_id__flows__flow_id__frames__frame__candidates__index__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/analyses/{analysis_id}/lineage-filters": {
         parameters: {
             query?: never;
@@ -138,6 +155,23 @@ export interface paths {
          * @description Build a tshark display filter and Zeek one-liners from validated fields.
          */
         post: operations["lineage_filters_api_ui_analyses__analysis_id__lineage_filters_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/analyses/{analysis_id}/process-destinations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Map Process Destinations */
+        get: operations["map_process_destinations_api_ui_analyses__analysis_id__process_destinations_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -226,6 +260,23 @@ export interface paths {
         put?: never;
         /** Add Case Note */
         post: operations["add_case_note_api_ui_cases__case_id__notes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/cases/{case_id}/process-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Process Connections */
+        get: operations["process_connections_api_ui_cases__case_id__process_connections_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -507,6 +558,26 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** CaptureOwner */
+        CaptureOwner: {
+            /** Interface */
+            interface: number | null;
+            /** Name */
+            name: string | null;
+            /** Pid */
+            pid: number;
+            /** Section */
+            section: number | null;
+            /** Start Time */
+            start_time: string | null;
+        };
+        /** CaptureSocket */
+        CaptureSocket: {
+            /** Ip */
+            ip: string;
+            /** Port */
+            port: number;
+        };
         /** Citation */
         Citation: {
             /** Id */
@@ -669,6 +740,23 @@ export interface components {
             /** Value */
             value: string;
         };
+        /** FindingProcessInstance */
+        FindingProcessInstance: {
+            /** Findings */
+            findings: components["schemas"]["FindingProcessSupport"][];
+            /** Instance Key */
+            instance_key: string;
+            /** Interface */
+            interface: number;
+            /** Name */
+            name: string | null;
+            /** Pid */
+            pid: number;
+            /** Section */
+            section: number;
+            /** Start Time */
+            start_time: string;
+        };
         /** FindingProcessLink */
         FindingProcessLink: {
             /** Interface */
@@ -686,12 +774,21 @@ export interface components {
         };
         /** FindingProcessLinks */
         FindingProcessLinks: {
+            /** Instances */
+            instances?: components["schemas"]["FindingProcessInstance"][];
+            /**
+             * Instances Limited
+             * @default false
+             */
+            instances_limited: boolean;
             /** Legacy Observations */
             legacy_observations: boolean;
             /** Limited */
             limited: boolean;
             /** Links */
             links: components["schemas"]["FindingProcessLink"][];
+            /** Snapshot Id */
+            snapshot_id?: string | null;
         };
         /** FindingProcessSupport */
         FindingProcessSupport: {
@@ -782,6 +879,8 @@ export interface components {
             /** Last Ts */
             last_ts: number | null;
             lineage?: components["schemas"]["FlowLineage"] | null;
+            /** Matching Process Indices */
+            matching_process_indices?: number[] | null;
             /** Processes */
             processes?: components["schemas"]["FlowProcess"][];
             /**
@@ -805,6 +904,19 @@ export interface components {
             sport: number | string | null;
             /** Src */
             src: string | null;
+        };
+        /** FramePair */
+        FramePair: {
+            left: components["schemas"]["CaptureOwner"] | null;
+            /** Left Frame */
+            left_frame: number;
+            /** Left Uncertain */
+            left_uncertain: boolean;
+            right: components["schemas"]["CaptureOwner"] | null;
+            /** Right Frame */
+            right_frame: number;
+            /** Right Uncertain */
+            right_uncertain: boolean;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -870,6 +982,21 @@ export interface components {
              */
             reader: "available" | "darwin_only" | "unsupported" | "unannotated_format";
         };
+        /** ProcessEndpoint */
+        ProcessEndpoint: {
+            /** Byte Count */
+            byte_count: number;
+            /** Candidate Count */
+            candidate_count: number;
+            /** Flow Count */
+            flow_count: number;
+            /** Ip */
+            ip: string;
+            /** Packets */
+            packets: number;
+            /** Protocols */
+            protocols: string[];
+        };
         /** ResolvedClaim */
         ResolvedClaim: {
             /**
@@ -890,6 +1017,24 @@ export interface components {
             statement: string;
             /** Techniques */
             techniques: string[];
+        };
+        /** SocketPair */
+        SocketPair: {
+            /** Endpoints */
+            endpoints: components["schemas"]["CaptureSocket"][];
+            /** Examples */
+            examples: components["schemas"]["FramePair"][];
+            /** Examples Total */
+            examples_total: number;
+            /** Matched */
+            matched: number;
+            /** Paired */
+            paired: number;
+            /**
+             * Transport
+             * @enum {string}
+             */
+            transport: "TCP" | "UDP";
         };
         /**
          * SuppressionRequest
@@ -1055,6 +1200,25 @@ export interface components {
             upload_limits: components["schemas"]["UiUploadLimits"];
             /** Version */
             version: string;
+        };
+        /** UiCapturePairs */
+        UiCapturePairs: {
+            /** Clock Window Seconds */
+            clock_window_seconds: number;
+            /** Left Sha256 */
+            left_sha256: string;
+            /** Matched */
+            matched: number;
+            /** Paired Total */
+            paired_total: number;
+            /** Partial */
+            partial: boolean;
+            /** Right Sha256 */
+            right_sha256: string;
+            /** Rows */
+            rows: components["schemas"]["SocketPair"][];
+            /** Total */
+            total: number;
         };
         /** UiCaptureSummary */
         UiCaptureSummary: {
@@ -1370,6 +1534,26 @@ export interface components {
             /** Title */
             title: string;
         };
+        /** UiFrameCandidate */
+        UiFrameCandidate: {
+            /** Endpoint Count */
+            endpoint_count: number;
+            /** Endpoints */
+            endpoints: components["schemas"]["ProcessEndpoint"][];
+            /** Findings */
+            findings: components["schemas"]["DestinationFinding"][] | null;
+            /** Findings Limited */
+            findings_limited: boolean;
+            /**
+             * Identity
+             * @enum {string}
+             */
+            identity: "resolved" | "incomplete" | "conflict";
+            /** Instance Key */
+            instance_key: string | null;
+            /** Partial */
+            partial: boolean;
+        };
         /** UiGeoLocation */
         UiGeoLocation: {
             /** Latitude */
@@ -1563,6 +1747,17 @@ export interface components {
             value: string;
             /** Verdict */
             verdict: string;
+        };
+        /** UiProcessDestinations */
+        UiProcessDestinations: {
+            /** Endpoints */
+            endpoints: components["schemas"]["ProcessEndpoint"][];
+            /** Mapped */
+            mapped: components["schemas"]["UiMapFlowRow"][];
+            /** Partial */
+            partial: boolean;
+            /** Snapshot Id */
+            snapshot_id: string;
         };
         /** UiProtocolDistributionRow */
         UiProtocolDistributionRow: {
@@ -2240,9 +2435,47 @@ export interface operations {
             };
         };
     };
+    frame_candidate_api_ui_analyses__analysis_id__flows__flow_id__frames__frame__candidates__index__get: {
+        parameters: {
+            query: {
+                snapshot_id: string;
+            };
+            header?: never;
+            path: {
+                analysis_id: string;
+                flow_id: string;
+                frame: number;
+                index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiFrameCandidate"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     lineage_filters_api_ui_analyses__analysis_id__lineage_filters_post: {
         parameters: {
-            query?: never;
+            query?: {
+                capture_sha256?: string | null;
+            };
             header?: never;
             path: {
                 analysis_id: string;
@@ -2275,9 +2508,46 @@ export interface operations {
             };
         };
     };
+    map_process_destinations_api_ui_analyses__analysis_id__process_destinations_get: {
+        parameters: {
+            query: {
+                instance_key: string;
+                protocol?: string;
+                snapshot_id: string;
+            };
+            header?: never;
+            path: {
+                analysis_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiProcessDestinations"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     supporting_capture_api_ui_analyses__analysis_id__supporting_zip_post: {
         parameters: {
-            query?: never;
+            query?: {
+                capture_sha256?: string | null;
+            };
             header?: never;
             path: {
                 analysis_id: string;
@@ -2410,6 +2680,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UiNoteCreated"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    process_connections_api_ui_cases__case_id__process_connections_get: {
+        parameters: {
+            query: {
+                left_id: string;
+                right_id: string;
+            };
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiCapturePairs"];
                 };
             };
             /** @description Validation Error */

@@ -348,7 +348,7 @@ def _latest_case_and_analysis(summaries: CaseSummaries) -> tuple[Case | None, An
     return latest_case, latest_analysis
 
 
-def _serialize_cases(summaries: CaseSummaries) -> list[dict[str, Any]]:
+def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for case, analyses in summaries:
         rows.append(
@@ -367,7 +367,7 @@ def _serialize_cases(summaries: CaseSummaries) -> list[dict[str, Any]]:
                 "analyses": [
                     {
                         "id": analysis.id,
-                        "name": Path(analysis.pcap_path).name,
+                        "name": upload_names.get((case.id, analysis.pcap_path), Path(analysis.pcap_path).name),
                         "packet_count": analysis.packet_count,
                         "flow_count": analysis.flow_count,
                         "ioc_count": analysis.ioc_count,
@@ -386,7 +386,9 @@ def serialize_jobs(repo: CaseRepository) -> list[dict[str, Any]]:
     return _serialize_jobs(repo, {case.id: case.title for case in repo.list_cases(limit=100)})
 
 
-def _serialize_jobs(repo: CaseRepository, case_titles: dict[str, str] | None = None) -> list[dict[str, Any]]:
+def _serialize_jobs(
+    repo: CaseRepository, case_titles: dict[str, str] | None = None, *, upload_names: dict | None = None
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for job in repo.list_jobs(limit=100):
         try:
@@ -397,6 +399,8 @@ def _serialize_jobs(repo: CaseRepository, case_titles: dict[str, str] | None = N
         display_name = options.get("display_name") or (
             case_title if case_title.lower().endswith((".pcap", ".pcapng")) else Path(job.pcap_path).name
         )
+        if upload_names is not None and options.get("display_name"):
+            upload_names.setdefault((job.case_id, job.pcap_path), str(display_name))
         phase_percent = int(job.progress_percent or 0)
         fractional_done = job.progress_done + (phase_percent / 100 if job.status.value == "running" else 0)
         percent = int(min(fractional_done / max(job.progress_total, 1), 1) * 100)
@@ -572,6 +576,20 @@ def _map_flows(flows: list[dict[str, Any]], osint: dict[str, Any], limit: int = 
                 traffic_slice["packets"] += flow_packets
                 traffic_slice["bytes"] += flow_bytes
 
+    return _located_map_rows(aggregate, osint, label, limit)
+
+
+def process_map_rows(endpoints: list[dict], osint: dict) -> list[dict]:
+    """Apply the dashboard's GeoIP, reputation and ranking rules to matched flow totals."""
+    aggregate = {
+        e["ip"]: {"packets": e["packets"], "bytes": e["byte_count"], "protocols": e["protocols"], "traffic_slices": {}}
+        for e in endpoints
+        if is_public_ipv4(e["ip"])
+    }
+    return _located_map_rows(aggregate, osint, str, 50)
+
+
+def _located_map_rows(aggregate, osint, label, limit):
     output: list[dict[str, Any]] = []
     for ip, row in sorted(aggregate.items(), key=lambda item: item[1]["packets"], reverse=True):
         location = GeoIP.lookup(ip)
@@ -1023,8 +1041,9 @@ def build_workbench_state(repo: CaseRepository, analysis_id: str | None = None) 
             selected_case = repo.get_case_summary(active_case_id)
         latest_case = selected_case[0] if selected_case else None
         capture_count = len(selected_case[1]) if selected_case else 0
-    cases = _serialize_cases(summaries)
-    jobs = _serialize_jobs(repo, {row["id"]: row["title"] for row in cases})
+    upload_names: dict = {}
+    jobs = _serialize_jobs(repo, {case.id: case.title for case, _ in summaries}, upload_names=upload_names)
+    cases = _serialize_cases(summaries, upload_names)
     dashboard["home"] = _dashboard_home()
     tools = [
         {"name": "tshark", "ready": bool(shutil.which("tshark"))},

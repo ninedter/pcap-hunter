@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 
 from app.analysis.process_correlation import MAX_CITED_FRAMES, correlate_finding_processes, process_instance
@@ -101,3 +101,52 @@ def destination_processes(
         "partial": partial,
         "findings_limited": limited,
     }
+
+
+def process_endpoints(rows, instance_key: str, protocol: str, partial: bool):
+    """Project saved flow endpoints for one native lifetime, counting a flow once per IP."""
+    endpoints = {}
+    names = set()
+    for src, dst, proto, packets, byte_count, processes, truncated in rows:
+        # Check conflicting names across the entire snapshot, including other protocols.
+        matches = []
+        observations = json.loads(processes)
+        for obs in observations:
+            if not isinstance(obs, dict):
+                continue
+            instance = process_instance(obs)
+            if instance and instance.key() == instance_key:
+                if isinstance(obs.get("name"), str) and obs["name"]:
+                    names.add(obs["name"])
+                if isinstance(obs.get("frames"), list) and obs["frames"]:
+                    matches.append(obs)
+        proto = proto or "UNKNOWN"
+        if not matches or (protocol and proto != protocol):
+            continue
+        partial |= bool(truncated) or any(p.get("count") != len(p["frames"]) for p in matches)
+        # A frame seen under a second candidate cannot certify exclusive attribution.
+        exclusive = set().union(*(set(p.get("single_frames") or ()).intersection(p["frames"]) for p in matches))
+        if exclusive and len(observations) > 1:
+            counts = Counter(
+                n
+                for obs in observations
+                if isinstance(obs, dict)
+                for n in exclusive.intersection(obs.get("frames") or ())
+            )
+            exclusive = {n for n in exclusive if counts[n] == 1}
+        candidate = not exclusive
+        for ip in {src, dst} - {""}:
+            if ip not in endpoints:
+                endpoints[ip] = dict(ip=ip, flow_count=0, candidate_count=0, packets=0, byte_count=0, protocols=set())
+            endpoint = endpoints[ip]
+            endpoint["flow_count"] += 1
+            endpoint["candidate_count"] += int(candidate)
+            endpoint["packets"] += int(packets or 0)
+            endpoint["byte_count"] += int(byte_count or 0)
+            endpoint["protocols"].add(proto)
+    if len(names) > 1:
+        endpoints.clear()
+    ordered = sorted(endpoints.values(), key=lambda row: (-row["packets"], row["ip"]))
+    for row in ordered:
+        row["protocols"] = sorted(row["protocols"])
+    return ordered, partial, len(names) > 1

@@ -33,4 +33,4 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Investigate → Traffic opens with the Traffic overview at the top, above the capture scope and replay widgets.
 - Investigate → Evidence pairs the inventory with a drill-down panel. Selecting an indicator shows its location, traffic volume, threat intel, naming detections, related saved flows (each peer drillable) and actions (traffic replay, WHOIS, packet lineage, copy). Indicators opened from other screens open their drill-down directly.
 - Reports opens on “Full report”: the PDF's content as sandboxed HTML in the workbench (`/api/ui/cases/{id}/report.html`, script-free policy, framed with `sandbox=""`), with Download PDF beside it. Hide it in privacy view.
-- Findings must not repeat traffic charts. Any graphic there describes the findings themselves (severity and detector breakdowns that filter the list).
+- Findings must not repeat traffic charts. Any graphic there describes the findings themselves (severity, detector and process-instance breakdowns that filter the list). Selecting a process instance shows its cited frames on each matching finding.

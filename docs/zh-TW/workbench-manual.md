@@ -56,9 +56,26 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 同一個封包可能對應多個程序。權限不足或連線時間過短，都可能使部分封包缺少程序資訊。舊版 macOS 的 Darwin 程序註記也受支援。一般 PCAP 無法還原未記錄的程序名稱。下載佐證封包時，系統會移除 PCAPNG 的程序中繼資料，保留原始上傳檔。
 
+在 **Findings → Detector findings → By process** 選取擷取主機上的程序執行個體，即可篩選偵測結果。每個執行個體的筆數會依目前選取的狀態更新。點選結果中列出的封包編號，可在 **Packet lineage** 查看該執行個體的佐證。**Shared only** 表示該筆結果的所有相符封包都記錄了多個候選程序，所選程序只是其中之一。再次選取同一個執行個體即可清除程序篩選條件。
+
+在 **By process** 選取程序執行個體，再點選 **View destinations on map**。Dashboard 會顯示該執行個體在已儲存流量中出現的雙向端點。選取地圖上的目的地或 **Other flow endpoints** 中的位址，再點選 **Open matching flows**，即可在 **Investigate → Raw data** 查看該執行個體與端點的相符流量。同一筆流量可能記錄多個候選程序。
+
+在各筆相符流量的 **Supporting frames** 下點選封包編號，即可在 **Packet lineage** 查看該封包記錄的候選程序及單一封包篩選條件。**Only selected process** 表示擷取資料明確標記該封包只有所選程序。**Shared candidates** 會列出同一封包的其他已知候選程序。**Exclusivity unknown** 表示現有紀錄不足以判定是否有其他程序。
+
+在共用封包的 **Recorded process candidates** 中點選其他候選程序，即可查看相關偵測結果，以及是否有封包僅記錄該程序。點選結果可開啟對應卡片，點選端點可檢視相符流量，或選取 **View destinations on map** 開啟地圖。使用瀏覽器的上一頁可返回原封包與候選程序。
+
 在 **Findings → Detector findings** 展開 **Related by process**，即可查看同一個擷取主機程序涉及的另一筆偵測結果。兩筆結果必須來自不同類別的偵測器，各自引用不同的封包，且引用的連線識別碼不可重疊。兩邊都至少要有一個只記錄單一程序的封包，且 PID、啟動時間、擷取區段與介面一致。點選任一邊的封包編號可開啟 **Packet lineage**；點選關聯結果的標題可查看其判定。同時記錄多個候選程序的封包會另外列出。關聯依據為已保留的證據，隱私檢視會隱藏這些連結。若舊版分析出現重新分析的提示，請重新分析原始擷取檔，以確認哪些封包只記錄了一個候選程序。
 
 在 **Dashboard** 的世界地圖或地區清單選取目的地，在 **Processes on capture host** 展開程序名稱。點選符合條件的流量即可在 **Investigate → Raw data** 查看紀錄；點選偵測結果標題即可在 **Findings** 開啟該筆結果。地圖會依目前選取的通訊協定顯示雙向流量。**Shared candidate** 表示該筆結果引用的封包同時記錄了多個候選程序。**Linked by process** 表示另一筆偵測結果有獨立證據指向同一個程序執行個體。使用瀏覽器的上一頁可返回原先選取的目的地。
+
+### 比對兩台端點的程序
+
+在 **Analyze** 同批上傳兩台端點的 PCAPNG，並啟用封包解析。開啟 **Dashboard → Deep-Dive Visualization → Process connections**，選取兩份擷取檔與要查看的通訊端組合。圖上兩側依各端點的程序名稱分組，連線寬度表示通訊端組合數。點選連線可篩選通訊端並查看各程序的 PID。點選封包編號可開啟該檔案的 **Packet lineage**。
+
+系統先核對擷取檔的 SHA-256，再比對 TCP 或 UDP 封包。兩檔的傳送方向、位址與連接埠、鏈路類型、原始長度及擷取位元組必須一致，且該封包在各檔案中僅出現一次，時間差在兩秒內。NAT、鏈路標頭改寫、擷取長度差異、時鐘偏差或封包樣本不完整都可能影響配對。只有同一對封包在兩側各記錄一個明確的原生程序，才計入雙端 PID。每份 PCAPNG 上限為 64 MiB、100,000 個封包。
+
+**Attach capture-time socket logs** 可在目前畫面補充程序名稱或 PID。每台主機各選一份含 `clients[].socket` 的 JSON，至少要有一筆通訊端、PID 和名稱與該端點的擷取記錄相符。畫面會標示哪些資訊來自通訊端紀錄。點選封包編號仍會開啟原始封包的證據。
+
 
 ## 設定並執行分析
 

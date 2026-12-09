@@ -4,8 +4,9 @@
 /** @typedef {UiOperations["evidence_api_ui_analyses__analysis_id__evidence_get"]["responses"][200]["content"]["application/json"]} UiEvidencePage */
 /** @typedef {UiComponents["schemas"]["UiEvidenceDetail"]} UiEvidenceDetail */
 /** @typedef {{ value: string, type: string, severity?: string, context?: unknown, record?: any } | { flow: any } | { notice: string }} EvidenceFocus */
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { FlowDrilldown, IndicatorDrilldown } from "./features/investigate/IndicatorDrilldown.jsx";
+import { FlowSupportingFrames } from "./features/investigate/FlowSupportingFrames.jsx";
 import { inferIndicatorType } from "./lib/indicators.js";
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "./privacy.js";
 
@@ -26,12 +27,27 @@ function indicatorFromRecord(record) {
   return { value: String(record.value ?? ""), type: String(record.type || inferIndicatorType(record.value)), severity: record.severity, context: record.context, record };
 }
 
-export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined }) {
+export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined, onNavigate = undefined }) {
   const analysisId = workbench.activeResourceId?.();
   const privateView = isPrivacyMode(window.location.search);
   const [requestedScope] = useState(() => window.history.state?.mapFlows);
   const [clearedScope, setClearedScope] = useState(false);
   const scope = !privateView && !clearedScope && kind === "flows" && requestedScope?.analysisId === analysisId ? requestedScope : null;
+  const savedFrame = window.history.state?.frameReturn;
+  const restore = scope && savedFrame?.analysisId === analysisId && savedFrame.snapshotId === scope.snapshotId ? savedFrame : null;
+  function navigateFromFrame(screen, state, frame) {
+    if (!scope || !onNavigate) return;
+    window.history.replaceState({ ...window.history.state, frameReturn: {
+      ...frame, analysisId, snapshotId: scope.snapshotId, query, cursor, previous,
+    } }, "");
+    onNavigate(screen, state);
+  }
+  function dismissFrameReturn() {
+    if (window.history.state?.frameReturn) {
+      const { frameReturn, ...state } = window.history.state;
+      window.history.replaceState(state, "");
+    }
+  }
   const [page, setPage] = useState(/** @type {UiEvidencePage | null} */ (null));
   const [value, setValue] = useState("");
   const [type, setType] = useState("");
@@ -45,9 +61,10 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
     .filter((row) => row?.hostname && row?.value)
     .map((row) => [String(row.value).toLowerCase(), String(row.hostname)])), [workbench.dashboard]);
   useEffect(() => {
-    setCursor(null); setPrevious([]);
+    setCursor(restore?.cursor || null); setPrevious(restore?.previous || []);
     const initial = kind === "evidence" ? window.history.state?.evidenceQuery || "" : "";
-    setQuery({ value: initial, type: "" }); setValue(initial); setType("");
+    const restoredQuery = restore?.query || { value: initial, type: "" };
+    setQuery(restoredQuery); setValue(restoredQuery.value); setType(restoredQuery.type);
     const opened = initialFocus(kind);
     setFocus(opened && privateView ? PRIVACY_NOTICE : opened);
   }, [analysisId, kind, privateView]);
@@ -60,6 +77,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
       if (scope.protocol) params.set("protocol", scope.protocol);
       if (scope.snapshotId) params.set("snapshot_id", scope.snapshotId);
       if (scope.processKey) params.set("process_key", scope.processKey);
+      if (scope.instanceKey) params.set("instance_key", scope.instanceKey);
     }
     if (cursor) params.set("cursor", cursor);
     if (query.value) params.set(kind === "flows" ? "source" : "value", query.value);
@@ -98,7 +116,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
   };
   function clearQuery() {
     if (scope) {
-      const { mapFlows, ...rest } = window.history.state || {};
+      const { mapFlows, frameReturn, ...rest } = window.history.state || {};
       window.history.replaceState(rest, "");
       setClearedScope(true);
       setFocus(null);
@@ -115,7 +133,9 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
 
   return <div className={`evidence-explorer${focus ? " has-focus" : ""}`}>
     <section className="panel evidence-inventory"><header className="panel-title"><div><h2>{kind === "flows" ? "Complete saved flow inventory" : "Complete saved evidence inventory"}</h2><p>{page?.total_matching?.toLocaleString() || 0} matching records · {rows.length} on this page</p></div></header>
-      {scope && <p className="evidence-coverage">Destination {scope.endpoint}{scope.name && ` · ${scope.name}`}{scope.protocol && ` · ${scope.protocol}`}</p>}
+      {scope && <p className="evidence-coverage">{scope.instanceKey ? "Flow endpoint" : "Destination"} {scope.endpoint}
+        {scope.name && ` · ${scope.name}`}{scope.startTime && ` · started ${scope.startTime} · section ${scope.section} · interface ${scope.interface}`}
+        {scope.protocol && ` · ${scope.protocol}`}</p>}
       <form className="evidence-query" onSubmit={(e) => { e.preventDefault(); setCursor(null); setPrevious([]); setQuery({ value: value.trim(), type: type.trim() }); }}>
         <label>{kind === "flows" ? "Source IP (exact)" : "Indicator value (exact)"}<input value={value} onChange={(e) => setValue(e.target.value)} maxLength={512} /></label>
         <label>{kind === "flows" ? "Protocol" : "Evidence type"}{kind === "flows" ? <input value={scope?.protocol || type} disabled={Boolean(scope?.protocol)} onChange={(e) => setType(e.target.value)} maxLength={32} placeholder="TCP, DNS, TLS…" /> : <select value={type} onChange={(e) => setType(e.target.value)}>{["", "ip", "domain", "url", "hash", "ja3", "mac", "dns", "tls", "yara", "beacon", "http", "notice", "files", "attack_mapping"].map((item) => <option key={item} value={item}>{item || "All types"}</option>)}</select>}</label>
@@ -129,14 +149,21 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
       {error && <div className="error-notice" role="alert">{error}</div>}
       <div className="evidence-records" aria-busy={busy}>{rows.map((row, index) => {
         const hostname = hostnameFor(row);
+        const scopedFlow = (scope?.instanceKey || scope?.processKey) && row.analysis_id === analysisId &&
+          row.snapshot_id === scope.snapshotId && "matching_process_indices" in row;
+        const recordId = scopedFlow ? `matching-flow-${row.id}` : undefined;
         const processNames = [...new Set((row.processes || []).map((proc) => proc.name || `PID ${proc.pid}`))];
-        return <button type="button" className={`evidence-record${isSelected(row) ? " selected" : ""}`} aria-pressed={isSelected(row)} key={`${cursor}-${index}`} onClick={() => openRow(index)}>
+        return <Fragment key={`${row.snapshot_id}-${row.id}`}><button id={recordId} type="button" className={`evidence-record${isSelected(row) ? " selected" : ""}`} aria-pressed={isSelected(row)} onClick={() => openRow(index)}>
           <strong>{kind === "flows" ? `${row.src || "Unknown"} → ${row.dst || "Unknown"}` : hostname || row.value}{hostname && <em className="mono">{row.value}</em>}</strong>
           <span>{kind === "flows" ? `${row.proto || "Unknown"} · ${row.count || 0} packets` : `${row.type} · ${row.severity}`}</span>
           <small>{processNames.length > 0
             ? `Capture host · ${processNames.slice(0, 3).join(", ")}${processNames.length > 3 ? ` (+${processNames.length - 3})` : ""}`
             : typeof row.context === "string" ? row.context : kind === "flows" ? "Open for ports, timing and both endpoints" : "Structured detector evidence · open for details"}</small>
-        </button>;
+        </button>
+          {scopedFlow && <FlowSupportingFrames flow={row} recordId={recordId} onSelectFlow={() => openRow(index)}
+            restore={restore?.flowId === row.id ? restore : undefined} onDismiss={dismissFrameReturn}
+            onNavigate={onNavigate ? navigateFromFrame : undefined} />}
+        </Fragment>;
       })}{!busy && !rows.length && <p>No matching saved records.</p>}</div>
       <div className="evidence-pagination"><button className="button secondary" disabled={busy || !previous.length} onClick={() => { const history = [...previous]; setCursor(history.pop()); setPrevious(history); }}>Previous page</button><button className="button secondary" disabled={busy || !page?.next_cursor} onClick={() => { setPrevious([...previous, cursor]); setCursor(page.next_cursor); }}>Next page</button></div>
     </section>

@@ -135,3 +135,37 @@ def test_limits_preserve_the_original_frame_comparison_and_disclose_omissions(mo
     assert all(link["left"]["sampled"] and link["right"]["sampled"] for link in result["links"])
     monkeypatch.setattr(correlation, "MAX_LINKS", 1)
     assert correlate_finding_processes(rows, [a, b, c])["limited"]
+
+
+def test_instance_breakdown_preserves_lifetimes_and_shared_only_evidence_for_one_finding():
+    original = "2026-01-01T00:00:00.000000001Z"
+    reused = "2026-01-01T00:00:00.000000002Z"
+    finding = _finding("beacon", [4, 2, 3, 2])
+    features = _features(
+        [_process([2, 3], single_frames=[2], start_time=original)],
+        [_process([3], single_frames=[], start_time=reused), _process([4], start_time=None)],
+    )
+    result = correlate_finding_processes(features, [finding], include_instances=True)
+    assert result["links"] == []
+    assert not result["instances_limited"]
+    first, second = result["instances"]
+    assert first["pid"] == second["pid"] == 42 and first["name"] == second["name"] == "test-worker"
+    assert first["start_time"] == original and second["start_time"] == reused
+    assert first["findings"] == [{"finding_id": finding.id, "frames": [2], "shared_frames": [3], "sampled": False}]
+    assert second["findings"] == [{"finding_id": finding.id, "frames": [], "shared_frames": [3], "sampled": False}]
+
+
+def test_breakdown_limits_are_independent_of_pair_search(monkeypatch):
+    import app.analysis.process_correlation as correlation
+
+    features = _features([_process([1, 2, 3])])
+    findings = [_finding("beacon", [1]), _finding("flow", [2]), _finding("dns", [3])]
+    monkeypatch.setattr(correlation, "MAX_LINKS", 0)
+    result = correlate_finding_processes(features, findings, include_instances=True)
+    assert result["limited"] and not result["instances_limited"]
+    assert len(result["instances"][0]["findings"]) == 3
+    monkeypatch.setattr(correlation, "MAX_INSTANCE_SUPPORTS", 1)
+    monkeypatch.setattr(correlation, "MAX_LINKS", 3)
+    result = correlate_finding_processes(features, findings, include_instances=True)
+    assert not result["limited"] and result["instances_limited"]
+    assert len(result["instances"][0]["findings"]) == 1 and len(result["links"]) == 3

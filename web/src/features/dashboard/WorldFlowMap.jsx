@@ -22,11 +22,12 @@ import { getScrollBehavior } from "../../lib/motion.js";
 import { DestinationProcesses } from "./DestinationProcesses.jsx";
 import { FlowDestinationTree } from "./FlowDestinationTree.jsx";
 
-export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, onOpenFinding, analysisId = "", protocol = "", initialIp = "", autoFocus = false }) {
+export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, onOpenFinding, analysisId = "", protocol = "", initialIp = "", autoFocus = false, otherEndpoints = [], processScope = null, processMap = null, onClearProcess = undefined }) {
   const sectionRef = useRef(/** @type {HTMLElement | null} */ (null));
   const [selectedIp, setSelectedIp] = useState(initialIp || flows[0]?.ip || "");
   const [position, setPosition] = useState({ coordinates: createCoordinates(0, 8), zoom: 1 });
-  const selected = flows.find((flow) => flow.ip === selectedIp) || flows[0];
+  const destinations = useMemo(() => flows.concat(otherEndpoints), [flows, otherEndpoints]);
+  const selected = destinations.find((flow) => flow.ip === selectedIp) || destinations[0];
   const homePoint = createCoordinates(home.lon || 0, home.lat || 0);
   const aggregationLevel = getMapAggregationLevel(position.zoom);
   const visibleMapItems = useMemo(() => aggregateMapFlows(flows, aggregationLevel), [flows, aggregationLevel]);
@@ -41,9 +42,8 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
   };
 
   useEffect(() => {
-    if (!flows.length) setSelectedIp("");
-    else if (!flows.some((flow) => flow.ip === selectedIp)) setSelectedIp(flows[0].ip);
-  }, [flows, selectedIp]);
+    if (selected && selected.ip !== selectedIp) setSelectedIp(selected.ip);
+  }, [selected, selectedIp]);
 
   useEffect(() => {
     if (!autoFocus || !sectionRef.current) return undefined;
@@ -59,9 +59,14 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
       <div className="panel-title compact map-title">
         <div>
           <h2>Global traffic origins & connectivity</h2>
-          <p>{home.city || "Home"} → public destinations · zoom reveals continent, country, then city detail</p>
+          {processScope ? <>
+            <p><strong>{processScope.name || "Process"} · PID {processScope.pid}</strong> · started {processScope.start_time}
+              {" · section "}{processScope.section}{" · interface "}{processScope.interface}</p>
+            <p>Endpoints observed in either direction. Traffic totals cover the matching flows.</p>
+          </> : <p>{home.city || "Home"} → public destinations · zoom reveals continent, country, then city detail</p>}
         </div>
         <div className="map-actions">
+          {processScope && <button type="button" className="button secondary" onClick={onClearProcess}>Clear process filter</button>}
           <button type="button" className="button secondary" onClick={() => setPosition({ coordinates: createCoordinates(0, 8), zoom: 1 })}>
             Reset map
           </button>
@@ -163,8 +168,8 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                 </span>
               )}
             </div>
-            <strong>{selected?.city || "No match"}</strong>
-            <small>{selected ? `${selected.country} · ${selected.ip}` : "Adjust the dashboard filters"}</small>
+            <strong>{selected?.city || selected?.ip || "No match"}</strong>
+            <small>{selected ? (selected.country ? `${selected.country} · ${selected.ip}` : "Outside the mapped destinations") : "Adjust the dashboard filters"}</small>
           </div>
           {selected ? (
             <>
@@ -173,7 +178,16 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                 <div><span>Traffic</span><strong>{selected.bytes}</strong></div>
                 <div className="protocol-stat"><span>Protocols</span><strong>{selected.protocols.join(" · ")}</strong></div>
               </div>
-              {analysisId ? <DestinationProcesses key={JSON.stringify([analysisId, selected.ip, protocol])}
+              {processScope ? <>
+                {selected.candidate_count > 0 && <p className="process-map-note">{selected.flow_count === 1
+                  ? "This flow has no frame attributed exclusively to this process."
+                  : `${selected.candidate_count} of ${selected.flow_count} flows ${selected.candidate_count === 1 ? "has" : "have"} no frame attributed exclusively to this process.`}</p>}
+                <button type="button" className="button secondary full" onClick={() => onOpenFlows({
+                  endpoint: selected.ip, protocol, snapshotId: processMap.data.snapshot_id,
+                  instanceKey: processScope.instanceKey, name: `${processScope.name || "Process"} · PID ${processScope.pid}`,
+                  startTime: processScope.start_time, section: processScope.section, interface: processScope.interface,
+                })}>Open {selected.flow_count} matching {selected.flow_count === 1 ? "flow" : "flows"} <ArrowRight size={16} /></button>
+              </> : analysisId ? <DestinationProcesses key={JSON.stringify([analysisId, selected.ip, protocol])}
                 analysisId={analysisId} endpoint={selected.ip} protocol={protocol} onFlows={onOpenFlows}
                 onFinding={id => onOpenFinding(selected.ip, id)} /> :
               <button type="button" className="button secondary full" onClick={() => onOpenFlows?.({ endpoint: selected.ip, protocol })}>
@@ -183,11 +197,13 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
           ) : (
             <div className="map-empty-copy">
               <GlobeHemisphereWest size={30} weight="duotone" />
-              <strong>No public GeoIP matches</strong>
-              <span>The global canvas stays available; public destinations appear here when resolved.</span>
+              {processScope ? processMap.error ? <div role="alert">Could not load process destinations. <button type="button" className="button secondary" onClick={processMap.retry}>Retry</button></div>
+                : <span role="status">{processMap.data ? "No matching endpoints for this process and these filters." : "Loading process destinations…"}</span>
+                : <><strong>No public GeoIP matches</strong><span>The global canvas stays available; public destinations appear here when resolved.</span></>}
             </div>
           )}
-          <FlowDestinationTree flows={flows} selected={selected} onSelect={setSelectedIp} />
+          <FlowDestinationTree flows={flows} otherEndpoints={otherEndpoints} selected={selected} onSelect={setSelectedIp} />
+          {processScope && processMap.data?.partial && <p className="process-map-note">Retained process coverage is partial.</p>}
         </aside>
       </div>
     </section>

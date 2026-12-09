@@ -3,9 +3,10 @@ import { useEffect, useMemo, useState } from "react";
 import { CaretDown } from "@phosphor-icons/react";
 import { buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor } from "../../mapAggregation.js";
 
-export function FlowDestinationTree({ flows, selected, onSelect }) {
+export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints = [] }) {
   const hierarchy = useMemo(() => buildMapFlowHierarchy(flows), [flows]);
   const [expandedGroups, setExpandedGroups] = useState(() => /** @type {Set<string>} */ (new Set()));
+  const [otherLimit, setOtherLimit] = useState(8);
   const selectedPath = useMemo(() => {
     if (!selected) return null;
     for (const continent of hierarchy) {
@@ -71,6 +72,7 @@ export function FlowDestinationTree({ flows, selected, onSelect }) {
         className={`flow-tree-row flow-tree-endpoint ${selected?.ip === flow.ip ? "active" : ""}`}
         style={depthStyle}
         key={flow.ip}
+        aria-pressed={selected?.ip === flow.ip}
         onClick={() => onSelect(flow.ip)}
       >
         <span className="flow-tree-spacer" />
@@ -110,6 +112,13 @@ export function FlowDestinationTree({ flows, selected, onSelect }) {
         `${continent.countries.length} ${continent.countries.length === 1 ? "country" : "countries"}`,
         countryRows(continent),
       ))}
+      {otherEndpoints.length > 0 && <>
+        <div className="flow-list-title"><span>Other flow endpoints</span><b>{otherEndpoints.length}</b></div>
+        {otherEndpoints.slice(0, otherLimit).map(row => endpointButton(row, 0, row.ip,
+          `${row.flow_count} matching ${row.flow_count === 1 ? "flow" : "flows"}`))}
+        {otherEndpoints.length > otherLimit && <button type="button" className="button secondary"
+          onClick={() => setOtherLimit(n => n + 24)}>Show more endpoints</button>}
+      </>}
     </div>
   );
 }

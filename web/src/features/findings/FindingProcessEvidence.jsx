@@ -2,12 +2,14 @@
 import { useId } from "react";
 
 /** @param {{label: string, frames: number[], onFrames: (frames: number[]) => void}} props */
-function FrameSet({ label, frames, onFrames }) {
+export function FrameSet({ label, frames, onFrames }) {
   if (!frames.length) return null;
+  const numbers = frames.slice(0, 6).map(n => `#${n}`).join(", ");
+  const preview = frames.length > 6 ? `${numbers} (+${frames.length - 6} more)` : numbers;
   return <p>{label}{" · "}
     <button type="button" className="link-button" aria-haspopup="dialog" onClick={() => onFrames(frames)}
-      aria-label={`View ${label.toLowerCase()} in packet lineage`}>
-      {frames.slice(0, 6).map(n => `#${n}`).join(", ")}{frames.length > 6 && ` (+${frames.length - 6} more)`}
+      aria-label={`View ${label.toLowerCase()} in packet lineage · ${preview}`}>
+      {preview}
     </button>
   </p>;
 }

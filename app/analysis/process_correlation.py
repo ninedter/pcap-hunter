@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,6 +15,7 @@ from app.contracts.findings import Finding
 MAX_LINKS = 256
 MAX_PAIR_CHECKS = 16_384
 MAX_DISPLAY_FRAMES = 128
+MAX_INSTANCE_SUPPORTS = 2048  # Finding/instance memberships returned in the workbench breakdown.
 MAX_CITED_FRAMES = 500_000  # Bound additional indexes built from the saved detector references.
 
 
@@ -21,6 +24,9 @@ class _Instance(NamedTuple):
     interface: int
     pid: int
     start_time: str
+
+    def key(self) -> str:
+        return hashlib.sha256(json.dumps(self, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
 def process_instance(row: dict) -> _Instance | None:
@@ -110,11 +116,14 @@ class _Support:
         }
 
 
-def correlate_finding_processes(features: dict, findings: list[Finding]) -> dict:
-    """Return reciprocal links once per pair/instance, scoped to the supplied analysis."""
+def correlate_finding_processes(features: dict, findings: list[Finding], *, include_instances: bool = False) -> dict:
+    """Project cited packet evidence by instance and independently corroborated finding pairs."""
     links: list[dict] = []
     result = {"links": links, "limited": False, "legacy_observations": False}
-    if len(findings) < 2:
+    instances: dict[_Instance, dict] = {}
+    if include_instances:
+        result.update(instances=[], instances_limited=False)
+    if not findings or (not include_instances and len(findings) < 2):
         return result
     index = _index_frames(features)
     result["legacy_observations"] = index.legacy_observations
@@ -122,12 +131,15 @@ def correlate_finding_processes(features: dict, findings: list[Finding]) -> dict
         return result
     groups: dict[_Instance, dict[str, list[_Support]]] = defaultdict(lambda: defaultdict(list))
     remaining = MAX_CITED_FRAMES
+    supports_remaining = MAX_INSTANCE_SUPPORTS
     for finding in sorted(findings, key=lambda item: item.id):
         if finding.detector == "correlation":
             continue
         ref_count = sum(len(ref.frames) for ref in finding.evidence_refs)
         if ref_count > remaining:
             result["limited"] = True
+            if include_instances:
+                result["instances_limited"] = True
             continue
         remaining -= ref_count
         cited = {n for ref in finding.evidence_refs for n in ref.frames}
@@ -142,16 +154,34 @@ def correlate_finding_processes(features: dict, findings: list[Finding]) -> dict
                     matches[instance].shared.append(number)
                 elif frame.single:
                     matches[instance].single.append(number)
-        for instance, support in matches.items():
+        for instance in sorted(matches):
+            support = matches[instance]
+            names = index.names[instance]
+            if len(names) > 1:
+                continue  # Conflicting executable names for one apparent lifetime.
             if support.single:
                 groups[instance][finding.category].append(support)
+            if include_instances and (support.single or support.shared):
+                if not supports_remaining:
+                    result["instances_limited"] = True
+                    continue
+                if instance not in instances:
+                    instances[instance] = {
+                        **instance._asdict(),
+                        "instance_key": instance.key(),
+                        "name": next(iter(names), None),
+                        "findings": [],
+                    }
+                instances[instance]["findings"].append(support.payload(instance in index.sampled))
+                supports_remaining -= 1
+
+    if include_instances:
+        result["instances"] = [instances[instance] for instance in sorted(instances)]
 
     checks = 0
     for instance in sorted(groups):
         families = groups[instance]
         names = index.names[instance]
-        if len(names) > 1:
-            continue  # Conflicting executable names for one apparent lifetime.
         for first, second in combinations(families.values(), 2):
             for left, right in product(first, second):
                 checks += 1

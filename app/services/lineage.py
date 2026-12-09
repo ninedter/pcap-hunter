@@ -692,7 +692,7 @@ def _root_containing(directory: Path, roots: list[Path]) -> Path | None:
     return None
 
 
-def _open_contained_capture(raw: str) -> int:
+def open_contained_capture(raw: str) -> int:
     """Open one regular capture inside a configured root.
 
     The leaf is opened ``O_NOFOLLOW`` from a directory fd that is already inside
@@ -872,7 +872,7 @@ def _open_capture_snapshot(raw: str, workspace: Path) -> Iterator[int]:
     """Copy at most the opened capture's initial size for hashing and TShark."""
     path = workspace / "source.capture"
     try:
-        with os.fdopen(_open_contained_capture(raw), "rb") as source:
+        with os.fdopen(open_contained_capture(raw), "rb") as source:
             version = _capture_version(source.fileno())
             remaining = version[0]
             with path.open("xb") as target:

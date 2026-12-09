@@ -2,6 +2,7 @@ export const trafficViewTools = [
   { label: "World map", target: "world-flow-map", dashboardView: null },
   { label: "Top 10 IPs & domains", target: "top-10-analysis", dashboardView: null },
   { label: "Sankey flow", target: "sankey-flow", dashboardView: "paths" },
+  { label: "Process connections", target: "process-connections", dashboardView: "processes" },
   { label: "Network graph", target: "network-graph", dashboardView: "network" },
   { label: "Attack timeline", target: "attack-timeline", dashboardView: "timeline" },
   { label: "Packet size histogram", target: "packet-size-histogram", dashboardView: "profile" },

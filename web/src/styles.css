@@ -1943,6 +1943,8 @@ button.table-row:hover { background: #f8fafc; }
 .world-map-panel { overflow: hidden; margin-bottom: 22px; padding: 0; }
 .map-title { margin: 0; padding: 17px 18px 14px; }
 .map-actions { display: flex; align-items: center; gap: 8px; }
+.map-title:has(.map-actions button:nth-child(2)) { flex-wrap: wrap; overflow-wrap: anywhere; }
+.process-map-note { margin: 5px 0; color: #c0cee0; font-size: 12px; }
 .map-actions .button { min-width: 96px; min-height: 34px; padding: 6px 11px; }
 
 .world-map-layout {
@@ -2562,6 +2564,20 @@ a.button { text-decoration: none; }
 .evidence-explorer > .drilldown-placeholder { position: sticky; top: 96px; max-height: calc(100vh - 116px); overflow: auto; }
 .evidence-records { max-height: 64vh; overflow: auto; margin-top: 8px; }
 .evidence-record { border-left: 3px solid transparent; }
+.flow-supporting-frames { padding: 0 8px 13px; font-size: 13px; color: var(--ink); }
+.flow-supporting-frames h3, .frame-attribution h3 { margin: 0 0 4px; font-size: 14px; }
+.flow-supporting-frames h3 span, .flow-supporting-frames p, .frame-attribution small { color: var(--muted); font-weight: 400; }
+.flow-supporting-frames p { margin: 4px 0; }
+.flow-frame-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.flow-frame-group button { min-height: 26px; }
+.frame-attribution { overflow-wrap: anywhere; }
+.frame-candidate-details { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.frame-candidate-details h4 { margin: 12px 0 4px; }
+.frame-candidate-details ul { margin: 4px 0 8px; }
+.frame-attribution button[aria-pressed="true"] { font-weight: 700; }
+.frame-attribution ul { padding-inline-start: 20px; }
+.frame-attribution li + li { margin-top: 6px; }
+.frame-attribution small { display: block; }
 .evidence-record.selected { border-left-color: var(--blue); background: var(--blue-soft); }
 .evidence-record strong { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; overflow-wrap: anywhere; }
 .evidence-record strong em { color: var(--muted); font-size: 12px; font-style: normal; font-weight: 600; }
@@ -2630,14 +2646,19 @@ a.button { text-decoration: none; }
 /* Findings: severity and detector chart above the finding list. */
 .findings-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 22px; margin: 14px 0 8px; border: 1px solid var(--soft-line); border-radius: 10px; padding: 14px 16px; background: #fbfcfe; }
 .findings-overview-block h3 { margin: 0 0 10px; color: #10264d; font-size: 13px; }
-.findings-severity-stack { display: flex; height: 14px; overflow: hidden; border-radius: 999px; background: #eef1f6; }
-.findings-severity-stack i { display: block; height: 100%; transition: opacity 120ms ease; }
-.findings-severity-stack i + i { box-shadow: inset 1px 0 0 #fff; }
-.findings-severity-stack i.dimmed { opacity: .28; }
+.findings-severity-breakdown { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.findings-severity-donut { position: relative; }
 .findings-severity-legend,
-.findings-detector-bars { display: grid; gap: 4px; margin: 10px 0 0; padding: 0; list-style: none; }
-.findings-severity-legend { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
-.findings-detector-bars { margin-top: 0; }
+.findings-detector-bars { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.findings-severity-legend { flex: 1 1 96px; min-width: 0; }
+.findings-by-process { grid-column: 1 / -1; border-top: 1px solid var(--soft-line); padding-top: 12px; }
+.findings-process-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 6px; padding: 0; margin: 0; list-style: none; }
+.findings-process-list button { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; width: 100%; height: 100%; border: 1px solid var(--soft-line); border-radius: 7px; padding: 7px 9px; color: var(--navy); background: var(--surface); font-size: 12px; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.findings-process-list button:hover { background: #f1f5fa; }
+.findings-process-list button[aria-pressed="true"] { border-color: #a9c6e3; background: var(--blue-soft); }
+.findings-process-count { margin-inline-start: auto; }
+.findings-process-identity { flex-basis: 100%; color: #53617a; }
+.findings-by-process > .text-button { margin-top: 6px; }
 .findings-severity-legend button,
 .findings-detector-bars button { width: 100%; border: 1px solid transparent; border-radius: 7px; background: none; color: #33445f; font-size: 12px; text-align: left; cursor: pointer; }
 .findings-severity-legend button { display: flex; align-items: center; gap: 7px; padding: 5px 7px; }

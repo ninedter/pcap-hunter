@@ -10,7 +10,8 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from urllib.parse import urlencode
 
-from app.analysis.destination_processes import destination_processes
+from app.analysis.destination_processes import MAX_FINDINGS_PER_PROCESS, destination_processes, process_endpoints
+from app.analysis.process_correlation import correlate_finding_processes, process_instance
 from app.contracts.blobs import decode_blob, encode_blob
 from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts
@@ -285,29 +286,47 @@ class EvidenceStore:
             for row in rows
         ]
 
+    def _current_manifest(self, conn, analysis_id, analysis=None):
+        snapshots = conn.execute(
+            "SELECT snapshot_id,manifest FROM evidence_snapshots WHERE analysis_id=? "
+            "ORDER BY created_at DESC,rowid DESC LIMIT 2",
+            (analysis_id,),
+        ).fetchall()
+        if not snapshots:
+            return None
+        manifest = json.loads(snapshots[0]["manifest"])
+        if len(snapshots) > 1:
+            # Saving A, then B, then A reuses A's immutable snapshot without changing creation order.
+            if analysis is None:
+                row = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+                analysis = self.repo._row_to_analysis(dict(row), conn)
+            provenance = (analysis.session_artifacts or {}).get("evidence_provenance")
+            manifest = self.prepare(analysis, provenance=provenance)[0]
+            if not conn.execute(
+                "SELECT 1 FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?",
+                (analysis_id, manifest["snapshot_id"]),
+            ).fetchone():
+                return None
+        return manifest
+
+    def finding_analysis(self, analysis_id):
+        """Pin a Findings-to-map pivot to the same transaction as the finding citations."""
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+            if row is None:
+                return None, None
+            analysis = self.repo._row_to_analysis(dict(row), conn)
+            manifest = self._current_manifest(conn, analysis_id, analysis)
+            return analysis, manifest["snapshot_id"] if manifest else None
+
     def destination_processes(self, analysis_id: str, endpoint: str, protocol: str):
         # Read the finding citations and flow observations from one database revision.
         with self._connection() as conn:
             conn.execute("BEGIN")
-            snapshots = conn.execute(
-                "SELECT snapshot_id,manifest FROM evidence_snapshots WHERE analysis_id=? "
-                "ORDER BY created_at DESC,rowid DESC LIMIT 2",
-                (analysis_id,),
-            ).fetchall()
-            if not snapshots:
+            manifest = self._current_manifest(conn, analysis_id)
+            if manifest is None:
                 return None
-            manifest = json.loads(snapshots[0]["manifest"])
-            if len(snapshots) > 1:
-                # Saving A, then B, then A reuses A's immutable snapshot without changing creation order.
-                row = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
-                analysis = self.repo._row_to_analysis(dict(row), conn)
-                provenance = (analysis.session_artifacts or {}).get("evidence_provenance")
-                manifest = self.prepare(analysis, provenance=provenance)[0]
-                if not conn.execute(
-                    "SELECT 1 FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?",
-                    (analysis_id, manifest["snapshot_id"]),
-                ).fetchone():
-                    return None
             snapshot_id = manifest["snapshot_id"]
             coverage = manifest["coverage"].get("process_info") or {}
             flows, findings = [], []
@@ -320,6 +339,99 @@ class EvidenceStore:
                 flows, findings, coverage, lambda: self._annotated_flows(conn, analysis_id, snapshot_id)
             )
             return {"snapshot_id": snapshot_id, **evidence}
+
+    @staticmethod
+    def _process_endpoints(conn, analysis_id, snapshot_id, instance_key, protocol, partial):
+        sql = (
+            "SELECT source,destination,protocol,json_extract(record,'$.count'),json_extract(record,'$.bytes'),"
+            "json_extract(record,'$.processes'),json_extract(record,'$.processes_truncated') FROM evidence_records "
+            "WHERE analysis_id=? AND snapshot_id=? AND kind='flows' AND json_array_length(record,'$.processes')>0"
+        )
+        return process_endpoints(conn.execute(sql, (analysis_id, snapshot_id)), instance_key, protocol, partial)
+
+    def frame_candidate(self, analysis_id, snapshot_id, flow_id, frame, index):
+        """Resolve a recorded candidate on exactly one saved frame before offering cross-flow pivots."""
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT json_extract(r.record,'$.processes'),s.manifest FROM evidence_records r "
+                "JOIN evidence_snapshots s USING(analysis_id,snapshot_id) "
+                "WHERE r.analysis_id=? AND r.snapshot_id=? AND r.id=? AND r.kind='flows'",
+                (analysis_id, snapshot_id, flow_id),
+            ).fetchone()
+            observations = json.loads(row[0]) if row and row[0] else []
+            if not 0 <= index < len(observations) or frame not in observations[index].get("frames", []):
+                return None
+            instance = process_instance(observations[index])
+            result = dict(
+                identity="incomplete",
+                instance_key=None,
+                findings=None,
+                findings_limited=False,
+                endpoints=[],
+                endpoint_count=0,
+                partial=False,
+            )
+            if instance is None:
+                return result
+            coverage = json.loads(row[1])["coverage"].get("process_info") or {}
+            key = instance.key()
+            endpoints, partial, conflict = self._process_endpoints(
+                conn, analysis_id, snapshot_id, key, "", bool(coverage.get("partial"))
+            )
+            if conflict:
+                result["identity"] = "conflict"
+                return result
+            # The existing map has the complete inventory. Keep the frame dialog compact.
+            result.update(
+                identity="resolved",
+                instance_key=key,
+                endpoints=endpoints[:6],
+                endpoint_count=len(endpoints),
+                partial=partial,
+            )
+            row = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+            if row is None:
+                return result
+            analysis = self.repo._row_to_analysis(dict(row), conn)
+            manifest = self._current_manifest(conn, analysis_id, analysis)
+            if not manifest or manifest["snapshot_id"] != snapshot_id:
+                return result
+            correlations = correlate_finding_processes(
+                analysis.features or {}, analysis.findings, include_instances=True
+            )
+            titles = {f.id: f.title for f in analysis.findings}
+            supports = next((i["findings"] for i in correlations["instances"] if i["instance_key"] == key), [])
+            result.update(
+                findings=[
+                    dict(id=s["finding_id"], title=titles[s["finding_id"]], basis="direct" if s["frames"] else "shared")
+                    for s in supports[:MAX_FINDINGS_PER_PROCESS]
+                ],
+                findings_limited=correlations["instances_limited"] or len(supports) > MAX_FINDINGS_PER_PROCESS,
+            )
+            return result
+
+    def process_destinations(self, analysis_id, snapshot_id, instance_key, protocol=""):
+        """Group each matching immutable flow once per endpoint, regardless of packet direction."""
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT manifest FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?",
+                (analysis_id, snapshot_id),
+            ).fetchone()
+            if row is None:
+                return None
+            manifest = json.loads(row[0])
+            partial = bool((manifest["coverage"].get("process_info") or {}).get("partial"))
+            ordered, partial, _ = self._process_endpoints(
+                conn, analysis_id, snapshot_id, instance_key, protocol, partial
+            )
+            osint = {}
+            if ordered:
+                row = conn.execute("SELECT osint_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+                if row:
+                    osint = decode_blob("osint", row[0]) or {}
+            return {"snapshot_id": manifest["snapshot_id"], "endpoints": ordered, "partial": partial}, osint
 
     def capture(self, analysis, *, provenance=None, connection=None):
         prepared = self.prepare(analysis, provenance=provenance)

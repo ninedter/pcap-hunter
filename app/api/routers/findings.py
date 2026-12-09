@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from app.analysis.process_correlation import correlate_finding_processes
 from app.api.deps import get_repo, require_full_scope
 from app.contracts.ui import UiFindingsResponse, UiSuppressionCreated
+from app.database.evidence_store import EvidenceStore
 
 router = APIRouter(prefix="/api/v1/analyses", tags=["findings"])
 
@@ -27,7 +28,11 @@ class SuppressionRequest(BaseModel):
 
 def finding_payload(repo, analysis_id: str, suppressed: bool | None = None, *, include_processes: bool = False) -> dict:
     """Read current dispositions without mutating the saved verdict blob."""
-    analysis = repo.get_analysis(analysis_id)
+    analysis, snapshot_id = (
+        EvidenceStore(repo).finding_analysis(analysis_id)
+        if include_processes
+        else (repo.get_analysis(analysis_id), None)
+    )
     if analysis is None:
         raise HTTPException(status_code=404, detail="analysis_not_found")
     findings = [f for f in analysis.findings if suppressed is None or f.suppressed == suppressed]
@@ -38,7 +43,13 @@ def finding_payload(repo, analysis_id: str, suppressed: bool | None = None, *, i
         "detection_profile_hash": analysis.detection_profile_hash,
     }
     if include_processes:
-        payload["process_correlations"] = correlate_finding_processes(analysis.features or {}, findings)
+        correlations = correlate_finding_processes(analysis.features or {}, findings, include_instances=True)
+        if correlations["instances"] and snapshot_id is None:
+            snapshot_id = EvidenceStore(repo).capture(
+                analysis, provenance=(analysis.session_artifacts or {}).get("evidence_provenance")
+            )["snapshot_id"]
+        correlations["snapshot_id"] = snapshot_id
+        payload["process_correlations"] = correlations
     return payload
 
 

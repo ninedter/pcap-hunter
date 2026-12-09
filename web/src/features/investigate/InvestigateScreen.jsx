@@ -18,7 +18,7 @@ const investigateTabs = [
   { id: "raw", label: "Raw data", icon: Database },
 ];
 
-export function InvestigateScreen({ workbench, onOpenTrafficView }) {
+export function InvestigateScreen({ workbench, onOpenTrafficView, onNavigate = undefined }) {
   const requestedTab = window.history.state?.investigateTab;
   const [tab, setTab] = useState(investigateTabs.some((item) => item.id === requestedTab) ? requestedTab : "evidence");
   const [TrafficWorkspaceComponent, setTrafficWorkspaceComponent] = useState(() => lazy(loadTrafficWorkspace));
@@ -48,7 +48,7 @@ export function InvestigateScreen({ workbench, onOpenTrafficView }) {
         )}
         {tab === "mitre" && <MitreWorkspace data={workbench.dashboard} initialView={window.history.state?.mitreView || "findings"} />}
         {tab === "intel" && <ThreatIntelWorkspace data={workbench.dashboard} config={workbench.config} lookupWhois={workbench.lookupWhois} />}
-        {tab === "raw" && <EvidenceExplorer workbench={workbench} kind="flows" onOpenTraffic={openTraffic} />}
+        {tab === "raw" && <EvidenceExplorer workbench={workbench} onNavigate={onNavigate} kind="flows" onOpenTraffic={openTraffic} />}
       </TabPanel>
     </div>
   );

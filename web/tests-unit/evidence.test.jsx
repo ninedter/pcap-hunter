@@ -1,4 +1,6 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { FlowSupportingFrames } from "../src/features/investigate/FlowSupportingFrames.jsx";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { completedAnalysis } from "./fixtures/bootstrap.js";
@@ -120,4 +122,20 @@ describe("evidence pagination and export", () => {
       HTMLAnchorElement.prototype.click = originalClick;
     }
   });
+});
+
+it("keeps uncertified legacy observations separate from shared frames and expands the retained sample", async () => {
+  const user = userEvent.setup();
+  const selected = {...FLOW.processes[0], frames: [1, 2, 3, 4, 5, 6], count: 9};
+  render(<FlowSupportingFrames flow={flowRecord({
+    processes: [selected, {...selected, role: "darwin_effective", name: null, pid: 21, frames: [2], count: 1}],
+    matching_process_indices: [0],
+  })} />);
+  const group = screen.getByRole("region", {name:"Supporting frames"});
+  expect(group).toHaveTextContent("6 retained");
+  expect(within(group).queryByRole("button", {name: /Only selected process/})).toBeNull();
+  expect(within(group).getByRole("button", {name: "Frame #2 · Shared candidates"})).toBeVisible();
+  expect(within(group).queryByRole("button", {name: /Frame #6/})).toBeNull();
+  await user.click(within(group).getByRole("button", {name: "Show all 6 frames"}));
+  expect(within(group).getByRole("button", {name: "Frame #6 · Exclusivity unknown"})).toBeVisible();
 });

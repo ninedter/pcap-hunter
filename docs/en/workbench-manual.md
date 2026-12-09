@@ -56,9 +56,26 @@ On a Windows, Linux or macOS endpoint with Wireshark 5, list interfaces with `du
 
 One frame can list several local processes. The counts describe frames on which each identity was observed. Permissions and short-lived sockets can leave gaps. PCAP Hunter also reads legacy macOS Darwin process annotations. Ordinary PCAPs and captures taken on another host generally lack this endpoint evidence. The workbench stores names, PIDs and available start times. Full capture command lines, paths and user names are excluded from the process records. Shared supporting packet downloads strip PCAPNG process metadata. The original upload retains the metadata recorded at collection.
 
+In **Findings → Detector findings → By process**, select a capture-host process instance to filter the finding cards. The count follows the selected status. Each card lists the cited frames for that instance and opens them in **Packet lineage**. **Shared only** means the process was one of several candidates on every matching frame for that finding. Select the instance again to clear the process filter.
+
+Select an instance in **By process** and choose **View destinations on map**. The Dashboard shows both directions of its saved flows. Select a destination or an entry under **Other flow endpoints**, then choose **Open matching flows** to inspect that instance and endpoint in **Investigate → Raw data**. A shared candidate can appear on a flow alongside other processes.
+
+Under each matching flow, select a number in **Supporting frames** to see the candidates recorded on that packet and open its single-frame filter in **Packet lineage**. **Only selected process** requires an explicit single-process annotation. **Shared candidates** lists the other recorded candidates. **Exclusivity unknown** means the saved evidence cannot establish whether another process was present.
+
+On a shared frame, select another name under **Recorded process candidates**. Its related findings show whether any frame names it alone. Select a finding to open its card, select an endpoint to inspect matching flows, or choose **View destinations on map**. Back returns to the candidate on the original frame.
+
 In **Findings → Detector findings**, expand **Related by process** to see another finding involving the same capture-host process. Each side needs a cited frame that records one candidate with the same PID, recorded start time, section and interface. The findings must come from different detector families. Their cited frame numbers and any recorded Zeek connection IDs must be disjoint. Select either set of frame numbers to open **Packet lineage**, or select the related finding title to review its verdict. Shared-candidate frames are listed separately. The links use retained evidence and are hidden in privacy view. If an older analysis shows a reanalysis prompt, run the original capture again to check which packets had a single process candidate.
 
 On **Dashboard**, select a destination on the world map or in the region list. Under **Processes on capture host**, expand a name to open its matching flows in **Investigate → Raw data**, or select a finding title to open its card in **Findings**. The map uses the active protocol and includes traffic in either direction. A shared candidate appeared on a frame cited by the finding. **Linked by process** points to a second finding with independent evidence for the same process instance. Use your browser’s Back button to return to the selection.
+
+### Compare processes across endpoint captures
+
+Upload the two endpoint PCAPNGs in the same Analyze batch with packet parsing enabled. Open **Dashboard → Deep-Dive Visualization → Process connections**, choose the two recordings, and select a socket pair. The graph groups processes by name on each recorder. Link width counts distinct socket pairs. Select a link to filter the sockets and inspect the individual PIDs. Select a frame number to open Packet lineage for that file.
+
+The comparison verifies the original captures against their saved SHA-256 digests. It matches TCP and UDP packets with the same direction, socket tuple, link type, original length and captured bytes, unique in each file and observed within two seconds. NAT, rewritten link headers, different snap lengths, clock skew and incomplete frame samples can leave traffic unmatched. A socket pair groups the same addresses and ports over the capture window. Both PIDs count only when the same matched packet has one exclusive native process observation in each capture. The view supports up to 64 MiB and 100,000 packets per PCAPNG.
+
+**Attach capture-time socket logs** optionally supplements an unknown owner or name in the current view. Select one observation JSON per recorder, shaped as `{"clients":[{"pid":12,"socket":[["curl","12","TCP","192.0.2.1:51000->192.0.2.2:443"]]}]}`. Use bracketed IPv6 sockets. At least one socket, PID and process name must match that capture to attach a log. Log-only labels describe socket observations, while numbered frames retain their original capture evidence.
+
 
 ## Configure and run analysis
 

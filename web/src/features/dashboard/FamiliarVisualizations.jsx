@@ -19,9 +19,10 @@ import { getDashboardViewForTarget } from "../../trafficViews.js";
 import { getDashboardChartExport } from "../../uiActions.js";
 import { downloadText } from "../../lib/download.js";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
+import { ProcessConnections } from "./ProcessConnections.jsx";
 import { ChartEmptyState } from "../../components/ChartEmptyState.jsx";
 
-export function FamiliarVisualizations({ data, focusTarget = "" }) {
+export function FamiliarVisualizations({ data, focusTarget = "", activeCase = null, privateView = false }) {
   const tabsId = useId();
   const [view, setView] = useState(() => getDashboardViewForTarget(focusTarget));
   const profileHeat = data?.heatmap || [];
@@ -44,14 +45,15 @@ export function FamiliarVisualizations({ data, focusTarget = "" }) {
           <h2>Deep-Dive Visualization</h2>
           <p>The established flow, topology, timeline, and profiling views remain one click away.</p>
         </div>
-        <button type="button" className="button secondary" onClick={exportCurrentChart}>
+        {view !== "processes" && <button type="button" className="button secondary" onClick={exportCurrentChart}>
           <DownloadSimple size={17} /> Export current chart
-        </button>
+        </button>}
       </div>
       <SegmentedTabs
         items={[
           { id: "paths", label: "Sankey flow", icon: ShareNetwork },
           { id: "network", label: "Network graph", icon: ShareNetwork },
+          { id: "processes", label: "Process connections", icon: ShareNetwork },
           { id: "profile", label: "Traffic profiling", icon: Pulse },
           { id: "timeline", label: "Attack timeline", icon: ClockCounterClockwise },
         ]}
@@ -120,6 +122,7 @@ export function FamiliarVisualizations({ data, focusTarget = "" }) {
             </div>
           </div>
         )}
+        {view === "processes" && <ProcessConnections item={activeCase} privateView={privateView} />}
         {view === "profile" && (
           <div className="profile-view">
             <div className="profile-charts">

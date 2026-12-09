@@ -1,8 +1,9 @@
 """Local analyst controls for explicit agent grants and evidence inspection."""
 
 from ipaddress import IPv4Address
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
 from app.agents.evidence import EvidenceService, analysis_ref
 from app.agents.registry import AgentRegistry
@@ -14,8 +15,11 @@ from app.contracts.ui import (
     UiDestinationProcesses,
     UiEvidenceDetail,
     UiEvidencePage,
+    UiFrameCandidate,
+    UiProcessDestinations,
 )
 from app.database.evidence_store import EvidenceStore
+from app.web.state import process_map_rows
 
 router = APIRouter(prefix="/api/ui", tags=["local agent settings"])
 
@@ -54,6 +58,38 @@ def map_destination_processes(
         result = store.destination_processes(analysis_id, str(endpoint), protocol.upper())
         if result is None:
             raise HTTPException(404, "snapshot_not_found")
+    return result
+
+
+@router.get("/analyses/{analysis_id}/process-destinations", response_model=UiProcessDestinations)
+def map_process_destinations(
+    analysis_id: str,
+    instance_key: str = Query(pattern=r"^[0-9a-f]{32}$"),
+    protocol: str = Query("", max_length=64),
+    snapshot_id: str = Query(pattern=r"^[0-9a-f]{64}$"),
+    repo=Depends(get_repo),
+):
+    result = EvidenceStore(repo).process_destinations(analysis_id, snapshot_id, instance_key, protocol.upper())
+    if result is None:
+        raise HTTPException(404, "snapshot_not_found")
+    evidence, osint = result
+    return {**evidence, "mapped": process_map_rows(evidence["endpoints"], osint)}
+
+
+@router.get(
+    "/analyses/{analysis_id}/flows/{flow_id}/frames/{frame}/candidates/{index}", response_model=UiFrameCandidate
+)
+def frame_candidate(
+    analysis_id: str,
+    flow_id: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")],
+    frame: Annotated[int, Path(ge=1, le=2**32 - 1)],
+    index: Annotated[int, Path(ge=0)],
+    snapshot_id: str = Query(pattern=r"^[0-9a-f]{64}$"),
+    repo=Depends(get_repo),
+):
+    result = EvidenceStore(repo).frame_candidate(analysis_id, snapshot_id, flow_id, frame, index)
+    if result is None:
+        raise HTTPException(404, "frame_candidate_not_found")
     return result
 
 

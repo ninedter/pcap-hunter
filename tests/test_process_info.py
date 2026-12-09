@@ -285,11 +285,46 @@ def test_native_capture_correlates_real_detectors_after_case_reopen(tmp_path, mo
     supports = {ids[s["finding_id"]]: s for s in [link["left"], link["right"]]}
     assert supports["beacon"]["frames"] == [1, 3] and supports["beacon"]["shared_frames"] == [2]
     assert supports["flow_exfil"]["frames"] == [25, 26]
+    instances = {proc["name"]: proc["findings"] for proc in body["process_correlations"]["instances"]}
+    assert {ids[s["finding_id"]]: s for s in instances["capture-worker"]} == supports
+    (candidate,) = instances["socket-broker"]
+    assert ids[candidate["finding_id"]] == "beacon" and not candidate["frames"] and candidate["shared_frames"] == [2]
 
     from app.api.deps import get_repo
 
     client.app.dependency_overrides[get_repo] = lambda: repo
     base = f"/api/ui/analyses/{saved.id}"
+    projection = body["process_correlations"]
+    for proc in projection["instances"]:
+        scope = {"snapshot_id": projection["snapshot_id"], "instance_key": proc["instance_key"]}
+        process_map = client.get(base + "/process-destinations", params=scope)
+        assert process_map.status_code == 200, process_map.text
+        destinations = {r["ip"]: r for r in process_map.json()["endpoints"]}
+        peer = destinations["192.0.2.17"]
+        assert peer["candidate_count"] == int(proc["name"] == "socket-broker")
+        evidence = client.get(base + "/evidence", params={**scope, "kind": "flows", "endpoint": peer["ip"]})
+        assert evidence.json()["total_matching"] == peer["flow_count"] == 1
+        item = evidence.json()["items"][0]
+        assert [item["processes"][i]["name"] for i in item["matching_process_indices"]] == [proc["name"]]
+        assert {row["name"] for row in item["processes"] if 2 in row["frames"]} == {"capture-worker", "socket-broker"}
+        assert process_map.json()["snapshot_id"] == evidence.json()["snapshot_id"] == scope["snapshot_id"]
+        broker_index = next(i for i, row in enumerate(item["processes"]) if row["name"] == "socket-broker")
+        candidate_path = f"{base}/flows/{item['id']}/frames/2/candidates/{broker_index}"
+        pinned = {"snapshot_id": scope["snapshot_id"]}
+        response = client.get(candidate_path, params=pinned)
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        broker = next(p for p in projection["instances"] if p["name"] == "socket-broker")
+        assert detail["identity"] == "resolved" and detail["instance_key"] == broker["instance_key"]
+        assert {ids[f["id"]]: f["basis"] for f in detail["findings"]} == {"beacon": "shared"}
+        assert {e["ip"]: e["flow_count"] for e in detail["endpoints"]}[peer["ip"]] == 1
+        assert client.get(candidate_path.replace("/frames/2/", "/frames/1/"), params=pinned).status_code == 404
+        assert client.get(candidate_path, params={"snapshot_id": "0" * 64}).status_code == 404
+        assert client.get(candidate_path.rsplit("/", 1)[0] + "/31", params=pinned).status_code == 404
+    for route in ("lineage-filters", "supporting.zip"):
+        changed = client.post(f"{base}/{route}", params={"capture_sha256": "0" * 64}, json={"frames": [2]})
+        assert changed.status_code == 409
+    assert client.get(base + "/process-destinations", params=scope | {"snapshot_id": "0" * 64}).status_code == 404
     params = {"endpoint": "192.0.2.17", "protocol": "udp"}
     dest = client.get(base + "/destination-processes", params=params)
     assert dest.status_code == 200, dest.text
@@ -311,5 +346,7 @@ def test_native_capture_correlates_real_detectors_after_case_reopen(tmp_path, mo
     )
     assert page.status_code == 200, page.text
     assert page.json()["total_matching"] == 1
-    assert page.json()["items"][0]["dst"] == params["endpoint"]
+    item = page.json()["items"][0]
+    assert item["dst"] == params["endpoint"]
+    assert [item["processes"][i]["name"] for i in item["matching_process_indices"]] == ["capture-worker"]
     assert client.get(base + "/destination-processes", params={**params, "protocol": "TCP"}).json()["processes"] == []

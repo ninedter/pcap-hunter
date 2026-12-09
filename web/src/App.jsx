@@ -38,6 +38,10 @@ function pathScreen() {
   return VALID_SCREENS.includes(candidate) ? candidate : "analyze";
 }
 
+function currentRoute() {
+  return { screen: pathScreen(), flowScope: JSON.stringify(window.history.state?.mapFlows || null) };
+}
+
 export function App() {
   const workbench = useWorkbench();
   const [egressNoticeDismissed, setEgressNoticeDismissed] = useState(() => {
@@ -48,10 +52,11 @@ export function App() {
     setEgressNoticeDismissed(true);
   };
 
-  const [screen, setScreen] = useState(pathScreen);
+  const [route, setRoute] = useState(currentRoute);
+  const { screen } = route;
   const [lazyScreens, setLazyScreens] = useState(createLazyScreens);
   useEffect(() => {
-    const onPopState = () => setScreen(pathScreen());
+    const onPopState = () => setRoute(currentRoute());
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
@@ -68,14 +73,14 @@ export function App() {
     if (!isCurrentRoute(window.location.pathname, window.location.search, nextPath) || Object.keys(state).length) {
       window.history.pushState({ screen: next, ...state }, "", nextPath);
     }
-    setScreen(next);
+    setRoute(currentRoute());
   };
 
   const openTrafficView = (target) => {
     if (!getTrafficViewTool(target)) return;
     const nextPath = buildDashboardViewRoute(target, window.location.search);
     window.history.pushState({ screen: "dashboard", trafficView: target }, "", nextPath);
-    setScreen("dashboard");
+    setRoute(currentRoute());
   };
 
   const renderScreen = () => {
@@ -86,7 +91,7 @@ export function App() {
     }
     if (screen === "investigate") {
       const InvestigateScreen = lazyScreens.investigate;
-      return <InvestigateScreen workbench={workbench} onOpenTrafficView={openTrafficView} />;
+      return <InvestigateScreen key={route.flowScope} onNavigate={navigate} workbench={workbench} onOpenTrafficView={openTrafficView} />;
     }
     if (screen === "reports") {
       const ReportsScreen = lazyScreens.reports;

@@ -23,10 +23,11 @@ async function errorDetail(response) {
 /**
  * Copy-ready tshark and Zeek commands, plus a bounded supporting-capture download.
  *
- * @param {{ analysisId?: string | null, record: unknown, onClose: () => void }} props
+ * @param {{ analysisId?: string | null, record: unknown, captureHash?: string | null, children?: import("react").ReactNode, onClose: () => void }} props
  */
-export function LineageDialog({ analysisId, record, onClose }) {
+export function LineageDialog({ analysisId, record, captureHash, children, onClose }) {
   const titleId = useId();
+  const captureQuery = captureHash ? `?${new URLSearchParams({ capture_sha256: captureHash })}` : "";
   const [selected, setSelected] = useState(0);
   const selections = lineageQueriesFromRecord(record);
   const built = selections[selected];
@@ -43,7 +44,7 @@ export function LineageDialog({ analysisId, record, onClose }) {
     setError("");
     setCopied("");
     setCommands(null);
-    fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/lineage-filters`, {
+    fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/lineage-filters${captureQuery}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: queryKey,
@@ -60,7 +61,7 @@ export function LineageDialog({ analysisId, record, onClose }) {
         if (!controller.signal.aborted) setBusy(false);
       });
     return () => controller.abort();
-  }, [analysisId, queryKey]);
+  }, [analysisId, queryKey, captureQuery]);
 
   if (!analysisId || !built) return null;
   const { query, canExport } = built;
@@ -79,7 +80,7 @@ export function LineageDialog({ analysisId, record, onClose }) {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/supporting.zip`, {
+      const response = await fetch(`/api/ui/analyses/${encodeURIComponent(analysisId)}/supporting.zip${captureQuery}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(query),
@@ -117,6 +118,7 @@ export function LineageDialog({ analysisId, record, onClose }) {
           <X size={20} aria-hidden="true" />
         </button>
       </div>
+      {children}
       {selections.length > 1 && (
         <label>
           Supporting observation

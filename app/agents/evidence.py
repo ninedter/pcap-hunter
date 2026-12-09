@@ -16,11 +16,17 @@ from fastapi import HTTPException
 
 from app.agents.registry import AgentRegistry, canonical, digest
 from app.analysis.destination_processes import observation_key
+from app.analysis.process_correlation import process_instance
 from app.database.evidence_store import EvidenceStore
 from app.database.evidence_store import safe_data as safe_data
 from app.services.lineage import read_flow_lineage
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def _retained_instance_key(obs):
+    instance = process_instance(obs) if isinstance(obs, dict) else None
+    return instance.key() if instance and isinstance(obs.get("frames"), list) and obs["frames"] else None
 
 
 @dataclass(frozen=True)
@@ -88,16 +94,17 @@ class EvidenceService:
         }
         allowed = set(columns)
         if include_processes and kind == "flows":
-            allowed.update(("endpoint", "process_key"))
+            allowed.update(("endpoint", "process_key", "instance_key"))
         if set(filters) - allowed:
             raise HTTPException(422, "unknown_evidence_filter")
         filters = {k: str(v) for k, v in filters.items() if v is not None and v != ""}
         if any(len(v) > 512 for v in filters.values()):
             raise HTTPException(422, "evidence_filter_too_long")
-        if "process_key" in filters and (
-            not re.fullmatch(r"[0-9a-f]{32}", filters["process_key"]) or not filters.get("endpoint") or not snapshot_id
-        ):
-            raise HTTPException(422, "invalid_destination_process_filter")
+        for key in ("process_key", "instance_key"):
+            if key in filters and (
+                not re.fullmatch(r"[0-9a-f]{32}", filters[key]) or not filters.get("endpoint") or not snapshot_id
+            ):
+                raise HTTPException(422, "invalid_destination_process_filter")
         if "protocol" in filters:
             filters["protocol"] = filters["protocol"].upper()
         for name in ("start", "end"):
@@ -150,6 +157,12 @@ class EvidenceService:
                 )
                 params.append(value)
                 continue
+            if name == "instance_key":
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(record, '$.processes') p WHERE instance_key(p.value)=?)"
+                )
+                params.append(value)
+                continue
             operator = ">=" if name == "start" else "<=" if name == "end" else "="
             clauses.append(columns[name] + operator + "?")
             params.append(value)
@@ -160,16 +173,29 @@ class EvidenceService:
             limit,
             offset,
             order_by_severity=order_by_severity,
-            filter_by_process="process_key" in filters,
+            filter_by_process="process_key" in filters or "instance_key" in filters,
         )
         items, size = [], 0
         for row in rows:
             size += len(row[0].encode())
             if size > _MAX_RESPONSE_BYTES:
-                if not items:
-                    raise HTTPException(413, "evidence_record_exceeds_response_limit")
                 break
-            items.append(self._decode_record(row[0], include_processes=include_processes))
+            item = self._decode_record(row[0], include_processes=include_processes)
+            # Mark the exact observations selected by the query on this snapshot and flow.
+            if "instance_key" in filters or "process_key" in filters:
+                matched = [
+                    i
+                    for i, obs in enumerate(item.get("processes", []))
+                    if ("instance_key" not in filters or _retained_instance_key(obs) == filters["instance_key"])
+                    and ("process_key" not in filters or observation_key(obs, row[1]) == filters["process_key"])
+                ]
+                size += len(',"matching_process_indices":') + len(canonical(matched))
+                if size > _MAX_RESPONSE_BYTES:
+                    break
+                item["matching_process_indices"] = matched
+            items.append(item)
+        if rows and not items:
+            raise HTTPException(413, "evidence_record_exceeds_response_limit")
         next_cursor = None
         if offset + len(items) < total:
             encoded = base64.urlsafe_b64encode(
@@ -205,13 +231,18 @@ class EvidenceService:
             with self.registry.connection() as conn:
                 if filter_by_process:
                     conn.create_function(
+                        "instance_key", 1, lambda raw: _retained_instance_key(json.loads(raw)), deterministic=True
+                    )
+                    conn.create_function(
                         "observation_key", 2, lambda raw, pos: observation_key(json.loads(raw), pos), deterministic=True
                     )
                 deadline = time.monotonic() + 3
                 conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
                 total = conn.execute("SELECT count(*) FROM evidence_records WHERE " + where, params).fetchone()[0]
                 rows = conn.execute(
-                    "SELECT record FROM evidence_records WHERE " + where + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                    "SELECT record,position FROM evidence_records WHERE "
+                    + where
+                    + f" ORDER BY {order} LIMIT ? OFFSET ?",
                     params + [limit, offset],
                 ).fetchall()
                 return total, rows

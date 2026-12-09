@@ -105,14 +105,16 @@ describe("full report", () => {
 describe("findings chart", () => {
   it("filters the detector findings by severity and detector", async () => {
     const findings = [
-      { id: "f1", title: "Beacon to C2", detector: "beacon", severity: "high", summary: "Periodic callbacks" },
-      { id: "f2", title: "Second beacon", detector: "beacon", severity: "high", summary: "Periodic callbacks" },
-      { id: "f3", title: "Odd DNS", detector: "dns", severity: "low", summary: "Long labels" },
+      { id: "f1", title: "Beacon to C2", detector: "beacon", severity: "high", summary: "Periodic callbacks", suppressed: false },
+      { id: "f2", title: "Second beacon", detector: "beacon", severity: "high", summary: "Periodic callbacks", suppressed: false },
+      { id: "f3", title: "Odd DNS", detector: "dns", severity: "low", summary: "Long labels", suppressed: true },
     ];
     const { user } = await renderWorkbench(completedAnalysis(), ({ url }) => (url.endsWith("/findings?include_processes=true") ? jsonResponse({ findings }) : undefined));
     await user.click(screen.getByRole("button", { name: "Findings" }));
 
     const severity = await screen.findByRole("list", { name: "Filter findings by severity" });
+    const chart = screen.getByRole("img", { name: "3 findings by severity" });
+    expect(chart).toHaveTextContent("3findings");
     await user.click(within(severity).getByRole("button", { name: /high/ }));
     expect(screen.getByText(/Showing 2 of 3 findings/)).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Odd DNS" })).not.toBeInTheDocument();
@@ -123,6 +125,10 @@ describe("findings chart", () => {
 
     await user.click(screen.getByRole("button", { name: "Clear chart filters" }));
     expect(screen.getByRole("heading", { name: "Odd DNS" })).toBeVisible();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Status" }), "suppressed");
+    expect(screen.getByRole("img", { name: "1 finding by severity" })).toHaveTextContent("1finding");
+    expect(within(severity).getAllByRole("button")).toHaveLength(1);
+    expect(within(severity).getByRole("button", { name: "low 1" })).toBeVisible();
     expect(screen.queryByText(/Traffic overview/)).not.toBeInTheDocument();
   });
 });

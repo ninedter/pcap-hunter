@@ -484,18 +484,45 @@ class FindingProcessSupport(UiModel):
     sampled: bool
 
 
-class FindingProcessLink(UiModel):
+class FindingProcessIdentity(UiModel):
     name: str | None
     pid: int
     start_time: str
     section: int
     interface: int
+
+
+class FindingProcessLink(FindingProcessIdentity):
     left: FindingProcessSupport
     right: FindingProcessSupport
 
 
+class FindingProcessInstance(FindingProcessIdentity):
+    instance_key: str
+    findings: list[FindingProcessSupport]
+
+
+class ProcessEndpoint(UiModel):
+    ip: str
+    flow_count: int
+    candidate_count: int
+    packets: int
+    byte_count: int
+    protocols: list[str]
+
+
+class UiProcessDestinations(UiModel):
+    snapshot_id: str
+    endpoints: list[ProcessEndpoint]
+    mapped: list[UiMapFlowRow]
+    partial: bool
+
+
 class FindingProcessLinks(UiModel):
+    snapshot_id: str | None = None
     links: list[FindingProcessLink]
+    instances: list[FindingProcessInstance] = Field(default_factory=list)
+    instances_limited: bool = False
     limited: bool
     legacy_observations: bool
 
@@ -707,6 +734,16 @@ class DestinationFinding(UiModel):
     basis: Literal["direct", "shared", "observed", "related"]
 
 
+class UiFrameCandidate(UiModel):
+    identity: Literal["resolved", "incomplete", "conflict"]
+    instance_key: str | None
+    findings: list[DestinationFinding] | None
+    findings_limited: bool
+    endpoints: list[ProcessEndpoint]
+    endpoint_count: int
+    partial: bool
+
+
 class DestinationProcess(UiModel):
     key: str
     role: Literal["native", "darwin", "darwin_effective"]
@@ -727,6 +764,8 @@ class UiDestinationProcesses(UiModel):
 
 
 class FlowRecord(UiModel):
+    # Present only on a locally process-filtered page. Indices refer to this flow's processes array.
+    matching_process_indices: list[int] | None = None
     processes: list[FlowProcess] = Field(default_factory=list)
     processes_truncated: bool = False
     schema_version: Literal[1] = 1

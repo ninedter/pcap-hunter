@@ -1,6 +1,87 @@
 {
   "components": {
     "schemas": {
+      "CaptureOwner": {
+        "additionalProperties": false,
+        "properties": {
+          "interface": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interface"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "pid": {
+            "title": "Pid",
+            "type": "integer"
+          },
+          "section": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Section"
+          },
+          "start_time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Time"
+          }
+        },
+        "required": [
+          "pid",
+          "name",
+          "start_time",
+          "section",
+          "interface"
+        ],
+        "title": "CaptureOwner",
+        "type": "object"
+      },
+      "CaptureSocket": {
+        "additionalProperties": false,
+        "properties": {
+          "ip": {
+            "title": "Ip",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ip",
+          "port"
+        ],
+        "title": "CaptureSocket",
+        "type": "object"
+      },
       "Citation": {
         "additionalProperties": false,
         "properties": {
@@ -429,6 +510,60 @@
         "title": "EvidenceRecord",
         "type": "object"
       },
+      "FindingProcessInstance": {
+        "additionalProperties": false,
+        "properties": {
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingProcessSupport"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "instance_key": {
+            "title": "Instance Key",
+            "type": "string"
+          },
+          "interface": {
+            "title": "Interface",
+            "type": "integer"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "pid": {
+            "title": "Pid",
+            "type": "integer"
+          },
+          "section": {
+            "title": "Section",
+            "type": "integer"
+          },
+          "start_time": {
+            "title": "Start Time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "pid",
+          "start_time",
+          "section",
+          "interface",
+          "instance_key",
+          "findings"
+        ],
+        "title": "FindingProcessInstance",
+        "type": "object"
+      },
       "FindingProcessLink": {
         "additionalProperties": false,
         "properties": {
@@ -481,6 +616,18 @@
       "FindingProcessLinks": {
         "additionalProperties": false,
         "properties": {
+          "instances": {
+            "items": {
+              "$ref": "#/components/schemas/FindingProcessInstance"
+            },
+            "title": "Instances",
+            "type": "array"
+          },
+          "instances_limited": {
+            "default": false,
+            "title": "Instances Limited",
+            "type": "boolean"
+          },
           "legacy_observations": {
             "title": "Legacy Observations",
             "type": "boolean"
@@ -495,6 +642,17 @@
             },
             "title": "Links",
             "type": "array"
+          },
+          "snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Id"
           }
         },
         "required": [
@@ -825,6 +983,20 @@
               }
             ]
           },
+          "matching_process_indices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matching Process Indices"
+          },
           "processes": {
             "items": {
               "$ref": "#/components/schemas/FlowProcess"
@@ -912,6 +1084,57 @@
           "last_ts"
         ],
         "title": "FlowRecord",
+        "type": "object"
+      },
+      "FramePair": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CaptureOwner"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "left_frame": {
+            "title": "Left Frame",
+            "type": "integer"
+          },
+          "left_uncertain": {
+            "title": "Left Uncertain",
+            "type": "boolean"
+          },
+          "right": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CaptureOwner"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "right_frame": {
+            "title": "Right Frame",
+            "type": "integer"
+          },
+          "right_uncertain": {
+            "title": "Right Uncertain",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "left",
+          "right",
+          "left_frame",
+          "right_frame",
+          "left_uncertain",
+          "right_uncertain"
+        ],
+        "title": "FramePair",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -1158,6 +1381,48 @@
         "title": "ProcessCoverage",
         "type": "object"
       },
+      "ProcessEndpoint": {
+        "additionalProperties": false,
+        "properties": {
+          "byte_count": {
+            "title": "Byte Count",
+            "type": "integer"
+          },
+          "candidate_count": {
+            "title": "Candidate Count",
+            "type": "integer"
+          },
+          "flow_count": {
+            "title": "Flow Count",
+            "type": "integer"
+          },
+          "ip": {
+            "title": "Ip",
+            "type": "string"
+          },
+          "packets": {
+            "title": "Packets",
+            "type": "integer"
+          },
+          "protocols": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Protocols",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ip",
+          "flow_count",
+          "candidate_count",
+          "packets",
+          "byte_count",
+          "protocols"
+        ],
+        "title": "ProcessEndpoint",
+        "type": "object"
+      },
       "ResolvedClaim": {
         "additionalProperties": false,
         "properties": {
@@ -1220,6 +1485,55 @@
           "evidence"
         ],
         "title": "ResolvedClaim",
+        "type": "object"
+      },
+      "SocketPair": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/CaptureSocket"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          },
+          "examples": {
+            "items": {
+              "$ref": "#/components/schemas/FramePair"
+            },
+            "title": "Examples",
+            "type": "array"
+          },
+          "examples_total": {
+            "title": "Examples Total",
+            "type": "integer"
+          },
+          "matched": {
+            "title": "Matched",
+            "type": "integer"
+          },
+          "paired": {
+            "title": "Paired",
+            "type": "integer"
+          },
+          "transport": {
+            "enum": [
+              "TCP",
+              "UDP"
+            ],
+            "title": "Transport",
+            "type": "string"
+          }
+        },
+        "required": [
+          "transport",
+          "endpoints",
+          "matched",
+          "paired",
+          "examples",
+          "examples_total"
+        ],
+        "title": "SocketPair",
         "type": "object"
       },
       "SuppressionRequest": {
@@ -1771,6 +2085,58 @@
           "upload_limits"
         ],
         "title": "UiBootstrapResponse",
+        "type": "object"
+      },
+      "UiCapturePairs": {
+        "additionalProperties": false,
+        "properties": {
+          "clock_window_seconds": {
+            "title": "Clock Window Seconds",
+            "type": "number"
+          },
+          "left_sha256": {
+            "title": "Left Sha256",
+            "type": "string"
+          },
+          "matched": {
+            "title": "Matched",
+            "type": "integer"
+          },
+          "paired_total": {
+            "title": "Paired Total",
+            "type": "integer"
+          },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "right_sha256": {
+            "title": "Right Sha256",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/SocketPair"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "left_sha256",
+          "right_sha256",
+          "paired_total",
+          "rows",
+          "total",
+          "matched",
+          "partial",
+          "clock_window_seconds"
+        ],
+        "title": "UiCapturePairs",
         "type": "object"
       },
       "UiCaptureSummary": {
@@ -2807,6 +3173,75 @@
         "title": "UiFinding",
         "type": "object"
       },
+      "UiFrameCandidate": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint_count": {
+            "title": "Endpoint Count",
+            "type": "integer"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/ProcessEndpoint"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          },
+          "findings": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DestinationFinding"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Findings"
+          },
+          "findings_limited": {
+            "title": "Findings Limited",
+            "type": "boolean"
+          },
+          "identity": {
+            "enum": [
+              "resolved",
+              "incomplete",
+              "conflict"
+            ],
+            "title": "Identity",
+            "type": "string"
+          },
+          "instance_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instance Key"
+          },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "identity",
+          "instance_key",
+          "findings",
+          "findings_limited",
+          "endpoints",
+          "endpoint_count",
+          "partial"
+        ],
+        "title": "UiFrameCandidate",
+        "type": "object"
+      },
       "UiGeoLocation": {
         "additionalProperties": false,
         "properties": {
@@ -3424,6 +3859,41 @@
           "score"
         ],
         "title": "UiOsintRow",
+        "type": "object"
+      },
+      "UiProcessDestinations": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/ProcessEndpoint"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          },
+          "mapped": {
+            "items": {
+              "$ref": "#/components/schemas/UiMapFlowRow"
+            },
+            "title": "Mapped",
+            "type": "array"
+          },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "snapshot_id": {
+            "title": "Snapshot Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "snapshot_id",
+          "endpoints",
+          "mapped",
+          "partial"
+        ],
+        "title": "UiProcessDestinations",
         "type": "object"
       },
       "UiProtocolDistributionRow": {
@@ -4981,6 +5451,89 @@
         "summary": "Suppress Analysis Finding"
       }
     },
+    "/api/ui/analyses/{analysis_id}/flows/{flow_id}/frames/{frame}/candidates/{index}": {
+      "get": {
+        "operationId": "frame_candidate_api_ui_analyses__analysis_id__flows__flow_id__frames__frame__candidates__index__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "flow_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Flow Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "frame",
+            "required": true,
+            "schema": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "title": "Frame",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "title": "Index",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "snapshot_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Snapshot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiFrameCandidate"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Frame Candidate",
+        "tags": [
+          "local agent settings"
+        ]
+      }
+    },
     "/api/ui/analyses/{analysis_id}/lineage-filters": {
       "post": {
         "description": "Build a tshark display filter and Zeek one-liners from validated fields.",
@@ -4993,6 +5546,23 @@
             "schema": {
               "title": "Analysis Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "capture_sha256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-fA-F]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Capture Sha256"
             }
           }
         ],
@@ -5034,6 +5604,79 @@
         ]
       }
     },
+    "/api/ui/analyses/{analysis_id}/process-destinations": {
+      "get": {
+        "operationId": "map_process_destinations_api_ui_analyses__analysis_id__process_destinations_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "instance_key",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Instance Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "protocol",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 64,
+              "title": "Protocol",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "snapshot_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Snapshot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiProcessDestinations"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Map Process Destinations",
+        "tags": [
+          "local agent settings"
+        ]
+      }
+    },
     "/api/ui/analyses/{analysis_id}/supporting.zip": {
       "post": {
         "description": "Download the packets named by a validated filter, plus a manifest.",
@@ -5046,6 +5689,23 @@
             "schema": {
               "title": "Analysis Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "capture_sha256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-fA-F]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Capture Sha256"
             }
           }
         ],
@@ -5225,6 +5885,66 @@
           }
         },
         "summary": "Add Case Note"
+      }
+    },
+    "/api/ui/cases/{case_id}/process-connections": {
+      "get": {
+        "operationId": "process_connections_api_ui_cases__case_id__process_connections_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "title": "Case Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "left_id",
+            "required": true,
+            "schema": {
+              "title": "Left Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "right_id",
+            "required": true,
+            "schema": {
+              "title": "Right Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiCapturePairs"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Process Connections",
+        "tags": [
+          "process connections"
+        ]
       }
     },
     "/api/ui/cases/{case_id}/report.html": {

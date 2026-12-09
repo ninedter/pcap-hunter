@@ -5,7 +5,8 @@ import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recha
 import { PIPELINE_STAGES as pipelineStages, summarizeStageCoverage } from "../../progress.js";
 import { describeMappedDestinations } from "../../verdict.js";
 import { isPrivacyMode } from "../../privacy.js";
-import { filterDashboardMapFlows } from "../../dashboardFilters.js";
+import { filterDashboardMapFlows, formatTrafficBytes } from "../../dashboardFilters.js";
+import { useProcessMap } from "./useProcessMap.js";
 import { getTrafficViewTool } from "../../trafficViews.js";
 import { downloadText } from "../../lib/download.js";
 import { getScrollBehavior } from "../../lib/motion.js";
@@ -26,6 +27,15 @@ export function DashboardScreen({ workbench, onNavigate }) {
   const restore = savedMap && savedMap.analysisId === analysisId ? savedMap : null;
   const [query, setQuery] = useState(restore?.query || "");
   const [protocol, setProtocol] = useState(restore?.protocol || "All");
+  const [requestedProcess, setRequestedProcess] = useState(() => window.history.state?.mapProcess);
+  const processScope = !privateView && requestedProcess?.analysisId === analysisId && requestedProcess?.instanceKey
+    ? requestedProcess : null;
+  const processMap = useProcessMap(processScope, protocol);
+  function clearProcess() {
+    const { mapProcess, destinationMap, ...state } = window.history.state || {};
+    window.history.replaceState(state, "");
+    setRequestedProcess(null);
+  }
   function pivot(endpoint, screen, state) {
     if (!privateView) window.history.replaceState({ ...window.history.state, destinationMap: { analysisId, endpoint, query, protocol } }, "");
     onNavigate(screen, state);
@@ -33,13 +43,21 @@ export function DashboardScreen({ workbench, onNavigate }) {
   const [topMode, setTopMode] = useState("IP");
   const focusTarget = getTrafficViewTool(window.location.hash.slice(1))?.target || "";
   const dashboard = workbench.dashboard;
-  const mapFlows = useMemo(
-    () => filterDashboardMapFlows(dashboard.map_flows, { query, protocol }),
-    [dashboard.map_flows, query, protocol],
-  );
+  const { mapFlows, otherEndpoints } = useMemo(() => {
+    if (!processScope) return { mapFlows: filterDashboardMapFlows(dashboard.map_flows, { query, protocol }), otherEndpoints: [] };
+    const mapped = new Map(processMap.data?.mapped.map(row => [row.ip, row]));
+    const located = [], other = [];
+    for (const row of processMap.data?.endpoints || []) {
+      const geo = mapped.get(row.ip);
+      const bytes = formatTrafficBytes(row.byte_count);
+      if (geo) located.push({ ...geo, ...row, bytes });
+      else other.push({ ...row, city: "", country: "", bytes, assessment: "Not assessed" });
+    }
+    return { mapFlows: filterDashboardMapFlows(located, { query }), otherEndpoints: filterDashboardMapFlows(other, { query }) };
+  }, [dashboard.map_flows, processScope, processMap.data, query, protocol]);
   const topData = topMode === "IP" ? dashboard.top_ips : dashboard.top_domains;
   const issueCount = dashboard.yara_issues + dashboard.cert_issues;
-  const clearDashboardFilters = () => { setQuery(""); setProtocol("All"); };
+  const clearDashboardFilters = () => { setQuery(""); setProtocol("All"); if (processScope) clearProcess(); };
   const exportDashboard = () => downloadText(
     "pcap-hunter-dashboard.json",
     JSON.stringify({
@@ -107,10 +125,11 @@ export function DashboardScreen({ workbench, onNavigate }) {
             </button>
           ))}
         </div>
-        <span className="public-only-note"><ShieldCheck size={15} /> Public destinations only</span>
+        <span className="public-only-note"><ShieldCheck size={15} /> {processScope ? "Selected process instance" : "Public destinations only"}</span>
         <button type="button" className="text-button" onClick={clearDashboardFilters}>Clear filters</button>
         <span className="filter-count">
-          {describeMappedDestinations(mapFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total)} · home anchor included
+          {processScope ? `${mapFlows.length} mapped · ${otherEndpoints.length} other flow endpoints`
+            : describeMappedDestinations(mapFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total) + " · home anchor included"}
         </span>
       </div>
       <ChunkErrorBoundary
@@ -122,9 +141,14 @@ export function DashboardScreen({ workbench, onNavigate }) {
       >
         <Suspense fallback={<section className="panel world-map-panel map-loading-fallback" role="status">Loading global flow map…</section>}>
           <WorldFlowMapComponent
+            key={processScope ? JSON.stringify([analysisId, processScope.instanceKey]) : "all"}
             flows={mapFlows}
+            otherEndpoints={otherEndpoints}
+            processScope={processScope}
+            processMap={processMap}
+            onClearProcess={clearProcess}
             home={dashboard.home}
-            autoFocus={focusTarget === "world-flow-map"}
+            autoFocus={focusTarget === "world-flow-map" || Boolean(processScope)}
             analysisId={privateView ? "" : analysisId}
             protocol={protocol === "All" ? "" : protocol}
             initialIp={restore?.endpoint || ""}
@@ -191,7 +215,8 @@ export function DashboardScreen({ workbench, onNavigate }) {
           </div>
         </div>
       </section>
-      <FamiliarVisualizations data={dashboard} focusTarget={focusTarget} />
+      <FamiliarVisualizations data={dashboard} focusTarget={focusTarget} privateView={privateView}
+        activeCase={workbench.cases?.find(item => item.id === workbench.active_case_id)} />
     </div>
   );
 }

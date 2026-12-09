@@ -103,7 +103,8 @@ export function FindingsScreen({ onNavigate, workbench }) {
           </article>
         ))}
       </section>
-      {analysisId && <DetectorFindings key={analysisId} analysisId={analysisId} />}
+      {analysisId && <DetectorFindings key={analysisId} analysisId={analysisId}
+        onOpenMap={mapProcess => onNavigate("dashboard", { mapProcess })} />}
       <section className="recommended-section">
         <h2>Recommended next steps</h2>
         <div className="recommended-list">

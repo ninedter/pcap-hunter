@@ -3,11 +3,12 @@
 import hashlib
 import struct
 from ipaddress import ip_address
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 
-from app.analysis.capture_pairs import _epb_direction, _source_socket, compare_capture_processes
+from app.analysis.capture_pairs import _epb_direction, _ip_payload, _packets, _source_socket, compare_capture_processes
 from app.database.models import Analysis
 from app.services.lineage import LineageError
 from app.web.process_pair_routes import UiCapturePairs, process_connections
@@ -19,6 +20,16 @@ def ipv4_tcp(src, sport, dst, dport, payload: bytes) -> bytes:
     )
     tcp = struct.pack("!HHIIHHHH", sport, dport, 0, 0, 0x5018, 8192, 0, 0)
     return header + tcp + payload
+
+
+def ipv6_udp(src, sport, dst, dport) -> bytes:
+    udp = struct.pack("!HHHH", sport, dport, 8, 0)
+    return struct.pack("!IHBB16s16s", 6 << 28, len(udp), 17, 64, ip_address(src).packed, ip_address(dst).packed) + udp
+
+
+def pppoe_frame(ppp_protocol, ip):
+    ethernet = bytes(12) + bytes.fromhex("8864")
+    return ethernet + struct.pack("!BBHHH", 0x11, 0, 1, 2 + len(ip), ppp_protocol) + ip
 
 
 def capture(
@@ -33,22 +44,24 @@ def capture(
     link=101,
     options=None,
     simple=False,
+    snaplen=65535,
 ):
     def block(kind, body):
         length = len(body) + 12
         return struct.pack(endian + "II", kind, length) + body + struct.pack(endian + "I", length)
 
     data = block(0x0A0D0D0A, struct.pack(endian + "IHHq", 0x1A2B3C4D, 1, 0, -1))
-    data += block(1, struct.pack(endian + "HHI", link, 0, 65535))
-    for i, pkt in enumerate(packets):
+    data += block(1, struct.pack(endian + "HHI", link, 0, snaplen))
+    for i, wire_packet in enumerate(packets):
+        pkt = wire_packet[:snaplen] if snaplen else wire_packet
         padded = pkt + bytes(-len(pkt) % 4)
         if simple:
-            data += block(3, struct.pack(endian + "I", len(pkt)) + padded)
+            data += block(3, struct.pack(endian + "I", len(wire_packet)) + padded)
             continue
         opts = options[i] if options else b""
         if flags is not None and flags[i] is not None:
             opts += struct.pack(endian + "HHIHH", 2, 4, flags[i], 0, 0)
-        data += block(6, struct.pack(endian + "IIIII", 0, 0, 1000000, len(pkt), len(pkt)) + padded + opts)
+        data += block(6, struct.pack(endian + "IIIII", 0, 0, 1000000, len(pkt), len(wire_packet)) + padded + opts)
     path = tmp_path / (name + ".pcapng")
     path.write_bytes(data)
     count = len(packets)
@@ -275,6 +288,94 @@ def test_epb_direction_option_list(options, direction):
 @pytest.mark.parametrize(
     "link,header",
     [
+        (1, bytes(12) + bytes.fromhex("8864 1100 0001 002a 0021")),
+        (113, bytes(14) + bytes.fromhex("8100 000a 0800")),
+        (113, bytes(14) + bytes.fromhex("8864 1100 0001 002a 0021")),
+        (276, bytes.fromhex("8100") + bytes(18) + bytes.fromhex("000a 8864 1100 0001 002a 0021")),
+    ],
+    ids=["ethernet-pppoe", "sll-vlan", "sll-pppoe", "sll2-vlan-pppoe"],
+)
+def test_encapsulated_ipv4_tcp_attributes_local_socket(data_dir, link, header):
+    # PPPoE length 0x002a includes the two-byte PPP protocol and 40-byte IPv4/TCP packet.
+    frame = header + ipv4_tcp("192.0.2.1", 1234, "192.0.2.2", 4321, b"")
+    left = capture(data_dir, "left", "<", [frame], [], link=link, flags=[2])
+    right = capture(data_dir, "right", ">", [frame], [], link=link, flags=[1])
+    row = compare_capture_processes(left, right)["rows"][0]
+    assert row["endpoints"][0] == {"ip": "192.0.2.1", "port": 1234}
+    assert (row["left_local"], row["local_basis"]) == (0, "direction")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        pytest.param("1100 0001 002a c021", id="lcp"),
+        pytest.param("1100 0001 0001 0021", id="partial-ppp-protocol"),
+        pytest.param("1100 0001 0002 0021", id="ppp-protocol-only"),
+        pytest.param("1100 0001 0017 0021", id="source-port-crosses-payload-end"),
+        pytest.param("1100 0001 002a 0057", id="ipv6-protocol-on-ipv4"),
+        pytest.param("1109 0001 002a 0021", id="non-session-code"),
+        pytest.param("1200 0001 002a 0021", id="invalid-header-type"),
+    ],
+)
+def test_invalid_pppoe_session_has_no_source_socket(header):
+    ip = ipv4_tcp("192.0.2.1", 1234, "192.0.2.2", 4321, b"")
+    ethernet = bytes(12) + bytes.fromhex("8864")
+    assert _source_socket(1, memoryview(ethernet + bytes.fromhex(header) + ip)) is None
+
+
+def test_snaplen_truncated_pppoe_keeps_source_socket(data_dir):
+    ip = ipv4_tcp("192.0.2.1", 1234, "192.0.2.2", 4321, b"payload")
+    frame = pppoe_frame(0x0021, ip)
+    snaplen = 14 + 8 + 20 + 4  # Ethernet, PPPoE/PPP, IPv4 and the two TCP ports.
+    analysis = capture(data_dir, "snaplen", "<", [frame], [], link=1, snaplen=snaplen)
+    ((link, wire_length, packet, _),) = _packets(Path(analysis.pcap_path).read_bytes())
+    assert len(packet) == snaplen < wire_length == len(frame)
+    assert _source_socket(link, packet) == ("192.0.2.1", 1234)
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        # An empty IPv4 UDP datagram. This 50-byte Ethernet frame takes 10 bytes of padding.
+        pytest.param(bytes.fromhex("4500 001c 0000 0000 4011 f6cd c0000201 c0000202 04d2 10e1 0008 0000"), id="padded"),
+        pytest.param(ipv4_tcp("192.0.2.1", 1234, "192.0.2.2", 4321, b"x"), id="odd-pppoe-length"),
+    ],
+)
+def test_pppoe_preserves_exact_ip_payload_and_source_socket(data_dir, ip):
+    frame = pppoe_frame(0x0021, ip).ljust(60, b"\x00")
+    analysis = capture(data_dir, "complete", "<", [frame], [], link=1)
+    ((link, _, packet, _),) = _packets(Path(analysis.pcap_path).read_bytes())
+    assert _ip_payload(link, packet) == ip
+    assert _source_socket(link, packet) == ("192.0.2.1", 1234)
+
+
+def test_ppp_ipv4_protocol_on_ipv6_has_no_source_socket(data_dir):
+    ip = ipv6_udp("2001:db8::1", 1234, "2001:db8::2", 4321)
+    analysis = capture(data_dir, "mismatch", "<", [pppoe_frame(0x0021, ip)], [], link=1)
+    ((link, _, packet, _),) = _packets(Path(analysis.pcap_path).read_bytes())
+    assert _source_socket(link, packet) is None
+
+
+@pytest.mark.parametrize(
+    "link,link_header,header",
+    [
+        (1, bytes(12) + bytes.fromhex("8864"), bytes.fromhex("1100 0001 002a 0021")),
+        (1, bytes(12) + bytes.fromhex("8100"), bytes.fromhex("000a 0800")),
+        (113, bytes(14) + bytes.fromhex("8100"), bytes.fromhex("000a 0800")),
+        (276, bytes.fromhex("88a8") + bytes(18), bytes.fromhex("000a 8100")),
+    ],
+    ids=["ethernet-pppoe", "ethernet-vlan", "sll-vlan", "sll2-vlan"],
+)
+def test_truncated_encapsulation_headers_have_no_source_socket(data_dir, link, link_header, header):
+    frames = [link_header + header[:end] for end in range(len(header))]
+    analysis = capture(data_dir, "truncated", "<", frames, [], link=link)
+    packets = _packets(Path(analysis.pcap_path).read_bytes())
+    assert [_source_socket(link, packet) for link, _, packet, _ in packets] == [None] * len(frames)
+
+
+@pytest.mark.parametrize(
+    "link,header",
+    [
         (1, bytes(12) + bytes.fromhex("88a8 0001 8100 0002 86dd")),
         (101, b""),
         (229, b""),
@@ -282,17 +383,14 @@ def test_epb_direction_option_list(options, direction):
         (108, struct.pack(">I", 24)),
         (113, bytes(14) + bytes.fromhex("86dd")),
         (276, bytes.fromhex("86dd") + bytes(18)),
+        (1, bytes(12) + bytes.fromhex("8100 000a 8864 1100 0001 0032 0057")),
+        (276, bytes.fromhex("88a8") + bytes(18) + bytes.fromhex("000a 8100 000b 86dd")),
     ],
-    ids=["stacked-vlan", "raw-ip", "raw-ipv6", "null", "loop", "sll", "sll2"],
+    ids=["stacked-vlan", "raw-ip", "raw-ipv6", "null", "loop", "sll", "sll2", "vlan-pppoe-ipv6", "sll2-stacked-vlan"],
 )
 def test_ipv6_udp_uses_wire_source_and_sorted_socket_index(data_dir, link, header):
     src, dst = "2001:db8::2", "2001:db8::10"
-    udp = struct.pack("!HHHH", 1234, 4321, 8, 0)
-    pkt = (
-        header
-        + struct.pack("!IHBB16s16s", 6 << 28, len(udp), 17, 64, ip_address(src).packed, ip_address(dst).packed)
-        + udp
-    )
+    pkt = header + ipv6_udp(src, 1234, dst, 4321)
     a = capture(data_dir, "left", "<", [pkt], [], link=link)
     # A padded comment before epb_flags, with extra non-direction flag bits.
     b = capture(data_dir, "right", ">", [pkt], [], link=link, options=[struct.pack(">HH4s", 1, 1, b"x")], flags=[5])

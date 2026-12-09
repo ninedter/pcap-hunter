@@ -107,6 +107,32 @@ def _packets(data):
             raise ValueError
 
 
+def _ethertype_ip_payload(proto: int, payload: memoryview) -> memoryview | None:
+    """Unwrap up to two VLAN tags and an optional PPPoE session."""
+    for _ in range(MAX_VLAN_TAGS):
+        if proto not in (0x8100, 0x88A8):
+            break
+        if len(payload) < 4:
+            return None
+        proto = int.from_bytes(payload[2:4], "big")
+        payload = payload[4:]
+
+    if proto == 0x8864:
+        if len(payload) < 8:
+            return None
+        version_type, code, length, ppp_proto = struct.unpack_from("!BB2xHH", payload)
+        if version_type != 0x11 or code != 0 or length < 2 or ppp_proto not in (0x0021, 0x0057):
+            return None
+        version = 4 if ppp_proto == 0x0021 else 6
+        # The length includes the PPP protocol, and excludes the PPPoE header and Ethernet padding.
+        payload = payload[8 : 6 + length]
+    elif proto in (0x0800, 0x86DD):
+        version = 4 if proto == 0x0800 else 6
+    else:
+        return None
+    return payload if payload and payload[0] >> 4 == version else None
+
+
 def _ip_payload(link: int, packet: memoryview) -> memoryview | None:
     """Locate the IP header and check its version against the link-layer protocol."""
     if link == 101:  # raw IP, either version
@@ -131,17 +157,7 @@ def _ip_payload(link: int, packet: memoryview) -> memoryview | None:
         else:
             offset = 14 if link == 1 else 16
             proto = int.from_bytes(packet[offset - 2 : offset], "big")
-        if link == 1:
-            for _ in range(MAX_VLAN_TAGS):
-                if proto not in (0x8100, 0x88A8):
-                    break
-                if offset + 4 > len(packet):
-                    return None
-                proto = int.from_bytes(packet[offset + 2 : offset + 4], "big")
-                offset += 4
-        if proto not in (0x0800, 0x86DD):
-            return None
-        version = 4 if proto == 0x0800 else 6
+        return _ethertype_ip_payload(proto, packet[offset:])
     else:
         return None
     if len(packet) <= offset or packet[offset] >> 4 != version:

@@ -527,6 +527,39 @@ class TestSynthesizeDispatch(unittest.TestCase):
         self.assertIsInstance(out, str)
         self.assertIn("authentication failed", out.lower())
 
+    def test_anthropic_errors_keep_provider_text_out_of_report_and_logs(self):
+        echo = "CASE-TEXT-MARKER echoed sk-ant-FAKE-0123"
+        cases = (
+            (_FakeAuthError(f"401 {echo}"), "authentication failed", "_FakeAuthError (status 401)"),
+            (_FakeRateLimitError(f"429 {echo}"), "rate limit", "_FakeRateLimitError (status 429)"),
+            (_FakeAPIStatusError(f"500 {echo}"), "api error", "_FakeAPIStatusError"),
+            (RuntimeError(f"stream broke: {echo}"), "generation failed", "RuntimeError"),
+        )
+        for error, user_text, log_text in cases:
+            with self.subTest(error=type(error).__name__):
+                anth_client = MagicMock()
+                anth_client.messages.stream.side_effect = error
+                _fake_anthropic.Anthropic.reset_mock()
+                _fake_anthropic.Anthropic.return_value = anth_client
+
+                with self.assertLogs("app.llm.providers", level="ERROR") as logs:
+                    out = P.synthesize_report(
+                        P.PROVIDER_ANTHROPIC,
+                        base_url="",
+                        api_key="ak",
+                        model="claude-opus-4-8",
+                        context=_min_context(),
+                        language="US English",
+                    )
+
+                logged = "\n".join(logs.output)
+                self.assertIsInstance(out, P.ReportFailure)
+                self.assertIn(user_text, out.lower())
+                self.assertNotIn("CASE-TEXT-MARKER", out)
+                self.assertNotIn("sk-ant-FAKE", out)
+                self.assertNotIn("CASE-TEXT-MARKER", logged)
+                self.assertIn(log_text, logged)
+
 
 class TestProbeProvider(unittest.TestCase):
     def test_probe_lmstudio_delegates_to_test_connection(self):
@@ -645,6 +678,14 @@ class TestSubscriptionMode(unittest.TestCase):
     def test_unexpected_failure_is_graceful_and_generic(self):
         out, _ = self._run(P.PROVIDER_OPENAI, side_effect=RuntimeError("secret detail"))
         self.assertEqual(out, "_Codex subscription report failed._")
+
+    def test_unexpected_failure_log_names_the_error_class_without_its_text(self):
+        with self.assertLogs("app.llm.providers", level="ERROR") as logs:
+            self._run(P.PROVIDER_OPENAI, side_effect=RuntimeError("CASE-TEXT-MARKER echoed prompt"))
+        logged = "\n".join(logs.output)
+        self.assertIn("Codex subscription report failed: RuntimeError", logged)
+        self.assertNotIn("CASE-TEXT-MARKER", logged)
+        self.assertNotIn("Traceback", logged)
 
     def test_lmstudio_ignores_subscription_mode(self):
         with patch.object(P._client, "generate_report", return_value="## chunked") as gen:

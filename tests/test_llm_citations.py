@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from app.agents.evidence import EvidenceService
 from app.database.models import IOC, Analysis, Case, IOCType, Severity
 from app.database.repository import CaseRepository
@@ -445,3 +447,146 @@ def test_legacy_first_save_excludes_unverified_model_text(tmp_path, monkeypatch)
     )
     saved = cases_tab._save_current_analysis(analysis.case_id, repo)
     assert repo.get_analysis(saved.id).report == ""
+
+
+def _http_evidence_page(tmp_path, extra_rows=()):
+    """Saved HTTP detector evidence exactly as the cited report reads it from a snapshot page."""
+    import pandas as pd
+
+    from app.pipeline.http_analysis import analyze_http
+
+    http = analyze_http(
+        pd.DataFrame(
+            [
+                {
+                    "ts": 1_700_000_000.0,
+                    "uid": "CbasicAuth1",
+                    "id.orig_h": "10.0.0.5",
+                    "id.resp_h": "10.0.0.9",
+                    "host": "intranet.example",
+                    "method": "GET",
+                    "uri": "/api/export?session_token=FAKE-TOKEN-0123456789&format=csv",
+                    "username": "alice",
+                    "password": "FAKE-PASSWORD",
+                    "user_agent": "curl/8.4.0",
+                },
+                {
+                    "ts": 1_700_000_060.0,
+                    "uid": "CipLiteral1",
+                    "id.orig_h": "10.0.0.5",
+                    "id.resp_h": "203.0.113.9",
+                    "host": "203.0.113.9",
+                    "method": "GET",
+                    "uri": "http://svc:FAKE-USERINFO@203.0.113.9/stage2?id=FAKE-ID-777#FAKE-FRAGMENT",
+                },
+                *extra_rows,
+            ]
+        )
+    )
+    repo = CaseRepository(db_path=str(tmp_path / "http.db"))
+    analysis = Analysis(
+        case_id=repo.create_case(Case(title="http evidence")),
+        pcap_path="capture.pcap",
+        pcap_hash="c" * 64,
+        packet_count=40,
+        features={
+            "flows": [],
+            "http_analysis": http,
+            "artifacts": {"urls": ["https://portal.example/login?next=%2Fhome&sso=FAKE-SSO-55"]},
+        },
+    )
+    analysis.id = repo.save_analysis(analysis)
+    page = EvidenceService(repo).query(analysis, "llm-test", limit=100)
+    return analysis, page["items"]
+
+
+def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(tmp_path):
+    _, records = _http_evidence_page(tmp_path)
+    serialized_records = json.dumps(records)
+    assert "FAKE-TOKEN-0123456789" in serialized_records  # the saved snapshot still holds the full URI
+
+    prompt = providers._cited_prompt({"packet_count": 40}, records, "US English")
+
+    for secret in ("FAKE-TOKEN", "FAKE-USERINFO", "FAKE-ID-777", "FAKE-FRAGMENT", "FAKE-SSO-55", "FAKE-PASSWORD"):
+        assert secret not in prompt
+    assert "/api/export?session_token=[removed]&format=[removed]" in prompt
+    assert "http://203.0.113.9/stage2?id=[removed]" in prompt
+    assert "https://portal.example/login?next=[removed]&sso=[removed]" in prompt
+    assert "intranet.example" in prompt and "basic_auth" in prompt
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("/download?file", "/download?file"),
+        ("/search?q&x=1", "/search?q&x=[removed]"),
+        ("/a?flag&token=FAKE-TOKEN#FAKE-FRAGMENT", "/a?flag&token=[removed]"),
+        # An unclosed IPv6 bracket defeats urlsplit: the path and parameter names stay, values and userinfo go.
+        ("http://[::1/admin/export?token=FAKE-TOKEN&debug", "http://[::1/admin/export?token=[removed]&debug"),
+        ("http://svc:FAKE-USERINFO@[bad/stage2?id=FAKE-ID#FAKE-FRAGMENT", "http://[bad/stage2?id=[removed]"),
+    ],
+)
+def test_request_target_keeps_flag_names_and_paths(target, expected):
+    assert providers._minimize_request_target(target) == expected
+
+
+def test_cited_prompt_keeps_flag_parameter_names_and_unparsed_paths(tmp_path):
+    flag_rows = [
+        {
+            "ts": 1_700_000_120.0 + offset,
+            "uid": uid,
+            "id.orig_h": "10.0.0.5",
+            "id.resp_h": host,
+            "host": host,
+            "method": "GET",
+            "uri": uri,
+        }
+        for offset, (uid, host, uri) in enumerate(
+            [
+                ("CflagOnly1", "198.51.100.20", "/download?file&key=FAKE-KEY-31"),
+                ("CbadBracket1", "198.51.100.21", "http://[::1/admin/export?token=FAKE-TOKEN-99"),
+            ]
+        )
+    ]
+    _, records = _http_evidence_page(tmp_path, extra_rows=flag_rows)
+    saved = json.dumps(records)
+    assert "FAKE-KEY-31" in saved and "FAKE-TOKEN-99" in saved  # both rows reached saved evidence
+
+    prompt = providers._cited_prompt({"packet_count": 40}, records, "US English")
+
+    assert "/download?file&key=[removed]" in prompt
+    assert "http://[::1/admin/export?token=[removed]" in prompt
+    assert "FAKE-KEY-31" not in prompt and "FAKE-TOKEN-99" not in prompt
+    assert "[unparsed request target]" not in prompt
+
+
+def test_cited_request_failure_logs_error_class_not_provider_text(tmp_path, monkeypatch, caplog):
+    import httpx
+    from openai import BadRequestError
+
+    _, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    echo = "CASE-TEXT-MARKER echoed sk-FAKE-0123456789"
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://localhost:1234/v1/chat/completions"),
+        headers={"x-request-id": "req_8f2c1a"},
+    )
+
+    def reject(**kwargs):
+        raise BadRequestError(f"Error code: 400 - {echo}", response=response, body={"error": echo})
+
+    monkeypatch.setattr(providers, "_request_cited_json", reject)
+    with caplog.at_level("INFO"):
+        report = providers.synthesize_cited_report(
+            "lmstudio",
+            base_url="http://localhost:1234",
+            api_key="local",
+            model="test",
+            context={"packet_count": 12, "features": analysis.features},
+            evidence_records=records,
+            snapshot_id=snapshot_id,
+        )
+
+    assert report.outcome == "fallback"
+    assert "CASE-TEXT-MARKER" not in caplog.text and "sk-FAKE" not in caplog.text
+    assert "BadRequestError" in caplog.text and "400" in caplog.text and "req_8f2c1a" in caplog.text

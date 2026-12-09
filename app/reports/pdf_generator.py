@@ -17,11 +17,49 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     import pandas as pd
 
+from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts
 from app.reports.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_NO_NARRATIVE_TEXT = (
+    "No AI narrative has been generated for this analysis. "
+    "Deterministic findings and the sections below remain available."
+)
+_HEX_DIGEST = re.compile(r"[0-9a-fA-F]+")
+_FINDING_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_MAX_FINDING_ROWS = 50
+_MAX_FLOW_ROWS = 50
+
+
+def _dig(value: object, *keys: str) -> object:
+    """Follow nested provider keys; ``None`` where a level is missing or is not an object."""
+    for key in keys:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _category_text(categories: object) -> str:
+    """Display up to three provider category labels, skipping unusable values."""
+    if isinstance(categories, dict):
+        values: list = list(categories.values())
+    elif isinstance(categories, list):
+        values = categories
+    else:
+        values = [categories]
+    labels = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+    return ", ".join(labels[:3])
+
+
+def _packet_count(flow: dict) -> int:
+    try:
+        return int(flow.get("count") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _ensure_dyld_path() -> None:
@@ -206,6 +244,7 @@ class PDFReportGenerator:
     SECTION_REGISTRY: tuple[tuple[str, str], ...] = (
         ("summary", "Executive Summary"),
         ("llm-claims", "Evidence-Cited AI Claims"),
+        ("findings", "Detector Findings"),
         ("charts", "Visual Overview"),
         ("correlations", "Threat Correlation Summary"),
         ("iocs", "Indicators of Compromise"),
@@ -267,6 +306,7 @@ class PDFReportGenerator:
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
         cited_report: dict | None = None,
+        findings: list | None = None,
     ) -> PDFReport | None:
         """
         Generate a complete PDF report.
@@ -281,6 +321,7 @@ class PDFReportGenerator:
             case_info: Optional case information.
             beacon_df: Optional beacon scoring DataFrame.
             correlations: Optional list of correlation results.
+            findings: Saved detector findings (``Analysis.findings``). ``None`` omits the section.
 
         Returns:
             PDFReport object or None if generation fails.
@@ -304,6 +345,7 @@ class PDFReportGenerator:
                 geoip_data=geoip_data,
                 attack_timeline=attack_timeline,
                 cited_report=cited_report,
+                findings=findings,
             )
 
             # Generate PDF with accurate page count
@@ -348,6 +390,7 @@ class PDFReportGenerator:
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
         cited_report: dict | None = None,
+        findings: list | None = None,
     ) -> str:
         """Render the PDF's report as one standalone HTML page for on-screen reading.
 
@@ -370,6 +413,7 @@ class PDFReportGenerator:
             geoip_data=geoip_data,
             attack_timeline=attack_timeline,
             cited_report=cited_report,
+            findings=findings,
         )
         head = (
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
@@ -391,6 +435,7 @@ class PDFReportGenerator:
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
         cited_report: dict | None = None,
+        findings: list | None = None,
     ) -> str:
         """Build the complete HTML document."""
         # --- Section assembly: render first, number after (see _h2). ---
@@ -405,6 +450,10 @@ class PDFReportGenerator:
         candidates.append(("summary", self._render_executive_summary(report_md)))
         if cited_report:
             candidates.append(("llm-claims", self._render_llm_claims_section(cited_report)))
+
+        # Detector findings, as the Findings screen lists them
+        if findings is not None:
+            candidates.append(("findings", self._render_findings_section(findings)))
 
         # Visual dashboard (charts embedded as PNG)
         if self.config.include_charts:
@@ -539,6 +588,17 @@ class PDFReportGenerator:
 
     def _render_executive_summary(self, report_md: str) -> str:
         """Render executive summary from markdown report."""
+        if not (report_md or "").strip():
+            return f"""
+<section id="summary">
+    {self._h2("summary")}
+    <div class="summary-content">
+        <p>{_NO_NARRATIVE_TEXT}</p>
+    </div>
+</section>
+<div class="page-break"></div>
+"""
+
         # Convert markdown to HTML
         from app.security.egress import render_defanged_report
 
@@ -598,6 +658,93 @@ class PDFReportGenerator:
     </table>
 </section>
 """
+
+    def _render_findings_section(self, findings: list) -> str:
+        """List active detector findings by severity; count, but do not list, findings marked benign."""
+        parsed: list[Finding] = []
+        malformed = 0
+        for item in findings:
+            if isinstance(item, Finding):
+                parsed.append(item)
+                continue
+            try:
+                parsed.append(Finding.from_dict(item))  # raises ValueError for a non-dict item
+            except (AttributeError, KeyError, TypeError, ValueError):
+                malformed += 1
+
+        # Build each row on its own so one malformed finding is counted instead of failing the report.
+        ranked: list[tuple[int, float, str]] = []
+        benign = 0
+        for finding in parsed:
+            if finding.suppressed:
+                benign += 1
+                continue
+            try:
+                ranked.append(self._finding_row(finding))
+            except (AttributeError, TypeError, ValueError):
+                malformed += 1
+        ranked.sort(key=lambda entry: entry[:2])
+        if malformed:
+            logger.warning("Omitted %d malformed detector finding(s) from the report", malformed)
+
+        notes: list[str] = []
+        if not parsed and not malformed:
+            notes.append("No detector findings were recorded for this analysis.")
+        elif not ranked:
+            notes.append("No active detector findings.")
+        elif len(ranked) > _MAX_FINDING_ROWS:
+            notes.append(f"Showing the {_MAX_FINDING_ROWS} highest-severity of {len(ranked)} active findings.")
+        else:
+            notes.append(f"{len(ranked)} active finding{'' if len(ranked) == 1 else 's'}, ordered by severity.")
+        if benign:
+            notes.append(f"{benign} finding{' marked benign is' if benign == 1 else 's marked benign are'} not listed.")
+        if malformed:
+            notes.append(f"{malformed} malformed finding{'' if malformed == 1 else 's'} could not be shown.")
+
+        rows = [row for _rank, _confidence, row in ranked[:_MAX_FINDING_ROWS]]
+        table = (
+            f"""
+    <table class="data-table">
+        <thead><tr><th>Severity</th><th>Finding</th><th>Summary</th><th>Entities</th><th>ATT&amp;CK</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
+    </table>"""
+            if rows
+            else ""
+        )
+        return f"""
+<section id="findings">
+    {self._h2("findings")}
+    <p>{" ".join(notes)}</p>{table}
+</section>
+<div class="page-break"></div>
+"""
+
+    def _finding_row(self, finding: Finding) -> tuple[int, float, str]:
+        """Return the sort rank, negated confidence and escaped table row for one active finding.
+
+        Raises AttributeError, TypeError or ValueError when the finding is malformed.
+        """
+        level = finding.severity.lower()
+        rank = _FINDING_SEVERITY_RANK.get(level, 4)
+        confidence = float(finding.confidence)
+        row_class = f" class='severity-{level}'" if level in ("critical", "high", "medium") else ""
+        entity_parts = []
+        for kind, values in finding.entities.items():
+            shown = [str(value) for value in values if value is not None]
+            if shown:
+                extra = f" (+{len(shown) - 5} more)" if len(shown) > 5 else ""
+                entity_parts.append(f"{self._escape(kind)}: {self._escape(', '.join(shown[:5]))}{extra}")
+        techniques = ", ".join(self._escape(technique) for technique in finding.mitre_techniques)
+        row = (
+            f"<tr{row_class}>"
+            f"<td>{self._escape(finding.severity)}</td>"
+            f"<td>{self._escape(finding.title)}</td>"
+            f"<td>{self._escape(finding.summary)}</td>"
+            f"<td>{'; '.join(entity_parts)}</td>"
+            f"<td>{techniques}</td>"
+            "</tr>"
+        )
+        return rank, -confidence, row
 
     def _render_charts_section(
         self,
@@ -742,11 +889,9 @@ class PDFReportGenerator:
         # IPs
         for ip in artifacts.get("ips", [])[:20]:
             osint_info = ""
-            if osint and ip in osint.get("ips", {}):
-                ip_data = osint["ips"][ip]
-                gn = ip_data.get("greynoise", {}).get("classification", "")
-                if gn:
-                    osint_info = f"GreyNoise: {self._escape(gn)}"
+            gn = _dig(osint, "ips", str(ip), "greynoise", "classification")
+            if gn:
+                osint_info = f"GreyNoise: {self._escape(gn)}"
             rows.append(f"<tr><td>IP Address</td><td>{self._escape(ip)}</td><td>{osint_info}</td></tr>")
 
         # Domains
@@ -755,11 +900,16 @@ class PDFReportGenerator:
             for domain in artifacts.get("domains", [])[:20]
         )
 
-        # Hashes
-        rows.extend(
-            f"<tr><td>Hash (SHA256)</td><td class='hash'>{self._escape(h)}</td><td></td></tr>"
-            for h in artifacts.get("hashes", [])[:10]
-        )
+        # Hashes: the runner merges carved SHA-256 and every Zeek files.log digest (MD5, SHA-1,
+        # SHA-256) into one list, so label each from its own length.
+        from app.utils.stix_export import STIXExporter
+
+        exporter = STIXExporter()
+        for digest in artifacts.get("hashes", [])[:10]:
+            text = str(digest)
+            algorithm = exporter._determine_hash_type(text) if _HEX_DIGEST.fullmatch(text) else "UNKNOWN"
+            label = "Hash" if algorithm == "UNKNOWN" else f"Hash ({algorithm})"
+            rows.append(f"<tr><td>{label}</td><td class='hash'>{self._escape(text)}</td><td></td></tr>")
 
         # JA3
         for ja3, context in list(ja3_artifact_contexts(artifacts).items())[:10]:
@@ -791,22 +941,24 @@ class PDFReportGenerator:
 
     def _render_osint_section(self, osint: dict) -> str:
         """Render OSINT analysis section."""
+        # Provider responses are untrusted JSON: any level may be missing, null or another type.
+        ips = osint.get("ips")
         ip_rows = []
-        for ip, data in list(osint.get("ips", {}).items())[:15]:
-            gn = data.get("greynoise", {}).get("classification", "N/A")
-            vt = data.get("vt", {}).get("data", {}).get("attributes", {}).get("reputation", "N/A")
-            ptr = data.get("ptr", "N/A")
+        for ip, data in list(ips.items() if isinstance(ips, dict) else [])[:15]:
+            gn = _dig(data, "greynoise", "classification")
+            vt = _dig(data, "vt", "data", "attributes", "reputation")
+            ptr = _dig(data, "ptr")
             ip_rows.append(
                 f"<tr><td>{self._escape(ip)}</td><td>{self._escape(ptr)}</td>"
-                f"<td>{self._escape(gn)}</td><td>{self._escape(str(vt))}</td></tr>"
+                f"<td>{self._escape(gn)}</td><td>{self._escape(vt)}</td></tr>"
             )
 
         ip_table = "\n".join(ip_rows) if ip_rows else "<tr><td colspan='4'>No IP data</td></tr>"
 
+        domains = osint.get("domains")
         domain_rows = []
-        for domain, data in list(osint.get("domains", {}).items())[:15]:
-            cats = data.get("vt", {}).get("data", {}).get("attributes", {}).get("categories", {})
-            cat_str = ", ".join(list(cats.values())[:3]) if isinstance(cats, dict) else str(cats)[:50]
+        for domain, data in list(domains.items() if isinstance(domains, dict) else [])[:15]:
+            cat_str = _category_text(_dig(data, "vt", "data", "attributes", "categories"))
             domain_rows.append(f"<tr><td>{self._escape(domain)}</td><td>{self._escape(cat_str)}</td></tr>")
 
         domain_table = "\n".join(domain_rows) if domain_rows else "<tr><td colspan='2'>No domain data</td></tr>"
@@ -848,6 +1000,19 @@ class PDFReportGenerator:
 
     def _render_dns_section(self, dns_analysis: dict) -> str:
         """Render DNS analysis section."""
+        if dns_analysis.get("error"):
+            # The stage produced no measurements (for example, no dns.log). Zero counts would read
+            # as measured silence, so state the coverage gap instead.
+            reason = self._escape(str(dns_analysis["error"])[:200])
+            return f"""
+<section id="dns">
+    {self._h2("dns")}
+    <p>DNS evidence is unavailable for this analysis: {reason}.
+    DNS counts are not shown because the DNS stage produced no measurements.</p>
+</section>
+<div class="page-break"></div>
+"""
+
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
@@ -1187,7 +1352,13 @@ class PDFReportGenerator:
 
     def _render_flow_section(self, features: dict) -> str:
         """Render network flow analysis section."""
-        flows = features.get("flows", [])[:50]
+        # Parser order is encounter order. Rank by packets; the stable sort keeps ties in parser order.
+        all_flows = [flow for flow in features.get("flows") or [] if isinstance(flow, dict)]
+        flows = sorted(all_flows, key=_packet_count, reverse=True)[:_MAX_FLOW_ROWS]
+        if len(all_flows) > len(flows):
+            caption = f"Showing the top {len(flows)} of {len(all_flows)} flows by packet count."
+        else:
+            caption = f"Showing all {len(flows)} flows by packet count."
 
         flow_rows = []
         flow_rows.extend(
@@ -1205,7 +1376,7 @@ class PDFReportGenerator:
         return f"""
 <section id="flows">
     {self._h2("flows")}
-    <p>Showing top {len(flows)} flows by packet count.</p>
+    <p>{caption}</p>
     <table class="data-table flow-table">
         <thead>
             <tr>
@@ -1559,6 +1730,7 @@ def generate_pdf_report(
     geoip_data: list | None = None,
     attack_timeline: list | None = None,
     cited_report: dict | None = None,
+    findings: list | None = None,
 ) -> PDFReport | None:
     """
     Convenience function to generate a PDF report.
@@ -1573,6 +1745,7 @@ def generate_pdf_report(
         config: Optional report configuration.
         beacon_df: Optional beacon scoring DataFrame.
         correlations: Optional list of correlation results.
+        findings: Saved detector findings. ``None`` omits the section.
 
     Returns:
         PDFReport object or None.
@@ -1590,4 +1763,5 @@ def generate_pdf_report(
         geoip_data=geoip_data,
         attack_timeline=attack_timeline,
         cited_report=cited_report,
+        findings=findings,
     )

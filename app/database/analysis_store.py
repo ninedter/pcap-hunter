@@ -10,7 +10,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from app.contracts.blobs import (
     MAX_STORED_JSON_BYTES,
@@ -24,7 +24,7 @@ from app.contracts.bootstrap import BOOTSTRAP_CHART_KEY, packet_sample_charts
 from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts, ja3_artifact_servers, with_ja3_artifacts
 from app.database.evidence_store import EvidenceStore
-from app.database.ioc_severity import apply_finding_severities
+from app.database.ioc_severity import apply_finding_severities, ioc_lookup_alias
 from app.database.models import (
     IOC,
     Analysis,
@@ -83,9 +83,6 @@ class AnalysisStore:
             analysis.id = str(uuid.uuid4())[:12]
 
         evidence = EvidenceStore(self)
-        prepared_evidence = evidence.prepare(
-            analysis, provenance=(analysis.session_artifacts or {}).get("evidence_provenance")
-        )
         conn = self._get_conn()
         try:
             # Compress JSON fields
@@ -176,7 +173,7 @@ class AnalysisStore:
                 # report_updated_at NULL ("no rewrite since analysis").
                 datetime.now(UTC).isoformat(),
             )
-            self.assert_job_lease_for_analysis(conn)
+            prepared_evidence = self._prepare_evidence_for_save(conn, evidence, analysis)
             conn.execute(
                 """
                 INSERT INTO analyses
@@ -217,23 +214,22 @@ class AnalysisStore:
                 params,
             )
 
-            if analysis.findings:
-                disposition_time = datetime.now(UTC)
-                analysis.findings = self._apply_finding_suppressions(
-                    conn, analysis.id, analysis.findings, at=disposition_time
-                )
-                apply_finding_severities(analysis.iocs, analysis.findings)
-                self._schedule_ioc_expiries(conn, disposition_time)
-
             # Save IOCs as a replacement set for this analysis ID.
             conn.execute("DELETE FROM iocs WHERE analysis_id = ?", (analysis.id,))
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO iocs (analysis_id, ioc_type, value, context, severity)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO iocs (analysis_id, ioc_type, value, context, severity, lookup_alias)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 [
-                    (analysis.id, ioc.ioc_type.value, ioc.value, ioc.context, ioc.severity.value)
+                    (
+                        analysis.id,
+                        ioc.ioc_type.value,
+                        ioc.value,
+                        ioc.context,
+                        ioc.severity.value,
+                        ioc_lookup_alias(ioc.ioc_type, ioc.value),
+                    )
                     for ioc in analysis.iocs
                 ],
             )
@@ -244,6 +240,70 @@ class AnalysisStore:
             return analysis.id
         finally:
             conn.close()
+
+    def save_analysis_report(self, analysis: Analysis, narrative: str, report_artifacts: dict) -> None:
+        """Update report fields on the saved analysis, preserving its evidence snapshots and IOC rows."""
+        metrics = (
+            encode_blob("capture_metrics", analysis.capture_metrics, gzip_bytes=True)
+            if analysis.capture_metrics is not None
+            else None
+        )
+        conn = self._get_conn()
+        try:
+            self.assert_job_lease_for_analysis(conn)
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT report_md,session_artifacts_json FROM analyses WHERE id=?", (analysis.id,)
+            ).fetchone()
+            if row is None:
+                raise LookupError("Analysis not found")
+            report = narrative or row["report_md"] or ""
+            artifacts = cast(dict, decode_blob("session_artifacts", row["session_artifacts_json"]) or {})
+            artifacts.update(report_artifacts)
+            conn.execute(
+                "UPDATE analyses SET report_updated_at=CASE WHEN COALESCE(report_md,'') != ? THEN ? "
+                "ELSE report_updated_at END, report_md=?, session_artifacts_json=?, "
+                "capture_metrics_json=COALESCE(?,capture_metrics_json) WHERE id=?",
+                (
+                    report,
+                    datetime.now(UTC).isoformat(),
+                    report,
+                    encode_blob("session_artifacts", artifacts, gzip_bytes=True),
+                    metrics,
+                    analysis.id,
+                ),
+            )
+            conn.commit()
+            analysis.report = report
+            analysis.session_artifacts = artifacts
+        finally:
+            conn.close()
+
+    def _prepare_evidence_for_save(self, conn, evidence, analysis):
+        """Build the immutable snapshot without a write lock and fence its dispositions at publication."""
+        findings = analysis.findings
+        rules = self._finding_rules(conn, analysis.id, findings)
+        while True:
+            if findings:
+                apply_finding_severities(analysis.iocs, findings, rules)
+            prepared = evidence.prepare(
+                analysis, provenance=(analysis.session_artifacts or {}).get("evidence_provenance")
+            )
+            self.assert_job_lease_for_analysis(conn)
+            if not findings:
+                return prepared
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            at = datetime.now(UTC)
+            current = self._finding_rules(conn, analysis.id, findings, at=at)
+            if current == rules:
+                analysis.findings = self._apply_finding_suppressions(findings, rules)
+                self._schedule_ioc_expiries(conn, at)
+                return prepared
+            # A matching rule changed during serialization. Rebuild with the current grades.
+            conn.rollback()
+            rules = current
 
     def get_analysis(self, analysis_id: str, *, at: datetime | None = None) -> Analysis | None:
         """
@@ -302,7 +362,6 @@ class AnalysisStore:
             for value, context in ja3_artifact_contexts(artifacts).items()
         )
 
-        apply_finding_severities(iocs, analysis.findings)
         return iocs
 
     def search_iocs(self, value: str, ioc_type: IOCType | None = None) -> list[tuple[IOC, Case]]:
@@ -403,7 +462,7 @@ class AnalysisStore:
         attack_timeline = decode_blob("attack_timeline", row.get("attack_timeline_json"))
         session_artifacts = decode_blob("session_artifacts", row.get("session_artifacts_json"))
         findings = [Finding.from_dict(item) for item in (decode_blob("findings", row.get("findings_json")) or [])]
-        findings = self._apply_finding_suppressions(conn, row["id"], findings, at=at)
+        findings = self._apply_finding_suppressions(findings, self._finding_rules(conn, row["id"], findings, at=at))
         detector_versions = decode_blob("detector_versions", row.get("detector_versions_json")) or {}
 
         if iocs is None:

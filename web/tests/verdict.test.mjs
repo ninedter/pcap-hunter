@@ -33,6 +33,15 @@ test("verdict is low only when no signal is present", () => {
   assert.deepEqual(result.signals, []);
 });
 
+test("a historical LOW verdict points to Threat intel for saved provider verdicts", () => {
+  for (const beacons of [0, 1]) {
+    const result = verdict({ ...clean, beacons, osint_rows: [{ verdict: "Malicious" }] });
+    assert.equal(result.tone, "low");
+    assert.match(result.detail, /Threat intel/);
+  }
+  assert.doesNotMatch(verdict({ ...clean, finding_counts: {} }).detail, /Threat intel/);
+});
+
 test("YARA matches and high-severity indicators raise the verdict to high", () => {
   const yaraOnly = verdict({ ...clean, risk: "HIGH", yara_issues: 2 });
   assert.equal(yaraOnly.tone, "high");

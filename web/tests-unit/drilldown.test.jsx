@@ -13,7 +13,7 @@ function analysisWithContext() {
     dashboard: {
       map_flows: [{ ip: IP, city: "Paris", country: "France", continent: "Europe", coordinates: [2.35, 48.85], packets: 40, byte_count: 4800, bytes: "4.7 KiB", protocols: ["TCP", "TLS"] }],
       endpoint_ranking: [{ ip: IP, bytes: 4800, packets: 40, flow_count: 2, sent_bytes: 800, received_bytes: 4000 }],
-      osint_rows: [{ value: IP, hostname: null, kind: "IP", verdict: "Malicious", organization: "Example Hosting", score: 0.9 }],
+      osint_rows: [{ value: IP, hostname: null, kind: "IP", verdict: "Malicious", organization: "Example Hosting", score: 0 }],
       attack_timeline: [{
         timestamp: "2026-07-14 08:16:06+00:00", time_observed: true, event_type: "c2_beacon",
         description: `C2 beaconing to ${IP}:443 (score: 0.91)`, severity: 3, severity_label: "high",
@@ -45,6 +45,7 @@ describe("evidence drill-down", () => {
     const panel = (await screen.findByRole("heading", { level: 2, name: IP })).closest("section");
     expect(within(panel).getByText("Paris, France")).toBeVisible();
     expect(within(panel).getByText("Malicious")).toBeVisible();
+    expect(within(panel).getByText("Example Hosting · score 0")).toBeVisible();
     expect(within(panel).getByText(`C2 beaconing to ${IP}:443 (score: 0.91)`)).toBeVisible();
     expect(await within(panel).findByText("2 busiest of 4")).toBeVisible();
     expect(within(panel).getAllByRole("button", { name: "Drill into 10.0.0.8" })).toHaveLength(2);

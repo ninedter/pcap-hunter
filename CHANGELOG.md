@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Upgrade Notes
 
+- Historical captures whose only risk evidence was an OSINT provider verdict now show LOW. The Findings summary points to Threat intel, where the saved provider verdict remains available.
+
 - Process-map layouts now survive reloads within the same browser tab. The workbench clears layouts saved by earlier releases from persistent browser storage so endpoint names, ports and addresses are removed when the tab session ends.
 
 - **Offline egress is now the default.** New analyses default to `offline` (no rDNS, no OSINT lookups, no cloud LLM calls; local LM Studio endpoints remain allowed). The workbench shows an upgrade notice when `cfg_egress_policy` has not been explicitly saved **and** the saved config contains an OSINT key (`cfg_otx_key`, `cfg_vt_key`, `cfg_abuseipdb_key`, `cfg_greynoise_key`, `cfg_shodan_key`), `cfg_openai_cloud_key` (OpenAI cloud), `cfg_anthropic_key` (Anthropic), or cloud subscription auth mode (`openai`/`anthropic` set to `subscription`). Saving any `cfg_egress_policy` suppresses the notice; only `cfg_openai_key` (the legacy LM Studio key, still allowed under `offline`) is excluded from the trigger (and keys supplied only via environment variables rather than saved config do not trigger this saved-config notice).

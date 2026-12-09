@@ -11,7 +11,9 @@ import secrets
 import sqlite3
 from collections.abc import Callable
 
-LATEST_CASES_VERSION = 6
+from app.database.ioc_severity import ioc_lookup_alias
+
+LATEST_CASES_VERSION = 7
 LATEST_KEYS_VERSION = 1
 
 
@@ -453,6 +455,22 @@ def _capture_accounting(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ioc_lookup_aliases(conn: sqlite3.Connection) -> None:
+    """Index alternate IOC spellings while preserving their original values and STIX identities."""
+    _columns(conn, "iocs", {"lookup_alias": "TEXT"})
+    conn.create_function("ioc_lookup_alias", 2, ioc_lookup_alias, deterministic=True)
+    try:
+        conn.execute(
+            "UPDATE iocs SET lookup_alias=ioc_lookup_alias(ioc_type,value) "
+            "WHERE ioc_lookup_alias(ioc_type,value) IS NOT NULL"
+        )
+    finally:
+        conn.create_function("ioc_lookup_alias", 2, None)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iocs_type_alias ON iocs(ioc_type,lookup_alias) WHERE lookup_alias IS NOT NULL"
+    )
+
+
 def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], None] | None = None) -> int:
     """Upgrade case storage after preserving the legacy redaction migration."""
     if _cases_current(conn):
@@ -477,6 +495,7 @@ def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], No
         (4, _finding_schema),
         (5, _immutable_suppression_schema),
         (6, _capture_accounting),
+        (7, _ioc_lookup_aliases),
     ):
         if _version(conn) >= target:
             continue
@@ -572,6 +591,8 @@ def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[],
             _immutable_suppression_schema(conn)
         if _version(conn) < 6:
             _capture_accounting(conn)
+        if _version(conn) < 7:
+            _ioc_lookup_aliases(conn)
         conn.execute(f"PRAGMA user_version={LATEST_CASES_VERSION}")
         conn.commit()
     except Exception:

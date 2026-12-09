@@ -155,6 +155,7 @@ test.describe("workbench smokes", () => {
     await test.step("Check accessibility of the process map and socket-pair list", async () => {
       const { violations } = await new AxeBuilder({ page }).include("#process-connections").analyze();
       expect(violations.filter(({ impact }) => impact === "serious" || impact === "critical")).toEqual([]);
+      await expectNoSeriousAxeViolations(page, "dashboard");
     });
   });
 });

@@ -28,7 +28,6 @@ _NO_NARRATIVE_TEXT = (
     "No AI narrative has been generated for this analysis. "
     "Deterministic findings and the sections below remain available."
 )
-_HEX_DIGEST = re.compile(r"[0-9a-fA-F]+")
 _FINDING_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _MAX_FINDING_ROWS = 50
 _MAX_FLOW_ROWS = 50
@@ -902,12 +901,11 @@ class PDFReportGenerator:
 
         # Hashes: the runner merges carved SHA-256 and every Zeek files.log digest (MD5, SHA-1,
         # SHA-256) into one list, so label each from its own length.
-        from app.utils.stix_export import STIXExporter
+        from app.utils.stix_export import determine_hash_type
 
-        exporter = STIXExporter()
         for digest in artifacts.get("hashes", [])[:10]:
             text = str(digest)
-            algorithm = exporter._determine_hash_type(text) if _HEX_DIGEST.fullmatch(text) else "UNKNOWN"
+            algorithm = determine_hash_type(text) or "UNKNOWN"
             label = "Hash" if algorithm == "UNKNOWN" else f"Hash ({algorithm})"
             rows.append(f"<tr><td>{label}</td><td class='hash'>{self._escape(text)}</td><td></td></tr>")
 

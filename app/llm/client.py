@@ -853,14 +853,13 @@ def _extract_artifact_details(features: dict, carved: list | None, max_items: in
     (MD5, SHA-1, SHA-256), so each value is grouped under the algorithm its
     length identifies.
     """
-    from app.utils.stix_export import STIXExporter
+    from app.utils.stix_export import determine_hash_type
 
     artifacts = features.get("artifacts") or {}
-    exporter = STIXExporter()
     file_hashes: dict[str, list[str]] = {}
     for digest in list(artifacts.get("hashes") or [])[: max_items * 2]:
         text = str(digest)
-        algorithm = exporter._determine_hash_type(text) if re.fullmatch(r"[0-9a-fA-F]+", text) else "UNKNOWN"
+        algorithm = determine_hash_type(text) or "UNKNOWN"
         file_hashes.setdefault(algorithm, []).append(text)
     carved_rows = []
     for item in (carved or [])[:max_items]:

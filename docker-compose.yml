@@ -97,7 +97,9 @@ services:
       PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL: "${PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL:-http://host.docker.internal:28765}"
       TMPDIR: /app/upload-tmp
     extra_hosts: ["host.docker.internal:host-gateway"]
-    group_add: ["${DOCKER_GID:-0}"]
+    # The Docker socket's group as containers see it (0 on Docker Desktop). No root-group fallback:
+    # Compose stops when DOCKER_GID is unset or empty. `make docker-up` sets it.
+    group_add: ["${DOCKER_GID:?set DOCKER_GID to the Docker socket group ID, or run make docker-up}"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
       - pcap-hunter-upload-tmp:/app/upload-tmp
@@ -130,7 +132,7 @@ services:
       PCAP_HUNTER_AGENT_INPUT_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-agent-input
       PCAP_HUNTER_RUNNER_OWNER: ${COMPOSE_PROJECT_NAME:-pcap-hunter}
     # This control-plane service has Docker administration access. Never expose its socket to parsers/API/UI.
-    group_add: ["${DOCKER_GID:-0}"]
+    group_add: ["${DOCKER_GID:?set DOCKER_GID to the Docker socket group ID, or run make docker-up}"]
     network_mode: none
     volumes:
       - pcap-hunter-agent-input:/agent-inbox:ro

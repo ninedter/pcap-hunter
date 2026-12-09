@@ -18,6 +18,8 @@ _HASH_TYPES = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}
 _HASH_HEX = re.compile(r"[0-9a-fA-F]+\Z")
 # OSINT tags from IOCExporter that carry an adverse verdict. An observation alone is not one.
 _ADVERSE_TAGS = frozenset({"vt-positive", "malicious", "abused", "malware", "phishing", "c2"})
+# Saved IOC severities that label an indicator ``malicious-activity`` in the IOC feed and the download.
+MALICIOUS_SEVERITIES = frozenset({"high", "critical"})
 
 
 def determine_hash_type(hash_value: str) -> str | None:
@@ -34,6 +36,32 @@ def determine_hash_type(hash_value: str) -> str | None:
     if not isinstance(hash_value, str) or _HASH_HEX.fullmatch(hash_value) is None:
         return None
     return _HASH_TYPES.get(len(hash_value))
+
+
+def feed_indicator_id(value: str) -> str:
+    """Return the IOC feed's STIX indicator id for an IOC value.
+
+    The id depends on the value alone, so consumers keep one object per value across polls and releases.
+    """
+    return f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, value)}"
+
+
+def indicator_labels(ioc: IOCRecord) -> list[str]:
+    """Return the STIX ``labels`` for an exported IOC.
+
+    Like the IOC feed, ``malicious-activity`` needs an adverse verdict: a
+    saved high or critical severity, or an OSINT tag such as ``malicious``.
+    An observed hash or JA3 is not one. OSINT tags follow as extra labels.
+    """
+    if ioc.severity.strip().lower() in MALICIOUS_SEVERITIES or _ADVERSE_TAGS.intersection(ioc.tags):
+        labels = ["malicious-activity"]
+    else:
+        type_labels = {"ip": "network-activity", "domain": "network-activity", "url": "network-activity"}
+        labels = [type_labels.get(ioc.ioc_type, "anomalous-activity")]
+    for tag in ioc.tags:
+        if tag not in labels:
+            labels.append(tag)
+    return labels
 
 
 def ip_observable_type(value: str) -> str | None:
@@ -135,23 +163,8 @@ class STIXExporter:
         return None
 
     def _get_indicator_labels(self, ioc: IOCRecord) -> list[str]:
-        """Get indicator labels based on IOC data.
-
-        Like the IOC feed, ``malicious-activity`` needs an adverse verdict (an
-        OSINT tag such as ``malicious``). An observed hash or JA3 is not one.
-        """
-        if _ADVERSE_TAGS.intersection(ioc.tags):
-            labels = ["malicious-activity"]
-        else:
-            type_labels = {"ip": "network-activity", "domain": "network-activity", "url": "network-activity"}
-            labels = [type_labels.get(ioc.ioc_type, "anomalous-activity")]
-
-        # Add tags as labels
-        for tag in ioc.tags:
-            if tag not in labels:
-                labels.append(tag)
-
-        return labels
+        """Get indicator labels based on IOC data (see :func:`indicator_labels`)."""
+        return indicator_labels(ioc)
 
     def _create_indicator(self, ioc: IOCRecord) -> dict | None:
         """

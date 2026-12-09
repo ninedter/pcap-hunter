@@ -106,7 +106,7 @@ REST 提交使用 `POST /api/v1/agent/captures`，只帶 `pcap` 這一個 multip
 
 Compose 服務 `pcap-hunter-agent-worker` 是受信任的啟動器。**它持有的 Docker socket 等同於對 Docker 主機的控制權**，即使以唯讀方式掛載 socket 也一樣。只有這個小型控制服務會取得 socket；UI、API 與封包解析器都不會取得。請確保啟動器映像檔、環境設定、Compose 檔與 Docker 主機都在維運人員的掌控之下。由封包內容控制的 JSON 只會由大小受限的 API 中介程式解碼，不會由啟動器解碼。
 
-Docker Engine 必須支援 API 1.47、named-volume subpaths，以及預設的 seccomp 設定檔。輸入磁碟區必須屬於同一個 Compose 專案。這些檢查只要有一項不通過，啟動器就會拒絕執行。在 Linux 上請將 `DOCKER_GID` 設為 socket 的群組（`stat -c '%g' /var/run/docker.sock`）；Docker Desktop 使用預設群組 `0`。不支援遠端 Docker 端點。取消、時間上限與啟動器復原只會移除名稱與標籤皆正確的工作容器，絕不會刪除 named volumes。
+Docker Engine 必須支援 API 1.47、named-volume subpaths，以及預設的 seccomp 設定檔。輸入磁碟區必須屬於同一個 Compose 專案。這些檢查只要有一項不通過，啟動器就會拒絕執行。Compose 需要 `DOCKER_GID`（socket 的群組），未設定時會拒絕啟動。`make docker-up` 會自動設定。若自行執行 Compose，Docker Desktop 請設為 `0`；Linux 上的 Docker Engine 請使用 `stat -c '%g' /var/run/docker.sock`。不支援遠端 Docker 端點。取消、時間上限與啟動器復原只會移除名稱與標籤皆正確的工作容器，絕不會刪除 named volumes。
 
 如果連不上 Docker daemon，啟動器會繼續執行並以指數退避的方式重試（1 秒起、逐次加倍、最長 60 秒），而不是直接結束、被反覆快速重新啟動。每次重試都會先移除先前殘留的工作容器。若設定的映像檔或磁碟區被拒絕，啟動器仍會停止。
 

@@ -671,3 +671,75 @@ def test_negative_retention_preserves_fresh_jobs_and_files(tmp_path, monkeypatch
     repo.update_job_status(job, JobStatus.DONE)
     assert gc._gc_files(file.parent, -1) == gc._gc_old_jobs(repo, -1) == 0
     assert file.is_file() and repo.get_job(job) is not None
+
+
+def _publish_feed_stix(repo: CaseRepository) -> dict[tuple[str, str], str]:
+    """Publish the STIX feed page as ``/iocs.stix`` does; return ``{(indicator_id, ioc_type): value}``."""
+    from app.api.feed import publish_stix_versions
+    from app.api.routers.iocs import _stix_indicators
+
+    rows = query_iocs(repo, IOCFilter())
+    indicators = _stix_indicators(rows)  # every row here has a STIX pattern, so the lists align
+    publish_stix_versions(repo, indicators)
+    return {
+        (indicator["id"], ioc_type): row["value"] for row, (ioc_type, indicator) in zip(rows, indicators, strict=True)
+    }
+
+
+def _ledger_values(repo: CaseRepository, published: dict[tuple[str, str], str]) -> set[str]:
+    conn = repo._get_conn()
+    try:
+        return {
+            published[(row[0], row[1])] for row in conn.execute("SELECT indicator_id, ioc_type FROM ioc_stix_versions")
+        }
+    finally:
+        conn.close()
+
+
+def _save_iocs(repo: CaseRepository, case_id: str, *iocs: IOC) -> None:
+    if repo.get_case(case_id) is None:
+        repo.create_case(Case(id=case_id, title=case_id))
+    repo.save_analysis(Analysis(case_id=case_id, pcap_path=f"/tmp/{case_id}.pcap", iocs=list(iocs)))
+
+
+def test_case_delete_and_clear_all_prune_stix_versions_no_ioc_still_holds(tmp_path):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    _save_iocs(
+        repo,
+        "casea001",
+        IOC(ioc_type=IOCType.DOMAIN, value="shared.example", severity=Severity.HIGH),
+        IOC(ioc_type=IOCType.DOMAIN, value="only-a.example"),
+        IOC(ioc_type=IOCType.IP, value="203.0.113.7"),
+    )
+    _save_iocs(repo, "caseb001", IOC(ioc_type=IOCType.DOMAIN, value="shared.example"))
+    published = _publish_feed_stix(repo)
+    assert _ledger_values(repo, published) == {"shared.example", "only-a.example", "203.0.113.7"}
+
+    assert repo.delete_case("casea001")
+    # The indicator case B still holds keeps its version; the two only case A held go.
+    assert _ledger_values(repo, published) == {"shared.example"}
+
+    assert repo.clear_all()
+    assert _ledger_values(repo, published) == set()
+
+
+def test_gc_prunes_stix_versions_left_without_an_ioc(tmp_path):
+    """Ledger rows an older ``delete_case`` left behind are removed; live indicators keep their versions."""
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    _save_iocs(repo, "keep0001", IOC(ioc_type=IOCType.DOMAIN, value="live.example"))
+    _save_iocs(repo, "gone0001", IOC(ioc_type=IOCType.DOMAIN, value="gone.example"))
+    published = _publish_feed_stix(repo)
+    conn = repo._get_conn()
+    try:  # the pre-pruning delete removed the IOC rows and left the ledger row
+        conn.execute("DELETE FROM iocs WHERE value='gone.example'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", tmp_path / "artifacts")
+
+    assert stats["stix_versions_pruned"] == 1
+    assert _ledger_values(repo, published) == {"live.example"}
+    assert (
+        gc_sweep(repo, _settings(tmp_path), tmp_path / "uploads", tmp_path / "artifacts")["stix_versions_pruned"] == 0
+    )

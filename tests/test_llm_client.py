@@ -801,3 +801,54 @@ def test_one_failed_section_among_successes_shows_a_generic_notice(caplog):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _zeek_http_context() -> dict:
+    """LLM context whose ``zeek`` block is a Zeek http.log as the job worker converts it for the prompt."""
+    import pandas as pd
+
+    from app.services.job_worker import _json_safe_records
+
+    http_log = pd.DataFrame(
+        [
+            {
+                "ts": 1_700_000_000.0,
+                "uid": "CexportTok1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.9",
+                "method": "GET",
+                "host": "intranet.example",
+                "uri": "/api/export?session_token=ZEEKSECRET-0123&format=csv",
+                "referrer": "https://portal.example/login?next=%2Fadmin&sso=ZEEKSSO-55#ZEEKFRAG",
+                "user_agent": "curl/8.4.0",
+                "status_code": 200,
+            },
+            {
+                "ts": 1_700_000_060.0,
+                "uid": "CstageTwo1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "203.0.113.9",
+                "method": "GET",
+                "host": "203.0.113.9",
+                "uri": "http://svc:ZEEKUSERINFO@203.0.113.9/stage2?id=ZEEKID-777",
+                "referrer": "-",
+                "user_agent": "python-requests/2.31",
+                "status_code": 200,
+            },
+        ]
+    )
+    return {"features": {}, "osint": {}, "zeek": {"http.log": _json_safe_records(http_log)}, "packet_count": 40}
+
+
+def test_chunked_prompt_zeek_http_samples_keep_paths_and_parameter_names_but_not_query_values():
+    context = _zeek_http_context()
+
+    _, prompts, _ = _capture_section_prompts(context)
+
+    evidence = prompts["Indicators & Evidence"]
+    assert '"zeek_samples": {"http.log"' in evidence
+    for secret in ("ZEEKSECRET", "ZEEKSSO", "ZEEKFRAG", "ZEEKUSERINFO", "ZEEKID"):
+        assert all(secret not in prompt for prompt in prompts.values())
+    assert "/api/export?session_token=[removed]&format=[removed]" in evidence
+    assert "https://portal.example/login?next=[removed]&sso=[removed]" in evidence
+    assert "http://203.0.113.9/stage2?id=[removed]" in evidence

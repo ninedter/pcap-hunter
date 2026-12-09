@@ -336,6 +336,7 @@ Compose 注意事項：
 
 - `./data` 會掛載進容器，因此 PCAP、提取檔與案件資料庫都存放在主機上。YARA 規則請放在 `./data/yara_rules`；可設定 `PCAP_HUNTER_DATA_BIND` 改用其他主機資料目錄。
 - **Linux 綁定掛載擁有者權限：** 容器以非特權身分 `uid 1000`（`gid 1000`）執行。在 Linux 主機上，啟動 Compose 之前，`./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）必須已存在且可由 `uid 1000` 寫入。若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。
+- **Docker socket 群組（`DOCKER_GID`）：** 工作服務與代理程式啟動器會加入 Docker socket 的群組。未設定 `DOCKER_GID` 時，Compose 會拒絕啟動，不會改用 root 群組。`make docker-up` 會透過映像檔自動查詢群組，不需額外設定。`make docker-down` 不會啟動容器，因此不需要群組，也不需要映像檔。若要自行執行 `docker compose`，請先匯出此變數：Docker Desktop 設為 `0`；Linux 上的 Docker Engine 請執行 `export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"`。也可以寫入 `docker-compose.yml` 旁的 `.env` 檔案。
 - 工作台（`POST /api/ui/uploads`）與整合 API 上傳端點（`POST /api/v1/pcaps`）會將 multipart 上傳請求區塊**直接**串流寫入預設目錄 `./data/api_uploads`（Compose 容器內為 `/app/data/api_uploads`）。若要改用其他目錄，請參考[自訂 Compose 上傳目錄的範例](#自訂-compose-上傳目錄)。限案件範圍的代理程式擷取提交端點（`POST /api/v1/agent/captures`）先由 Starlette 解析 multipart 請求。較小的檔案暫存在記憶體，較大的檔案寫到 `TMPDIR`（Compose 容器內為 `/app/upload-tmp`）。複製到上傳目錄時，檔案大小上限為 `PCAP_HUNTER_API_MAX_PCAP_BYTES` 與 100 MiB 中較小的值，先前的暫存檔仍可能超過此上限。請在 `pcap-hunter-upload-tmp` 為代理程式上傳與工具預留暫存空間。若容量上限、Magic Bytes 驗證或排程失敗，該批次已建立的檔案會一併清除。工作台預設每檔上限為 2 GiB，每批上限為 5 GiB、50 個檔案。
 - Compose 設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`，可防止整合 API 每小時清理時刪除到期的已儲存案件。分析中繼資料、Zeek 顯示樣本、JA3／JA3S、關聯結果、時間軸與 IOC 均存於 SQLite。隔離解析工作結束時會丟棄暫存的完整 Zeek 記錄；原始擷取檔與提取檔依各自期限清理。[資料管理](#資料管理)
 - 在 UI 中儲存的 API 金鑰會保存在 `pcap-hunter-home` volume，並以獨立的 `pcap-hunter-config-keys` volume 中的隨機金鑰加密。升級後首次啟動時，程式會複製原本位於 home volume 的金鑰、確認可解密已儲存的憑證，再移除舊副本。compose 檔仍固定 `hostname:`，以支援更舊版本的主機名稱衍生金鑰轉換。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態。API 中介服務會將成功的結果儲存至 SQLite。可使用對該案件具備 `jobs:read` 權限的代理程式金鑰，透過 `GET /api/v1/agent/jobs/{job_id}` 查詢狀態。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併備份兩個具名 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
@@ -419,7 +420,7 @@ python3 scripts/install.py --yes        # 非互動模式（自動確認）
 
 **Zeek 沒有原生 Windows 版本。** 原生 Windows 安裝可執行 tshark 管道，但會跳過 Zeek 協定分析階段。若要在 Windows 上執行完整管道，請使用：
 
-- **Docker**（最簡單）— `make docker-up` 或 `docker compose up --build`
+- **Docker**（最簡單）— `make docker-up`，或在 Docker Desktop 設定 `DOCKER_GID=0` 後執行 `docker compose up --build`
 - **WSL2** — `wsl --install -d Ubuntu`，然後在 Ubuntu 內執行 `python3 scripts/install.py`
 
 ### 驗證安裝
@@ -467,7 +468,7 @@ make run-web  # 本機開發，在工作行程內解析擷取檔（需 Node.js/n
 
 Compose 的工作台與整合 API 都以 `PCAP_HUNTER_JOBS_MODE=external` 將工作排入同一個 SQLite 佇列，由 `pcap-hunter-jobs` 執行。獨立執行的 UI 或 API 預設內嵌工作服務。若在主機上分開執行 UI 與 API，可將兩者設為 `external`，再從同一份程式碼執行 `PCAP_HUNTER_JOBS_MODE=external make run-jobs`。三個程序需共用案件資料庫、擷取檔路徑及對外連線政策。
 
-預設 `PCAP_HUNTER_CAPTURE_EXECUTION=container`，每個工作台或整合 API 擷取分析（含工作台的路徑提交）各自使用一個停用網路的暫用 Docker 容器。Compose 的 `pcap-hunter-jobs` 與獨立的代理程式啟動器掛載 Docker socket；UI、API 和解析容器無法存取 socket。工作服務以磁碟型 `pcap-hunter-job-input-staging` volume 暫存每個擷取檔的一份快照，並以有容量上限的 `pcap-hunter-job-staging` tmpfs volume 暫存解析結果。Linux 主機請將 `DOCKER_GID` 設為 Docker socket 的群組 ID。Docker Engine 須支援 API 1.47 以上及預設 seccomp 設定。
+預設 `PCAP_HUNTER_CAPTURE_EXECUTION=container`，每個工作台或整合 API 擷取分析（含工作台的路徑提交）各自使用一個停用網路的暫用 Docker 容器。Compose 的 `pcap-hunter-jobs` 與獨立的代理程式啟動器掛載 Docker socket；UI、API 和解析容器無法存取 socket。工作服務以磁碟型 `pcap-hunter-job-input-staging` volume 暫存每個擷取檔的一份快照，並以有容量上限的 `pcap-hunter-job-staging` tmpfs volume 暫存解析結果。Compose 需要 `DOCKER_GID`（Docker socket 的群組 ID）；`make docker-up` 會自動設定（請見上方的 Compose 注意事項）。Docker Engine 須支援 API 1.47 以上及預設 seccomp 設定。
 
 在主機上開發時，`make run-web`、`make run-jobs`、`make run-api` 與 `make run-api-dev` 會明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`。直接啟動時，請在工作服務或內嵌工作服務的伺服器設定此變數。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括 Docker 和 Podman 容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。隔離解析啟動失敗時，工作會失敗並保留錯誤狀態。
 

@@ -186,6 +186,20 @@ test.describe("workbench smokes", () => {
       } finally {
         await page.setViewportSize(viewport);
       }
+      try {
+        failures.push(await scanPreparedView(page, "settings", "Settings · Runtime logs", async () => {
+          // Settings sits below the primary navigation landmark in the sidebar.
+          await page.getByRole("button", { name: "Settings", exact: true }).click();
+          await page.getByRole("complementary", { name: "Settings sections" }).getByRole("button", { name: /Runtime logs/ }).click();
+          await expect(page.getByRole("heading", { name: "Runtime logs", exact: true })).toBeVisible();
+          await page.setViewportSize({ width: 390, height: viewport.height });
+          const log = page.locator(".logs-card pre");
+          await expect.poll(() => log.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+          await expect(page.getByRole("region", { name: "Runtime log entries" })).toHaveAttribute("tabindex", "0");
+        }));
+      } finally {
+        await page.setViewportSize(viewport);
+      }
       const messages = failures.filter(Boolean);
       expect(messages, messages.join("\n\n")).toEqual([]);
     });

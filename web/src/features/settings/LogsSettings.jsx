@@ -1,4 +1,5 @@
 // @ts-check
+import { ScrollablePre } from "../../components/ScrollableDataTable.jsx";
 import { SettingsHeader } from "./SettingsShared.jsx";
 
 export function LogsSettings({ jobs = [] }) {
@@ -14,7 +15,9 @@ export function LogsSettings({ jobs = [] }) {
       />
       <section className="settings-card logs-card">
         <div className="log-toolbar"><span>Showing {lines.length} recent queue entries</span></div>
-        <pre>{lines.length ? lines.join("\n") : "No analysis jobs have been submitted yet."}</pre>
+        <ScrollablePre label="Runtime log entries">
+          {lines.length ? lines.join("\n") : "No analysis jobs have been submitted yet."}
+        </ScrollablePre>
       </section>
     </div>
   );

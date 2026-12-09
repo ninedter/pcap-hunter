@@ -25,12 +25,14 @@ _PENDING_CREATE_GRACE_SECONDS = 60
 
 
 @contextmanager
-def _lock(directory: Path, *, nonblocking=False):
+def _lock(directory: Path, *, nonblocking=False, missing_ok=False):
     import fcntl
 
     try:
         fd = os.open(directory / "controller.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         yield True
         return
     try:
@@ -67,12 +69,14 @@ class UploadStaging:
     def attempt(self):
         attempt = uuid4().hex
         inputs, results = self.paths(attempt)
-        results.mkdir(mode=0o700)
+        inputs.mkdir(mode=0o700)
         preserve = False
         try:
-            with _lock(results):
-                inputs.mkdir(mode=0o700)
-                yield attempt, inputs, results
+            with _lock(inputs):
+                results.mkdir(mode=0o700)
+                # Older reconcilers only know the output lease during a rolling restart.
+                with _lock(results):
+                    yield attempt, inputs, results
         except CleanupError:
             preserve = True
             raise
@@ -83,6 +87,20 @@ class UploadStaging:
     def discard(self, attempt: str) -> None:
         for directory in self.paths(attempt):
             shutil.rmtree(directory, ignore_errors=True)
+
+    @contextmanager
+    def _recovery_lease(self, attempt):
+        inputs, results = self.paths(attempt)
+        if inputs.is_symlink() or results.is_symlink():
+            yield False
+            return
+        with _lock(inputs, nonblocking=True, missing_ok=True) as acquired:
+            if not acquired:
+                yield False
+                return
+            # Controllers started before the input lease was introduced lock the output half.
+            with _lock(results, nonblocking=True, missing_ok=True) as acquired_output:
+                yield acquired_output
 
     def reconcile(self, docker: Docker) -> None:
         """Remove orphans for this deployment while respecting live controller locks."""
@@ -98,8 +116,7 @@ class UploadStaging:
             ):
                 continue
             observed.add(attempt)
-            _, results = self.paths(attempt)
-            with _lock(results, nonblocking=True) as acquired:
+            with self._recovery_lease(attempt) as acquired:
                 if acquired:
                     remove_job_container(docker, found["Id"])
                     self.discard(attempt)
@@ -107,15 +124,19 @@ class UploadStaging:
         # A prior create may not have returned an identity, or a successful
         # removal may have lost its reply. Keep the attempt until the daemon
         # confirms that name is absent, with grace for an in-flight create.
-        for folder in self.result_root.glob(PREFIX + "*-output"):
-            attempt = folder.name[len(PREFIX) : -len("-output")]
-            if not _ATTEMPT.fullmatch(attempt) or attempt in observed or folder.is_symlink():
-                continue
-            try:
-                old_enough = time.time() - folder.stat().st_mtime >= _PENDING_CREATE_GRACE_SECONDS
-            except FileNotFoundError:
-                continue
-            if old_enough:
-                with _lock(folder, nonblocking=True) as acquired:
+        for root, suffix in ((self.result_root, "-output"), (self.input_root, "-input")):
+            for folder in root.glob(PREFIX + "*" + suffix):
+                attempt = folder.name[len(PREFIX) : -len(suffix)]
+                if not _ATTEMPT.fullmatch(attempt) or attempt in observed or folder.is_symlink() or not folder.is_dir():
+                    continue
+                observed.add(attempt)
+                # Check age before acquiring a legacy attempt's first lock, which updates mtime.
+                try:
+                    newest = max(path.stat().st_mtime for path in self.paths(attempt) if path.is_dir())
+                except (FileNotFoundError, ValueError):
+                    continue
+                if time.time() - newest < _PENDING_CREATE_GRACE_SECONDS:
+                    continue
+                with self._recovery_lease(attempt) as acquired:
                     if acquired and docker.json("GET", f"/containers/{PREFIX}{attempt}/json", missing=True) is None:
                         self.discard(attempt)

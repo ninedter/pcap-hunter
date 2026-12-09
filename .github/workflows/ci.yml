@@ -72,8 +72,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/typecheck-venv"
           python="$RUNNER_TEMP/typecheck-venv/bin/python"
           "$uv" pip install --python "$python" --no-deps --require-hashes -r requirements.lock
-          "$uv" tool run --isolated --python "$python" --from mypy==2.3.0 \
-            mypy --python-executable "$python" app/pipeline app/api
+          # Keep checker-only packages out of the interpreter whose imports mypy inspects.
+          awk '/^(ast-serialize|librt|mypy|mypy-extensions|pathspec|typing-extensions)==/{keep=1} keep{print} !/\\$/{keep=0}' requirements-test.lock > "$RUNNER_TEMP/mypy.lock"
+          grep -q '^mypy==' "$RUNNER_TEMP/mypy.lock"
+          python3 -m venv "$RUNNER_TEMP/mypy-venv"
+          "$uv" pip install --python "$RUNNER_TEMP/mypy-venv/bin/python" --require-hashes -r "$RUNNER_TEMP/mypy.lock"
+          "$RUNNER_TEMP/mypy-venv/bin/mypy" --python-executable "$python" app/pipeline app/api
       - name: Check CI workflow, release workflow, and tag promotion
         run: |
           # Install only PyYAML from the reviewed test lock; the tests use stdlib assertions.

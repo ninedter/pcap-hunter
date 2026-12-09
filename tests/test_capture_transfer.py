@@ -159,6 +159,58 @@ def test_missing_carve_file_keeps_other_artifacts(tmp_path):
     assert paths.carved.is_dir()
 
 
+@pytest.mark.parametrize("count,valid", [(2**63 - 1, True), (2**63, False), (-1, False), (True, False)])
+def test_checkpoint_packet_count_fits_sqlite(tmp_path, count, valid):
+    from io import BytesIO
+
+    from app.services.capture_job import _collect_parser_result
+
+    _publish_result(tmp_path, PipelineResult(packet_count=count), Ja3Evidence([], {}, "not_run"), None)
+    raw = (tmp_path / "result.json").read_bytes()
+    if valid:
+        assert capture_transfer.decode_result(raw)[0]["packet_count"] == count
+    else:
+        with pytest.raises(ValueError):
+            capture_transfer.decode_result(raw)
+    recovered, _ = _collect_parser_result({"packet-count.json": BytesIO(json.dumps(count).encode())})
+    assert recovered == (count if valid else None)
+
+
+@pytest.mark.parametrize("fault", ["digest", "header", "truncated", "file_limit", "total_limit", "empty_gzip"])
+def test_restore_carves_checks_decoded_artifact_before_publication(tmp_path, monkeypatch, fault):
+    from pathlib import Path
+
+    from app.pipeline.carve import WRAPPED_CARVE_HEADER, CarveAccumulator, read_carved
+    from app.services.capture_job import _restore_carves
+    from app.services.paths import DataPaths
+
+    carver = CarveAccumulator(str(tmp_path))
+    for payload in ("ab", "second"):
+        carver.consume_line(f"1.25\t0\ttext/plain\t{len(payload)}\t{payload.encode().hex()}\n")
+    kept, bad = carver.results
+    source = Path(bad["path"])
+    raw = source.read_bytes()
+    if fault == "digest":
+        bad = bad | {"sha256": "a" * 64}
+        (tmp_path / (bad["sha256"] + ".carved.gz")).write_bytes(raw)
+    elif fault in ("header", "truncated", "empty_gzip"):
+        source.chmod(0o600)
+        source.write_bytes(
+            {"header": raw[len(WRAPPED_CARVE_HEADER) :], "truncated": raw[:-4], "empty_gzip": WRAPPED_CARVE_HEADER}[
+                fault
+            ]
+        )
+    elif fault == "file_limit":
+        monkeypatch.setattr(C, "CARVE_MAX_FILE_BYTES", 5)
+    else:
+        monkeypatch.setattr(C, "CARVE_MAX_TOTAL_BYTES", 7)
+    paths = DataPaths.resolve(root=tmp_path / "data")
+    restored = _restore_carves([kept, bad], tmp_path, paths)
+    assert [row["sha256"] for row in restored] == [kept["sha256"]]
+    assert read_carved(restored[0]["path"]) == b"ab"
+    assert list(paths.carved.rglob("*.carved.gz")) == [Path(restored[0]["path"])]
+
+
 def test_bad_dns_score_preserves_other_findings_and_stages(tmp_path):
     from app.pipeline.dns_analysis import analyze_dns
 

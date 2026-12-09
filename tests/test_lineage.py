@@ -1200,7 +1200,8 @@ def _install_export_fake(
         return proc
 
     monkeypatch.setattr("app.services.lineage._spawn_parser", _spawn)
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: sys.executable)
+    monkeypatch.setattr("app.services.lineage._enabled_export_heuristics", lambda *_args: ("sample",))
     return calls, procs
 
 
@@ -1322,6 +1323,9 @@ def test_export_runs_tshark_through_the_parser_launcher(tmp_path, monkeypatch):
     try:
         argv, env, pass_fds = calls[0]
         assert any(str(part).endswith("rlimit_exec.py") for part in argv)
+        for invocation, _, _ in calls:
+            assert "--disable-all-protocols" in invocation
+            assert invocation[invocation.index("--enable-protocol") + 1] == "frame"
         assert "-n" in argv
         assert argv[argv.index("-Y") + 1] == "frame.number in {4, 5}"
         assert argv[argv.index("-w") + 1] == "-"
@@ -1436,6 +1440,86 @@ def test_export_of_an_accepted_local_capture_uses_its_own_output_limits(tmp_path
         shutil.rmtree(zip_path.parent)
 
 
+def test_export_rejects_an_unreadable_dissector_registry(monkeypatch):
+    from app.services.lineage import _enabled_export_heuristics
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=b"unknown format")
+    )
+    with pytest.raises(LineageError) as failed:
+        _enabled_export_heuristics(sys.executable, "frame", 0)
+    assert failed.value.status_code == 503 and failed.value.detail == "supporting_export_failed"
+
+
+@pytest.mark.skipif(not shutil.which("tshark"), reason="requires TShark")
+@pytest.mark.parametrize("display", ["frame.number in {1}", "frame.time_epoch >= 1"])
+def test_export_dissector_profile_disables_all_heuristics(display):
+    from app.services.lineage import _export_protocol_args
+
+    registry = subprocess.run(
+        ["tshark", "-G", "heuristic-decodes", *_export_protocol_args(shutil.which("tshark"), display)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    enabled = [line.split("\t")[2] for line in registry.stdout.splitlines()]
+    assert enabled and set(enabled) == {"F"}
+
+
+@pytest.mark.skipif(not shutil.which("tshark"), reason="requires TShark")
+def test_address_and_port_exports_keep_full_dissection_for_every_encapsulation(tmp_path, monkeypatch):
+    """Address and port exports keep full dissection, so every link and tunnel encapsulation still matches.
+
+    An allow-list of link and tunnel dissectors cannot be complete: QinQ, PBB, Cisco HDLC, radiotap, L2TP,
+    GTP-U and Teredo all selected zero frames under one. Only frame-number and time filters are restricted.
+    """
+    from scapy.all import DNS, DNSQR, GRE, IP, UDP, Dot1AD, Dot1Q, Ether, wrpcap
+
+    from app.services.lineage import _export_protocol_args
+
+    pcap = _use_capture_roots(monkeypatch, tmp_path)["root"] / "encapsulated.pcap"
+    inner = IP(src=CLIENT, dst=SERVER) / UDP(sport=50500, dport=53) / DNS(qd=DNSQR(qname="example.test"))
+    packets = [
+        Ether() / Dot1Q(vlan=7) / inner,
+        Ether() / IP(src="192.0.2.1", dst="192.0.2.2") / GRE() / inner,
+        Ether() / IP(src="192.0.2.1", dst="192.0.2.2") / UDP(dport=9),
+        Ether() / Dot1AD(vlan=100) / Dot1Q(vlan=7) / inner,
+    ]
+    wrpcap(str(pcap), packets)
+    analysis = Analysis(pcap_path=str(pcap), pcap_hash=_sha256(pcap.read_bytes()))
+    query = LineageQuery(src=CLIENT, dst=SERVER, proto="udp", dport=53)
+    display = build_lineage_filters(analysis, query).filter
+    args = [
+        "tshark",
+        "-n",
+        "-r",
+        str(pcap),
+        "-Y",
+        display,
+        "-T",
+        "fields",
+        "-e",
+        "frame.number",
+        "-e",
+        "frame.protocols",
+    ]
+
+    def decoded(profile):
+        data = subprocess.run([*args, *profile], check=True, capture_output=True, text=True).stdout
+        return [line.split("\t") for line in data.splitlines()]
+
+    original = decoded([])
+    assert _export_protocol_args(shutil.which("tshark"), display) == []
+    profiled = decoded(_export_protocol_args(shutil.which("tshark"), display))
+    assert [frame for frame, stack in profiled] == [frame for frame, stack in original] == ["1", "2", "4"]
+    zip_path = export_supporting_zip(analysis, query)
+    try:
+        with zipfile.ZipFile(zip_path) as bundle:
+            assert json.loads(bundle.read("manifest.json"))["packet_count"] == 3
+    finally:
+        shutil.rmtree(zip_path.parent)
+
+
 def test_export_checks_parser_exit_codes_and_does_not_trust_a_partial_file(tmp_path, monkeypatch):
     roots = _use_capture_roots(monkeypatch, tmp_path)
     payload = b"pcap-bytes"
@@ -1483,7 +1567,8 @@ def test_export_timeout_applies_while_waiting_for_the_first_packet(tmp_path, mon
         return proc
 
     monkeypatch.setattr("app.services.lineage._spawn_parser", idle_parser)
-    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: "/usr/bin/tshark")
+    monkeypatch.setattr("app.services.lineage.find_bin", lambda *_args, **_kwargs: sys.executable)
+    monkeypatch.setattr("app.services.lineage._enabled_export_heuristics", lambda *_args: ("sample",))
     monkeypatch.setattr("app.services.lineage._EXPORT_PARSER_TIMEOUT", 0.1)
     with pytest.raises(LineageError, match="supporting_export_failed"):
         export_supporting_zip(analysis, LineageQuery(frames=[1]))

@@ -31,7 +31,7 @@ def _int(value: Any) -> bool:
 
 
 def _number(value: Any) -> bool:
-    return type(value) in (float, int) and math.isfinite(value) and abs(value) < 2**64
+    return type(value) in (float, int) and abs(value) < 2**64 and math.isfinite(value)
 
 
 def _ratio(value: Any) -> bool:
@@ -345,7 +345,7 @@ _TECHNIQUE = _row(
     "technique_id confidence",
 )
 _COUNT_MAP = _mapping(_uint, 256)
-_DUPLICATE_FEATURES = ("http_analysis", "notice_analysis", "zeek_file_hashes")
+DUPLICATE_FEATURES = ("http_analysis", "notice_analysis", "zeek_file_hashes")
 
 
 @dataclass
@@ -452,7 +452,7 @@ class EvidenceValidator:
             else:
                 self.dropped += 1
                 del lineage[key]
-        base = {"flows", "artifacts", "parse_stats", "coverage", "lineage", *_DUPLICATE_FEATURES}
+        base = {"flows", "artifacts", "parse_stats", "coverage", "lineage", *DUPLICATE_FEATURES}
         self._fields(features, dict.fromkeys(base, lambda _: True))
         coverage_parent = features.get("coverage")
         if isinstance(coverage_parent, dict):
@@ -559,7 +559,7 @@ class EvidenceValidator:
                 del display[name]
                 self.dropped += 1
         features = fields["features"]
-        for key in _DUPLICATE_FEATURES:
+        for key in DUPLICATE_FEATURES:
             if key in features or fields[key]:
                 features[key] = fields[key]
 

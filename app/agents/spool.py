@@ -13,6 +13,7 @@ import stat
 import time
 import uuid
 from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -531,33 +532,81 @@ def broker_provenance(job, options, isolation, reported, completed_at):
     }
 
 
-def _worker_ja3_evidence(data):
-    """Validate the isolated worker's full JA3 result before finalization."""
-    from app.contracts.analysis import Ja3Evidence
+@dataclass(frozen=True)
+class _CollectionRetry:
+    attempts: int
+    retry_at: float
+    terminal_error: str | None = None
 
-    raw = data.get("ja3")
-    if raw is None:  # pre-upgrade worker output cannot assert a clean JA3 result
-        return Ja3Evidence(records=[], summary={}, coverage="unavailable")
-    if not isinstance(raw, dict):
-        raise ValueError("invalid JA3 evidence")
-    records, summary, coverage = raw.get("records"), raw.get("summary"), raw.get("coverage")
-    if (
-        not isinstance(records, list)
-        or any(not isinstance(record, dict) for record in records)
-        or not isinstance(summary, dict)
-        or coverage not in {"complete", "not_run", "unavailable"}
-    ):
-        raise ValueError("invalid JA3 evidence")
-    if coverage == "not_run" and (records or summary):
-        raise ValueError("JA3 evidence cannot exist for a stage that did not run")
-    if coverage == "unavailable" and not records and summary:
-        raise ValueError("Unavailable JA3 summary has no records")
-    if coverage == "complete" or records:
-        if not {"total_tls_sessions", "unique_ja3", "malware_detected"} <= summary.keys():
-            raise ValueError("incomplete JA3 summary")
-        if summary["total_tls_sessions"] != len(records):
-            raise ValueError("JA3 summary does not cover every record")
-    return Ja3Evidence(records=records, summary=summary, coverage=coverage)
+
+_collection_retries: dict[tuple[str, str], _CollectionRetry] = {}
+_MAX_COLLECTION_ATTEMPTS = 3
+_COLLECTION_BACKOFF_SECONDS = 5
+
+
+def _close_failed_result(repo, key, reason, now):
+    """When SQLite cannot record failure yet, retry only the status write."""
+    try:
+        fail_active(repo, key[1], reason)
+    except Exception:
+        logger.exception("Could not record terminal failure for agent job %s", key[1])
+        _collection_retries[key] = _CollectionRetry(_MAX_COLLECTION_ATTEMPTS, now + _COLLECTION_BACKOFF_SECONDS, reason)
+        return
+    _collection_retries.pop(key, None)
+    discard_input(key[1])
+
+
+def _worker_evidence(data, limits):
+    """Adapt the worker's pipeline result and legacy optional sections to the transfer schema."""
+    from app.services.capture_schema import DUPLICATE_FEATURES
+    from app.services.capture_transfer import (
+        RESULT_OBJECTS,
+        RESULT_RECORDS,
+        RESULT_STRINGS,
+        restore_yara_paths,
+        validate_evidence,
+    )
+
+    if not isinstance(data, dict) or not isinstance(data.get("features"), dict):
+        raise ValueError("invalid features")
+    fields = {key: data.get(key, {}) for key in RESULT_OBJECTS}
+    fields.update({key: data.get(key, []) for key in RESULT_RECORDS | RESULT_STRINGS})
+    for key in DUPLICATE_FEATURES:
+        if key not in data and key in data["features"]:
+            fields[key] = data["features"][key]
+    fields.update(
+        packet_count=data.get("packet_count", 0),
+        duration_seconds=data.get("duration_seconds", 0),
+        # Finalization derives the mapping from the validated evidence.
+        attack_mapping=None,
+        mitre_techniques=[],
+    )
+    # The compact agent protocol permits absent measurements. Validate present values
+    # with the checkpoint schema and retain absence when constructing the saved analysis.
+    absent = {
+        k: default
+        for k, default in (("dns_analysis", {}), ("tls_analysis", {}), ("duration_seconds", 0))
+        if data.get(k) is None
+    }
+    fields.update(absent)
+    if isinstance(fields["carved_items"], list):
+        for item in fields["carved_items"]:
+            if isinstance(item, dict):
+                item.pop("path", None)
+    metrics = data.get("capture_metrics")
+    raw_ja3 = data.get("ja3")
+    if raw_ja3 is None:  # older workers did not report JA3 coverage
+        raw_ja3 = {"records": [], "summary": {}, "coverage": "unavailable"}
+    fields, ja3, yara = validate_evidence(
+        fields,
+        raw_ja3,
+        data.get("yara_results"),
+        metrics.get("perf") if isinstance(metrics, dict) else None,
+        limits,
+        check_ja3_summary=True,
+    )
+    fields.update(dict.fromkeys(absent))
+    return fields, ja3, restore_yara_paths(yara, [])
 
 
 def collect(repo, now=None):
@@ -570,6 +619,7 @@ def collect(repo, now=None):
     from app.api.queue import _sha256_file
     from app.contracts.analysis import FinalizationInput
     from app.services.analysis import finalize_analysis
+    from app.services.capture_transfer import TransferLimits
 
     now = time.time() if now is None else now
     results = output_root()
@@ -584,7 +634,12 @@ def collect(repo, now=None):
     active = {(database, row["id"]) for row in pending}
     for observed in [key for key in _overdue if key[0] == database and key not in active]:
         del _overdue[observed]
+    for key in [key for key in _collection_retries if key[0] == database and key not in active]:
+        del _collection_retries[key]
     for row in pending:
+        if os.path.lexists(results / (row["id"] + ".json")):
+            _overdue.pop((database, row["id"]), None)
+            continue  # The result handler owns published jobs, including database retries.
         job = repo.get_job(row["id"])
         if not job or job.status not in ACTIVE:
             continue
@@ -622,20 +677,26 @@ def collect(repo, now=None):
             repo.update_job_stage(job.id, "Offline packet analysis", 25, "Running in a private job container")
     for output in results.glob("j_*.json"):
         job_id = output.stem
-        job = repo.get_job(job_id)
-        if not job or job.status not in ACTIVE:
-            continue  # reap_inputs() removes the input of a closed, acknowledged job.
-        opts = job_options(job)
-        if job.kind != JobKind.AGENT_ANALYSIS:
+        key = (database, job_id)
+        if key not in active:
             continue
-        if not opts.get("_agent_id"):
-            fail_active(repo, job_id, "job_kind_mismatch")
-            continue
-        if output.is_symlink() or output.stat().st_size > 32 * 1024 * 1024:
-            fail_active(repo, job_id, "worker_result_invalid")
-            continue
+        retry = _collection_retries.get(key)
+        if retry is not None:
+            if now < retry.retry_at:
+                continue
+            if retry.terminal_error:
+                _close_failed_result(repo, key, retry.terminal_error, now)
+                continue
         try:
-            payload = read_output(output.name, 32 * 1024 * 1024)
+            job = repo.get_job(job_id)
+            if not job or job.status not in ACTIVE or job.kind != JobKind.AGENT_ANALYSIS:
+                continue
+            opts = job_options(job)
+            if not opts.get("_agent_id"):
+                _close_failed_result(repo, key, "job_kind_mismatch", now)
+                continue
+            limits = TransferLimits.for_capture(opts.get("pyshark_packet_limit"), os.path.getsize(job.pcap_path))
+            payload = read_output(output.name, min(32 * 1024 * 1024, limits.max_bytes))
             if not isinstance(payload, dict):
                 raise ValueError("invalid worker result")
             expected_hash = _sha256_file(job.pcap_path)
@@ -649,12 +710,8 @@ def collect(repo, now=None):
                     or (reason == LAUNCHER_FAILED and from_launcher)
                 ):
                     reason = "offline_worker_failed"
-                fail_active(repo, job_id, reason)
-                discard_input(job_id)
+                _close_failed_result(repo, key, reason, now)
                 continue
-            data = payload["result"]
-            if not isinstance(data, dict) or not isinstance(data.get("features"), dict):
-                raise ValueError("invalid features")
             isolation = read_output(job_id + ".isolation", 4096)
             if (
                 not isinstance(isolation, dict)
@@ -672,46 +729,36 @@ def collect(repo, now=None):
                 raise ValueError("invalid provenance")
             analysis_id = job.id + "_analysis"
             completed_at = completion_time(repo, analysis_id, job.case_id)
-            beacon_records = data.get("beacon_df_records") or []
-            if not isinstance(beacon_records, list) or any(not isinstance(row, dict) for row in beacon_records):
-                raise ValueError("invalid beacon rows")
-            zeek_tables = data.get("zeek_tables") or {}
-            carved_items = data.get("carved_items") or []
-            if not isinstance(zeek_tables, dict) or not isinstance(carved_items, list):
-                raise ValueError("invalid worker artifacts")
-            if any(not isinstance(rows, list) for rows in zeek_tables.values()):
-                raise ValueError("invalid Zeek table rows")
+            data, ja3, yara = _worker_evidence(payload["result"], limits)
             provenance = broker_provenance(job, opts, isolation, reported, completed_at)
-            reported_metrics = data.get("capture_metrics") if isinstance(data.get("capture_metrics"), dict) else {}
             source = FinalizationInput(
                 analysis_id=analysis_id,
                 case_id=job.case_id,
                 analyzed_at=completed_at,
                 pcap_path=job.pcap_path,
                 pcap_hash=expected_hash,
-                packet_count=max(0, int(data.get("packet_count", 0))),
+                packet_count=data["packet_count"],
                 features=data["features"],
                 osint={},
                 report="",
-                dns_analysis=data.get("dns_analysis"),
-                tls_analysis=data.get("tls_analysis"),
-                yara_results=data.get("yara_results"),
-                beacon_records=beacon_records,
-                zeek_tables=zeek_tables,
+                dns_analysis=data["dns_analysis"],
+                tls_analysis=data["tls_analysis"],
+                yara_results=yara,
+                beacon_records=data["beacon_df_records"],
+                zeek_tables=data["zeek_tables"],
                 zeek_log_paths={},
-                ja3=_worker_ja3_evidence(data),
-                carved_items=carved_items,
-                stages_run=list(data.get("stages_run") or []),
-                warnings=list(data.get("warnings") or []),
-                duration_seconds=data.get("duration_seconds"),
+                ja3=ja3,
+                carved_items=data["carved_items"],
+                stages_run=data["stages_run"],
+                warnings=data["warnings"],
+                duration_seconds=data["duration_seconds"],
                 provenance=provenance,
                 rdns_map={},
                 detection_profile=str(opts.get("detection_profile") or "default"),
-                perf=reported_metrics.get("perf"),
+                perf=(data["capture_metrics"] or {}).get("perf"),
             )
             try:
                 analysis = finalize_analysis(source, repo=repo)
-                data["analysis_id"] = analysis.id
             except sqlite3.IntegrityError as error:
                 if CANCELLED_ABORT not in str(error):
                     raise
@@ -734,9 +781,22 @@ def collect(repo, now=None):
             )
             # This is only the disposable worker copy. The original capture remains in app data.
             discard_input(job_id)
-        except (ValueError, TypeError, KeyError, OSError, RecursionError, AttributeError):
-            fail_active(repo, job_id, "worker_result_invalid")
-            discard_input(job_id)
+            _collection_retries.pop(key, None)
+        except sqlite3.OperationalError:
+            attempts = retry.attempts + 1 if retry else 1
+            if attempts >= _MAX_COLLECTION_ATTEMPTS:
+                logger.exception("Agent job %s exhausted its database retries", job_id)
+                _close_failed_result(repo, key, "evidence_persistence_failed", now)
+            else:
+                delay = _COLLECTION_BACKOFF_SECONDS * 2 ** (attempts - 1)
+                _collection_retries[key] = _CollectionRetry(attempts, now + delay)
+                logger.warning("Database unavailable for agent job %s; retry in %ss", job_id, delay, exc_info=True)
+        except (sqlite3.IntegrityError, sqlite3.DataError):
+            logger.exception("Could not persist evidence for agent job %s", job_id)
+            _close_failed_result(repo, key, "evidence_persistence_failed", now)
+        except Exception:
+            logger.exception("Could not collect result for agent job %s", job_id)
+            _close_failed_result(repo, key, "worker_result_invalid", now)
     reap_inputs(repo, now)
 
 

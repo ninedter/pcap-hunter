@@ -47,10 +47,24 @@ class _ProductionCapture:
 @pytest.fixture
 def production_capture(tmp_path) -> _ProductionCapture:
     """One production-shaped capture and Zeek TLS record for every save adapter."""
+    from scapy.layers.inet import IP, TCP
+    from scapy.layers.l2 import Ether
+    from scapy.utils import PcapWriter
+
     from app.pipeline.ja3 import derive_ja3_evidence
 
     capture = tmp_path / "shared.pcap"
-    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    packet = (
+        Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        / IP(src="10.0.0.1", dst="8.8.8.8")
+        / TCP(sport=54321, dport=443, flags="A")
+    )
+    packet_count = 100
+    first_ts = 1_700_000_000
+    with PcapWriter(str(capture)) as writer:
+        for index in range(packet_count):
+            packet.time = first_ts + index
+            writer.write(packet)
     ssl_log = tmp_path / "ssl.log"
     ja3_hash = "51c64c77e60f3980eea90869b68c58a8"
     ssl_log.write_text(
@@ -72,22 +86,22 @@ def production_capture(tmp_path) -> _ProductionCapture:
     flow = {
         "src": "10.0.0.1",
         "dst": "8.8.8.8",
-        "sport": 54321,
-        "dport": 443,
+        "sport": "54321",
+        "dport": "443",
         "proto": "TCP",
-        "count": 100,
-        "bytes": 2_000_000,
-        "first_ts": 1_700_000_000,
-        "last_ts": 1_700_000_120,
+        "count": packet_count,
+        "bytes": len(packet) * packet_count,
+        "first_ts": first_ts,
+        "last_ts": first_ts + packet_count - 1,
     }
     beacon = {
         "src": "10.0.0.1",
         "dst": "8.8.8.8",
-        "dport": 443,
+        "dport": "443",
         "score": 0.92,
         "cv": 0.1,
-        "pkts": 100,
-        "first_ts": 1_700_000_000,
+        "pkts": packet_count,
+        "first_ts": first_ts,
     }
     return _ProductionCapture(
         path=capture,
@@ -95,7 +109,7 @@ def production_capture(tmp_path) -> _ProductionCapture:
         features={"flows": [flow], "artifacts": {"ips": ["10.0.0.1", "8.8.8.8"], "domains": [], "ja3": [ja3_hash]}},
         beacon_records=[beacon],
         ja3=derive_ja3_evidence({"ssl.log": str(ssl_log)}),
-        packet_count=100,
+        packet_count=packet_count,
     )
 
 
@@ -108,7 +122,7 @@ def test_finalization_persists_findings_even_without_an_llm(tmp_path):
     beacon = {
         "src": "10.0.0.1",
         "dst": "8.8.8.8",
-        "dport": 443,
+        "dport": "443",
         "score": 0.92,
         "cv": 0.1,
         "pkts": 100,

@@ -15,7 +15,7 @@ from app.contracts.analysis import Ja3Evidence
 from app.contracts.perf import attach_perf
 from app.pipeline.process_info import MAX_FLOW_PROCESSES, MAX_PROCESS_FRAMES
 from app.pipeline.progress import Progress, ProgressEvent
-from app.services.capture_schema import MAX_EVIDENCE_REFS, MAX_STRING, EvidenceValidator, _number, _uint
+from app.services.capture_schema import MAX_EVIDENCE_REFS, MAX_STRING, EvidenceValidator, _number
 from app.services.job_container import read_job_result
 
 # Every supported capture format has a per-packet record header of at least
@@ -214,6 +214,11 @@ def _records(value: object, limit: int) -> bool:
     return isinstance(value, list) and len(value) <= limit and all(isinstance(item, dict) for item in value)
 
 
+def valid_packet_count(value: object) -> bool:
+    """Counts are stored as nonnegative SQLite INTEGERs."""
+    return type(value) is int and 0 <= value < 2**63
+
+
 def decode_result(raw: bytes, *, limits: TransferLimits = DEFAULT_LIMITS) -> tuple[dict, Ja3Evidence, dict | None]:
     """Check the budget before JSON decode, then recover the valid detector rows."""
     result, _ = decode_checkpoint(raw, limits=limits)
@@ -234,11 +239,15 @@ def decode_checkpoint(
         or data["kind"] != "analysis"
     ):
         raise ValueError("Invalid parser result envelope")
-    fields, ja3, yara = data["result"], data["ja3"], data["yara"]
+    return validate_evidence(data["result"], data["ja3"], data["yara"], data["perf"], limits), size
+
+
+def validate_evidence(fields, ja3, yara, perf, limits: TransferLimits, *, check_ja3_summary=False):
+    """Validate both parser protocols before any evidence reaches finalization."""
     if (
         not isinstance(fields, dict)
         or fields.keys() != RESULT_FIELDS
-        or not _uint(fields["packet_count"])
+        or not valid_packet_count(fields["packet_count"])
         or not _number(fields["duration_seconds"])
         or fields["duration_seconds"] < 0
         or any(
@@ -264,6 +273,10 @@ def decode_checkpoint(
         validator.ja3(ja3)
         if validator.dropped > before:
             ja3["coverage"] = "unavailable"
+            if check_ja3_summary:
+                ja3["summary"] = {}  # The worker summary described rows that failed validation.
+        elif check_ja3_summary:
+            _check_worker_ja3_summary(ja3)
 
     if isinstance(yara, dict):
         validator.yara(yara)
@@ -275,9 +288,33 @@ def decode_checkpoint(
     warnings[:] = [warning for warning in warnings if not warning.startswith("parser_invalid_rows_dropped:")]
     warn_dropped_rows(warnings, validator.dropped)
     metrics = {}
-    attach_perf(metrics, data["perf"])
+    attach_perf(metrics, perf)
     fields["capture_metrics"] = metrics or None
-    return (fields, Ja3Evidence(**ja3), yara), size
+    return fields, Ja3Evidence(**ja3), yara
+
+
+def _check_worker_ja3_summary(ja3):
+    records, summary, coverage = ja3["records"], ja3["summary"], ja3["coverage"]
+    if coverage == "not_run" and (records or summary):
+        raise ValueError("JA3 evidence cannot exist for a stage that did not run")
+    if coverage == "unavailable" and not records and summary:
+        raise ValueError("Unavailable JA3 summary has no records")
+    if coverage == "complete" or records:
+        if not {"total_tls_sessions", "unique_ja3", "malware_detected"} <= summary.keys():
+            raise ValueError("incomplete JA3 summary")
+        if summary["total_tls_sessions"] != len(records):
+            raise ValueError("JA3 summary does not cover every record")
+
+
+def restore_yara_paths(yara: dict | None, items: list[dict]) -> dict | None:
+    if yara is None:
+        return None
+    paths = {item["sha256"]: item["path"] for item in items}
+    for row in yara["results"]:
+        row["file_path"] = paths.get(row.get("file_hash"), "")
+        for match in row["matches"]:
+            match["file_path"] = paths.get(match.get("file_hash"), "")
+    return yara
 
 
 def warn_dropped_rows(warnings: list[str], count: int) -> None:

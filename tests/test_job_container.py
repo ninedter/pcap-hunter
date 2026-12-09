@@ -418,3 +418,85 @@ def test_reconciliation_keeps_active_attempt(tmp_path):
     with staging.attempt() as (attempt, inputs, results):
         staging.reconcile(Engine())
         assert inputs.is_dir() and results.is_dir()
+
+
+def test_upload_attempt_keeps_previous_output_lease_for_rolling_restart(tmp_path):
+    import fcntl
+
+    from app.services.upload_attempts import UploadStaging
+
+    with (
+        UploadStaging(tmp_path, tmp_path).attempt() as (_, _, output),
+        (output / "controller.lock").open("a+b") as previous_controller,
+        pytest.raises(BlockingIOError),
+    ):
+        fcntl.flock(previous_controller, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_reconcile_respects_previous_controllers_output_lease(tmp_path):
+    import fcntl
+    import os
+    import time
+    from uuid import uuid4
+
+    from app.services.upload_attempts import UploadStaging
+
+    staging = UploadStaging(tmp_path, tmp_path)
+    attempt = uuid4().hex
+    inputs, output = staging.paths(attempt)
+    inputs.mkdir()
+    output.mkdir()
+    old = time.time() - 3600
+
+    class Engine:
+        def json(self, method, path, **kwargs):
+            return [] if path.startswith("/containers/json?") else None
+
+    with (output / "controller.lock").open("a+b") as previous_controller:
+        fcntl.flock(previous_controller, fcntl.LOCK_EX)
+        for path in (inputs, output):
+            os.utime(path, (old, old))
+        staging.reconcile(Engine())
+        assert inputs.is_dir() and output.is_dir()
+    os.utime(inputs, (old, old))  # The new reconciler created the missing input lease.
+    staging.reconcile(Engine())
+    assert not inputs.exists() and not output.exists()
+
+
+def test_reconcile_input_only_respects_lease_grace_and_container(tmp_path):
+    import os
+    import time
+    from uuid import uuid4
+
+    from app.services.upload_attempts import PREFIX, UploadStaging
+
+    staging = UploadStaging(tmp_path / "disk", tmp_path / "tmpfs")
+    staging.input_root.mkdir()
+    staging.result_root.mkdir()
+    old = time.time() - 3600
+    orphans = [uuid4().hex for _ in range(3)]
+    aged, young, owned = orphans
+    for attempt in orphans:
+        inputs, _ = staging.paths(attempt)
+        inputs.mkdir()
+        copyfile(CAPTURE, inputs / "capture.pcap")
+        if attempt != young:
+            os.utime(inputs, (old, old))
+
+    class Engine:
+        def json(self, method, path, **kwargs):
+            if path.startswith("/containers/json?"):
+                return []
+            assert kwargs == {"missing": True}
+            return {"Id": "a" * 64} if path == f"/containers/{PREFIX}{owned}/json" else None
+
+    with staging.attempt() as (_, active, output):
+        # Simulate loss of the tmpfs half while its controller still holds the lease.
+        from shutil import rmtree
+
+        rmtree(output)
+        os.utime(active, (old, old))
+        staging.reconcile(Engine())
+        assert active.exists()
+        assert not staging.paths(aged)[0].exists()
+        assert all((staging.paths(a)[0] / "capture.pcap").is_file() for a in (young, owned))

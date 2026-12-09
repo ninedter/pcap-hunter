@@ -71,7 +71,7 @@ def test_broker_saved_analysis_renders_beacon_table_and_findings(tmp_path, monke
     from app.reports.pdf_generator import PDFReportGenerator
 
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
-    beacon = {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "score": 0.9, "pkts": 20, "first_ts": 1700000000}
+    beacon = {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": "443", "score": 0.9, "pkts": 20, "first_ts": 1700000000}
     atomic_json(
         root / "results" / (job.id + ".json"),
         {
@@ -171,8 +171,8 @@ def test_collection_recovery_reuses_analysis_and_snapshot(tmp_path, monkeypatch)
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     successful_output(root, source, job)
     original = repo.complete_job
-    monkeypatch.setattr(repo, "complete_job", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("restart")))
-    with pytest.raises(RuntimeError, match="restart"):
+    monkeypatch.setattr(repo, "complete_job", lambda *a, **kw: (_ for _ in ()).throw(SystemExit("restart")))
+    with pytest.raises(SystemExit, match="restart"):
         collect(repo)
     monkeypatch.setattr(repo, "complete_job", original)
     collect(repo)

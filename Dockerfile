@@ -15,6 +15,7 @@ RUN apk add --no-cache curl \
  && echo 'f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc  /tmp/wolfi-keys/wolfi-signing.rsa.pub' | sha256sum -c - \
  && echo 'https://packages.wolfi.dev/os' > /tmp/wolfi-repositories \
  && apk --root /rootfs --initdb --no-cache --keys-dir /tmp/wolfi-keys --repositories-file /tmp/wolfi-repositories add wolfi-baselayout ca-certificates-bundle apk-tools busybox \
+ && sh /tmp/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && mkdir -p /rootfs/etc/apk/keys /rootfs/usr/local/bin \
  && cp /tmp/wolfi-keys/wolfi-signing.rsa.pub /rootfs/etc/apk/keys/ \
  && cp /tmp/wolfi-repositories /rootfs/etc/apk/repositories \
@@ -27,7 +28,9 @@ FROM os-base AS native-base
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk update && apk upgrade && apk add --no-cache build-base cmake ninja bison flex flex-dev linux-headers git curl pkgconf python-3.13 python-3.13-dev 'libpcap-dev>=1.10.7' openssl-dev zlib-dev glib-dev libgcrypt-dev pcre2-dev 'c-ares-dev>=1.34.9' 'libxml2-dev>=2.15.4-r1' nghttp2-dev lz4-dev zstd-dev libmaxminddb-dev speexdsp-dev zeromq-dev
+ && apk update && apk upgrade && apk add --no-cache build-base cmake ninja bison flex flex-dev linux-headers git curl pkgconf python-3.13 python-3.13-dev 'libpcap-dev>=1.10.7' openssl-dev zlib-dev glib-dev libgcrypt-dev pcre2-dev 'c-ares-dev>=1.34.9' 'libxml2-dev>=2.15.4-r1' nghttp2-dev lz4-dev zstd-dev libmaxminddb-dev speexdsp-dev zeromq-dev \
+ && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk list --installed
 
 FROM native-base AS zeek-builder
 ARG TARGETARCH
@@ -58,7 +61,8 @@ FROM native-base AS python-builder
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk add --no-cache py3.13-pip
+ && apk add --no-cache py3.13-pip \
+ && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 WORKDIR /w
 COPY requirements.lock requirements-test.lock requirements-build.lock ./
 RUN python3.13 -m venv --without-pip /opt/venv \
@@ -83,7 +87,8 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
  PATH="/opt/venv/bin:/opt/zeek/bin:/opt/wireshark/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
  LD_LIBRARY_PATH="/opt/zeek/lib:/opt/zeek/lib64:/opt/wireshark/lib"
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk update && apk upgrade && apk add --no-cache python-3.13 pango cairo font-opensans 'libpcap>=1.10.7' libstdc++ openssl zlib glib libgcrypt pcre2 'c-ares>=1.34.9' 'libxml2>=2.15.4-r1' libxslt nghttp2 lz4 zstd libmaxminddb speexdsp zeromq
+ && apk update && apk upgrade && apk add --no-cache python-3.13 pango cairo font-opensans 'libpcap>=1.10.7' libstdc++ openssl zlib glib libgcrypt pcre2 'c-ares>=1.34.9' 'libxml2>=2.15.4-r1' libxslt nghttp2 lz4 zstd libmaxminddb speexdsp zeromq \
+ && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 FROM runtime-base AS native-runtime
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
@@ -93,7 +98,8 @@ COPY --from=wireshark-builder /opt/wireshark /opt/wireshark
 # Resolve the parser ABIs from the corresponding signed library packages. The browser removal
 # dropped the transitive provider that used to satisfy libzstd.so.1 for tshark and zeek.
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk add --no-cache so:liblz4.so.1 so:libzstd.so.1
+ && apk add --no-cache so:liblz4.so.1 so:libzstd.so.1 \
+ && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 COPY --from=wireshark-builder /tmp/wireshark-5.0.0/COPYING /usr/share/licenses/pcap-hunter/tshark-COPYING
 COPY --from=zeek-builder /tmp/zeek-9.0.1/COPYING /usr/share/licenses/pcap-hunter/zeek-COPYING
 FROM native-runtime AS runtime
@@ -104,6 +110,8 @@ USER root
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && apk update && apk upgrade \
  && apk add --no-cache 'python-3.13>=3.13.18_git20261030-r0' 'py3-pip-wheel>=26.2.2-r2' \
+ && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk list --installed \
  && rm -rf /app/app
 WORKDIR /app
 COPY app/ ./app/
@@ -128,7 +136,8 @@ ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
 USER root
 RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk add --no-cache py3.13-pip
+ && apk add --no-cache py3.13-pip \
+ && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 COPY requirements-test.lock /tmp/requirements-test.lock
 RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-test.lock
 COPY --chown=runner:runner .dockerignore Dockerfile docker-compose.yml pyproject.toml Makefile ./

@@ -26,6 +26,7 @@ import zipfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple
@@ -1006,17 +1007,56 @@ def _drain_stream(stream: Any, sink: bytearray) -> None:
         logger.warning("Could not read parser diagnostics", exc_info=True)
 
 
-def _tshark_argv(args: list[str]) -> tuple[list[str], dict[str, str]]:
+@lru_cache(maxsize=8)
+def _enabled_export_heuristics(tshark: str, protocols: str, modified_ns: int) -> tuple[str, ...]:
+    """Read the installed dissector registry once per binary revision and protocol set."""
+    argv, env = parser_command(
+        [tshark, "-G", "heuristic-decodes", "--disable-all-protocols", "--enable-protocol", protocols]
+    )
+    try:
+        probe = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LineageError(503, "supporting_export_failed") from exc
+    rows = [line.split(b"\t", 5) for line in probe.stdout.splitlines()]
+    if not rows or any(len(row) < 5 or row[2] not in (b"T", b"F") or not row[4].isascii() for row in rows):
+        raise LineageError(503, "supporting_export_failed")
+    return tuple(row[4].decode("ascii") for row in rows if row[2] == b"T")
+
+
+def _export_protocol_args(tshark: str, display_filter: str) -> list[str]:
+    """Dissect only the frame layer when a validated filter reads nothing deeper.
+
+    Address and port filters keep full dissection. A list of link and tunnel dissectors can't cover every
+    encapsulation (QinQ, PBB, Cisco HDLC, radiotap, L2TP, GTP-U and Teredo all lost their frames under
+    one), and an export that silently selects nothing is worse than the reduced parser surface.
+    """
+    if re.search(r"\b(?:ip|ipv6|tcp|udp)\.", display_filter):
+        return []
+    protocols = "frame"
+    args = ["--disable-all-protocols", "--enable-protocol", protocols]
+    # Turning a protocol back on also enables its heuristic entry points. Their names vary by version.
+    try:
+        modified_ns = os.stat(tshark).st_mtime_ns
+    except OSError as exc:
+        raise LineageError(503, "tshark_not_found") from exc
+    for name in _enabled_export_heuristics(tshark, protocols, modified_ns):
+        args.extend(["--disable-heuristic", name])
+    return args
+
+
+def _tshark_argv(args: list[str], display_filter: str) -> tuple[list[str], dict[str, str]]:
     tshark = find_bin("tshark", cfg_key="cfg_tshark_bin")
     if not tshark:
         raise LineageError(503, "tshark_not_found")
-    return parser_command([tshark, *args])
+    return parser_command([tshark, *_export_protocol_args(tshark, display_filter), *args])
 
 
 @contextmanager
-def _running_parser(args: list[str], *, pass_fds: tuple[int, ...] = ()) -> Iterator[tuple[Any, bytearray]]:
+def _running_parser(
+    args: list[str], *, pass_fds: tuple[int, ...] = (), display_filter: str = ""
+) -> Iterator[tuple[Any, bytearray]]:
     """Bound pipe reads as well as process exit, and collect limited diagnostics."""
-    argv, env = _tshark_argv(args)
+    argv, env = _tshark_argv(args, display_filter)
     proc = _spawn_parser(argv, env, pass_fds=pass_fds)
     stderr = bytearray()
     timed_out = threading.Event()
@@ -1069,7 +1109,7 @@ def _write_supporting_capture(
         if input_packets is None or input_packets > scan_limit:
             incomplete = True
     args.extend(["-F", "pcapng", "-w", "-"])
-    with _running_parser(args, pass_fds=(capture_fd,)) as (proc, stderr):
+    with _running_parser(args, pass_fds=(capture_fd,), display_filter=display_filter) as (proc, stderr):
         with output.open("wb") as handle:
             stats = _copy_bounded_pcapng(proc.stdout, handle, max_bytes, max_packets)
         killed = False

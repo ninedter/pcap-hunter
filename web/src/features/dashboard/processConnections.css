@@ -166,64 +166,11 @@
     justify-self: center;
   }
 }
-
-.pair-overview {
-  margin: 18px 0;
-  padding: 14px 16px;
-  border: 1px solid #d8e1eb;
-  border-radius: 8px;
-}
-.pair-chart-heading,
-.pair-chart-hosts {
+.pair-selection {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-}
-.pair-chart-heading h4 {
-  margin: 0;
-  font-size: 1rem;
-}
-.pair-chart-heading span,
-.pair-chart-hosts {
-  font-size: 0.82rem;
-  color: #47586a;
-}
-.pair-chart-hosts {
-  margin-top: 12px;
-  overflow-wrap: anywhere;
-}
-.pair-chart-hosts strong:last-child {
-  text-align: right;
-}
-.pair-node-label {
-  font-size: 12px;
-  font-weight: 650;
-  fill: #243d51;
-  stroke: white;
-  stroke-width: 3px;
-  paint-order: stroke;
-  pointer-events: none;
-}
-.pair-link-path {
-  cursor: pointer;
-}
-.pair-link-path:hover {
-  stroke: #176696;
-}
-.pair-overview label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   flex-wrap: wrap;
-  font-size: 0.84rem;
-  margin-top: 6px;
-}
-.pair-overview select {
-  width: auto;
-  max-width: 100%;
-}
-.pair-overview small {
-  display: block;
-  margin-top: 8px;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+  overflow-wrap: anywhere;
 }

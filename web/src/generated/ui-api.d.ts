@@ -1026,6 +1026,10 @@ export interface components {
             examples: components["schemas"]["FramePair"][];
             /** Examples Total */
             examples_total: number;
+            /** Left Local */
+            left_local: (0 | 1) | null;
+            /** Local Basis */
+            local_basis: ("direction" | "prominence") | null;
             /** Matched */
             matched: number;
             /** Paired */

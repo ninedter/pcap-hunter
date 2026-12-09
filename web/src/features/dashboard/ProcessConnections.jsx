@@ -1,9 +1,10 @@
 // @ts-check
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowsLeftRight, PlugsConnected } from "@phosphor-icons/react";
 import { responseJson } from "../../workbench.js";
 import { LineageDialog } from "../investigate/LineageDialog.jsx";
-import { ProcessLinkChart, processLinks } from "./ProcessLinkChart.jsx";
+import { ProcessGraphMap } from "./processGraph/ProcessGraphMap.jsx";
+import { capturePairLinks, rowKeysForSelection, selectedLinks } from "./processGraph/model.js";
 import "./processConnections.css";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiCapturePairs"]} Comparison */
@@ -15,6 +16,39 @@ function address(endpoint) {
 
 function socketKey(protocol, first, second) {
   return JSON.stringify([protocol, ...[first, second].sort()]);
+}
+
+/** Full label path of a hierarchy node, machine first. */
+function nodePath(hierarchy, id) {
+  const labels = [];
+  for (let node = hierarchy.nodes.get(id); node; node = node.parent ? hierarchy.nodes.get(node.parent) : undefined)
+    labels.unshift(node.label);
+  return labels.join(" › ");
+}
+
+/** The deepest hierarchy node that every id is, or sits under. */
+function commonAncestor(hierarchy, ids) {
+  let shared = null;
+  for (const id of ids) {
+    const path = [];
+    for (let node = hierarchy.nodes.get(id); node; node = node.parent ? hierarchy.nodes.get(node.parent) : undefined)
+      path.unshift(node.id);
+    if (!shared) shared = path;
+    let depth = 0;
+    while (depth < shared.length && shared[depth] === path[depth]) depth += 1;
+    shared = shared.slice(0, depth);
+  }
+  return shared?.at(-1);
+}
+
+/** Name a selected link by the deepest ends its shown links share, so it keeps one name when expanding splits it. */
+function selectionLabel(hierarchy, graph, selection) {
+  if (selection.kind === "node") return nodePath(hierarchy, selection.id);
+  const shown = selectedLinks(graph, selection);
+  if (!shown.length) return "";
+  const source = commonAncestor(hierarchy, shown.map((link) => link.source));
+  const target = commonAncestor(hierarchy, shown.map((link) => link.target));
+  return `${nodePath(hierarchy, source)} ↔ ${nodePath(hierarchy, target)}`;
 }
 
 const keyFor = (row) => socketKey(row.transport, address(row.endpoints[0]), address(row.endpoints[1]));
@@ -100,9 +134,14 @@ function LogInput({ label, onLoad, attached, onClear }) {
   );
 }
 
+function socketPairs(count) {
+  return `${count} socket pair${count === 1 ? "" : "s"}`;
+}
+
 function Results({ result, left, right }) {
   const [query, setQuery] = useState("");
-  const [link, setLink] = useState("");
+  const [selection, setSelection] = useState(null);
+  const [shape, setShape] = useState(null);
   const [protocol, setProtocol] = useState("All");
   const [selected, setSelected] = useState("");
   const [page, setPage] = useState(0);
@@ -119,11 +158,30 @@ function Results({ result, left, right }) {
       setError(e instanceof Error ? e.message : "Could not read socket log.");
     }
   }
-  const ownerFor = (row, ex, side) => processLabel(ex[side], ex[side + "_uncertain"], logs[side]?.get(keyFor(row)));
-  const groups = processLinks(result.rows, ownerFor);
-  const active = groups.slice(0, 12).find((group) => group.id === link);
+  const ownerFor = useCallback(
+    (row, ex, side) => processLabel(ex[side], ex[side + "_uncertain"], logs[side]?.get(keyFor(row))),
+    [logs],
+  );
+  const machines = useMemo(
+    () => [
+      { id: left.id, name: left.name },
+      { id: right.id, name: right.name },
+    ],
+    [left.id, left.name, right.id, right.name],
+  );
+  const links = useMemo(() => capturePairLinks(result, machines, ownerFor, keyFor), [result, machines, ownerFor]);
+  const onHierarchy = useCallback((hierarchy, graph) => setShape({ hierarchy, graph }), []);
+  const onSelect = (next) => {
+    setSelection(next);
+    setPage(0);
+  };
+  const allowed = useMemo(
+    () => (selection && shape ? rowKeysForSelection(shape.hierarchy, shape.graph, links, selection) : null),
+    [selection, shape, links],
+  );
+  const selectionText = selection && shape ? selectionLabel(shape.hierarchy, shape.graph, selection) : "";
   const visible = result.rows.filter((row) => {
-    if (active && !active.sockets.has(row)) return false;
+    if (allowed && !allowed.has(keyFor(row))) return false;
     if (protocol !== "All" && row.transport !== protocol) return false;
     const values = row.endpoints.map(address);
     for (const ex of row.examples)
@@ -140,11 +198,22 @@ function Results({ result, left, right }) {
     const owner = ownerFor(row, ex, side);
     const item = side === "left" ? left : right;
     const number = ex[side + "_frame"];
+    const leftLocal = row.left_local === 0 || row.left_local === 1 ? row.left_local : null;
+    const local = leftLocal === null || side === "left" ? leftLocal : 1 - leftLocal;
+    const basis =
+      row.local_basis === "direction"
+        ? " (from packet direction)"
+        : row.local_basis === "prominence"
+          ? " (inferred from capture traffic)"
+          : "";
     return (
       <div className="pair-owner">
         <small>{item.name}</small>
         <strong>{owner.name}</strong>
         {owner.pid && <span>PID {owner.pid}</span>}
+        <span>
+          {local === null ? "Local socket not attributed" : `Local socket ${address(row.endpoints[local])}${basis}`}
+        </span>
         <span>{owner.basis}</span>
         <button
           type="button"
@@ -178,16 +247,21 @@ function Results({ result, left, right }) {
         </p>
       ) : (
         <>
-          <ProcessLinkChart
-            groups={groups}
-            active={active?.id || ""}
-            leftName={left.name}
-            rightName={right.name}
-            onChange={(id) => {
-              setLink(id);
-              setPage(0);
-            }}
+          <ProcessGraphMap
+            machines={machines}
+            links={links}
+            selection={selection}
+            onSelect={onSelect}
+            onHierarchy={onHierarchy}
           />
+          {selectionText && (
+            <p className="pair-selection" role="status">
+              Map selection: {selectionText} · {socketPairs(allowed.size)}
+              <button type="button" className="text-button" onClick={() => onSelect(null)}>
+                Clear
+              </button>
+            </p>
+          )}
           <div className="pair-filters">
             <input
               aria-label="Filter process connections"

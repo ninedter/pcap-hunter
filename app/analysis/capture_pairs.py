@@ -6,7 +6,7 @@ import hashlib
 import math
 import os
 import struct
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 
@@ -16,15 +16,43 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_FRAMES = 100_000
 MAX_ROWS = 1000
 MAX_EXAMPLES = 8
+MAX_VLAN_TAGS = 2  # Outer service tag and inner customer tag.
 CLOCK_WINDOW = 2.0
 
 
+def _epb_direction(options: memoryview, endian: str) -> int:
+    """Use direction flags only when the entire option list is well formed.
+
+    The list may end with opt_endofopt or simply fill the options area, which pcapng readers must accept.
+    """
+    offset = 0
+    flags = None
+    while offset + 4 <= len(options):
+        code, size = struct.unpack_from(endian + "HH", options, offset)
+        offset += 4
+        if code == 0:
+            if size != 0:
+                return 0
+            break
+        padded = (size + 3) & ~3
+        if offset + padded > len(options):
+            return 0
+        if code == 2:
+            if size != 4 or flags is not None:
+                return 0
+            flags = struct.unpack_from(endian + "I", options, offset)[0] & 0x3
+        offset += padded
+    if offset != len(options) or flags is None:
+        return 0
+    return flags if flags in (1, 2) else 0
+
+
 def _packets(data):
-    """Yield link type, original length and captured bytes in Wireshark frame order."""
+    """Yield link type, wire length, captured bytes and direction in Wireshark frame order."""
     view = memoryview(data)
     offset = 0
     endian = ""
-    interfaces = []
+    interfaces: list[tuple[int, int]] = []
     # Reject unfamiliar block families rather than risk shifting the saved frame references.
     metadata = {4, 5, 10, 0x80000001, 0xBAD, 0x40000BAD}
     blocks = 0
@@ -57,15 +85,91 @@ def _packets(data):
         elif kind == 1:
             if len(body) < 8:
                 raise ValueError
-            interfaces.append(struct.unpack_from(endian + "H", body)[0])
+            interfaces.append(struct.unpack_from(endian + "H2xI", body))
         elif kind in (2, 6):
             iface = struct.unpack_from(endian + ("H" if kind == 2 else "I"), body)[0]
             cap, wire = struct.unpack_from(endian + "II", body, 12)
-            if iface >= len(interfaces) or cap > wire or 20 + ((cap + 3) & ~3) > len(body):
+            options_at = 20 + ((cap + 3) & ~3)
+            if iface >= len(interfaces) or cap > wire or options_at > len(body):
                 raise ValueError
-            yield interfaces[iface], wire, body[20 : 20 + cap]
+            direction = _epb_direction(body[options_at:], endian) if kind == 6 else 0
+            yield interfaces[iface][0], wire, body[20 : 20 + cap], direction
+        elif kind == 3:  # Simple Packet Block uses the section's first interface and has no options.
+            if not interfaces or len(body) < 4:
+                raise ValueError
+            link, snaplen = interfaces[0]
+            wire = struct.unpack_from(endian + "I", body)[0]
+            cap = min(wire, snaplen) if snaplen else wire
+            if len(body) != 4 + ((cap + 3) & ~3):
+                raise ValueError
+            yield link, wire, body[4 : 4 + cap], 0
         elif kind not in metadata:
             raise ValueError
+
+
+def _ip_payload(link: int, packet: memoryview) -> memoryview | None:
+    """Locate the IP header and check its version against the link-layer protocol."""
+    if link == 101:  # raw IP, either version
+        return packet
+    if link in (228, 229):
+        offset, version = 0, 4 if link == 228 else 6
+    elif link in (0, 108):  # NULL uses host byte order, LOOP uses network byte order.
+        offset = 4
+        family = int.from_bytes(packet[:4], "big")
+        if link == 0 and family > 255:
+            family = int.from_bytes(packet[:4], "little")
+        if family == 2:
+            version = 4
+        elif family in (10, 23, 24, 26, 28, 30):
+            version = 6
+        else:
+            return None
+    elif link in (1, 113, 276):  # Ethernet, Linux SLL and SLL2
+        if link == 276:
+            offset = 20
+            proto = int.from_bytes(packet[:2], "big")
+        else:
+            offset = 14 if link == 1 else 16
+            proto = int.from_bytes(packet[offset - 2 : offset], "big")
+        if link == 1:
+            for _ in range(MAX_VLAN_TAGS):
+                if proto not in (0x8100, 0x88A8):
+                    break
+                if offset + 4 > len(packet):
+                    return None
+                proto = int.from_bytes(packet[offset + 2 : offset + 4], "big")
+                offset += 4
+        if proto not in (0x0800, 0x86DD):
+            return None
+        version = 4 if proto == 0x0800 else 6
+    else:
+        return None
+    if len(packet) <= offset or packet[offset] >> 4 != version:
+        return None
+    return packet[offset:]
+
+
+def _source_socket(link: int, packet: memoryview) -> tuple[str, int] | None:
+    ip = _ip_payload(link, packet)
+    if not ip:
+        return None
+    if ip[0] >> 4 == 4 and len(ip) >= 20:
+        offset = (ip[0] & 0x0F) * 4
+        if offset < 20 or int.from_bytes(ip[6:8], "big") & 0x1FFF:  # noninitial fragment
+            return None
+        # Host captures can have a zero IPv4 total length before segmentation offload.
+        length = int.from_bytes(ip[2:4], "big") or len(ip)
+        protocol, src = ip[9], ip[12:16]
+    elif ip[0] >> 4 == 6 and len(ip) >= 40:
+        offset = 40
+        payload_length = int.from_bytes(ip[4:6], "big")
+        length = offset + payload_length if payload_length else len(ip)
+        protocol, src = ip[6], ip[8:24]
+    else:
+        return None
+    if protocol not in (6, 17) or offset + 2 > min(len(ip), length):
+        return None
+    return str(ip_address(bytes(src))), int.from_bytes(ip[offset : offset + 2], "big")
 
 
 @dataclass(frozen=True)
@@ -86,18 +190,26 @@ class Observation:
     transport: str
     owner: Owner | None
     uncertain: bool
+    direction: int = 0
+    source: tuple[str, int] | None = None
 
 
 def _observations(analysis):
     records = {}
+    ip_counts: Counter[str] = Counter()
     stats = (analysis.features or {}).get("parse_stats") or {}
     partial = not stats.get("scan_complete") or bool((stats.get("process_info") or {}).get("partial"))
     for flow in (analysis.features or {}).get("flows") or []:
+        try:
+            src, dst = (str(ip_address(flow[k])) for k in ("src", "dst"))
+        except (KeyError, ValueError, TypeError):
+            continue
+        ip_counts.update({src, dst})
         proto = flow.get("transport")
         if proto not in ("tcp", "udp"):
             continue
         try:
-            ends = tuple((str(ip_address(flow[k])), int(flow[p])) for k, p in (("src", "sport"), ("dst", "dport")))
+            ends = ((src, int(flow["sport"])), (dst, int(flow["dport"])))
         except (KeyError, ValueError, TypeError):
             continue
         frames, times, lengths = (flow.get(key) or [] for key in ("frames", "pkt_times", "pkt_lens"))
@@ -105,7 +217,7 @@ def _observations(analysis):
             partial = True
             continue
         partial |= len(frames) != flow.get("count") or bool(flow.get("processes_truncated"))
-        owners = {}
+        owners: dict[int, Owner | None] = {}
         for row in flow.get("processes", []):
             partial |= row.get("count", 0) > len(row.get("frames", [])) or "single_frames" not in row
             single = set(row.get("single_frames") or [])
@@ -128,7 +240,7 @@ def _observations(analysis):
             if n in records:
                 raise LineageError(422, "Saved frame references conflict. Reanalyze this capture.")
             records[n] = Observation(n, ts, wire, ends, proto, owners.get(n), n in owners and owners[n] is None)
-    return records, partial
+    return records, partial, ip_counts
 
 
 def _index(analysis):
@@ -140,27 +252,53 @@ def _index(analysis):
         raise LineageError(413, "Compare captures up to 64 MiB each.")
     if hashlib.sha256(data).hexdigest() != (analysis.pcap_hash or "").lower():
         raise LineageError(409, "The retained capture does not match its saved analysis.")
-    records, partial = _observations(analysis)
+    records, partial, ip_counts = _observations(analysis)
     index = {}
     try:
-        for n, (link, wire, packet) in enumerate(_packets(data), 1):
+        for n, (link, wire, packet, direction) in enumerate(_packets(data), 1):
             if n > MAX_FRAMES:
                 raise LineageError(413, "Compare captures up to 100,000 packets each.")
             key = (link, wire, hashlib.sha256(packet).digest())
             obs = records.get(n)
-            if obs and obs.wire != wire:
-                raise LineageError(409, "Saved frame lengths differ from the retained capture.")
+            if obs:
+                if obs.wire != wire:
+                    raise LineageError(409, "Saved frame lengths differ from the retained capture.")
+                obs.direction = direction
+                obs.source = _source_socket(link, packet)
             index[key] = None if key in index else obs
     except (ValueError, struct.error) as exc:
         raise LineageError(422, "Use a PCAPNG endpoint capture with supported packet blocks.") from exc
-    return index, partial
+    return index, partial, ip_counts
+
+
+def _attribute_sockets(ends, pairs, left_counts, right_counts):
+    if ends[0] == ends[1]:
+        return None, None
+    votes = set()
+    for left, right in pairs:
+        for obs, source_is_left_local in ((left, left.direction == 2), (right, right.direction == 1)):
+            if obs.direction in (1, 2) and obs.source in ends:
+                i = ends.index(obs.source)
+                votes.add(i if source_is_left_local else 1 - i)
+    if len(votes) == 1:
+        return votes.pop(), "direction"
+
+    ip0, ip1 = ends[0][0], ends[1][0]
+    if ip0 != ip1:
+        a = left_counts[ip0] - left_counts[ip1]
+        b = right_counts[ip0] - right_counts[ip1]
+        if (a > 0 and b <= 0) or (a >= 0 and b < 0):
+            return 0, "prominence"
+        if (a < 0 and b >= 0) or (a <= 0 and b > 0):
+            return 1, "prominence"
+    return None, None
 
 
 def compare_capture_processes(left, right):
     if left.id == right.id or (left.pcap_hash or "").lower() == (right.pcap_hash or "").lower():
         raise LineageError(422, "Choose two different captures from separate endpoints.")
-    a, partial_a = _index(left)
-    b, partial_b = _index(right)
+    a, partial_a, left_counts = _index(left)
+    b, partial_b, right_counts = _index(right)
     groups = defaultdict(list)
     for fingerprint, x in a.items():
         y = b.get(fingerprint)
@@ -191,10 +329,13 @@ def compare_capture_processes(left, right):
                     left_uncertain=x.uncertain,
                     right_uncertain=y.uncertain,
                 )
+        left_local, local_basis = _attribute_sockets(ends, pairs, left_counts, right_counts)
         rows.append(
             dict(
                 transport=proto.upper(),
                 endpoints=[dict(ip=ip, port=port) for ip, port in ends],
+                left_local=left_local,
+                local_basis=local_basis,
                 matched=len(pairs),
                 paired=len(ranked.get(2, [])),
                 examples=list(samples.values())[:MAX_EXAMPLES],

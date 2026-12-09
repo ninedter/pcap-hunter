@@ -1508,6 +1508,36 @@
             "title": "Examples Total",
             "type": "integer"
           },
+          "left_local": {
+            "anyOf": [
+              {
+                "enum": [
+                  0,
+                  1
+                ],
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left Local"
+          },
+          "local_basis": {
+            "anyOf": [
+              {
+                "enum": [
+                  "direction",
+                  "prominence"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Local Basis"
+          },
           "matched": {
             "title": "Matched",
             "type": "integer"
@@ -1528,6 +1558,8 @@
         "required": [
           "transport",
           "endpoints",
+          "left_local",
+          "local_basis",
           "matched",
           "paired",
           "examples",

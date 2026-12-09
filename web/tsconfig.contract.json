@@ -19,6 +19,8 @@
     "src/features/findings/DetectorFindings.jsx",
     "src/features/dashboard/DestinationProcesses.jsx",
     "src/features/dashboard/ProcessConnections.jsx",
+    "src/features/dashboard/processGraph/*.js",
+    "src/features/dashboard/processGraph/*.jsx",
     "src/AgentsSettings.jsx",
     "src/evidenceExport.js",
     "src/features/reports/ReportClaims.jsx",

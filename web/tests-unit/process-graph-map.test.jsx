@@ -1,0 +1,496 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { ProcessGraphMap } from "../src/features/dashboard/processGraph/ProcessGraphMap.jsx";
+import { layoutGraph } from "../src/features/dashboard/processGraph/layout.js";
+import { LEVELS, buildHierarchy, capturePairLinks } from "../src/features/dashboard/processGraph/model.js";
+
+// Count layout runs: dragging must move nodes without recomputing the layout.
+vi.mock("../src/features/dashboard/processGraph/layout.js", async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, layoutGraph: vi.fn(actual.layoutGraph) };
+});
+
+// Production-shape UiCapturePairs rows (fields from app/web/process_pair_routes.py), endpoints in backend order.
+const machines = [
+  { id: "mac", name: "macbook.pcapng" },
+  { id: "mini", name: "henrys-mac-mini.pcapng" },
+];
+const storageKey = "pcap-hunter.process-map.v1.mac:mini";
+
+const owner = (pid, name) => ({ pid, name, start_time: "2026-12-09T00:00:01.500Z", section: 1, interface: 0 });
+const example = (left, right, n = 1) => ({
+  left,
+  right,
+  left_frame: n,
+  right_frame: n + 100,
+  left_uncertain: false,
+  right_uncertain: false,
+});
+const row = (transport, endpoints, leftLocal, examples, basis = "direction") => ({
+  transport,
+  endpoints,
+  left_local: leftLocal,
+  local_basis: leftLocal === null ? null : basis,
+  matched: 4,
+  paired: leftLocal === null ? 0 : 4,
+  examples,
+  examples_total: examples.length,
+});
+const sshRow = (name = "ssh") =>
+  row(
+    "TCP",
+    [
+      { ip: "100.118.168.99", port: 22 },
+      { ip: "100.76.22.44", port: 64066 },
+    ],
+    1,
+    [example(owner(501, name), owner(77, "sshd-session"))],
+  );
+const pythonRow = row(
+  "UDP",
+  [
+    { ip: "100.118.168.99", port: 5353 },
+    { ip: "100.76.22.44", port: 5353 },
+  ],
+  1,
+  [example(owner(900, "Python"), owner(901, "Python"), 7)],
+  "prominence",
+);
+const rubyRow = row(
+  "TCP",
+  [
+    { ip: "100.118.168.99", port: 3000 },
+    { ip: "100.76.22.44", port: 50000 },
+  ],
+  null,
+  [example(null, owner(33, "ruby"), 9)],
+);
+const pairs = (rows) => ({
+  left_sha256: "a".repeat(64),
+  right_sha256: "b".repeat(64),
+  clock_window_seconds: 2,
+  total: rows.length,
+  paired_total: rows.filter((r) => r.paired).length,
+  matched: rows.reduce((sum, r) => sum + r.matched, 0),
+  partial: false,
+  rows,
+});
+
+const address = (e) => (e.ip.includes(":") ? `[${e.ip}]:${e.port}` : `${e.ip}:${e.port}`);
+const keyFor = (r) => JSON.stringify([r.transport, ...r.endpoints.map(address).sort()]);
+const ownerFor = (r, ex, side) => {
+  const o = ex[side];
+  return o
+    ? { name: o.name, pid: o.pid, basis: "Capture" }
+    : { name: "Owner unavailable", pid: "", basis: "No exclusive process observation" };
+};
+const linksOf = (rows) => capturePairLinks(pairs(rows), machines, ownerFor, keyFor);
+const links = linksOf([sshRow(), pythonRow, rubyRow]);
+const sshId = JSON.stringify(["mac", ["process", "ssh"]]);
+
+function renderMap(props = {}) {
+  const user = userEvent.setup();
+  const onSelect = props.onSelect ?? vi.fn();
+  const view = render(
+    <ProcessGraphMap machines={machines} links={links} selection={null} onSelect={onSelect} {...props} />,
+  );
+  return { user, onSelect, ...view };
+}
+
+const map = () => screen.getByRole("region", { name: "Process connection map" });
+
+it("starts with machines and their processes", () => {
+  renderMap();
+  const canvas = within(map());
+  expect(canvas.getByText("macbook.pcapng")).toBeInTheDocument();
+  expect(canvas.getByText("henrys-mac-mini.pcapng")).toBeInTheDocument();
+  expect(canvas.getByText("ssh")).toBeInTheDocument();
+  expect(canvas.getByText("sshd-session")).toBeInTheDocument();
+  expect(canvas.getAllByText("Python")).toHaveLength(2);
+  expect(screen.queryByText("100.76.22.44")).toBeNull();
+  expect(screen.getByText("Showing 8 nodes and 3 process links")).toHaveAttribute("aria-live", "polite");
+  expect(screen.getByRole("heading", { name: "Drill-down order" })).toBeInTheDocument();
+});
+
+it("leaves the plain wheel to the page and zooms with Ctrl/⌘ + wheel or a pinch", async () => {
+  const { user } = renderMap();
+  expect(screen.getByText("Drag to pan · ⌘/Ctrl + scroll or pinch to zoom")).toBeInTheDocument();
+  const pane = map().querySelector(".react-flow__pane");
+  const viewport = map().querySelector(".react-flow__viewport");
+  // fireEvent returns false when a handler called preventDefault, i.e. the map took the wheel from the page.
+  const mapTakesWheel = (init = {}) => !fireEvent.wheel(pane, { deltaY: 10, ...init });
+
+  const start = viewport.style.transform;
+  expect(mapTakesWheel()).toBe(false);
+  expect(viewport.style.transform).toBe(start);
+
+  // A trackpad pinch arrives as a Ctrl wheel.
+  expect(mapTakesWheel({ ctrlKey: true })).toBe(true);
+  const pinched = viewport.style.transform;
+  expect(pinched).not.toBe(start);
+
+  await user.keyboard("{Meta>}");
+  expect(mapTakesWheel({ metaKey: true })).toBe(true);
+  expect(viewport.style.transform).not.toBe(pinched);
+  await user.keyboard("{/Meta}");
+  expect(mapTakesWheel()).toBe(false);
+});
+
+it("describes nodes and links with the controls that actually work", () => {
+  renderMap();
+  const describe =
+    "Use the buttons inside to select this item or, where offered, expand or collapse its next level.";
+  const canvas = within(map());
+  expect(canvas.getByRole("group", { name: "Machine macbook.pcapng" })).toHaveAccessibleDescription(describe);
+  expect(canvas.getByRole("group", { name: "Process ssh on macbook.pcapng" })).toHaveAccessibleDescription(describe);
+  expect(canvas.getByRole("button", { name: "ssh ↔ sshd-session, 1 socket pair" })).toHaveAccessibleDescription(
+    "Press Enter or Space to show only the socket pairs behind this link.",
+  );
+  expect(map().textContent).not.toMatch(/arrow keys|Press delete/i);
+});
+
+it("drills into a process", async () => {
+  const { user } = renderMap();
+  const toggle = screen.getByRole("button", { name: "Expand ssh" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(toggle).toHaveClass("nodrag");
+  await user.click(toggle);
+  expect(screen.getByText("100.76.22.44")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Collapse ssh" })).toHaveAttribute("aria-expanded", "true");
+  await user.click(screen.getByRole("button", { name: "Collapse ssh" }));
+  expect(screen.queryByText("100.76.22.44")).toBeNull();
+});
+
+it("reorders levels from the toolbar", async () => {
+  const onHierarchy = vi.fn();
+  const { user } = renderMap({ onHierarchy });
+  expect(screen.getByRole("button", { name: "Move Process earlier" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Move PID later" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Move IP earlier" }));
+  expect(screen.getByText("100.76.22.44")).toBeInTheDocument();
+  expect(screen.queryByText("ssh")).toBeNull();
+  expect(screen.getByRole("button", { name: "Move IP earlier" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Move Process earlier" })).toBeEnabled();
+  const [hierarchy, graph] = onHierarchy.mock.calls.at(-1);
+  const macRoot = hierarchy.nodes.get(JSON.stringify(["mac"]));
+  expect(macRoot.children.map((id) => hierarchy.nodes.get(id).level)).toEqual(["ip", "ip"]);
+  expect(graph.nodes.map((node) => node.label)).toContain("100.76.22.44");
+});
+
+it("reorders levels by dragging a chip", () => {
+  renderMap();
+  const chip = (name) => screen.getByRole("checkbox", { name: `Show ${name} level` }).closest("li");
+  const dataTransfer = {
+    data: {},
+    effectAllowed: "",
+    dropEffect: "",
+    setData(type, value) {
+      this.data[type] = value;
+    },
+    getData(type) {
+      return this.data[type];
+    },
+  };
+  expect(chip("Port")).toHaveAttribute("draggable", "true");
+  fireEvent.dragStart(chip("Port"), { dataTransfer });
+  fireEvent.dragOver(chip("Process"), { dataTransfer });
+  const target = chip("Process");
+  const leave = (to) => fireEvent(target, new MouseEvent("dragleave", { bubbles: true, relatedTarget: to }));
+  leave(within(target).getByRole("checkbox"));
+  expect(target).toHaveClass("is-drop-target");
+  leave(chip("IP"));
+  expect(target).not.toHaveClass("is-drop-target");
+  fireEvent.dragOver(target, { dataTransfer });
+  fireEvent.drop(chip("Process"), { dataTransfer });
+  fireEvent.dragEnd(chip("Port"), { dataTransfer });
+  expect(JSON.parse(localStorage.getItem(storageKey)).order).toEqual(["port", "process", "ip", "pid"]);
+  expect(screen.getByText("TCP 64066")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Move Port earlier" })).toBeDisabled();
+});
+
+it("hides a level", async () => {
+  const { user } = renderMap();
+  const show = screen.getByRole("checkbox", { name: "Show Process level" });
+  expect(show).toBeChecked();
+  await user.click(show);
+  expect(show).not.toBeChecked();
+  expect(screen.queryByText("ssh")).toBeNull();
+  expect(screen.getByText("100.76.22.44")).toBeInTheDocument();
+  expect(screen.getByText("100.118.168.99")).toBeInTheDocument();
+});
+
+it("selects nodes and clears on second click", async () => {
+  const { user, onSelect, rerender } = renderMap();
+  await user.click(within(map()).getByText("ssh"));
+  expect(onSelect).toHaveBeenLastCalledWith({ kind: "node", id: sshId });
+  rerender(
+    <ProcessGraphMap machines={machines} links={links} selection={{ kind: "node", id: sshId }} onSelect={onSelect} />,
+  );
+  const body = within(map()).getByText("ssh").closest("button");
+  expect(body).toHaveAttribute("aria-pressed", "true");
+  await user.click(within(map()).getByText("ssh"));
+  expect(onSelect).toHaveBeenLastCalledWith(null);
+});
+
+it("selects a node from the keyboard", async () => {
+  const { user, onSelect } = renderMap();
+  const body = within(map()).getByText("sshd-session").closest("button");
+  body.focus();
+  await user.keyboard("{Enter}");
+  expect(onSelect).toHaveBeenLastCalledWith({ kind: "node", id: JSON.stringify(["mini", ["process", "sshd-session"]]) });
+  onSelect.mockClear();
+  await user.keyboard(" ");
+  expect(onSelect).toHaveBeenLastCalledWith({ kind: "node", id: JSON.stringify(["mini", ["process", "sshd-session"]]) });
+});
+
+it("selects a process link by click and keyboard", async () => {
+  const { user, onSelect } = renderMap();
+  const edge = await screen.findByRole("button", { name: "ssh ↔ sshd-session, 1 socket pair" });
+  // A link is selected by the socket links it carries.
+  const selection = { kind: "edge", linkIds: [links[0].id] };
+  await user.click(edge);
+  expect(onSelect).toHaveBeenLastCalledWith(selection);
+  onSelect.mockClear();
+  edge.focus();
+  await user.keyboard("{Enter}");
+  expect(onSelect).toHaveBeenLastCalledWith(selection);
+  expect(screen.getByRole("button", { name: /Owner unavailable ↔ ruby, 1 socket pair/ })).toBeInTheDocument();
+});
+
+it("keeps the saved perspective and resets it", async () => {
+  const first = renderMap();
+  await first.user.click(screen.getByRole("button", { name: "Move IP earlier" }));
+  expect(JSON.parse(localStorage.getItem(storageKey)).order).toEqual(["ip", "process", "port", "pid"]);
+  first.unmount();
+
+  const { user } = renderMap();
+  expect(screen.getByRole("button", { name: "Move IP earlier" })).toBeDisabled();
+  expect(screen.getByText("100.76.22.44")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Reset layout" }));
+  expect(screen.getByRole("button", { name: "Move Process earlier" })).toBeDisabled();
+  expect(within(map()).getByText("ssh")).toBeInTheDocument();
+  expect(localStorage.getItem(storageKey)).toBeNull();
+});
+
+it("remembers expansion per drill-down order", async () => {
+  const { user, unmount } = renderMap();
+  await user.click(screen.getByRole("button", { name: "Expand ssh" }));
+  const saved = JSON.parse(localStorage.getItem(storageKey));
+  expect(saved.expanded["process>ip>port>pid"]).toContain(sshId);
+  await user.click(screen.getByRole("checkbox", { name: "Show Port level" }));
+  expect(screen.queryByText("100.76.22.44")).toBeNull();
+  await user.click(screen.getByRole("checkbox", { name: "Show Port level" }));
+  expect(screen.getByText("100.76.22.44")).toBeInTheDocument();
+  unmount();
+  renderMap();
+  expect(screen.getByText("100.76.22.44")).toBeInTheDocument();
+});
+
+it("saves a dragged node position for the current order", async () => {
+  renderMap();
+  const node = within(map()).getByText("ssh").closest(".react-flow__node");
+  const before = node.style.transform;
+  const layoutRuns = layoutGraph.mock.calls.length;
+  expect(layoutRuns).toBeGreaterThan(0);
+  // d3-drag needs a real Window as the event view; Vitest exposes jsdom's.
+  const view = globalThis.jsdom.window;
+  fireEvent.mouseDown(node, { button: 0, clientX: 100, clientY: 100, view });
+  fireEvent.mouseMove(document, { clientX: 160, clientY: 140, view });
+  fireEvent.mouseMove(document, { clientX: 220, clientY: 180, view });
+  expect(node.style.transform).not.toBe(before);
+  expect(layoutGraph.mock.calls.length).toBe(layoutRuns);
+  fireEvent.mouseUp(document, { clientX: 220, clientY: 180, view });
+  await waitFor(() => {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    expect(saved.positions["process>ip>port>pid"][sshId]).toEqual({
+      x: expect.any(Number),
+      y: expect.any(Number),
+    });
+  });
+  expect(layoutGraph.mock.calls.length).toBe(layoutRuns);
+});
+
+it("expands within the visible-node cap and says when it stops", async () => {
+  const rows = Array.from({ length: 100 }, (_, i) =>
+    row(
+      "TCP",
+      [
+        { ip: "100.118.168.99", port: 20000 + i },
+        { ip: "100.76.22.44", port: 40000 + i },
+      ],
+      1,
+      [example(owner(1000 + i, `client-${i}`), owner(5000 + i, `server-${i}`), i + 1)],
+    ),
+  );
+  const user = userEvent.setup();
+  render(<ProcessGraphMap machines={machines} links={linksOf(rows)} selection={null} onSelect={vi.fn()} />);
+  // The live region is mounted, empty, before the notice so screen readers announce the text when it appears.
+  const notice = screen.getByRole("status");
+  expect(notice).toBeEmptyDOMElement();
+  await user.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByRole("status")).toBe(notice);
+  expect(notice).toHaveTextContent(
+    /^Stopped expanding at the 600-node limit\. Collapse a branch or hide a level to see more\.$/,
+  );
+  expect(screen.getByText("Showing 402 nodes and 100 process links")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Collapse all" }));
+  expect(screen.getByRole("status")).toBe(notice);
+  expect(notice).toBeEmptyDOMElement();
+  expect(screen.getByText("Showing 2 nodes and 1 process link")).toBeInTheDocument();
+});
+
+// One socket pair per process on each machine, so the PID level has one node per row on each side.
+const pidRows = (count) =>
+  Array.from({ length: count }, (_, i) =>
+    row(
+      "TCP",
+      [
+        { ip: "100.118.168.99", port: 20000 + i },
+        { ip: "100.76.22.44", port: 40000 + i },
+      ],
+      1,
+      [example(owner(1000 + i, `client-${i}`), owner(5000 + i, `server-${i}`), i + 1)],
+    ),
+  );
+const savePerspective = (perspective) =>
+  localStorage.setItem(storageKey, JSON.stringify({ order: ["process", "ip", "port", "pid"], hidden: [], ...perspective }));
+
+it("fits the height of a capped two-machine layout", async () => {
+  // With two roots and one leaf on the other machine, a single column can have 597 rows.
+  const span = (597 - 1) * 52;
+  savePerspective({ positions: { "process>ip>port>pid": { [sshId]: { x: 240, y: span } } } });
+  const { user } = renderMap();
+  await user.click(screen.getByRole("button", { name: "Fit view", exact: true }));
+  const viewport = map().querySelector(".react-flow__viewport");
+  await waitFor(() => {
+    const zoom = Number(/scale\(([^)]+)\)/.exec(viewport.style.transform)?.[1]);
+    expect(zoom).toBeGreaterThan(0);
+    expect((span + 40) * zoom).toBeLessThanOrEqual(map().clientHeight);
+  });
+});
+
+it("keeps the node buttons in the tab order after the map pans off screen", () => {
+  renderMap();
+  const body = within(map()).getByText("ssh").closest("button");
+  const pane = map().querySelector(".react-flow__pane");
+  const viewport = map().querySelector(".react-flow__viewport");
+  const before = viewport.style.transform;
+  const view = globalThis.jsdom.window;
+  fireEvent.mouseDown(pane, { button: 0, clientX: 200, clientY: 200, view });
+  fireEvent.mouseMove(document, { clientX: 3000, clientY: 200, view });
+  fireEvent.mouseUp(document, { clientX: 3000, clientY: 200, view });
+  expect(viewport.style.transform).not.toBe(before);
+  expect(body).toBeInTheDocument();
+  expect(body.tabIndex).toBe(0);
+});
+
+it.each([599, 600])("counts both machine roots in the notice for %i ports", (ports) => {
+  const rows = pidRows(300);
+  if (ports === 599) rows[299].endpoints[1].port = rows[0].endpoints[1].port;
+  savePerspective({ order: ["port", "pid", "process", "ip"] });
+  renderMap({ links: linksOf(rows) });
+  expect(screen.getByRole("status")).toHaveTextContent(
+    `Opening every machine at the Port level would show ${ports + 2} nodes, over the 600-node limit. Move or hide that level, or expand one machine.`,
+  );
+});
+
+it("starts with the machines collapsed when the first level is over the cap", async () => {
+  savePerspective({ order: ["pid", "process", "ip", "port"] });
+  const user = userEvent.setup();
+  render(<ProcessGraphMap machines={machines} links={linksOf(pidRows(400))} selection={null} onSelect={vi.fn()} />);
+  const notice = screen.getByRole("status");
+  const levelNotice =
+    "Opening every machine at the PID level would show 802 nodes, over the 600-node limit. Move or hide that level, or expand one machine.";
+  expect(notice).toHaveTextContent(levelNotice);
+  expect(screen.getByText("Showing 2 nodes and 1 process link")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Expand macbook.pcapng" })).toHaveAttribute("aria-expanded", "false");
+
+  // Expand all cannot open a level that is over the cap, so it keeps the view and says why.
+  await user.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByRole("status")).toBe(notice);
+  expect(notice).toHaveTextContent(levelNotice);
+  expect(screen.getByText("Showing 2 nodes and 1 process link")).toBeInTheDocument();
+
+  // One machine fits on its own.
+  await user.click(screen.getByRole("button", { name: "Expand macbook.pcapng" }));
+  expect(notice).toBeEmptyDOMElement();
+  expect(screen.getByText("Showing 402 nodes and 400 process links")).toBeInTheDocument();
+});
+
+it("refuses a single expand that would pass the cap", async () => {
+  savePerspective({ order: ["pid", "process", "ip", "port"], expanded: { "pid>process>ip>port": [JSON.stringify(["mac"])] } });
+  const user = userEvent.setup();
+  render(<ProcessGraphMap machines={machines} links={linksOf(pidRows(400))} selection={null} onSelect={vi.fn()} />);
+  const notice = screen.getByRole("status");
+  expect(notice).toBeEmptyDOMElement();
+  expect(screen.getByText("Showing 402 nodes and 400 process links")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Expand henrys-mac-mini.pcapng" }));
+  expect(screen.getByRole("status")).toBe(notice);
+  expect(notice).toHaveTextContent(
+    /^Expanding henrys-mac-mini\.pcapng would show 802 nodes, over the 600-node limit\. Collapse another branch or hide a level first\.$/,
+  );
+  expect(screen.getByRole("button", { name: "Expand henrys-mac-mini.pcapng" })).toHaveAttribute("aria-expanded", "false");
+  expect(screen.getByText("Showing 402 nodes and 400 process links")).toBeInTheDocument();
+  expect(JSON.parse(localStorage.getItem(storageKey)).expanded["pid>process>ip>port"]).toEqual([JSON.stringify(["mac"])]);
+  // Collapsing makes room again and clears the notice.
+  await user.click(screen.getByRole("button", { name: "Collapse macbook.pcapng" }));
+  expect(notice).toBeEmptyDOMElement();
+  await user.click(screen.getByRole("button", { name: "Expand henrys-mac-mini.pcapng" }));
+  expect(screen.getByText("Showing 402 nodes and 400 process links")).toBeInTheDocument();
+});
+
+it("trims a saved expansion that is over the cap", () => {
+  const rows = pidRows(100);
+  const tree = buildHierarchy(machines, linksOf(rows), LEVELS);
+  const everything = [...tree.nodes.values()].filter((node) => node.children.length).map((node) => node.id);
+  savePerspective({ expanded: { "process>ip>port>pid": everything } });
+  render(<ProcessGraphMap machines={machines} links={linksOf(rows)} selection={null} onSelect={vi.fn()} />);
+  // All 802 nodes were saved open; the busiest branches are kept, shallowest first, up to the cap.
+  expect(screen.getByText(/^Showing 600 nodes and \d+ process links$/)).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    /^Stopped expanding at the 600-node limit\. Collapse a branch or hide a level to see more\.$/,
+  );
+});
+
+it("keeps a press that moves less than the drag threshold from pinning the node", async () => {
+  // jsdom reports a zero-size map, which would auto-pan any drag; give the map a browser-like box.
+  const box = { x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 };
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({ ...box, toJSON: () => box });
+  renderMap();
+  const node = within(map()).getByText("ssh").closest(".react-flow__node");
+  const before = node.style.transform;
+  const view = globalThis.jsdom.window;
+  // Up to 3 px of movement is still a click: the node does not move.
+  fireEvent.mouseDown(node, { button: 0, clientX: 100, clientY: 100, view });
+  for (const x of [101, 102, 103]) fireEvent.mouseMove(document, { clientX: x, clientY: 100, view });
+  expect(node.style.transform).toBe(before);
+  fireEvent.mouseUp(document, { clientX: 103, clientY: 100, view });
+  // A drag that ends within the threshold of where the node started does not pin it either. React Flow
+  // starts the drag at the first move past the threshold, so the node follows the pointer from there.
+  fireEvent.mouseDown(node, { button: 0, clientX: 100, clientY: 100, view });
+  fireEvent.mouseMove(document, { clientX: 160, clientY: 140, view });
+  fireEvent.mouseMove(document, { clientX: 200, clientY: 140, view });
+  expect(node.style.transform).not.toBe(before);
+  fireEvent.mouseMove(document, { clientX: 161, clientY: 140, view });
+  fireEvent.mouseUp(document, { clientX: 161, clientY: 140, view });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(localStorage.getItem(storageKey)).toBeNull();
+});
+
+it("shows the full value of long labels", () => {
+  const long = "p".repeat(300);
+  render(
+    <ProcessGraphMap
+      machines={machines}
+      links={linksOf([sshRow(long), pythonRow])}
+      selection={null}
+      onSelect={vi.fn()}
+    />,
+  );
+  const labelled = screen.getByTitle(long);
+  const text = within(labelled).getByText((content) => content.startsWith("ppp"));
+  expect(text.textContent).toHaveLength(28);
+  expect(text.textContent.endsWith("…")).toBe(true);
+  expect(screen.getByRole("button", { name: `Expand ${long}` })).toBeInTheDocument();
+});

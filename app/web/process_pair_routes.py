@@ -39,6 +39,8 @@ class FramePair(UiModel):
 class SocketPair(UiModel):
     transport: Literal["TCP", "UDP"]
     endpoints: list[CaptureSocket]
+    left_local: Literal[0, 1] | None
+    local_basis: Literal["direction", "prominence"] | None
     matched: int
     paired: int
     examples: list[FramePair]

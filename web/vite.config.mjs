@@ -11,6 +11,7 @@ export default defineConfig({
           if (/recharts|d3-|victory-vendor/.test(id)) return "charts";
           if (/react-markdown|remark|rehype|micromark|mdast|hast|unified/.test(id)) return "report-markdown";
           if (/world-atlas|simple-maps|topojson/.test(id)) return "map-geometry";
+          if (/@xyflow/.test(id)) return "process-graph";
           return "vendor";
         },
       },

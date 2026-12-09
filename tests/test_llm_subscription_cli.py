@@ -342,7 +342,9 @@ def test_refuses_to_run_without_subscription():
         "subscription": False,
         "detail": "Claude Code is signed in with an API key or cloud-provider login, not a subscription.",
     }
+    # Resolve a fake binary so the outcome doesn't depend on a CLI installed on the test machine.
     with (
+        patch(f"{MOD}.shutil.which", _which),
         patch(f"{MOD}.cli_status", return_value=api),
         patch(f"{MOD}.subprocess.run") as run,
         pytest.raises(SubscriptionCliError) as exc,
@@ -352,6 +354,7 @@ def test_refuses_to_run_without_subscription():
     run.assert_not_called()
     out = {**_ready("codex"), "logged_in": False, "subscription": False, "detail": "Codex is not signed in."}
     with (
+        patch(f"{MOD}.shutil.which", _which),
         patch(f"{MOD}.cli_status", return_value=out),
         patch(f"{MOD}.subprocess.run") as run,
         pytest.raises(SubscriptionCliError) as exc,

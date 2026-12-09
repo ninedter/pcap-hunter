@@ -126,6 +126,126 @@ def test_result_rejects_invalid_nested_flow_samples(tmp_path, field, invalid):
     assert fields["warnings"] == ["parser_invalid_rows_dropped:1"]
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "kept"),
+    [
+        ("first_ts", -1e18, False),
+        ("first_ts", -62135596800.5, False),  # before 0001-01-01T00:00:00Z
+        ("last_ts", 253402300800.0, False),  # 10000-01-01T00:00:00Z
+        ("pkt_times", [1e18], False),
+        ("evidence", [{"source": "zeek.conn", "uid": "C1", "t0": 1e18, "t1": 1e18}], False),
+        ("first_ts", -62135596800.0, True),
+        ("first_ts", 0, True),
+        ("pkt_times", [-0.5], True),  # a signed capture clock can predate 1970
+        ("last_ts", 253402300799.99997, True),  # the last float before year 10000
+        ("evidence", [{"source": "zeek.conn", "uid": "C1", "t0": 1700000000.125, "t1": None}], True),
+    ],
+)
+def test_flow_timestamps_must_fall_within_calendar_dates(tmp_path, field, value, kept):
+    flow = _flow(0) | {field: value}
+    _publish_result(
+        tmp_path, PipelineResult(features={"flows": [flow, _flow(1)]}), Ja3Evidence([], {}, "not_run"), None
+    )
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["features"]["flows"] == ([flow] if kept else []) + [_flow(1)]
+    assert fields["warnings"] == ([] if kept else ["parser_invalid_rows_dropped:1"])
+
+
+def test_detector_timestamps_outside_calendar_dates_drop_only_their_rows(tmp_path):
+    from app.pipeline.beacon import rank_beaconing
+    from app.pipeline.carve import CarveAccumulator
+    from app.pipeline.dns_analysis import analyze_dns
+    from app.pipeline.zeek_notice import analyze_notices
+
+    src, dst = "192.0.2.10", "198.51.100.20"
+    notice = analyze_notices(
+        pd.DataFrame(
+            [{"ts": 1_700_000_000.0, "uid": "C1", "id.orig_h": src, "id.resp_h": dst, "note": "Scan::Port_Scan"}]
+        )
+    )
+    finding = notice["findings"][0]
+    notice["findings"].append(finding | {"dst": "198.51.100.21", "ts": -1e18})
+    dns = analyze_dns(
+        {"dns.log": pd.DataFrame([{"ts": 1, "query": "kx9qwv8z3jy2x7v5qw4k.com", "id.orig_h": src, "id.resp_h": dst}])}
+    )
+    dga = dns["dga_detections"][0]
+    dns["dga_detections"].append(dga | {"domain": "zq8v7x6w5k4j3h2g1f.com", "last_seen": 1e18})
+    flow = _flow(0) | {"count": 20, "pkt_times": [1_700_000_000.0 + i * 60 for i in range(20)], "pkt_lens": [104] * 20}
+    beacon = json.loads(rank_beaconing([flow]).to_json(orient="records"))[0]
+    carver = CarveAccumulator(str(tmp_path))
+    carver.consume_line(f"1700000000.25\t0\ttext/plain\t3\t616263\t{src}\t{dst}\n")
+    carved = carver.results[0]
+    result = PipelineResult(
+        dns_analysis=dns,
+        notice_analysis=notice,
+        beacon_df_records=[beacon, beacon | {"dst": "198.51.100.21", "first_ts": -1e12}],
+        carved_items=[carved, carved | {"sha256": "f" * 64, "time": "-99999999999.5"}],
+    )
+    _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["warnings"] == ["parser_invalid_rows_dropped:4"]
+    assert fields["notice_analysis"]["findings"] == [finding]
+    assert fields["dns_analysis"]["dga_detections"] == [dga]
+    assert fields["beacon_df_records"] == [beacon]
+    assert fields["carved_items"] == [{key: value for key, value in carved.items() if key != "path"}]
+
+
+@pytest.mark.parametrize(
+    ("time", "kept"),
+    [
+        ("253402300799.999999", True),  # the last microsecond of year 9999; a float would round it up
+        ("253402300800", False),
+        ("253402300800.000000", False),  # the first instant of year 10000
+        ("-62135596800", True),  # 0001-01-01T00:00:00Z
+        ("-62135596800.000001", False),
+        ("-1.5", True),
+    ],
+)
+def test_text_epochs_are_compared_exactly_at_the_calendar_limits(tmp_path, time, kept):
+    from app.pipeline.carve import CarveAccumulator
+
+    carver = CarveAccumulator(str(tmp_path))
+    carver.consume_line("1700000000.25\t0\ttext/plain\t3\t616263\t192.0.2.10\t198.51.100.20\n")
+    carved = {key: value for key, value in carver.results[0].items() if key != "path"}
+    edge = carved | {"sha256": "f" * 64, "time": time}
+    result = PipelineResult(carved_items=[carved, edge])
+    _publish_result(tmp_path, result, Ja3Evidence([], {}, "not_run"), None)
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["carved_items"] == [carved] + ([edge] if kept else [])
+    assert fields["warnings"] == ([] if kept else ["parser_invalid_rows_dropped:1"])
+
+
+@pytest.mark.skipif(not shutil.which("tshark"), reason="requires TShark")
+def test_capture_with_a_negative_interface_offset_keeps_its_flow(tmp_path):
+    import struct
+    from pathlib import Path
+
+    from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+    capture = Path(__file__).parent / "fixtures" / "worker-http.pcap"
+    raw = capture.read_bytes()
+    _, _, length, wire = struct.unpack_from("<IIII", raw, 24)
+    packet = raw[40 : 40 + length]
+
+    def block(kind, body):
+        size = len(body) + 12
+        return struct.pack("<II", kind, size) + body + struct.pack("<I", size)
+
+    section = block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    # if_tsoffset (option 14) of -2 seconds; the packet itself is stamped +1 second.
+    interface = block(1, struct.pack("<HHIHHqHH", 1, 0, 65535, 14, 8, -2, 0, 0))
+    enhanced = block(6, struct.pack("<IIIII", 0, 0, 1_000_000, length, wire) + packet + bytes(-length % 4))
+    pcapng = tmp_path / "offset.pcapng"
+    pcapng.write_bytes(section + interface + enhanced)
+
+    features = parse_pcap_pyshark(str(pcapng), None, None, None)
+    assert len(features["flows"]) == 1 and features["flows"][0]["first_ts"] == -1
+    _publish_result(tmp_path, PipelineResult(features=features, packet_count=1), Ja3Evidence([], {}, "not_run"), None)
+    fields, _, _ = capture_transfer.decode_result((tmp_path / "result.json").read_bytes())
+    assert fields["features"]["flows"] == features["flows"]
+    assert fields["warnings"] == []
+
+
 def test_transfer_keeps_more_than_2000_extracted_file_hashes(tmp_path):
     from app.pipeline.zeek_files import extract_file_hashes
     from app.services.capture_job import _collect_parser_result

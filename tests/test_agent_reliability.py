@@ -1,12 +1,16 @@
 """Broker deadlines, launcher failure handling, trusted provenance and cancellation bookkeeping."""
 
+import dataclasses
+import errno
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -372,6 +376,124 @@ def test_broker_applies_production_text_limit_to_individual_worker_rows(broker, 
     assert "parser_invalid_rows_dropped:1" in saved.session_artifacts["pipeline_warnings"]
 
 
+def _detector_rows(section):
+    """Real producer output for the two detectors that index rows by key."""
+    import pandas as pd
+
+    from app.pipeline.http_analysis import analyze_http
+    from app.pipeline.zeek_notice import analyze_notices
+
+    endpoints = {"id.orig_h": "192.0.2.10", "id.resp_h": "198.51.100.20"}
+    if section == "notice_analysis":
+        notice = {"ts": 1_700_000_000.0, "uid": "CScan1", "note": "Scan::Port_Scan", "msg": "port scan"}
+        result = analyze_notices(pd.DataFrame([notice | endpoints]))
+        return result, "findings", "notice"
+    posts = [
+        {
+            "ts": 1_700_000_100.0 + index * 60,
+            "uid": f"CPost{index}",
+            "method": "POST",
+            "host": "updates.service.test",
+            "uri": "/gate",
+            "user_agent": "Mozilla/5.0 (compatible; SyntheticBrowser/1.0)",
+        }
+        | endpoints
+        for index in range(8)
+    ]
+    return analyze_http(pd.DataFrame(posts)), "periodic_posts", "http"
+
+
+@pytest.mark.parametrize(
+    ("section", "crafted"),
+    [
+        ("notice_analysis", {"drop": "msg"}),
+        ("notice_analysis", {"drop": "ts"}),
+        ("notice_analysis", {"drop": "uid"}),
+        ("notice_analysis", {"drop": "src"}),
+        ("notice_analysis", {"severity": "info"}),  # a finding severity the finding contract rejects
+        ("http_analysis", {"drop": "host"}),
+        ("http_analysis", {"drop": "uri"}),
+    ],
+)
+def test_rows_missing_detector_keys_are_dropped_before_detection(broker, section, crafted):
+    repo, root, source, job = broker
+    analysis, bucket, detector = _detector_rows(section)
+    valid = analysis[bucket][0]
+    bad = {key: value for key, value in valid.items() if key != crafted.get("drop")}
+    bad.update({key: value for key, value in crafted.items() if key != "drop"})
+    bad["dst"] = "198.51.100.99"  # a separate observation, so only its own row is at stake
+    analysis[bucket].append(bad)
+    success(root, source, job.id, result={"packet_count": 1, "features": {}, section: analysis})
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    warnings = saved.session_artifacts["pipeline_warnings"]
+    assert "parser_invalid_rows_dropped:1" in warnings
+    assert not [warning for warning in warnings if warning.startswith("detector_failed")]
+    assert saved.features[section][bucket] == [valid]
+    found = [finding for finding in saved.findings if finding.detector == detector]
+    assert len(found) == 1 and found[0].entities["ips"] == ["192.0.2.10", "198.51.100.20"]
+
+
+@pytest.mark.parametrize("field,value", [("first_ts", -1e18), ("last_ts", 253402300800.0), ("pkt_times", [1e18])])
+def test_out_of_range_flow_time_is_dropped_instead_of_failing_the_job(broker, field, value):
+    repo, root, source, job = broker
+    flow = {
+        "src": "192.0.2.10",
+        "dst": "198.51.100.20",
+        "sport": "49152",
+        "dport": "443",
+        "proto": "tls",
+        "transport": "tcp",
+        "count": 1,
+        "bytes": 104,
+        "first_ts": 1_700_000_000.125,
+        "last_ts": 1_700_000_000.125,
+        "pkt_times": [1_700_000_000.125],
+        "pkt_lens": [104],
+    }
+    hostile = flow | {"src": "192.0.2.11", field: value}
+    success(root, source, job.id, result={"packet_count": 2, "features": {"flows": [flow, hostile]}})
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    assert saved.features["flows"] == [flow]
+    assert "parser_invalid_rows_dropped:1" in saved.session_artifacts["pipeline_warnings"]
+    assert saved.capture_metrics["first_seen"] == "2023-11-14T22:13:20.125000+00:00"
+
+
+def test_capture_times_at_the_calendar_limits_reach_saved_evidence(broker):
+    from app.pipeline.carve import CarveAccumulator
+
+    repo, root, source, job = broker
+    flow = {
+        "src": "192.0.2.10",
+        "dst": "198.51.100.20",
+        "sport": "49152",
+        "dport": "443",
+        "proto": "tls",
+        "transport": "tcp",
+        "count": 1,  # The fixture capture is tiny, which bounds the packets a result may claim.
+        "bytes": 104,
+        "first_ts": -62135596800.0,  # 0001-01-01T00:00:00Z
+        "last_ts": 253402300799.99997,  # the last float before year 10000
+        "pkt_times": [-1.0],
+        "pkt_lens": [104],
+    }
+    carver = CarveAccumulator(str(root))
+    carver.consume_line("253402300799.999999\t0\ttext/plain\t3\t616263\t192.0.2.10\t198.51.100.20\n")
+    carve = carver.results[0]
+    result = {"packet_count": 1, "features": {"flows": [flow]}, "carved_items": [carve]}
+    success(root, source, job.id, result=result)
+    collect(repo)
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert saved.features["flows"] == [flow]
+    assert saved.session_artifacts["carved"] == [{k: v for k, v in carve.items() if k != "path"}]
+    assert saved.capture_metrics["first_seen"] == "0001-01-01T00:00:00+00:00"
+    assert saved.capture_metrics["last_seen"].startswith("9999-12-31T23:59:59.99")
+
+
 def test_broker_recomputes_mapping_without_trusting_worker_claims(broker):
     repo, root, source, job = broker
     success(root, source, job.id, result={"features": {}, "attack_mapping": 1, "mitre_techniques": {"x": 1}})
@@ -475,11 +597,11 @@ def test_broker_finishes_later_result_after_one_fails(broker, monkeypatch, error
     save = repo.save_analysis
     order = []
 
-    def save_one(analysis):
+    def save_one(analysis, **kwargs):
         order.append(analysis.id)
         if analysis.id == job.id + "_analysis":
             raise error
-        return save(analysis)
+        return save(analysis, **kwargs)
 
     glob = Path.glob
     monkeypatch.setattr(Path, "glob", lambda path, pattern: iter(sorted(glob(path, pattern))))
@@ -503,9 +625,6 @@ def test_broker_bounds_retries_and_skips_result_reads_during_backoff(broker, mon
         if name == job.id + ".json":
             reads.append(name)
         return read(name, maximum)
-
-    def locked(analysis):
-        raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(spool, "read_output", read_counted)
     monkeypatch.setattr(repo, "save_analysis", locked)
@@ -538,12 +657,9 @@ def test_broker_retries_only_the_terminal_write_after_sqlite_budget_is_spent(bro
             reads.append(name)
         return read(name, maximum)
 
-    def unavailable(*args):
-        raise sqlite3.OperationalError("database is locked")
-
     monkeypatch.setattr(spool, "read_output", track)
-    monkeypatch.setattr(repo, "save_analysis", unavailable)
-    monkeypatch.setattr(spool, "fail_active", unavailable)
+    monkeypatch.setattr(repo, "save_analysis", locked)
+    monkeypatch.setattr(spool, "fail_active", locked)
     for offset in (0, 30, 60, 90):
         collect(repo, now + offset)
     assert repo.get_job(job.id).status in spool.ACTIVE and len(reads) == 3
@@ -551,6 +667,755 @@ def test_broker_retries_only_the_terminal_write_after_sqlite_budget_is_spent(bro
     collect(repo, now + 120)
     assert repo.get_job(job.id).error_code == "evidence_persistence_failed" and len(reads) == 3
     assert not (root / "inbox" / job.id).exists()
+
+
+def locked(*args, **kwargs):
+    """What a SQLite write raises once its busy timeout expires."""
+    raise sqlite3.OperationalError("database is locked")
+
+
+@pytest.mark.parametrize("after_restart", ["intact", "capture_unavailable", "result_moved"])
+def test_refused_completion_saves_nothing_so_no_failure_sits_beside_saved_evidence(broker, monkeypatch, after_restart):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    save, analysis_id = repo.save_analysis, job.id + "_analysis"
+    saves = []
+
+    def track(analysis, **kwargs):
+        saves.append(analysis.id)
+        return save(analysis, **kwargs)
+
+    monkeypatch.setattr(repo, "save_analysis", track)
+    now = time.time()
+    with monkeypatch.context() as inner:
+        inner.setattr(repo, "_finish_job", locked)  # The job's done state is written inside the save.
+        collect(repo, now)
+    # The analysis and the job's completion share one transaction, so neither landed.
+    assert saves == [analysis_id] and count(repo, "SELECT count(*) FROM analyses") == 0
+    assert repo.get_job(job.id).status == JobStatus.QUEUED
+    monkeypatch.setattr(spool, "_collection_retries", {})  # A fresh broker process remembers nothing.
+    later = now
+    if after_restart == "capture_unavailable":
+        source.rename(source.with_suffix(".unavailable"))
+        collect(repo, later)  # The capture may be on a briefly unavailable volume: the result waits.
+        assert repo.get_job(job.id).status == JobStatus.QUEUED
+        later = now + spool.MAX_ACTIVE_SECONDS + 60
+    elif after_restart == "result_moved":
+        (root / "results" / (job.id + ".json")).rename(root / "results" / "moved")
+        later = now + spool.MAX_ACTIVE_SECONDS + 10
+        collect(repo, later)
+        later += spool.DEADLINE_CONFIRM_SECONDS + 1
+    collect(repo, later)
+    finished = repo.get_job(job.id)
+    if after_restart == "intact":
+        assert finished.status == JobStatus.DONE and finished.error_code is None
+        assert json.loads(finished.result_json)["analysis_id"] == analysis_id
+        assert count(repo, "SELECT count(*) FROM analyses WHERE id=?", analysis_id) == 1
+    else:
+        # The job can still fail, but never beside saved evidence.
+        assert finished.status == JobStatus.FAILED
+        assert count(repo, "SELECT count(*) FROM analyses") == 0
+        if after_restart == "capture_unavailable":
+            assert finished.error_code == spool.RESULT_UNREADABLE
+
+
+@pytest.mark.parametrize("after_restart", ["intact", "capture_unavailable", "result_moved"])
+def test_saved_analysis_completes_its_job_before_dispatch_or_deadline(broker, monkeypatch, after_restart):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    save, analysis_id = repo.save_analysis, job.id + "_analysis"
+
+    def save_then_crash(analysis, **kwargs):
+        save(analysis)  # Older brokers committed the analysis on its own ...
+        raise SystemExit("restart")  # ... and could stop before the job's completion write.
+
+    now = time.time()
+    with monkeypatch.context() as inner:
+        inner.setattr(repo, "save_analysis", save_then_crash)
+        with pytest.raises(SystemExit, match="restart"):
+            collect(repo, now)
+    assert repo.get_analysis(analysis_id) is not None and repo.get_job(job.id).status == JobStatus.QUEUED
+    monkeypatch.setattr(spool, "_collection_retries", {})  # A fresh broker process remembers nothing.
+    saves = []
+    monkeypatch.setattr(repo, "save_analysis", lambda analysis, **kwargs: saves.append(analysis.id))
+    later = now
+    if after_restart == "capture_unavailable":
+        source.rename(source.with_suffix(".unavailable"))
+    elif after_restart == "result_moved":
+        (root / "results" / (job.id + ".json")).rename(root / "results" / "moved")
+        later = now + spool.MAX_ACTIVE_SECONDS + 10
+        collect(repo, later)
+        later += spool.DEADLINE_CONFIRM_SECONDS + 1
+    collect(repo, later)
+    finished = repo.get_job(job.id)
+    assert finished.status == JobStatus.DONE and finished.error_code is None
+    receipt = json.loads(finished.result_json)
+    assert receipt["analysis_id"] == analysis_id and receipt["case_id"] == job.case_id and receipt["evidence_saved"]
+    # The stored analysis is the receipt: nothing is read or saved again.
+    assert saves == [] and count(repo, "SELECT count(*) FROM analyses WHERE id=?", analysis_id) == 1
+    assert not (root / "inbox" / job.id).exists()
+
+
+def test_job_closed_during_collection_keeps_its_decision_and_no_analysis(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    extract = repo.extract_iocs
+
+    def other_verdict_first(analysis):
+        # Another broker records its own terminal verdict on this result while this one finalizes it.
+        assert spool.fail_active(repo, job.id, "evidence_persistence_failed")
+        return extract(analysis)
+
+    monkeypatch.setattr(repo, "extract_iocs", other_verdict_first)
+    collect(repo)
+    closed = repo.get_job(job.id)
+    assert closed.status == JobStatus.FAILED and closed.error_code == "evidence_persistence_failed"
+    assert count(repo, "SELECT count(*) FROM analyses") == 0
+
+
+def test_deadline_never_fails_a_job_whose_result_is_published(broker):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    assert not spool.fail_active(repo, job.id, spool.DEADLINE_EXCEEDED)
+    assert not spool.fail_active(repo, job.id, spool.INPUT_UNAVAILABLE)
+    assert repo.get_job(job.id).status == JobStatus.QUEUED
+    # A verdict on the result itself still closes the job.
+    assert spool.fail_active(repo, job.id, "worker_result_invalid")
+
+
+def queued(repo, source, job_id=JOB_B, case_id="0123456789ab"):
+    """Persist an agent job the broker has not staged yet, as the submission route does."""
+    job = Job(
+        id=job_id,
+        case_id=case_id,
+        pcap_path=str(source),
+        options_json=json.dumps(OPTIONS),
+        kind=JobKind.AGENT_ANALYSIS,
+    )
+    repo.create_job(job)
+    return job
+
+
+def test_locked_dispatch_stays_queued_while_published_results_finish(broker, monkeypatch):
+    repo, root, source, finished = broker
+    waiting = queued(repo, source)
+    inbox = root / "inbox" / waiting.id
+    inbox.mkdir()  # An earlier pass created the inbox and stopped before publishing the request.
+    success(root, source, finished.id)
+    fence, stage = spool._dispatchable, spool.dispatch
+    staged = []
+
+    @contextmanager
+    def busy(repo_, job):
+        if job.id == waiting.id:
+            # What BEGIN IMMEDIATE raises once SQLite's busy timeout expires.
+            raise sqlite3.OperationalError("database is locked")
+        with fence(repo_, job) as active:
+            yield active
+
+    def tracked(job, repo_):
+        staged.append(job.id)
+        return stage(job, repo_)
+
+    monkeypatch.setattr(spool, "_dispatchable", busy)
+    monkeypatch.setattr(spool, "dispatch", tracked)
+    collect(repo)
+    assert repo.get_job(finished.id).status == JobStatus.DONE
+    assert repo.get_analysis(finished.id + "_analysis").packet_count == 1
+    assert staged == [waiting.id]  # A job with a published output is never dispatched again.
+    held = repo.get_job(waiting.id)
+    assert held.status == JobStatus.QUEUED and held.error_code is None
+    assert inbox.is_dir() and list(inbox.iterdir()) == []
+    monkeypatch.setattr(spool, "_dispatchable", fence)
+    collect(repo)
+    assert (inbox / "capture.pcap").read_bytes() == PCAP
+    assert json.loads((inbox / "request.json").read_text())["job_id"] == waiting.id
+    assert repo.get_job(waiting.id).status == JobStatus.QUEUED
+
+
+@pytest.mark.parametrize("fault", ["request_disk_full", "fence_corrupt"])
+def test_dispatch_failure_fails_only_its_job_after_the_fence_rolls_back(broker, monkeypatch, fault):
+    repo, root, source, finished = broker
+    waiting = queued(repo, source)
+    success(root, source, finished.id)
+    if fault == "request_disk_full":
+        publish = spool.atomic_json
+
+        def full(path, payload):
+            if path.name == "request.json":
+                raise OSError(errno.ENOSPC, "No space left on device")  # inside the publication fence
+            return publish(path, payload)
+
+        monkeypatch.setattr(spool, "atomic_json", full)
+    else:
+        fence = spool._dispatchable
+
+        @contextmanager
+        def corrupt(repo_, job):
+            if job.id == waiting.id:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            with fence(repo_, job) as active:
+                yield active
+
+        monkeypatch.setattr(spool, "_dispatchable", corrupt)
+    # The failure is settled under its own write fence. A dispatch fence this thread left open
+    # would still hold the write lock, so that fence would time out and leave the job queued.
+    monkeypatch.setattr(spool, "STATUS_WRITE_BUSY_MS", 0)
+    collect(repo)
+    failed = repo.get_job(waiting.id)
+    assert failed.status == JobStatus.FAILED and failed.error_code == "worker_input_unavailable"
+    assert not (root / "inbox" / waiting.id).exists() and source.is_file()
+    assert repo.get_job(finished.id).status == JobStatus.DONE
+
+
+def test_dispatch_racing_case_deletion_skips_the_deleted_job(broker, monkeypatch, caplog):
+    repo, root, source, finished = broker
+    repo.create_case(Case(id="fedcba987654", title="Deleted during dispatch"))
+    waiting = queued(repo, source, case_id="fedcba987654")
+    success(root, source, finished.id)
+    copy = shutil.copyfile
+
+    def delete_case_then_copy(source_path, destination, *args, **kwargs):
+        if Path(destination).parent.name == waiting.id:
+            # The analyst deletes the case while the broker copies the capture outside its fence.
+            assert repo.delete_idle_case(waiting.case_id, retire_inputs=spool.quarantine_inputs)
+        return copy(source_path, destination, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copyfile", delete_case_then_copy)
+    collect(repo)
+    assert repo.get_job(waiting.id) is None and repo.get_case(waiting.case_id) is None
+    assert not (root / "inbox" / waiting.id).exists()
+    assert repo.get_job(finished.id).status == JobStatus.DONE
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_refused_dispatch_failure_write_is_retried_without_restaging(broker, monkeypatch):
+    repo, root, source, _ = broker
+    waiting = queued(repo, source)
+    stage, fence = spool.dispatch, spool._staging_fence
+    staged = []
+
+    def unstageable(job, repo_):
+        if job.id != waiting.id:
+            return stage(job, repo_)
+        staged.append(job.id)
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(spool, "dispatch", unstageable)
+    monkeypatch.setattr(spool, "_staging_fence", locked)
+    now = time.time()
+    collect(repo, now)
+    assert repo.get_job(waiting.id).status == JobStatus.QUEUED
+    monkeypatch.setattr(spool, "_staging_fence", fence)
+    collect(repo, now + 1)  # still backing off: neither the write nor another dispatch runs
+    assert repo.get_job(waiting.id).status == JobStatus.QUEUED
+    collect(repo, now + spool._COLLECTION_BACKOFF_SECONDS + 1)
+    assert repo.get_job(waiting.id).error_code == "worker_input_unavailable"
+    assert staged == [waiting.id]
+    assert not (root / "inbox" / waiting.id).exists()
+
+
+@pytest.mark.parametrize("cause", ["concurrent_publisher", "post_publication_cleanup"])
+def test_staging_error_never_fails_or_removes_a_published_request(broker, monkeypatch, cause):
+    repo, root, source, finished = broker
+    waiting = queued(repo, source)
+    success(root, source, finished.id)
+    inbox = root / "inbox" / waiting.id
+    if cause == "concurrent_publisher":
+        copy = shutil.copyfile
+
+        def lose_to_the_submission_route(*args, **kwargs):
+            with monkeypatch.context() as inner:
+                inner.setattr(shutil, "copyfile", copy)
+                dispatch(waiting, repo)  # The request handler publishes while the broker still copies.
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(shutil, "copyfile", lose_to_the_submission_route)
+    else:
+        unlink = Path.unlink
+
+        def failed_cleanup(path, *args, **kwargs):
+            if path.parent == inbox and path.name.startswith(".capture-") and (inbox / "request.json").is_file():
+                raise OSError(errno.EIO, "Input/output error")  # after the rename published the request
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", failed_cleanup)
+    collect(repo)
+    held = repo.get_job(waiting.id)
+    assert held.status == JobStatus.QUEUED and held.error_code is None
+    assert (inbox / "capture.pcap").read_bytes() == PCAP
+    assert json.loads((inbox / "request.json").read_text())["job_id"] == waiting.id
+    assert repo.get_job(finished.id).status == JobStatus.DONE
+
+
+def test_refused_staging_failure_write_never_overrides_a_later_publication_or_result(broker, monkeypatch):
+    repo, root, source, _ = broker
+    waiting = queued(repo, source)
+    writers = []
+
+    def full_while_locked(*args, **kwargs):
+        writer = sqlite3.connect(repo._db_path)
+        writer.execute("BEGIN IMMEDIATE")  # Another writer holds SQLite while the failure is recorded.
+        writers.append(writer)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(spool, "STATUS_WRITE_BUSY_MS", 50)
+    now = time.time()
+    with monkeypatch.context() as inner:
+        inner.setattr(shutil, "copyfile", full_while_locked)
+        try:
+            collect(repo, now)
+        finally:
+            for writer in writers:
+                writer.close()
+    assert writers and repo.get_job(waiting.id).status == JobStatus.QUEUED
+    dispatch(waiting, repo)  # The submission route's retry publishes the request meanwhile.
+    collect(repo, now + spool._COLLECTION_BACKOFF_SECONDS + 1)
+    held = repo.get_job(waiting.id)
+    assert held.status == JobStatus.QUEUED and held.error_code is None
+    assert (root / "inbox" / waiting.id / "request.json").is_file()
+    success(root, source, waiting.id)  # The launcher answers the published request.
+    collect(repo, now + 2 * spool._COLLECTION_BACKOFF_SECONDS + 2)
+    assert repo.get_job(waiting.id).status == JobStatus.DONE
+    assert repo.get_analysis(waiting.id + "_analysis") is not None
+
+
+def test_unreadable_job_after_a_staging_error_stays_for_the_next_pass(broker, monkeypatch):
+    repo, root, source, finished = broker
+    waiting = queued(repo, source)
+    success(root, source, finished.id)
+    stage, get, fence = spool.dispatch, repo.get_job, spool._staging_fence
+
+    def unreadable(job_id):
+        if job_id == waiting.id:
+            raise sqlite3.DatabaseError("cannot read job page")
+        return get(job_id)
+
+    @contextmanager
+    def unreadable_fence(repo_, job_id):
+        if job_id == waiting.id:
+            raise sqlite3.DatabaseError("cannot read job page")
+        with fence(repo_, job_id) as conn:
+            yield conn
+
+    def staging(job, repo_):
+        if job.id != waiting.id:
+            return stage(job, repo_)
+        # The staging operation fails, and so does every later read of this job's row.
+        monkeypatch.setattr(repo, "get_job", unreadable)
+        monkeypatch.setattr(spool, "_staging_fence", unreadable_fence)
+        raise sqlite3.DatabaseError("cannot read job page")
+
+    monkeypatch.setattr(spool, "dispatch", staging)
+    now = time.time()
+    collect(repo, now)
+    assert get(finished.id).status == JobStatus.DONE
+    assert get(waiting.id).status == JobStatus.QUEUED
+    monkeypatch.setattr(repo, "get_job", get)
+    monkeypatch.setattr(spool, "_staging_fence", fence)
+    collect(repo, now + spool._COLLECTION_BACKOFF_SECONDS + 1)
+    assert get(waiting.id).error_code == "worker_input_unavailable"
+
+
+def test_indeterminate_request_lookup_keeps_a_published_job(broker, monkeypatch):
+    repo, root, source, sibling = broker
+    waiting = queued(repo, source)
+    success(root, source, sibling.id)
+    inbox = root / "inbox" / waiting.id
+    request = inbox / "request.json"
+    copy, lstat, faults = shutil.copyfile, os.lstat, []
+
+    def lose_then_lose_metadata(*args, **kwargs):
+        with monkeypatch.context() as inner:
+            inner.setattr(shutil, "copyfile", copy)
+            dispatch(waiting, repo)  # The submission route publishes while the broker still copies.
+
+        def unreadable(path, *args, **kwargs):
+            if Path(path) == request and not faults:
+                faults.append(path)
+                raise OSError(errno.EIO, "Input/output error")  # The settlement's lookup cannot tell.
+            return lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", unreadable)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(shutil, "copyfile", lose_then_lose_metadata)
+    now = time.time()
+    collect(repo, now)
+    assert faults and repo.get_job(waiting.id).status == JobStatus.QUEUED
+    assert (inbox / "capture.pcap").read_bytes() == PCAP and request.is_file()
+    assert repo.get_job(sibling.id).status == JobStatus.DONE
+    collect(repo, now + spool._COLLECTION_BACKOFF_SECONDS + 1)  # The lookup works again: still published.
+    held = repo.get_job(waiting.id)
+    assert held.status == JobStatus.QUEUED and held.error_code is None and request.is_file()
+
+
+def test_result_published_during_a_failed_restage_goes_to_the_collector(broker, monkeypatch):
+    repo, root, source, sibling = broker
+    waiting = queued(repo, source)
+    success(root, source, sibling.id)
+    dispatch(waiting, repo)
+    inbox = root / "inbox" / waiting.id
+    inbox.rename(root / "moved-inbox")  # The published inbox disappears, so the broker stages it again.
+
+    def answered_while_copying(*args, **kwargs):
+        success(root, source, waiting.id)  # The launcher had already run the request it read.
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(shutil, "copyfile", answered_while_copying)
+    collect(repo)
+    finished = repo.get_job(waiting.id)
+    assert finished.status == JobStatus.DONE and finished.error_code is None
+    assert count(repo, "SELECT count(*) FROM analyses WHERE id=?", waiting.id + "_analysis") == 1
+    assert repo.get_job(sibling.id).status == JobStatus.DONE
+
+
+def test_result_published_at_the_deadline_goes_to_the_collector(broker, monkeypatch):
+    repo, root, source, job = broker
+    later = time.time() + 2 * spool.MAX_ACTIVE_SECONDS
+    collect(repo, later)  # The first pass sees the deadline expired.
+    close, decisions = spool.fail_active, []
+
+    def published_before_the_write(repo_, job_id, reason, **kwargs):
+        # The launcher publishes after the broker's own check and before the failure write.
+        success(root, source, job_id)
+        decisions.append(close(repo_, job_id, reason, **kwargs))
+        return decisions[-1]
+
+    monkeypatch.setattr(spool, "fail_active", published_before_the_write)
+    collect(repo, later + spool.DEADLINE_CONFIRM_SECONDS + 1)
+    assert decisions == [False]
+    finished = repo.get_job(job.id)
+    assert finished.status == JobStatus.DONE and finished.error_code is None
+    assert count(repo, "SELECT count(*) FROM analyses WHERE id=?", job.id + "_analysis") == 1
+
+
+def test_older_broker_save_is_completed_without_a_second_snapshot(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    save, analysis_id = repo.save_analysis, job.id + "_analysis"
+    older = []
+
+    def older_broker_commits_first(analysis, **kwargs):
+        # Another broker, of the previous version, saves this result after our enumeration.
+        save(dataclasses.replace(analysis, analyzed_at=analysis.analyzed_at - timedelta(seconds=5)))
+        older.append(
+            (
+                repo.get_analysis(analysis_id).analyzed_at,
+                count(repo, "SELECT count(*) FROM evidence_snapshots WHERE analysis_id=?", analysis_id),
+                count(repo, "SELECT count(*) FROM evidence_records WHERE analysis_id=?", analysis_id),
+            )
+        )
+        return save(analysis, **kwargs)
+
+    monkeypatch.setattr(repo, "save_analysis", older_broker_commits_first)
+    collect(repo)
+    stamp, snapshots, records = older[0]
+    assert snapshots == 1 and records > 0
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    # The existing analysis is the receipt: no UPSERT, no second snapshot, the same evidence.
+    assert repo.get_analysis(analysis_id).analyzed_at == stamp
+    assert count(repo, "SELECT count(*) FROM evidence_snapshots WHERE analysis_id=?", analysis_id) == 1
+    assert count(repo, "SELECT count(*) FROM evidence_records WHERE analysis_id=?", analysis_id) == records
+
+
+@pytest.mark.parametrize("mismatch", ["analysis_id", "case", "receipt", "job_kind"])
+def test_completion_must_name_the_agent_job_its_analysis_belongs_to(broker, mismatch):
+    repo, root, source, job = broker
+    analysis = Analysis(id=job.id + "_analysis", case_id=job.case_id, pcap_path=str(source))
+    receipt = spool.completion_receipt(job.id, job.case_id)
+    if mismatch == "analysis_id":
+        analysis.id = "different_analysis"
+    elif mismatch == "case":
+        repo.create_case(Case(id="fedcba987654", title="Other"))
+        analysis.case_id = "fedcba987654"
+    elif mismatch == "receipt":
+        receipt = spool.completion_receipt(JOB_B, job.case_id)
+    else:
+        with closing(repo._get_conn()) as conn:
+            conn.execute("UPDATE jobs SET kind='analysis' WHERE id=?", (job.id,))
+            conn.commit()
+    with pytest.raises(ValueError, match="does not match"):
+        repo.save_analysis(analysis, complete_job=(job.id, receipt))
+    assert repo.get_job(job.id).status == JobStatus.QUEUED
+    assert count(repo, "SELECT count(*) FROM analyses") == 0
+
+
+@pytest.mark.parametrize("step", ["retire_case_inputs", "_recover_quarantine", "reap_inputs"])
+def test_persistent_cleanup_error_never_escapes_a_pass_and_warns_once(broker, monkeypatch, caplog, step):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    inbox = root / "inbox"
+    # Reaped in sorted order: an interrupted discard, an interrupted case deletion, an orphan inbox.
+    leftover = inbox / (".discard-" + JOB_B + "-" + "1" * 32)
+    leftover.mkdir()
+    (inbox / (".retire-" + JOB_B + "-" + "2" * 32)).mkdir()
+    orphan = inbox / "j_000000000000000c"
+    orphan.mkdir()
+    monkeypatch.setattr(spool, step, locked)
+    now = time.time()
+    for offset in (0, 2, 4):
+        collect(repo, now + offset)
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    # Only the failing step is skipped; the rest of the reaper still runs on every pass.
+    assert leftover.exists() == orphan.exists() == (step == "reap_inputs")
+    warnings = [r for r in caplog.records if r.name == spool.__name__ and r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "database is locked" in warnings[0].getMessage()
+
+
+def test_cold_start_lock_defers_the_backfill_and_still_collects(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    legacy = queued(repo, source)
+    with closing(repo._get_conn()) as conn:
+        conn.execute("UPDATE jobs SET status='cancelled', finished_at=NULL WHERE id=?", (legacy.id,))
+        conn.commit()
+    connect = repo._get_conn
+
+    def impatient():
+        conn = connect()
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+
+    monkeypatch.setattr(repo, "_get_conn", impatient)
+    now = time.time()
+    with closing(connect()) as writer:
+        writer.execute("BEGIN IMMEDIATE")  # Another process holds the write lock as the broker starts.
+        collect(repo, now)
+        assert repo.get_job(job.id).status == JobStatus.QUEUED
+    assert repo.get_job(legacy.id).finished_at is None
+    collect(repo, now + 60)
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    assert repo.get_job(legacy.id).finished_at is not None  # The deferred backfill ran once the lock cleared.
+
+
+def test_locked_job_enumeration_ends_the_pass_for_a_retry(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    with monkeypatch.context() as inner:
+        inner.setattr(repo, "_get_conn", locked)
+        collect(repo)
+    collect(repo)
+    assert repo.get_job(job.id).status == JobStatus.DONE
+
+
+@pytest.mark.parametrize("stage", ["dispatch", "heartbeat", "failure"])
+def test_contended_broker_bookkeeping_never_holds_up_the_next_result(broker, monkeypatch, stage):
+    repo, root, source, sibling = broker
+    success(root, source, sibling.id)
+    waiting = queued(repo, source)
+    if stage == "heartbeat":
+        dispatch(waiting, repo)
+        atomic_json(root / "results" / (waiting.id + ".heartbeat"), {"heartbeat": time.time()})
+    elif stage == "failure":
+        failed_result(root, waiting.id)
+    spool.ensure_once(repo, "agent_cancel_backfill", lambda: spool._backfill_cancelled(repo))
+    glob, read = Path.glob, spool.read_output
+    monkeypatch.setattr(Path, "glob", lambda path, pattern: iter(sorted(glob(path, pattern), reverse=True)))
+    monkeypatch.setattr(spool, "STATUS_WRITE_BUSY_MS", 100)
+    ready, release, reads = threading.Event(), threading.Event(), []
+
+    def writer():
+        with closing(sqlite3.connect(repo._db_path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ready.set()
+            release.wait(1.6)
+
+    def timed(name, maximum):
+        if name == sibling.id + ".json":
+            reads.append(time.monotonic() - started)
+        return read(name, maximum)
+
+    monkeypatch.setattr(spool, "read_output", timed)
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert ready.wait(5)
+    started = time.monotonic()
+    try:
+        collect(repo)
+    finally:
+        release.set()
+        thread.join(5)
+    # Each bookkeeping write gives up after the short timeout; only the sibling's own save waits.
+    assert len(reads) == 1 and reads[0] < 1.0
+    assert repo.get_job(sibling.id).status == JobStatus.DONE
+    assert repo.get_job(waiting.id).status == JobStatus.QUEUED
+
+
+def test_due_expiry_maintenance_never_extends_a_status_write(broker, monkeypatch):
+    repo, root, source, job = broker
+    with closing(sqlite3.connect(repo._db_path)) as seed:
+        seed.execute("INSERT INTO agent_state(name,value) VALUES('ioc_expiry:123456','2001-01-01')")
+        seed.commit()
+    monkeypatch.setattr(spool, "STATUS_WRITE_BUSY_MS", 100)
+    with closing(sqlite3.connect(repo._db_path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            spool.fail_active(repo, job.id, spool.DEADLINE_EXCEEDED)
+        waited = time.monotonic() - started
+    assert waited < 1.0 and repo.get_job(job.id).status == JobStatus.QUEUED
+
+
+def test_late_heartbeat_never_moves_a_closed_jobs_progress(broker, monkeypatch):
+    repo, root, source, job = broker
+    atomic_json(root / "results" / (job.id + ".heartbeat"), {"heartbeat": time.time()})
+    read, competing = spool.read_output, []
+
+    def another_collector_finishes(name, maximum):
+        if name == job.id + ".heartbeat" and not competing:
+            competing.append(name)
+            success(root, source, job.id)
+            collect(repo)  # A second collector completes the job between this one's checks and its relay.
+            assert repo.get_job(job.id).progress_percent == 100
+        return read(name, maximum)
+
+    monkeypatch.setattr(spool, "read_output", another_collector_finishes)
+    collect(repo)
+    finished = repo.get_job(job.id)
+    assert competing and finished.status == JobStatus.DONE
+    assert finished.progress_percent == 100 and finished.progress_stage == "Complete"
+
+
+def fail_opening(monkeypatch, name, times):
+    """Fail ``times`` opens of one spool output the way the broker opens it, with EIO."""
+    real_open, faults = os.open, []
+
+    def intermittent(path, flags, *args, **kwargs):
+        if path == name and kwargs.get("dir_fd") is not None and len(faults) < times:
+            faults.append(path)
+            raise OSError(errno.EIO, "Input/output error")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", intermittent)
+    return faults
+
+
+@pytest.mark.parametrize("unreadable", [".json", ".isolation"])
+def test_transient_result_read_error_keeps_a_valid_result_for_a_later_pass(broker, monkeypatch, unreadable):
+    repo, root, source, job = broker
+    sibling = queued(repo, source)
+    for pending in (job.id, sibling.id):
+        success(root, source, pending)
+    output = root / "results" / (job.id + ".json")
+    published = output.read_bytes()
+    assert published == (root / "results" / (sibling.id + ".json")).read_bytes()
+
+    with monkeypatch.context() as inner:
+        faults = fail_opening(inner, job.id + unreadable, 1)
+        collect(repo)
+    assert faults == [job.id + unreadable]
+    held = repo.get_job(job.id)
+    assert held.status == JobStatus.QUEUED and held.error_code is None  # Not "worker_result_invalid".
+    assert output.read_bytes() == published and (root / "inbox" / job.id / "request.json").is_file()
+    assert repo.get_job(sibling.id).status == JobStatus.DONE
+
+    collect(repo, time.time() + 60)  # The read works again after the backoff.
+    assert repo.get_job(job.id).status == JobStatus.DONE
+    for done in (job.id, sibling.id):
+        analysis_id = done + "_analysis"
+        assert count(repo, "SELECT count(*) FROM analyses WHERE id=?", analysis_id) == 1
+        assert count(repo, "SELECT count(*) FROM evidence_snapshots WHERE analysis_id=?", analysis_id) == 1
+
+
+def test_result_unreadable_until_the_hard_deadline_fails_with_its_own_code(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    output = root / "results" / (job.id + ".json")
+    published = output.read_bytes()
+    faults = fail_opening(monkeypatch, output.name, 10**6)
+    now = time.time()
+    collect(repo, now)
+    collect(repo, now + spool._COLLECTION_BACKOFF_SECONDS + 1)
+    assert len(faults) == 2 and repo.get_job(job.id).status == JobStatus.QUEUED
+    collect(repo, now + spool.MAX_ACTIVE_SECONDS + 60)
+    failed = repo.get_job(job.id)
+    assert failed.status == JobStatus.FAILED and failed.error_code == spool.RESULT_UNREADABLE
+    assert output.read_bytes() == published and count(repo, "SELECT count(*) FROM analyses") == 0
+
+
+def test_result_read_retries_back_off_within_a_bound(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    faults = fail_opening(monkeypatch, job.id + ".json", 10**6)
+    now, attempts = time.time(), []
+    for second in range(0, 600, 1):
+        before = len(faults)
+        collect(repo, now + second)
+        if len(faults) > before:
+            attempts.append(second)
+    gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
+    assert gaps[0] >= spool._COLLECTION_BACKOFF_SECONDS and gaps == sorted(gaps)
+    assert max(gaps) <= spool._MAX_RESULT_READ_BACKOFF_SECONDS + 1
+    assert repo.get_job(job.id).status == JobStatus.QUEUED
+
+
+def test_linked_result_is_invalid_without_a_retry(broker):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    output = root / "results" / (job.id + ".json")
+    target = root / "elsewhere.json"
+    output.rename(target)
+    output.symlink_to(target)  # A worker-controlled link is content that fails validation, not a read fault.
+    collect(repo)
+    assert repo.get_job(job.id).error_code == "worker_result_invalid"
+
+
+def failed_result(root, job_id):
+    atomic_json(root / "results" / (job_id + ".json"), {"ok": False, "error_code": "offline_worker_failed"})
+
+
+def test_contended_status_write_waits_briefly_and_the_next_result_proceeds(broker, monkeypatch):
+    repo, root, source, first = broker
+    second = queued(repo, source)
+    failed_result(root, first.id)
+    success(root, source, second.id)
+    glob, close = Path.glob, spool.fail_active
+    monkeypatch.setattr(Path, "glob", lambda path, pattern: iter(sorted(glob(path, pattern))))
+    monkeypatch.setattr(spool, "STATUS_WRITE_BUSY_MS", 100)
+    waited = []
+
+    def contended(repo_, job_id, reason):
+        with closing(sqlite3.connect(repo_._db_path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")  # A real writer holds SQLite for the whole attempt.
+            started = time.monotonic()
+            try:
+                return close(repo_, job_id, reason)
+            finally:
+                waited.append(time.monotonic() - started)
+
+    monkeypatch.setattr(spool, "fail_active", contended)
+    collect(repo)
+    assert repo.get_job(first.id).status == JobStatus.QUEUED  # retried on a later pass
+    assert repo.get_job(second.id).status == JobStatus.DONE
+    # The default busy timeout is 30 seconds; a status write gives up far sooner.
+    assert len(waited) == 1 and waited[0] < 2
+
+
+def test_retry_backoff_counts_from_the_end_of_each_attempt(broker, monkeypatch):
+    repo, root, source, job = broker
+    failed_result(root, job.id)
+    clock = [1000.0]
+    monkeypatch.setattr(spool, "_monotonic", lambda: clock[0])
+    close, attempts = spool.fail_active, []
+
+    def slow_refusal(*args):
+        clock[0] += 4  # SQLite waited four seconds before refusing the write.
+        locked()
+
+    def tracked(*args):
+        attempts.append(args[1])
+        return close(*args)
+
+    now = time.time()
+    with monkeypatch.context() as inner:
+        inner.setattr(spool, "fail_active", slow_refusal)
+        collect(repo, now)
+    monkeypatch.setattr(spool, "fail_active", tracked)
+    collect(repo, now + spool._COLLECTION_BACKOFF_SECONDS)  # five seconds after the pass, one after the attempt
+    assert attempts == [] and repo.get_job(job.id).status == JobStatus.QUEUED
+    collect(repo, now + 4.5 + spool._COLLECTION_BACKOFF_SECONDS)
+    assert attempts == [job.id] and repo.get_job(job.id).error_code == "offline_worker_failed"
 
 
 def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
@@ -711,6 +1576,96 @@ def test_agent_submission_then_collection_persists_broker_trusted_offline_run_pr
         assert "run_profile" not in provenance.get("parser_asserted", {})
         assert provenance["parser_asserted"]["tool_versions"] == {"zeek": "parser-asserted"}
         assert provenance["parser_asserted"]["rules_sha256"] == "parser-asserted"
+    finally:
+        for getter in (get_key_repo, get_queue, get_repo, get_settings):
+            getter.cache_clear()
+
+
+@pytest.mark.parametrize("fault", ["dispatch_fence", "job_read"])
+def test_admitted_submission_returns_its_receipt_while_staging_is_contended(tmp_path, monkeypatch, fault):
+    from fastapi.testclient import TestClient
+
+    from app.api.app import create_app
+    from app.api.deps import get_key_repo, get_queue, get_repo, get_settings
+    from app.services.jobs import DurableJobQueue
+
+    root = tmp_path / "spool"
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_SPOOL", str(root))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "cases.db"))
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "admin")
+    for getter in (get_key_repo, get_queue, get_repo, get_settings):
+        getter.cache_clear()
+    try:
+        repo = get_repo()
+        queue = DurableJobQueue(repo, 10)
+        monkeypatch.setattr("app.agents.submission.get_queue", lambda: queue)
+        credential = AgentRegistry(repo).create("Submitter", ["captures:submit"], [], rpm=600)
+        headers = {"Authorization": "Bearer " + credential["key"], "Idempotency-Key": "contended-submit-0001"}
+        client = TestClient(create_app(), raise_server_exceptions=False)
+        with monkeypatch.context() as inner:
+            # Both fail the way SQLite does once a busy timeout expires after admission committed.
+            if fault == "dispatch_fence":
+                inner.setattr(spool, "_dispatchable", locked)
+            else:
+                inner.setattr(repo, "get_job", locked)
+            first = client.post("/api/v1/agent/captures", headers=headers, files={"pcap": ("capture.pcap", PCAP)})
+            replay = client.post("/api/v1/agent/captures", headers=headers, files={"pcap": ("capture.pcap", PCAP)})
+        assert first.status_code == replay.status_code == 202, (first.text, replay.text)
+        job_id = first.json()["job_id"]
+        assert replay.json()["job_id"] == job_id and first.json()["status"] == "queued"
+        assert count(repo, "SELECT count(*) FROM jobs") == 1 and repo.get_job(job_id).status == JobStatus.QUEUED
+        assert not (root / "inbox" / job_id / "request.json").exists()
+        collect(repo)  # The broker stages the committed job on its next pass.
+        assert json.loads((root / "inbox" / job_id / "request.json").read_text())["job_id"] == job_id
+    finally:
+        for getter in (get_key_repo, get_queue, get_repo, get_settings):
+            getter.cache_clear()
+
+
+def test_upload_cleanup_failure_keeps_the_admission_outcome(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api.app import create_app
+    from app.api.deps import get_key_repo, get_queue, get_repo, get_settings
+
+    uploads = tmp_path / "uploads"
+    monkeypatch.setenv("PCAP_HUNTER_AGENT_SPOOL", str(tmp_path / "spool"))
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(uploads))
+    monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "cases.db"))
+    monkeypatch.setenv("PCAP_HUNTER_API_KEY", "admin")
+    for getter in (get_key_repo, get_queue, get_repo, get_settings):
+        getter.cache_clear()
+
+    class Queue:
+        def dispatch(self, _job_id):
+            pass
+
+    monkeypatch.setattr("app.agents.submission.get_queue", lambda: Queue())
+    try:
+        repo = get_repo()
+        credential = AgentRegistry(repo).create("Submitter", ["captures:submit"], [], rpm=600, daily_submissions=1)
+        headers = {"Authorization": "Bearer " + credential["key"], "Idempotency-Key": "cleanup-submit-0001"}
+        client = TestClient(create_app(), raise_server_exceptions=False)
+
+        def submit(content=PCAP):
+            return client.post("/api/v1/agent/captures", headers=headers, files={"pcap": ("capture.pcap", content)})
+
+        first = submit()
+        assert first.status_code == 202, first.text
+        unlink = Path.unlink
+
+        def refuse_cleanup(path, *args, **kwargs):
+            if path.parent == uploads and path.name.startswith("agent_"):
+                raise OSError(errno.EIO, "Input/output error")
+            return unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as inner:
+            inner.setattr(Path, "unlink", refuse_cleanup)
+            replay, conflict = submit(), submit(PCAP + b"changed")
+        assert replay.status_code == 202 and replay.json()["job_id"] == first.json()["job_id"]
+        assert conflict.status_code == 409, conflict.text
+        assert count(repo, "SELECT count(*) FROM jobs") == 1
     finally:
         for getter in (get_key_repo, get_queue, get_repo, get_settings):
             getter.cache_clear()

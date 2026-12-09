@@ -31,12 +31,16 @@ WARNING_TIMELINE_UNAVAILABLE = "attack_timeline_unavailable"
 WARNING_ATTACK_MAPPING_UNAVAILABLE = "attack_mapping_unavailable"
 
 
-def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Analysis:
+def finalize_analysis(
+    source: FinalizationInput, *, repo: CaseRepository, complete_job: tuple[str, bytes] | None = None
+) -> Analysis:
     """Compute derived evidence, construct an Analysis, and save it atomically.
 
     Args:
         source: Adapter-normalized pipeline or legacy session data.
         repo: Repository that saves the analysis and its evidence snapshot.
+        complete_job: Optional ``(job_id, result_json)`` marked done in the same transaction
+            as the analysis (see ``CaseRepository.save_analysis``).
 
     Returns:
         The saved analysis, including its repository-assigned ID.
@@ -204,7 +208,10 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         **kwargs,
     )
     analysis.iocs = repo.extract_iocs(analysis)
-    analysis.id = repo.save_analysis(analysis)
+    if complete_job is None:
+        analysis.id = repo.save_analysis(analysis)
+    else:
+        analysis.id = repo.save_analysis(analysis, complete_job=complete_job)
     return analysis
 
 

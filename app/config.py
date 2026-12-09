@@ -137,6 +137,12 @@ PARSER_RLIMIT_NOFILE = int(os.getenv("PCAP_HUNTER_PARSER_NOFILE", "1024"))
 # below this; keep-first preserves true inter-arrival deltas (sampling would not).
 MAX_FLOW_SAMPLES = 5000
 
+# Capture times every consumer can turn into a UTC calendar date: 0001-01-01T00:00:00Z up to,
+# but not including, 10000-01-01T00:00:00Z. Capture clocks are signed (a PCAPNG interface
+# offset can move a packet before 1970), so negative epoch seconds are valid.
+MIN_EPOCH_SECONDS = -62_135_596_800
+MAX_EPOCH_SECONDS = 253_402_300_800
+
 # Reverse DNS
 RDNS_CACHE_TTL_HOURS = 168  # 7 days
 RDNS_MAX_WORKERS = 10  # Concurrent rDNS lookups

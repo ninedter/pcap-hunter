@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from app import config as C
+from app.contracts.epoch import TSHARK_EPOCH_TEXT, exact_epoch
 from app.contracts.tls import MAX_CERTIFICATE_ALERTS
 from app.pipeline.dns_analysis import MAX_DGA_RESULTS, MAX_FAST_FLUX_RESULTS, MAX_TOP_QUERIED, MAX_TUNNELING_RESULTS
 from app.pipeline.http_analysis import MAX_HTTP_FINDINGS
 from app.pipeline.process_info import MAX_FLOW_PROCESSES, MAX_PROCESS_FRAMES
 from app.pipeline.tls_certs import MAX_CERT_OBSERVATIONS, MAX_SERVER_IPS_PER_CERT, MAX_ZEEK_SSL_ENTRIES
+from app.pipeline.zeek_notice import ACTIONABLE_SEVERITIES
 
 MAX_STRING = 64 * 1024
 MAX_EVIDENCE_REFS = 20
@@ -36,6 +38,11 @@ def _number(value: Any) -> bool:
 
 def _ratio(value: Any) -> bool:
     return _number(value) and 0 <= value <= 1
+
+
+def _epoch(value: Any) -> bool:
+    """Signed epoch seconds that every timestamp consumer can turn into a calendar date."""
+    return _number(value) and C.MIN_EPOCH_SECONDS <= value < C.MAX_EPOCH_SECONDS
 
 
 def _boolean(value: Any) -> bool:
@@ -107,18 +114,18 @@ def _tshark_count(value: Any) -> bool:
     )
 
 
-_EPOCH_TEXT = re.compile(r"-?\d{1,20}(?:\.\d{1,12})?", re.ASCII)
-
-
 def _tshark_epoch(value: Any) -> bool:
-    return _number(value) or (isinstance(value, str) and (value == "" or _EPOCH_TEXT.fullmatch(value) is not None))
+    if isinstance(value, str):
+        # Read the decimal text exactly, as the narrator and capture metrics do.
+        return value == "" or (TSHARK_EPOCH_TEXT.fullmatch(value) is not None and exact_epoch(value) is not None)
+    return _epoch(value)
 
 
 _EVIDENCE_REF = _row(
     {
         "source": _SHORT,
         **_group(_nullable(_SHORT), "src dst uid"),
-        **_group(_nullable(_number), "t0 t1"),
+        **_group(_nullable(_epoch), "t0 t1"),
         "frames": _array(_frame, C.MAX_FLOW_SAMPLES),
     },
     "source",
@@ -150,11 +157,11 @@ _FLOW = _row(
         **_group(_SHORT, "sport dport proto mac_src mac_dst uid conn_uid"),
         **_group(_uint, "count bytes"),
         **_group(_frame, "frame_min frame_max"),
-        **_group(_nullable(_number), "first_ts last_ts"),
+        **_group(_nullable(_epoch), "first_ts last_ts"),
         **_EVIDENCE,
         "transport": lambda value: value in (None, "", "tcp", "udp"),
         "processes_truncated": _boolean,
-        "pkt_times": _array(_number, C.MAX_FLOW_SAMPLES),
+        "pkt_times": _array(_epoch, C.MAX_FLOW_SAMPLES),
         "pkt_lens": _array(_uint, C.MAX_FLOW_SAMPLES),
         "frames": _array(_frame, C.MAX_FLOW_SAMPLES),
     },
@@ -165,7 +172,8 @@ _BEACON = _row(
         **_ENDPOINTS,
         **_group(_SHORT, "dport proto aggregation"),
         **_group(_uint, "pkts connections"),
-        **_group(_nullable(_number), "mean_gap std_gap cv entropy dominant_interval jitter_pct first_ts last_ts"),
+        **_group(_nullable(_number), "mean_gap std_gap cv entropy dominant_interval jitter_pct"),
+        **_group(_nullable(_epoch), "first_ts last_ts"),
         **_EVIDENCE,
         "sport": _nullable(_SHORT),  # A connection series spans multiple ephemeral source ports.
         "score": _ratio,
@@ -177,7 +185,7 @@ _DNS_DETECTION = {
     "domain": _SHORT,
     "score": _ratio,
     "reason": _LONG,
-    **_group(_nullable(_number), "first_seen last_seen"),
+    **_group(_nullable(_epoch), "first_seen last_seen"),
     **_EVIDENCE,
 }
 _DNS_DGA = _row(
@@ -218,7 +226,7 @@ _DNS_ALERTS = _row(
 )
 
 _TLS_OBSERVATION = _row(
-    _group(_SHORT, "server_ip client_ip") | {"port": _port, "frame_number": _frame, "epoch": _number},
+    _group(_SHORT, "server_ip client_ip") | {"port": _port, "frame_number": _frame, "epoch": _epoch},
     "server_ip port",
 )
 _TLS_CERT = _row(
@@ -251,7 +259,7 @@ _TLS_SSL = _row(
     | {
         "port": _port,
         "client_port": _nullable(_port),
-        "ts": _number,
+        "ts": _epoch,
         "issues": _array(_SHORT, 16),
         "has_issues": _boolean,
     }
@@ -269,7 +277,7 @@ _JA3_RECORD = _row(
         "ja3s": _SHORT,
         "sport": _nullable(_port),
         "dport": _nullable(_port),
-        "ts": _nullable(_number),
+        "ts": _nullable(_epoch),
         "ja3_malware": _nullable(_boolean),
         "ja3_notes": _nullable(_LONG),
     },
@@ -285,22 +293,31 @@ _HTTP_FINDINGS = {
         _HTTP_ROW | {"user_agent": _LONG, "reason": _SHORT, "count": _nullable(_uint)},
         "src dst user_agent",
     ),
+    # Without a request UID, the HTTP detector keys a series by its host and URI.
     "periodic_posts": _row(
         _HTTP_ROW | _group(_uint, "count sample_count") | {"score": _ratio, "mean_gap": _nullable(_number)},
-        "src dst score",
+        "src dst host uri score",
     ),
 }
 _HTTP_CAP = _row(
     _group(_uint, "cap population retained dropped") | {"dimension": _SHORT},
     "dimension cap population retained dropped",
 )
+# The notice detector indexes every required key, so a row without one would fail all notice findings.
 _NOTICE = _row(
     _ENDPOINTS
     | _EVIDENCE
     | _group(_SHORT, "note severity role subject uid proto")
-    | {"msg": _LONG, "ts": _nullable(_number), "count": _uint},
-    "note severity",
+    | {"msg": _LONG, "ts": _nullable(_epoch), "count": _uint},
+    "note severity src dst uid msg ts",
 )
+
+
+def _notice_finding(value: Any) -> bool:
+    # Findings are the actionable notices, and each becomes a detector finding of that severity.
+    return _NOTICE(value) and value["severity"] in ACTIONABLE_SEVERITIES
+
+
 _CARVE = _row(
     _group(_SHORT, "src_ip dst_ip")
     | {"content_type": _LONG}
@@ -480,7 +497,7 @@ class EvidenceValidator:
         self._fields(
             dns,
             _group(_uint, "total_records records unique_domains unique_dns_servers")
-            | _group(_nullable(_number), "first_record_ts last_record_ts")
+            | _group(_nullable(_epoch), "first_record_ts last_record_ts")
             | {
                 "error": _LONG,
                 "skipped": _boolean,
@@ -518,8 +535,8 @@ class EvidenceValidator:
             dict.fromkeys((*_HTTP_FINDINGS, "caps"), lambda _: True) | {"alerts": _COUNT_MAP, "truncated": _boolean},
         )
         notice = self._object(fields, "notice_analysis")
-        for key in ("notices", "findings"):
-            self._rows(notice, key, _NOTICE, self.analysis_rows)
+        for key, check in (("notices", _NOTICE), ("findings", _notice_finding)):
+            self._rows(notice, key, check, self.analysis_rows)
         self._fields(notice, {"notices": lambda _: True, "findings": lambda _: True, "alerts": _COUNT_MAP})
         file_row = _row(
             _group(_SHORT, "fuid mime_type source")

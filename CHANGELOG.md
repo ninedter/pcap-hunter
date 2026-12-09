@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Upgrade Notes
 
+- **Run one broker version at a time.** Stop the old `pcap-hunter-jobs` and `pcap-hunter-api` services before starting the new ones. `docker compose up -d` already does this when it recreates them. A newer broker completes an agent job that an older broker already saved, without a second evidence snapshot. An older broker that saves a result after a newer one failed the job would leave a saved analysis beside a failed job, and new code can't prevent that.
 - Historical captures whose only risk evidence was an OSINT provider verdict now show LOW. The Findings summary points to Threat intel, where the saved provider verdict remains available.
 
 - Process-map layouts now survive reloads within the same browser tab. The workbench clears layouts saved by earlier releases from persistent browser storage so endpoint names, ports and addresses are removed when the tab session ends.

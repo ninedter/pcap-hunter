@@ -99,14 +99,21 @@ export function TrafficGlance({ dashboard, activeProtocol = "All", activeQuery =
                       className={active ? "active" : ""}
                       aria-pressed={active}
                       onClick={() => onCountrySelect(active ? "" : row.country)}
-                      aria-label={`${active ? "Clear" : "Show"} ${row.country} on the map: ${row.packets.toLocaleString()} packets, ${row.endpoints} endpoints`}
                     >
-                      <span className="glance-bar-label">{row.country}</span>
-                      <b>{row.packets.toLocaleString()}</b>
+                      <span className="glance-bar-label">{row.country}</span>{" "}
+                      <b>
+                        {row.packets.toLocaleString()}{" "}
+                        <span className="visually-hidden">packet{row.packets === 1 ? "" : "s"}</span>
+                      </b>{" "}
                       <span className="glance-meter" aria-hidden="true">
                         <i style={{ width: `${busiestCountry ? Math.max(3, (row.packets / busiestCountry) * 100) : 0}%` }} />
                       </span>
-                      <small>{row.endpoints} endpoint{row.endpoints === 1 ? "" : "s"} · {formatTrafficBytes(row.bytes)}</small>
+                      <small>
+                        {row.endpoints} endpoint{row.endpoints === 1 ? "" : "s"}
+                        <span aria-hidden="true"> ·</span>{" "}
+                        {formatTrafficBytes(row.bytes)}{" "}
+                        <span className="visually-hidden">— {active ? "clear map filter" : "show on the map"}</span>
+                      </small>
                     </button>
                   </li>
                 );
@@ -132,10 +139,9 @@ export function TrafficGlance({ dashboard, activeProtocol = "All", activeQuery =
                   <button
                     type="button"
                     onClick={() => onOpenHost(row.ip)}
-                    aria-label={`Open the ${row.ip} drill-down: ${formatTrafficBytes(row.sent)} sent, ${formatTrafficBytes(row.received)} received`}
                   >
-                    <span className="glance-bar-label mono">{row.ip}</span>
-                    <b>{formatTrafficBytes(row.bytes)}</b>
+                    <span className="glance-bar-label mono">{row.ip}</span>{" "}
+                    <b>{formatTrafficBytes(row.bytes)}</b>{" "}
                     <span
                       className="glance-split"
                       style={{ width: `${busiestHost ? Math.max(4, (row.bytes / busiestHost) * 100) : 0}%` }}
@@ -144,7 +150,14 @@ export function TrafficGlance({ dashboard, activeProtocol = "All", activeQuery =
                       <i className="sent" style={{ width: `${row.sentPercent}%` }} />
                       <i className="received" style={{ width: `${row.receivedPercent}%` }} />
                     </span>
-                    <small>↑ {formatTrafficBytes(row.sent)} · ↓ {formatTrafficBytes(row.received)}</small>
+                    <small>
+                      <span aria-hidden="true">↑ </span>
+                      {formatTrafficBytes(row.sent)}{" "}
+                      <span className="visually-hidden">sent,</span>{" "}
+                      <span aria-hidden="true">· ↓ </span>
+                      {formatTrafficBytes(row.received)}{" "}
+                      <span className="visually-hidden">received — open drill-down</span>
+                    </small>
                   </button>
                 </li>
               ))}

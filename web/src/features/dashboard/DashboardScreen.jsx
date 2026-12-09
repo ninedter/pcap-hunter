@@ -207,9 +207,10 @@ export function DashboardScreen({ workbench, onNavigate }) {
               <span>Count</span>
             </div>
             {topData.map((row) => (
-              <button type="button" key={row.name} onClick={() => openTopItem(row)} aria-label={`Open evidence for ${row.name}`}>
-                <strong>{row.name}</strong>
-                <b>{row.value}</b>
+              <button type="button" key={row.name} onClick={() => openTopItem(row)}>
+                <strong>{row.name}</strong>{" "}
+                <b>{row.value}</b>{" "}
+                <span className="visually-hidden">— open evidence</span>
               </button>
             ))}
           </div>

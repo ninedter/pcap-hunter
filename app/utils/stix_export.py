@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -13,6 +15,36 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _HASH_TYPES = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}
+_HASH_HEX = re.compile(r"[0-9a-fA-F]+\Z")
+# OSINT tags from IOCExporter that carry an adverse verdict. An observation alone is not one.
+_ADVERSE_TAGS = frozenset({"vt-positive", "malicious", "abused", "malware", "phishing", "c2"})
+
+
+def determine_hash_type(hash_value: str) -> str | None:
+    """Return the STIX hash algorithm for a hexadecimal digest.
+
+    Args:
+        hash_value: Candidate digest text.
+
+    Returns:
+        ``MD5``, ``SHA-1``, ``SHA-256``, or ``SHA-512``, or ``None`` when the
+        value is not hexadecimal of one of those lengths. IOC rows do not store
+        a separate algorithm, so length plus hex is the classifier for them.
+    """
+    if not isinstance(hash_value, str) or _HASH_HEX.fullmatch(hash_value) is None:
+        return None
+    return _HASH_TYPES.get(len(hash_value))
+
+
+def ip_observable_type(value: str) -> str | None:
+    """Return ``ipv4-addr`` or ``ipv6-addr`` for a parseable address, otherwise ``None``."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    return "ipv6-addr" if parsed.version == 6 else "ipv4-addr"
 
 
 def _escape_stix_value(value: str) -> str:
@@ -85,14 +117,12 @@ class STIXExporter:
         """Convert IOC to STIX pattern."""
         escaped = _escape_stix_value(ioc.value)
         if ioc.ioc_type == "ip":
-            # Check if IPv6
-            if ":" in ioc.value:
-                return f"[ipv6-addr:value = '{escaped}']"
-            return f"[ipv4-addr:value = '{escaped}']"
+            family = ip_observable_type(ioc.value)
+            return f"[{family}:value = '{escaped}']" if family else None
         elif ioc.ioc_type == "domain":
             return f"[domain-name:value = '{escaped}']"
         elif ioc.ioc_type == "hash":
-            hash_type = _HASH_TYPES.get(len(ioc.value))
+            hash_type = determine_hash_type(ioc.value)
             if hash_type is not None:
                 key = "MD5" if hash_type == "MD5" else f"'{hash_type}'"
                 return f"[file:hashes.{key} = '{escaped}']"
@@ -105,18 +135,16 @@ class STIXExporter:
         return None
 
     def _get_indicator_labels(self, ioc: IOCRecord) -> list[str]:
-        """Get indicator labels based on IOC data."""
-        labels = []
+        """Get indicator labels based on IOC data.
 
-        # Add type-based label
-        type_labels = {
-            "ip": "network-activity",
-            "domain": "network-activity",
-            "url": "network-activity",
-            "hash": "malicious-activity",
-            "ja3": "malicious-activity",
-        }
-        labels.append(type_labels.get(ioc.ioc_type, "anomalous-activity"))
+        Like the IOC feed, ``malicious-activity`` needs an adverse verdict (an
+        OSINT tag such as ``malicious``). An observed hash or JA3 is not one.
+        """
+        if _ADVERSE_TAGS.intersection(ioc.tags):
+            labels = ["malicious-activity"]
+        else:
+            type_labels = {"ip": "network-activity", "domain": "network-activity", "url": "network-activity"}
+            labels = [type_labels.get(ioc.ioc_type, "anomalous-activity")]
 
         # Add tags as labels
         for tag in ioc.tags:
@@ -207,8 +235,12 @@ class STIXExporter:
         # Create the appropriate SCO (STIX Cyber Observable)
         sco = None
 
+        # Same acceptance rules as the indicator pattern: no observable for an
+        # unparseable address or a value that is not a known hex digest.
         if ioc.ioc_type == "ip":
-            sco_type = "ipv6-addr" if ":" in ioc.value else "ipv4-addr"
+            sco_type = ip_observable_type(ioc.value)
+            if sco_type is None:
+                return None
             sco_id = generate_stix_id(sco_type, ioc.value)
             sco = {
                 "type": sco_type,
@@ -233,8 +265,10 @@ class STIXExporter:
                 "value": ioc.value,
             }
         elif ioc.ioc_type == "hash":
+            hash_type = determine_hash_type(ioc.value)
+            if hash_type is None:
+                return None
             sco_id = generate_stix_id("file", ioc.value)
-            hash_type = self._determine_hash_type(ioc.value)
             sco = {
                 "type": "file",
                 "spec_version": "2.1",
@@ -248,10 +282,6 @@ class STIXExporter:
                 sco["x_pcap_hunter_context"] = ioc.context
 
         return sco
-
-    def _determine_hash_type(self, hash_value: str) -> str:
-        """Determine hash type from length."""
-        return _HASH_TYPES.get(len(hash_value), "UNKNOWN")
 
     def export_bundle(self, iocs: list[IOCRecord]) -> bytes:
         """

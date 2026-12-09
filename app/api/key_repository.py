@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -251,6 +252,46 @@ class KeyRepository:
                 (count, key_id),
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    def record_usage(self, key_id: str, date_str: str, count: int = 1, timestamp: float | None = None) -> None:
+        """Increment the request count and last-used time in one transaction.
+
+        Args:
+            key_id: The key ID.
+            date_str: Date string in YYYY-MM-DD format.
+            count: Number of requests to add.
+            timestamp: Unix timestamp for ``last_used_at``. ``None`` uses the current time.
+
+        Raises:
+            sqlite3.Error: The database rejected the write. Nothing from this call is committed.
+        """
+        dt = datetime.fromtimestamp(timestamp) if timestamp is not None else datetime.now()
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN")
+            conn.execute(
+                """
+                INSERT INTO api_key_usage (key_id, date, requests)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key_id, date) DO UPDATE SET requests = requests + excluded.requests
+                """,
+                (key_id, date_str, count),
+            )
+            conn.execute(
+                "UPDATE api_keys SET total_requests = total_requests + ? WHERE id = ?",
+                (count, key_id),
+            )
+            conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                (dt.isoformat(), key_id),
+            )
+            conn.commit()
+        except Exception:
+            with suppress(sqlite3.Error):
+                conn.rollback()
+            raise
         finally:
             conn.close()
 

@@ -80,6 +80,7 @@ def _profile(conn: sqlite3.Connection, component: str) -> str:
             "cases",
             "analyses",
             "iocs",
+            "ioc_stix_versions",
             "notes",
             "tags",
             "case_tags",
@@ -140,6 +141,10 @@ def _core_cases(conn: sqlite3.Connection) -> None:
         "progress_message TEXT,submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,started_at TIMESTAMP,"
         "finished_at TIMESTAMP,heartbeat_at TIMESTAMP,error_code TEXT,error_detail TEXT,result_json BLOB,"
         "owner_token TEXT)",
+        # Last STIX version the IOC feed published per indicator, so a changed
+        # indicator gets a later ``modified`` and an unchanged one repeats it.
+        "CREATE TABLE IF NOT EXISTS ioc_stix_versions (indicator_id TEXT NOT NULL,ioc_type TEXT NOT NULL,"
+        "content_sha256 TEXT NOT NULL,modified_ms INTEGER NOT NULL,PRIMARY KEY(indicator_id,ioc_type))",
     )
     for statement in statements:
         conn.execute(statement)
@@ -220,6 +225,7 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
             "cases",
             "analyses",
             "jobs",
+            "ioc_stix_versions",
             "evidence_snapshots",
             "evidence_records",
             "agent_cancelled_job_no_analysis",

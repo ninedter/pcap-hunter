@@ -1581,12 +1581,13 @@ All feed endpoints require `feed` scope (a `full`-scope key also works), are rea
 **Feed semantics:**
 
 - **Scoring:** each indicator's `score` derives from the **worst** severity recorded across its sightings: `low` = 25, `medium` = 50, `high` = 75, `critical` = 100; `severity` is the matching label.
-- **Deduplication:** the same indicator appearing in multiple analyses collapses to a single row carrying that maximum severity/score; `first_seen`/`last_seen` span all sightings and `case_ids` lists every contributing case. `mitre_techniques` contains the distinct persisted ATT&CK technique IDs observed in those contributing analyses.
+- **Deduplication:** the same indicator appearing in multiple analyses collapses to a single row carrying that maximum severity/score; `first_seen`/`last_seen` are the stored timestamps of the earliest and latest sightings, compared as UTC instants (an offset or `Z` is absolute; a value with no offset is server-local time, the same rule as `since`). The response keeps that sighting's original stored text. `case_ids` lists every contributing case. `mitre_techniques` contains the distinct persisted ATT&CK technique IDs observed in those contributing analyses.
+- **Tags:** each case tag is one string. A comma inside a tag is preserved. CSV joins tags with `;`.
 - **Filtering:** `min_score` is applied in SQL (not post-filtered), so it composes correctly with `limit`/`cursor` — pages are always full up to `limit` and no matching rows are dropped at page boundaries.
-- **Ordering:** deterministic — `last_seen` descending, then indicator value and type ascending as tie-breakers. Stable ordering makes cursor pagination reliable.
-- **Pagination:** `next_cursor` is non-null when more rows match. Pass it as `cursor` with the same filters. The cursor excludes later IOC inserts, including new observations of an existing IOC. Deletions, replacements, and edits can still affect results, and removal of the preceding page's last indicator observation can invalidate a cursor. CSV and STIX can use the same cursor as JSON and do not return one in their response. Legacy numeric offsets still work, but feeds that change between requests can repeat or skip rows with offset pagination.
+- **Ordering:** deterministic — newest sighting instant first, then indicator value and type ascending as tie-breakers. Ordering compares instants, not the text of the stored timestamps. Stable ordering makes cursor pagination reliable.
+- **Pagination:** `next_cursor` is non-null when more rows match. Pass it as `cursor` with the same filters. The cursor is bound to this ordering key: a cursor issued before an ordering-key change is rejected with `422 invalid_cursor`. The cursor excludes later IOC inserts, including new observations of an existing IOC. Deletions, replacements, and edits can still affect results, and removal of the preceding page's last indicator observation can invalidate a cursor. CSV and STIX can use the same cursor as JSON and do not return one in their response. Legacy numeric offsets still work, but feeds that change between requests can repeat or skip rows with offset pagination.
 
-**Caching:** responses include `ETag` (SHA-256 of the body), `Cache-Control: private, max-age=60`, and `Last-Modified` (RFC 7231 IMF-fixdate, e.g. `Fri, 12 Jun 2026 01:14:02 GMT`, derived from the newest `last_seen` in the response). Send `If-None-Match` with the saved ETag to receive `304 Not Modified` (empty body) when data hasn't changed.
+**Caching:** responses include `ETag` (SHA-256 of the body), `Cache-Control: private, max-age=60`, and `Last-Modified` (RFC 7231 IMF-fixdate, e.g. `Fri, 12 Jun 2026 01:14:02 GMT`, derived from the newest sighting instant in the response, not from text order of the stored timestamps). Send `If-None-Match` with the saved ETag to receive `304 Not Modified` (empty body) when data hasn't changed. JSON, CSV, and STIX all use this validator. `If-None-Match` follows RFC 9110: it can list several entity tags (repeated header lines form one list), comparison is weak (a `W/` prefix on either side is ignored), and `*` matches any current response.
 
 #### `GET /api/v1/iocs.json`
 
@@ -1688,16 +1689,18 @@ domain,updates.evil-cdn.example,100,critical,malware,2026-06-11T17:44:03.215587,
 
 #### `GET /api/v1/iocs.stix`
 
-The same feed as a **STIX 2.1 bundle** of `indicator` objects, for STIX-native platforms (OpenCTI, MISP, TAXII ingest scripts). Also served at the alias path **`GET /api/v1/iocs/stix`** (identical behavior). Same query parameters and caching as the other formats. Indicator IDs are deterministic (UUIDv5 of the indicator value), so re-pulls produce stable IDs. `created`, `modified` and `valid_from` are STIX timestamps in UTC with millisecond precision and a `Z` suffix (stored local-time and offset values are converted), and `modified` is never earlier than `created`. Inside a pattern's string literal, backslashes and single quotes in the indicator value are escaped with a backslash (backslash first), so a value cannot terminate the literal early. IOC types map to STIX patterns:
+The same feed as a **STIX 2.1 bundle** of `indicator` objects, for STIX-native platforms (OpenCTI, MISP, TAXII ingest scripts). Also served at the alias path **`GET /api/v1/iocs/stix`** (identical behavior). Same query parameters and caching as the other formats. Indicator IDs are deterministic (UUIDv5 of the indicator value) and the bundle `id` is a UUIDv5 of the canonical indicator objects on that page, so an unchanged page — including an empty feed — repeats the same bytes and ETag. `created`, `modified` and `valid_from` are STIX timestamps in UTC with millisecond precision and a `Z` suffix (stored local-time and offset values are converted), and `modified` is never earlier than `created`. `modified` identifies the version of an indicator: the API keeps the last version it published for each one in the case database. Unchanged content (pattern, label, description and `created`) repeats that version, or moves it to a later sighting. Changed content, including a pattern or label corrected by an upgrade, gets a `modified` later than every version published before, so a consumer that keeps the latest `(id, modified)` replaces its copy. Inside a pattern's string literal, backslashes and single quotes in the indicator value are escaped with a backslash (backslash first), so a value cannot terminate the literal early. IOC types map to STIX patterns:
 
 | IOC Type | STIX Pattern |
 |----------|-------------|
-| `ip` | `[ipv4-addr:value = '...']` |
+| `ip` | `[ipv4-addr:value = '...']` or `[ipv6-addr:value = '...']`, from the address family. An unparseable address is omitted |
 | `domain` | `[domain-name:value = '...']` |
 | `url` | `[url:value = '...']` |
-| `hash` | `[file:hashes.'SHA-256' = '...']` |
+| `hash` | `[file:hashes.MD5 = '...']`, `[file:hashes.'SHA-1' = '...']`, `[file:hashes.'SHA-256' = '...']`, or `[file:hashes.'SHA-512' = '...']` |
 
-IOC rows of any other type (e.g. `ja3`) have no STIX pattern mapping and are omitted from the bundle.
+Hash patterns require hexadecimal text of a known digest length (MD5 32, SHA-1 40, SHA-256 64, SHA-512 128). IOC rows do not store a separate algorithm, so legacy hashes are classified by that validated length. Anything else, including a non-hex digest, is omitted. IOC rows of any other type (e.g. `ja3`) have no STIX pattern mapping and are omitted from the bundle.
+
+Labels follow the feed severity, which is the worst sighting: `high` and `critical` are `malicious-activity`; `medium` (the default for an observation with no stronger verdict) is `anomalous-activity`; `low` is `benign`. A missing severity is `anomalous-activity`, not a malicious verdict. The indicator `description` records that severity and, when present, the score.
 
 **Auth:** `feed` scope (or `full`)
 
@@ -1725,7 +1728,8 @@ curl "http://localhost:8000/api/v1/iocs.stix?min_score=75" \
       "pattern_type": "stix",
       "pattern": "[ipv4-addr:value = '198.51.100.42']",
       "valid_from": "2026-06-10T08:02:11.402Z",
-      "labels": ["malicious-activity"]
+      "labels": ["malicious-activity"],
+      "description": "PCAP Hunter severity high, score 75."
     }
   ]
 }

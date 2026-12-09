@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -58,6 +59,56 @@ def _stored_epoch(value: Any) -> float | None:
     return parsed.timestamp() if parsed is not None else None
 
 
+def _epoch_micros(parsed: datetime) -> int:
+    """UTC microseconds since the Unix epoch, without float rounding."""
+    delta = parsed.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+
+
+def _stored_micros(value: Any) -> int | None:
+    """SQL helper: stored ``analyzed_at`` text -> integer microseconds, or NULL."""
+    parsed = parse_feed_timestamp(value)
+    return _epoch_micros(parsed) if parsed is not None else None
+
+
+# Bias signed microseconds into a zero-padded key whose text order matches time order.
+_RANK_BIAS = 1 << 63
+# Unparseable sightings sort after every real instant on ``ORDER BY sort_micros DESC``.
+_SORT_MICROS = "COALESCE(MAX(ph_stored_micros(a.analyzed_at)), -9223372036854775808)"
+
+
+def _stored_rank_key(value: Any) -> str | None:
+    """SQL helper: ``<20-digit instant>|<original text>`` so MIN/MAX keep the stored string."""
+    micros = _stored_micros(value)
+    if micros is None or not isinstance(value, str):
+        return None
+    biased = micros + _RANK_BIAS
+    if biased < 0 or biased >= 10**20:
+        return None
+    return f"{biased:020d}|{value}"
+
+
+def _sighting_text(ranked: str | None) -> str | None:
+    """Drop the instant prefix and return the stored timestamp text."""
+    if not ranked:
+        return None
+    _prefix, separator, original = ranked.partition("|")
+    return original if separator else ranked
+
+
+def _decode_names(value: Any) -> list[str]:
+    """Decode a JSON array of tag names. NULL and non-arrays become an empty list."""
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, str) and item]
+
+
 @dataclass
 class IOCFilter:
     """Filters for the IOC feed."""
@@ -73,6 +124,8 @@ class IOCFilter:
 
 def _register_sql_helpers(conn: sqlite3.Connection) -> None:
     conn.create_function("ph_stored_epoch", 1, _stored_epoch, deterministic=True)
+    conn.create_function("ph_stored_micros", 1, _stored_micros, deterministic=True)
+    conn.create_function("ph_rank_key", 1, _stored_rank_key, deterministic=True)
 
 
 class InvalidFeedCursor(ValueError):
@@ -81,12 +134,12 @@ class InvalidFeedCursor(ValueError):
 
 def _cursor_binding(filt: IOCFilter) -> list[bytes]:
     filters = [filt.since, filt.min_score, sorted(set(filt.types)), filt.tag, filt.case_id]
-    return [b"pcap-hunter-ioc-feed-v1", json.dumps(filters, separators=(",", ":")).encode()]
+    return [b"pcap-hunter-ioc-feed-v2", json.dumps(filters, separators=(",", ":")).encode()]
 
 
-def _decode_cursor(codec: AESSIV, cursor: str, filt: IOCFilter) -> tuple[int, str, int]:
+def _decode_cursor(codec: AESSIV, cursor: str, filt: IOCFilter) -> tuple[int, int, int]:
     try:
-        if len(cursor) > 256 or not cursor.startswith("v1."):
+        if len(cursor) > 256 or not cursor.startswith("v2."):
             raise ValueError
         encrypted = base64.b64decode(cursor[3:], altchars=b"-_", validate=True)
         if base64.urlsafe_b64encode(encrypted).decode() != cursor[3:]:
@@ -97,7 +150,8 @@ def _decode_cursor(codec: AESSIV, cursor: str, filt: IOCFilter) -> tuple[int, st
             or len(data) != 3
             or type(data[0]) is not int
             or not 0 <= data[0] <= 2**63 - 1
-            or not isinstance(data[1], str)
+            or type(data[1]) is not int
+            or not -(2**63) <= data[1] <= 2**63 - 1
             or type(data[2]) is not int
             or not 0 < data[2] <= data[0]
         ):
@@ -156,13 +210,13 @@ def query_ioc_page(
             seek = ""
             seek_params = []
         else:
-            watermark, last_seen, anchor_id = _decode_cursor(codec, cursor, filt)
+            watermark, last_micros, anchor_id = _decode_cursor(codec, cursor, filt)
             anchor = conn.execute("SELECT value, ioc_type FROM iocs WHERE id = ?", (anchor_id,)).fetchone()
             if anchor is None:
                 raise InvalidFeedCursor("IOC feed cursor anchor no longer exists")
-            seek = """(COALESCE(MAX(a.analyzed_at), '') < ?
-                    OR (COALESCE(MAX(a.analyzed_at), '') = ? AND (i.value,i.ioc_type) > (?,?)))"""
-            seek_params = [last_seen, last_seen, anchor["value"], anchor["ioc_type"]]
+            seek = f"""({_SORT_MICROS} < ?
+                    OR ({_SORT_MICROS} = ? AND (i.value,i.ioc_type) > (?,?)))"""
+            seek_params = [last_micros, last_micros, anchor["value"], anchor["ioc_type"]]
         where.append("i.id <= ?")
         params.append(watermark)
         conditions = " AND ".join(where)
@@ -175,36 +229,38 @@ def query_ioc_page(
         # joins/aggregates then scale with the page, even for deep cursors.
         sql = f"""
             WITH page AS MATERIALIZED (
-                SELECT i.ioc_type, i.value, COALESCE(MAX(a.analyzed_at), '') AS sort_time, MIN(i.id) AS anchor_id
+                SELECT i.ioc_type, i.value, {_SORT_MICROS} AS sort_micros, MIN(i.id) AS anchor_id
                 FROM iocs i JOIN analyses a ON a.id = i.analysis_id
                 WHERE {conditions}
                 GROUP BY i.ioc_type, i.value
                 {having_sql}
-                ORDER BY sort_time DESC, i.value, i.ioc_type
+                ORDER BY sort_micros DESC, i.value, i.ioc_type
                 {paging_sql}
             )
-            SELECT page.ioc_type, page.value, page.sort_time, page.anchor_id, {_SCORE_CASE} AS score,
-                   MIN(a.analyzed_at) AS first_seen, MAX(a.analyzed_at) AS last_seen,
+            SELECT page.ioc_type, page.value, page.sort_micros, page.anchor_id, {_SCORE_CASE} AS score,
+                   MIN(ph_rank_key(a.analyzed_at)) AS first_seen, MAX(ph_rank_key(a.analyzed_at)) AS last_seen,
                    GROUP_CONCAT(DISTINCT a.case_id) AS case_ids,
                    GROUP_CONCAT(DISTINCT i.analysis_id) AS analysis_ids,
-                   GROUP_CONCAT(DISTINCT t.name) AS tag_names
+                   json_group_array(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL) AS tag_names
             FROM page
             JOIN iocs i ON i.ioc_type = page.ioc_type AND i.value = page.value
             JOIN analyses a ON i.analysis_id = a.id
             LEFT JOIN case_tags ct ON ct.case_id = a.case_id
             LEFT JOIN tags t ON t.id = ct.tag_id
             WHERE {conditions}
-            GROUP BY page.ioc_type, page.value, page.sort_time, page.anchor_id
-            ORDER BY page.sort_time DESC, page.value, page.ioc_type
+            GROUP BY page.ioc_type, page.value, page.sort_micros, page.anchor_id
+            ORDER BY page.sort_micros DESC, page.value, page.ioc_type
         """
         rows = conn.execute(sql, [*params, *key_params, *paging_params, *params]).fetchall()
         next_cursor = None
         if len(rows) > filt.limit:
             rows = rows[: filt.limit]
             last = rows[-1]
-            payload = json.dumps([watermark, last["sort_time"], last["anchor_id"]], separators=(",", ":")).encode()
+            payload = json.dumps(
+                [watermark, int(last["sort_micros"]), int(last["anchor_id"])], separators=(",", ":")
+            ).encode()
             encrypted = codec.encrypt(payload, _cursor_binding(filt))
-            next_cursor = "v1." + base64.urlsafe_b64encode(encrypted).decode()
+            next_cursor = "v2." + base64.urlsafe_b64encode(encrypted).decode()
         analysis_ids = {
             analysis_id for row in rows for analysis_id in (row["analysis_ids"] or "").split(",") if analysis_id
         }
@@ -240,11 +296,105 @@ def query_ioc_page(
                 "value": d["value"],
                 "severity": _SCORE_SEV.get(score, "medium"),
                 "score": score,
-                "tags": [t for t in (d.get("tag_names") or "").split(",") if t],
-                "first_seen": d["first_seen"],
-                "last_seen": d["last_seen"],
+                "tags": _decode_names(d.get("tag_names")),
+                "first_seen": _sighting_text(d["first_seen"]),
+                "last_seen": _sighting_text(d["last_seen"]),
                 "case_ids": [c for c in (d.get("case_ids") or "").split(",") if c],
                 "mitre_techniques": techniques,
             }
         )
     return out, next_cursor
+
+
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_StixVersionKey = tuple[str, str]
+
+
+def stix_millis(stamp: str) -> int:
+    """STIX timestamp text (``...Z``) -> integer UTC milliseconds since the Unix epoch."""
+    return _epoch_micros(datetime.fromisoformat(stamp)) // 1000
+
+
+def stix_stamp(millis: int) -> str:
+    """Integer UTC milliseconds since the Unix epoch -> STIX timestamp text."""
+    instant = _UNIX_EPOCH + timedelta(milliseconds=millis)
+    return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def publish_stix_versions(
+    repo: CaseRepository, indicators: list[tuple[str, dict[str, Any]]], *, now: datetime | None = None
+) -> None:
+    """Give each STIX indicator a durable version.
+
+    STIX consumers keep one version per ``id`` and replace it only with a later
+    ``modified``. On entry each indicator's ``modified`` is its sighting time.
+    Content (every property but ``modified``) equal to the last version
+    published for that indicator keeps that version, or the sighting time if
+    that is later. New or changed content gets ``max(now, sighting + 1 ms,
+    last published + 1 ms)``, which is later than anything published for the
+    indicator before, including releases without this ledger. Those used the
+    sighting time.
+
+    Args:
+        repo: Case repository holding ``ioc_stix_versions``.
+        indicators: ``(ioc_type, indicator)`` pairs. ``indicator["modified"]`` is replaced.
+        now: Publication time. Defaults to the current time.
+    """
+    if not indicators:
+        return
+    now_ms = _epoch_micros(now or datetime.now(UTC)) // 1000
+    entries = []
+    for ioc_type, indicator in indicators:
+        content = {key: value for key, value in indicator.items() if key != "modified"}
+        canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode()).hexdigest()
+        entries.append(((str(indicator["id"]), ioc_type), digest, stix_millis(indicator["modified"])))
+    ids = sorted({key[0] for key, _digest, _sighted in entries})
+    conn = repo._get_conn()
+    try:
+        versions, writes = _plan_stix_versions(entries, _stored_stix_versions(conn, ids), now_ms)
+        if writes:
+            # Plan again under the write lock, so concurrent polls publish one version.
+            conn.execute("BEGIN IMMEDIATE")
+            versions, writes = _plan_stix_versions(entries, _stored_stix_versions(conn, ids), now_ms)
+            conn.executemany(
+                "INSERT INTO ioc_stix_versions (indicator_id, ioc_type, content_sha256, modified_ms) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(indicator_id, ioc_type) DO UPDATE SET "
+                "content_sha256 = excluded.content_sha256, modified_ms = excluded.modified_ms",
+                [(*key, digest, millis) for key, (digest, millis) in writes.items()],
+            )
+            conn.commit()
+    finally:
+        conn.close()
+    for (_ioc_type, indicator), millis in zip(indicators, versions, strict=True):
+        indicator["modified"] = stix_stamp(millis)
+
+
+def _stored_stix_versions(conn: sqlite3.Connection, ids: list[str]) -> dict[_StixVersionKey, tuple[str, int]]:
+    placeholders = ",".join("?" * len(ids))
+    rows = conn.execute(
+        "SELECT indicator_id, ioc_type, content_sha256, modified_ms FROM ioc_stix_versions "
+        f"WHERE indicator_id IN ({placeholders})",
+        ids,
+    ).fetchall()
+    return {(row[0], row[1]): (row[2], int(row[3])) for row in rows}
+
+
+def _plan_stix_versions(
+    entries: list[tuple[_StixVersionKey, str, int]],
+    stored: dict[_StixVersionKey, tuple[str, int]],
+    now_ms: int,
+) -> tuple[list[int], dict[_StixVersionKey, tuple[str, int]]]:
+    """Return each entry's ``modified`` in milliseconds and the ledger rows that change."""
+    versions: list[int] = []
+    writes: dict[_StixVersionKey, tuple[str, int]] = {}
+    for key, digest, sighted in entries:
+        previous = stored.get(key)
+        if previous is not None and previous[0] == digest:
+            millis = max(previous[1], sighted)
+        else:
+            millis = max(now_ms, sighted + 1, previous[1] + 1 if previous is not None else sighted + 1)
+        if previous != (digest, millis):
+            stored[key] = writes[key] = (digest, millis)
+        versions.append(millis)
+    return versions, writes

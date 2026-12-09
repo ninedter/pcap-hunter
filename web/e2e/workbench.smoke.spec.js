@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js";
 
-const tinyPcap = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/tiny.pcap");
+const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures");
+const tinyPcap = path.join(fixtures, "tiny.pcap");
 
 const test = playwrightTest.extend({
   baseURL: async ({}, use) => {
@@ -65,6 +66,7 @@ test.describe("workbench smokes", () => {
     expect(body.dashboard.egress).toMatchObject({ capture_execution: "in-process", isolation: "none" });
     uploadedAnalysisId = body.active_analysis_id;
     await page.goto("/reports");
+    await page.getByRole("tab", { name: "AI threat report" }).click();
     await expect(page.getByText("In process · No container isolation")).toBeVisible();
   });
 
@@ -91,6 +93,69 @@ test.describe("workbench smokes", () => {
     await page.goto("/investigate");
     await expectSavedEvidence(page, await evidence);
     await expectNoSeriousAxeViolations(page, "investigate");
+  });
+
+  test("the dashboard process map reorders levels and filters matching socket pairs", async ({ page }) => {
+    const client = "map-client.pcapng";
+    const server = "map-server.pcapng";
+    await test.step("Analyze two endpoint captures in one case", async () => {
+      await page.goto("/");
+      await page.getByLabel("Choose PCAP or PCAPNG files").setInputFiles([
+        path.join(fixtures, client),
+        path.join(fixtures, server),
+      ]);
+      await page.getByRole("checkbox", { name: /Generate AI threat report/ }).uncheck();
+      await page.getByRole("button", { name: "Analyze 2 captures" }).click();
+      const run = page.locator(".run-layout").filter({
+        has: page.getByRole("heading", { name: "2-capture threat hunting run", exact: true }),
+      });
+      const uploadPanel = page.locator(".upload-panel");
+      const completed = run.getByText("Analysis completed and was autosaved to its case.");
+      const failed = run.getByText("Analysis failed", { exact: true }).first();
+      const rejected = uploadPanel.getByRole("alert");
+      await expect(completed.or(failed).or(rejected)).toBeVisible({ timeout: 150_000 });
+      if (await failed.isVisible() || await rejected.isVisible()) {
+        const details = await run.or(uploadPanel).allInnerTexts();
+        throw new Error(`Two-capture analysis did not complete:\n${details.join("\n")}`);
+      }
+    });
+
+    await page.getByRole("button", { name: "Dashboard", exact: true }).click();
+    await page.getByRole("tab", { name: "Process connections" }).click();
+    const map = page.getByRole("region", { name: "Process connection map" });
+    const portGroup = map.getByRole("group", { name: `Port UDP 42000 on ${client}`, exact: true });
+    const inventory = page.getByLabel("Matching socket pairs").getByRole("button");
+    await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
+    await expect(map.getByRole("group", { name: `Machine ${server}`, exact: true })).toBeVisible();
+    await expect(inventory).toHaveCount(2);
+
+    await test.step("Move Port to the first drill-down level", async () => {
+      await expect(page.getByRole("button", { name: "Move Process earlier" })).toBeDisabled();
+      const earlier = page.getByRole("button", { name: "Move Port earlier" });
+      await earlier.click();
+      await earlier.click();
+      await expect(earlier).toBeDisabled();
+      await expect(portGroup).toBeVisible();
+    });
+
+    await test.step("Select one socket pair and clear the selection", async () => {
+      const port = portGroup.locator("button[aria-pressed]");
+      await port.click();
+      await expect(port).toHaveAttribute("aria-pressed", "true");
+      const chip = page.getByRole("status").filter({ hasText: "Map selection:" });
+      await expect(chip).toContainText(`Map selection: ${client} › UDP 42000 · 1 socket pair`);
+      await expect(inventory).toHaveCount(1);
+      await expect(inventory).toContainText("192.0.2.1:42000 ↔ 192.0.2.2:43000");
+      await chip.getByRole("button", { name: "Clear" }).click();
+      await expect(chip).toHaveCount(0);
+      await expect(inventory).toHaveCount(2);
+      await expect(inventory.filter({ hasText: "192.0.2.1:42001 ↔ 192.0.2.2:43001" })).toBeVisible();
+    });
+
+    await test.step("Check accessibility of the process map and socket-pair list", async () => {
+      const { violations } = await new AxeBuilder({ page }).include("#process-connections").analyze();
+      expect(violations.filter(({ impact }) => impact === "serious" || impact === "critical")).toEqual([]);
+    });
   });
 });
 

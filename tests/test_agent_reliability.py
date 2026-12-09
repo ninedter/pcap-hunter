@@ -1291,6 +1291,28 @@ def fail_opening(monkeypatch, name, times):
     return faults
 
 
+def test_provenance_reuses_the_capture_size_already_read(broker, monkeypatch):
+    """One capture-size read per collection: a fault on a second read can't fail a validated result."""
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    real_getsize, reads = os.path.getsize, []
+
+    def size_once(path):
+        if os.fspath(path) == os.fspath(job.pcap_path):
+            reads.append(path)
+            if len(reads) > 1:
+                raise OSError(errno.EIO, "Input/output error")
+        return real_getsize(path)
+
+    monkeypatch.setattr(os.path, "getsize", size_once)
+    collect(repo)
+    done = repo.get_job(job.id)
+    assert done.status == JobStatus.DONE and done.error_code is None
+    assert len(reads) == 1
+    analysis = repo.get_analysis(job.id + "_analysis")
+    assert analysis.session_artifacts["evidence_provenance"]["input_bytes"] == real_getsize(job.pcap_path)
+
+
 @pytest.mark.parametrize("unreadable", [".json", ".isolation"])
 def test_transient_result_read_error_keeps_a_valid_result_for_a_later_pass(broker, monkeypatch, unreadable):
     repo, root, source, job = broker

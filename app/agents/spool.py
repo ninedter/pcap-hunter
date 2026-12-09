@@ -596,12 +596,14 @@ def parser_asserted(reported):
     return kept
 
 
-def broker_provenance(job, options, isolation, reported, completed_at):
+def broker_provenance(job, options, isolation, reported, completed_at, input_bytes: int):
     """Ingest receipt built from broker-held facts.
 
     Everything at the top level comes from the broker or the trusted launcher.
     Tool versions, rule hashes and timestamps reported by the parser are
-    unverifiable, so they are kept only under ``parser_asserted``.
+    unverifiable, so they are kept only under ``parser_asserted``. ``input_bytes``
+    is the capture size the collector already read, so provenance adds no second
+    filesystem read that a transient error could turn into a failed job.
     """
     from app.services.settings import CasePolicy, RunSettings, run_profile
 
@@ -625,7 +627,7 @@ def broker_provenance(job, options, isolation, reported, completed_at):
         "schema_version": "2",
         "run_id": job.id,
         "attempt_id": job.id,
-        "input_bytes": os.path.getsize(job.pcap_path),
+        "input_bytes": input_bytes,
         "options": selected_options(options),
         "completed_at": completed_at.isoformat(),
         "isolation": isolation,
@@ -951,9 +953,8 @@ def collect(repo, now=None):
             if not opts.get("_agent_id"):
                 _close_failed_result(repo, key, "job_kind_mismatch", clock)
                 continue
-            limits = TransferLimits.for_capture(
-                opts.get("pyshark_packet_limit"), _read_for_collection(os.path.getsize, job.pcap_path)
-            )
+            capture_bytes = _read_for_collection(os.path.getsize, job.pcap_path)
+            limits = TransferLimits.for_capture(opts.get("pyshark_packet_limit"), capture_bytes)
             payload = _read_for_collection(read_output, output.name, min(32 * 1024 * 1024, limits.max_bytes))
             if not isinstance(payload, dict):
                 raise ValueError("invalid worker result")
@@ -990,7 +991,7 @@ def collect(repo, now=None):
             analysis_id = job.id + "_analysis"
             completed_at = completion_time(repo, analysis_id, job.case_id)
             data, ja3, yara = _worker_evidence(payload["result"], limits)
-            provenance = broker_provenance(job, opts, isolation, reported, completed_at)
+            provenance = broker_provenance(job, opts, isolation, reported, completed_at, capture_bytes)
             source = FinalizationInput(
                 analysis_id=analysis_id,
                 case_id=job.case_id,

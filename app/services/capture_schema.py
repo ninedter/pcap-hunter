@@ -503,6 +503,7 @@ class EvidenceValidator:
             tls,
             _group(_uint, "total_certificates unique_fingerprints self_signed expired not_yet_valid high_risk")
             | _group(_boolean, "skipped certificate_alerts_truncated timed_out tshark_scan_complete")
+            | {"parse_failures": _uint}
             | {"alerts": _row(_group(_uint, "self_signed_count expired_count high_risk_count"))}
             | dict.fromkeys(("certificates", "certificate_alerts", "zeek_ssl_summary"), lambda _: True),
         )

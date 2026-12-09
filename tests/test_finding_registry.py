@@ -52,7 +52,7 @@ def test_finding_id_is_stable_and_blob_upgrades_legacy_rows():
         Finding.from_dict(first.to_dict() | {"schema_version": 99})
 
 
-def test_registry_covers_saved_stage_outputs_and_finalizer_persists_metadata(tmp_path):
+def test_registry_covers_saved_stage_outputs_and_finalizer_persists_metadata(tmp_path, monkeypatch):
     from app.contracts.analysis import FinalizationInput, Ja3Evidence
     from app.detectors.registry import registered_detectors
     from app.services.analysis import finalize_analysis
@@ -104,6 +104,25 @@ def test_registry_covers_saved_stage_outputs_and_finalizer_persists_metadata(tmp
     assert reopened.detector_versions["dns_dga"]
     assert len(reopened.detection_profile_hash) == 64
     assert reopened.findings == saved.findings
+
+    # Exercise the actual save and reload path with one extra finding beyond the limit.
+    from app.contracts import blobs
+
+    limit = len(blobs.encode_blob("findings", [finding.to_dict() for finding in saved.findings]))
+    normal_limit = blobs._decoded_limit
+    monkeypatch.setattr(blobs, "_decoded_limit", lambda kind: limit if kind == "findings" else normal_limit(kind))
+    source.dns_analysis["dga_detections"].append(dict(source.dns_analysis["dga_detections"][0], domain="another.test"))
+    limited = repo.get_analysis(finalize_analysis(source, repo=repo).id)
+    assert len(limited.findings) == len(saved.findings)
+    assert "findings_truncated" in limited.session_artifacts["pipeline_warnings"]
+    assert "findings_truncated" in limited.capture_metrics["pipeline_warnings"]
+    assert limited.capture_metrics["findings_omitted"] == {"dns_dga": 1}
+
+    # A detector that cannot consume its input must not stop the case save.
+    source.features["notice_analysis"] = {"findings": [{}]}
+    partial = repo.get_analysis(finalize_analysis(source, repo=repo).id)
+    assert "detector_failed:notice" in partial.session_artifacts["pipeline_warnings"]
+    assert any(f.detector == "dns_dga" for f in partial.findings)
 
 
 def test_ja3_pair_from_saved_evidence_reaches_attack_mapping(tmp_path):
@@ -317,16 +336,23 @@ def test_registry_exports_benign_file_hashes_without_creating_findings(algorithm
     assert "files" not in versions
 
 
-def test_exfil_findings_keep_distinct_ports_for_one_flagged_pair():
+def test_exfil_groups_ports_by_pair_and_preserves_flow_evidence():
     from app.analysis.flow_analysis import detect_flow_asymmetry
     from app.detectors.registry import DetectionContext, run_detectors
 
     flows = [
-        {"src": "10.0.0.5", "dst": "93.184.216.34", "dport": port, "count": 1, "bytes": 2_000_000}
+        {"src": "10.0.0.5", "dst": "192.0.2.5", "dport": port, "uid": f"C{port}", "count": 1, "bytes": 2_000_000}
         for port in (443, 8443)
     ]
-    findings, _ = run_detectors(DetectionContext(features={"flows": flows}, asymmetry=detect_flow_asymmetry(flows)))
-    assert len({finding.id for finding in findings if finding.detector == "flow_exfil"}) == 2
+
+    def detect(rows):
+        (finding,), _ = run_detectors(DetectionContext(features={"flows": rows}, asymmetry=detect_flow_asymmetry(rows)))
+        return finding
+
+    pair = detect(flows)
+    assert pair.id == detect(flows[:1]).id
+    assert [ref.uid for ref in pair.evidence_refs] == ["C443", "C8443"]
+    assert not pair.evidence_sampled
 
 
 def test_http_request_id_is_stable_when_basic_auth_adds_a_signal():
@@ -354,3 +380,124 @@ def test_http_request_id_is_stable_when_basic_auth_adds_a_signal():
     (changed,) = findings({**row, "username": "synthetic-user"})
     assert changed.id == original.id
     assert changed.severity == "high"
+
+
+def test_yara_serialized_matches_keep_distinct_rules_and_all_carve_endpoints():
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.pipeline.yara_scan import YARAMatch, YARAScanResult
+
+    rows = []
+    for symbol, rule in (("a", "InventoryA"), ("b", "InventoryB")):
+        digest = symbol * 64
+        path = f"/carved/{digest}.carved.gz"
+        match = YARAMatch(rule, [], {}, [], path, digest)
+        rows.append(YARAScanResult(path, digest, 7, [match]).to_dict() | {"src_ip": "10.0.0.1"})
+    rows.append(dict(rows[0], src_ip="10.0.0.2", dst_ip="192.0.2.8"))
+    findings, _ = run_detectors(DetectionContext(features={}, yara={"results": rows}))
+    repeated = next(f for f in findings if f.title == "YARA match: InventoryA")
+    assert repeated.entities["ips"] == ["10.0.0.1", "10.0.0.2", "192.0.2.8"]
+    assert [ref.src for ref in repeated.evidence_refs] == ["10.0.0.1", "10.0.0.2"]
+    assert {f.title for f in findings} == {"YARA match: InventoryA", "YARA match: InventoryB"}
+    assert {h for f in findings for h in f.entities["hashes"]} == {"a" * 64, "b" * 64}
+
+
+def test_high_volume_udp_pair_preserves_yara_and_reputation_findings():
+    from app.analysis.flow_analysis import detect_flow_asymmetry
+    from app.contracts import blobs
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.pipeline.yara_scan import YARAMatch, YARAScanResult
+
+    src, dst = "10.0.0.5", "192.0.2.5"
+    flows = [
+        {
+            "src": src,
+            "dst": dst,
+            "sport": 40000 + i % 20000,
+            "dport": 1024 + i,
+            "proto": "udp",
+            "transport": "udp",
+            "count": 1,
+            "bytes": 70,
+            "first_ts": 1700000000.0 + i,
+            "last_ts": 1700000000.0 + i,
+        }
+        for i in range(25_000)
+    ]
+    digest = "c" * 64
+    path = f"/carved/{digest}.carved.gz"
+    match = YARAMatch("FixtureMatch", [], {}, [], path, digest)
+    ctx = DetectionContext(
+        features={"flows": flows},
+        asymmetry=detect_flow_asymmetry(flows),
+        yara={"results": [YARAScanResult(path, digest, 7, [match]).to_dict()]},
+        osint={"ips": {dst: {"greynoise": {"classification": "malicious"}}}},
+    )
+    rows, versions = run_detectors(ctx)
+    assert sorted(f.detector for f in rows) == ["flow_exfil", "osint_reputation", "yara"]
+    pair = next(f for f in rows if f.detector == "flow_exfil")
+    assert pair.evidence_sampled and len(pair.evidence_refs) == 20
+    assert {ref.t0 for ref in pair.evidence_refs} == {flows[i]["first_ts"] for i in range(20)}
+    assert blobs.decode_blob("findings", blobs.encode_blob("findings", [r.to_dict() for r in rows]))
+    assert versions["yara"] == versions["tls_cert_alerts"] == "2.0.0"
+
+
+def test_byte_budget_is_independent_of_registration_order(monkeypatch):
+    from app.contracts import blobs
+    from app.detectors import registry
+
+    monkeypatch.setattr(blobs, "_SMALL_DECODED_BYTES", 1850)
+    dns = [{"domain": f"row-{i}.example", "score": 0.80 + i / 100, "is_dga": True} for i in range(10)]
+    osint = {"ips": {"192.0.2.4": {"greynoise": {"classification": "malicious"}}}}
+    ctx = registry.DetectionContext(features={}, dns={"dga_detections": dns}, osint=osint)
+
+    def detect():
+        warnings, omitted = [], {}
+        rows, _ = registry.run_detectors(ctx, warnings=warnings, omitted_by_detector=omitted)
+        assert len(blobs.encode_blob("findings", [row.to_dict() for row in rows])) <= 1850
+        assert warnings == ["findings_truncated"]
+        assert {r.detector for r in rows} == {"dns_dga", "osint_reputation"}
+        assert omitted == {"dns_dga": len(dns) - sum(r.detector == "dns_dga" for r in rows)}
+        kept_scores = sorted(r.confidence for r in rows if r.detector == "dns_dga")
+        assert kept_scores == sorted(r["score"] for r in dns)[-len(kept_scores) :]
+        return {r.id for r in rows}
+
+    saved = detect()
+    monkeypatch.setattr(registry, "_REGISTRY", dict(reversed(registry.registered_detectors().items())))
+    assert detect() == saved
+
+
+def test_ja3_and_notice_bound_unique_findings_and_sample_observations(monkeypatch):
+    import pandas as pd
+
+    from app.detectors import registry
+    from app.pipeline.zeek_notice import analyze_notices
+
+    monkeypatch.setattr(registry, "_MAX_GROUPED_FINDINGS", 2)
+    ja3, notices = [], []
+    for dst in ["192.0.2.1"] * 24 + ["192.0.2.2", "192.0.2.3", "192.0.2.3"]:
+        observation = {"src": "10.0.0.1", "dst": dst, "uid": f"C{len(ja3)}", "ts": 10 + len(ja3)}
+        ja3.append(
+            {**observation, "ja3": "72a589da586844d7f0818ce684948eea", "ja3s": "b742b407517bac9536a77a7b0fee28e9"}
+        )
+        notices.append({**observation, "note": "SSL::Certificate_Expired"})
+    ctx = registry.DetectionContext(
+        features={"notice_analysis": analyze_notices(pd.DataFrame(notices))}, ja3_records=ja3
+    )
+    omitted = {}
+    rows, _ = registry.run_detectors(ctx, omitted_by_detector=omitted)
+    assert omitted == {"ja3": 1, "notice": 1}
+    for name in ("ja3", "notice"):
+        large, small = [r for r in rows if r.detector == name]
+        assert large.evidence_sampled and [ref.uid for ref in large.evidence_refs] == [f"C{i}" for i in range(20)]
+        assert not small.evidence_sampled and [ref.uid for ref in small.evidence_refs] == ["C24"]
+
+
+def test_review_optional_osint_values_preserve_other_signals():
+    from app.analysis.correlation import correlate_indicators
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    data = {"ips": {"8.8.8.8": {"vt": {"data": None}, "greynoise": {"classification": "malicious"}}}}
+    rows, _ = run_detectors(DetectionContext(features={}, osint=data))
+    assert len(rows) == 1 and "GreyNoise" in rows[0].summary
+    results = correlate_indicators(features={"artifacts": {"ips": ["8.8.8.8"]}}, osint=data)
+    assert any(s.name == "greynoise_malicious" for row in results for s in row.signals)

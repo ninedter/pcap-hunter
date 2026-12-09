@@ -595,9 +595,10 @@ def _bounded_filter(text: str | None) -> str | None:
 def _display_filter(query: LineageQuery) -> str | None:
     if query.uid is not None and (query.log is None or clean_uid(query.uid) is None):
         raise LineageError(422, "invalid_uid")
-    if query.t0 is not None and query.t1 is not None and float(query.t0) > float(query.t1):
-        raise LineageError(422, "inverted_time")
     frames = sorted({frame for frame in query.frames or [] if type(frame) is int and 1 <= frame <= _MAX_FRAME})
+    # Older captures can have inverted timestamps. Explicit frame filters do not use those bounds.
+    if not frames and query.t0 is not None and query.t1 is not None and float(query.t0) > float(query.t1):
+        raise LineageError(422, "inverted_time")
     clauses: list[str] = []
     if query.src:
         clauses.append(_ip_clause("src", query.src))

@@ -36,7 +36,7 @@ INFRA_ALLOWLIST = frozenset(
 
 # Protocols that are inherently periodic (health-checks, keep-alives)
 # and should be penalised in beacon scoring.
-BENIGN_PERIODIC_PROTOS = frozenset({"icmp", "ntp", "ssdp", "mdns", "igmp"})
+BENIGN_PERIODIC_PROTOS = frozenset({"icmp", "icmpv6", "ntp", "ssdp", "mdns", "igmp"})
 
 # Mild prior for web ports. HTTP(S) is where most real C2 lives, so the prior must
 # leave a strongly periodic web flow above every consumer threshold (correlation

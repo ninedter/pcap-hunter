@@ -7,8 +7,9 @@ import logging
 import re
 import socket
 import threading
+import time
 import urllib.parse
-from contextlib import suppress
+from contextlib import closing, suppress
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,8 @@ _RDAP_REGISTRIES = frozenset(
 
 # Default timeout for individual rDNS lookups (seconds)
 _RDNS_TIMEOUT = 2.0
+_WHOIS_TIMEOUT = 10.0
+_WHOIS_MAX_BYTES = 512 * 1024
 
 # gethostbyaddr() is a blocking libc call that ignores socket.setdefaulttimeout(),
 # and mutating that process-wide default from worker threads can leave it stuck for
@@ -160,7 +163,7 @@ def _validate_domain(domain: str) -> bool:
         return False
     # Only allow valid domain characters
     pattern = r"^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$"
-    return bool(re.match(pattern, domain))
+    return bool(re.fullmatch(pattern, domain))
 
 
 def _lookup_rdap(url: str):
@@ -183,18 +186,70 @@ def _lookup_domain_whois(target: str) -> dict:
     """Reuse python-whois registry selection and parsing with direct sockets."""
     from whois import NICClient, WhoisEntry, extract_domain
 
+    deadline = time.monotonic() + _WHOIS_TIMEOUT
+    bytes_left = _WHOIS_MAX_BYTES
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("WHOIS lookup deadline reached")
+        return seconds
+
+    def query(host: str, request: str) -> str:
+        nonlocal bytes_left
+        host = host.removesuffix(".")
+        if not _validate_domain(host) and not is_public_ip(host):
+            raise OSError("invalid WHOIS server")
+        future = _get_rdns_pool().submit(socket.getaddrinfo, host, 43, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        try:
+            addresses = future.result(timeout=remaining())
+        finally:
+            future.cancel()
+        if not addresses or any(not is_public_ip(address[0]) for _, _, _, _, address in addresses):
+            raise OSError("WHOIS server must resolve to public addresses")
+        family, _, _, _, address = addresses[0]
+        body = bytearray()
+        with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
+            sock.settimeout(remaining())
+            sock.connect(address)
+            sock.settimeout(remaining())
+            sock.sendall(request.encode("ascii") + b"\r\n")
+            while True:
+                sock.settimeout(remaining())
+                chunk = sock.recv(min(8192, bytes_left + 1))
+                if not chunk:
+                    break
+                if len(chunk) > bytes_left:
+                    raise OSError("WHOIS response size limit exceeded")
+                bytes_left -= len(chunk)
+                body.extend(chunk)
+        return body.decode("utf-8", "replace")
+
     class DirectWhoisClient(NICClient):
-        @staticmethod
-        def get_socket():
-            return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        def findwhois_iana(self, tld: str) -> str | None:
+            text = query("whois.iana.org", tld)
+            match = re.search(r"^whois:[ \t]+(\S+)", text, re.MULTILINE | re.IGNORECASE)
+            return match[1] if match else None
+
+    def record_for(host: str) -> str:
+        request = domain
+        if host == NICClient.DENICHOST:
+            request = "-T dn,ace -C UTF-8 " + domain
+        elif host == NICClient.DK_HOST:
+            request = " --show-handles " + domain
+        elif host.endswith(".jp"):
+            request = domain + "/e"
+        response = query(host, request)
+        if 'with "=xxx"' in response and host.endswith(NICClient.QNICHOST_TAIL):
+            response = query(host, "=" + domain)
+        return response
 
     domain = extract_domain(target).encode("idna").decode("ascii")
     client = DirectWhoisClient()
-    lookup_options = {"quiet": True, "ignore_socket_errors": False, "timeout": 10}
     registry_host = client.choose_server(domain)
     if not registry_host:
         raise ValueError("WHOIS server returned no record")
-    registry_text = client.whois(domain, registry_host, 0, **lookup_options)
+    registry_text = record_for(registry_host)
     if not registry_text:
         raise ValueError("WHOIS server returned no record")
 
@@ -203,7 +258,7 @@ def _lookup_domain_whois(target: str) -> dict:
     if registrar_host:
         # A registrar outage should leave the registry response available.
         with suppress(OSError):
-            registrar_text = client.whois(domain, registrar_host, 0, **lookup_options)
+            registrar_text = record_for(registrar_host)
 
     record = WhoisEntry.load(domain, registry_text + registrar_text)
     if registrar_host and not registrar_text:

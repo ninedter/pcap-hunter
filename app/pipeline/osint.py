@@ -15,14 +15,15 @@ from typing import Any, TypedDict, cast
 from urllib.parse import quote
 
 from app import config as C
+from app.contracts.osint import provider_payload
 from app.llm.deadline import call_until_deadline
 from app.pipeline.geoip import GeoIP
 from app.pipeline.osint_cache import get_osint_cache
 from app.pipeline.progress import JobDeadline, PhaseHandle
-from app.security.opsec import hardened_session
+from app.security.opsec import MAX_HTTP_RESPONSE_BYTES, hardened_session
 from app.utils.common import resolve_ip
 from app.utils.logger import streamlit_script_context_active, streamlit_session_state
-from app.utils.network_utils import is_public_ip
+from app.utils.network_utils import _validate_domain, is_public_ip
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +275,7 @@ class ProviderGuard:
         threshold: int | None = None,
         *,
         sleep_budget: float | None = None,
+        cache_enabled: bool | None = None,
         should_skip: Callable[[], bool] | None = None,
         deadline: JobDeadline | None = None,
         on_request: Callable[[str], None] | None = None,
@@ -291,6 +293,7 @@ class ProviderGuard:
         self.threshold = max(1, int(threshold if threshold is not None else C.OSINT_BREAKER_THRESHOLD))
         budget = C.OSINT_PROVIDER_SLEEP_BUDGET_SECONDS if sleep_budget is None else sleep_budget
         self.sleep_budget = max(0.0, float(budget))
+        self.cache_enabled = cache_enabled
         self.should_skip = should_skip
         self.deadline = deadline
         self.on_request = on_request
@@ -539,11 +542,11 @@ def _backoff_sleep(delay: float, guard: ProviderGuard) -> bool:
 def _read_deadline_response(response, deadline: JobDeadline) -> bytes:
     """Consume a streamed provider body while enforcing one absolute deadline."""
     body = bytearray()
-    # A one-byte chunk makes each successful socket read observable even if a
-    # provider trickles data faster than requests' per-read inactivity timeout.
-    for chunk in response.iter_content(chunk_size=1):
+    for chunk in response.iter_content(chunk_size=32 * 1024):
         if deadline.expired():
             raise TimeoutError("job deadline reached while reading provider response")
+        if len(chunk) > MAX_HTTP_RESPONSE_BYTES - len(body):
+            raise ValueError("HTTP response size limit exceeded")
         body.extend(chunk)
     if deadline.expired():
         raise TimeoutError("job deadline reached while reading provider response")
@@ -573,17 +576,22 @@ def _j_once(
         body_text = None
         if deadline is not None:
             body_bytes = _read_deadline_response(r, deadline)
-            with contextlib.suppress(ValueError, UnicodeDecodeError):
-                parsed_body = json.loads(body_bytes)
             body_text = body_bytes.decode(getattr(r, "encoding", None) or "utf-8", errors="replace")
+            try:
+                parsed_body = json.loads(body_bytes)
+            except (ValueError, UnicodeDecodeError):
+                if r.status_code == 200:
+                    parsed_body = {"_raw": body_text}
         if r.status_code == 200:
             if deadline is not None:
-                result = parsed_body if parsed_body is not None else {"_raw": body_text}
+                result = parsed_body
             else:
                 try:
                     result = r.json()
                 except Exception:
                     result = {"_raw": r.text}
+            if not isinstance(result, dict):
+                result = {"_error": "expected a JSON object from provider", "_url": url}
         elif r.status_code == 404:
             # Normal negative result — Shodan returns 404 for IPs it has never
             # scanned, VT/OTX return 404 for unknown domains. The provider is
@@ -702,7 +710,7 @@ def _j(url, headers=None, params=None, *, timeout: float | None = None, deadline
         return {"_error": "job deadline reached", "_skipped": True}
 
 
-def _cached_query(indicator: str, provider: str, query_fn) -> dict:
+def _cached_query(indicator: str, provider: str, query_fn, *, enabled: bool | None = None) -> dict:
     """
     Query with caching support.
 
@@ -714,10 +722,13 @@ def _cached_query(indicator: str, provider: str, query_fn) -> dict:
     Returns:
         Cached or fresh response
     """
+    if enabled is False:
+        return query_fn()
     cache = _get_cache()
+    options = {} if enabled is None else {"enabled": enabled}
 
     # Try cache first
-    cached = cache.get(indicator, provider)
+    cached = cache.get(indicator, provider, **options)
     if cached is not None:
         cached["_cached"] = True
         return cached
@@ -730,7 +741,7 @@ def _cached_query(indicator: str, provider: str, query_fn) -> dict:
     # re-querying only burns quota. Transient failures (_error: auth, rate
     # limit, network) stay uncached so they retry on the next run.
     if "_error" not in result:
-        cache.set(indicator, provider, result)
+        cache.set(indicator, provider, result, **options)
 
     return result
 
@@ -812,11 +823,15 @@ def _query_provider(
         if guard is not None and guard.open_reason(name):
             guard.note_skip(name)
             return _circuit_open_result(name, guard)
-        return _j_with_retry(
+        reply = _j_with_retry(
             url, headers=final_headers or None, params=final_params or None, provider=name, guard=guard
         )
+        return provider_payload(name, reply)
 
-    result = _cached_query(indicator, provider, _fetch)
+    # Keep each credential's in-flight writes and persisted hits in its own namespace.
+    scope = hashlib.sha256(api_key.encode()).hexdigest()
+    result = _cached_query(f"{indicator}|{scope}", provider, _fetch, enabled=guard.cache_enabled if guard else None)
+    result = provider_payload(name, result)
     return result, bool(result.get("_cached"))
 
 
@@ -1170,21 +1185,7 @@ def enrich(
 
     # Resolve the cache setting once, on the calling thread — provider pool
     # threads have no Streamlit context and must not re-derive it per query.
-    try:
-        cache = _get_cache()
-        cache.set_enabled(resolve_cache_enabled(cache_enabled))
-    except Exception as e:
-        cache = None
-        logger.warning("OSINT cache unavailable: %s", redact_secrets(str(e)))
-
-    # Invalidate cache if API keys changed since last run
-    keys_str = "|".join(sorted(f"{k}={v[:8]}" for k, v in keys.items() if v))
-    keys_hash = hashlib.sha256(keys_str.encode()).hexdigest()[:16]
-    try:
-        if cache is not None:
-            cache.invalidate_on_key_change(keys_hash)
-    except Exception as e:
-        logger.warning("Cache key-change check failed: %s", redact_secrets(str(e)))
+    use_cache = resolve_cache_enabled(cache_enabled)
 
     prev = previous_results or {}
     prev_ips = prev.get("ips") or {}
@@ -1192,7 +1193,9 @@ def enrich(
 
     # Both address families: an IPv4-only filter silently dropped every IPv6 host.
     all_ips = [ip for ip in artifacts.get("ips", []) if is_public_ip(ip)]
-    all_doms = list(artifacts.get("domains", []) or [])
+    all_doms = [
+        d for d in artifacts.get("domains", []) or [] if isinstance(d, str) and _validate_domain(d.removesuffix("."))
+    ]
 
     # Deduplicate: skip indicators already enriched in a previous batch run
     new_ips = [ip for ip in all_ips if ip not in prev_ips]
@@ -1221,7 +1224,12 @@ def enrich(
     doms = new_doms
     total = len(ips) + len(doms)
     done = 0
-    guard = ProviderGuard(should_skip=phase.should_skip if phase else None, deadline=deadline, on_request=on_request)
+    guard = ProviderGuard(
+        should_skip=phase.should_skip if phase else None,
+        deadline=deadline,
+        on_request=on_request,
+        cache_enabled=use_cache,
+    )
 
     # Start with previous results so deduped indicators are preserved
     res: dict[str, Any] = {"ips": dict(prev_ips), "domains": dict(prev_doms), "ja3": {}}

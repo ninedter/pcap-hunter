@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import heapq
+import logging
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Protocol
 
+from app.contracts.blobs import findings_payload_budget, json_bytes, normalize_json
 from app.contracts.findings import EvidenceRef, Finding
+from app.contracts.osint import provider_payload
 from app.detectors.profiles import DetectionProfile, load_detection_profile
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
+from app.pipeline.zeek import parse_zeek_timestamp
 from app.services.lineage import zeek_observation
 
 
@@ -36,7 +42,7 @@ class Detector(Protocol):
     version: str
     inputs: tuple[str, ...]
 
-    def run(self, ctx: DetectionContext) -> list[Finding]: ...
+    def run(self, ctx: DetectionContext) -> Iterable[Finding]: ...
 
 
 @dataclass(frozen=True)
@@ -44,9 +50,9 @@ class _Adapter:
     name: str
     version: str
     inputs: tuple[str, ...]
-    function: Callable[[DetectionContext], list[Finding]]
+    function: Callable[[DetectionContext], Iterable[Finding]]
 
-    def run(self, ctx: DetectionContext) -> list[Finding]:
+    def run(self, ctx: DetectionContext) -> Iterable[Finding]:
         return self.function(ctx)
 
 
@@ -65,17 +71,118 @@ def registered_detectors() -> Mapping[str, Detector]:
     return dict(_REGISTRY)
 
 
-def run_detectors(ctx: DetectionContext) -> tuple[list[Finding], dict[str, str]]:
-    """Adapt every available stage output and return findings plus version map."""
-    findings: dict[str, Finding] = {}
-    versions = {}
+_MAX_GROUPED_FINDINGS = 2_000
+_MAX_FINDING_REFS = 20
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _EvidenceSample:
+    refs: list[EvidenceRef] = field(default_factory=list)
+    sampled: bool = False
+
+    def include(self, refs: Iterable[EvidenceRef], *, sampled: bool = False) -> None:
+        self.sampled |= sampled
+        for ref in refs:
+            if ref in self.refs:
+                continue
+            if len(self.refs) == _MAX_FINDING_REFS:
+                self.sampled = True
+                break
+            self.refs.append(ref)
+
+
+@dataclass
+class _DetectorBatch:
+    rows: dict[str, tuple[Finding, int]] = field(default_factory=dict)
+    omitted: set[str] = field(default_factory=set)
+    size: int = 0
+    priorities: list[tuple[float, str]] = field(default_factory=list)
+
+    def drop_lowest(self) -> None:
+        while self.priorities:
+            confidence, identity = heapq.heappop(self.priorities)
+            current = self.rows.get(identity)
+            if current and current[0].confidence == confidence:
+                self.size -= current[1]
+                del self.rows[identity]
+                self.omitted.add(identity)
+                return
+        raise RuntimeError("No finding available to trim")
+
+    def add(self, finding: Finding, budget: int) -> None:
+        previous = self.rows.get(finding.id)
+        if finding.detector in {"ja3", "notice"} and not previous and len(self.rows) >= _MAX_GROUPED_FINDINGS:
+            self.omitted.add(finding.id)
+            return
+        if finding.detector in {"ja3", "notice", "yara"}:
+            sample = (
+                _EvidenceSample(list(previous[0].evidence_refs), previous[0].evidence_sampled)
+                if previous
+                else _EvidenceSample()
+            )
+            sample.include(finding.evidence_refs, sampled=finding.evidence_sampled)
+            entities = finding.entities
+            if previous and finding.detector == "yara":
+                ips = dict.fromkeys(previous[0].entities.get("ips", []) + entities.get("ips", []))
+                entities = {**entities, "ips": list(ips)}
+            finding = replace(finding, evidence_refs=sample.refs, evidence_sampled=sample.sampled, entities=entities)
+
+        size = len(json_bytes(normalize_json(finding.to_dict()))) + 1
+        if size > budget:
+            if not previous:
+                self.omitted.add(finding.id)
+            else:
+                prior, prior_size = previous
+                if not prior.evidence_sampled:
+                    # JSON true is one byte shorter than false.
+                    self.rows[finding.id] = (replace(prior, evidence_sampled=True), prior_size - 1)
+                    self.size -= 1
+            return
+        if not previous or previous[0].confidence != finding.confidence:
+            heapq.heappush(self.priorities, (finding.confidence, finding.id))
+        self.rows[finding.id] = (finding, size)
+        self.size += size - (previous[1] if previous else 0)
+        self.omitted.discard(finding.id)
+        while self.size > budget:
+            self.drop_lowest()
+
+
+def run_detectors(
+    ctx: DetectionContext, *, warnings: list[str] | None = None, omitted_by_detector: dict[str, int] | None = None
+) -> tuple[list[Finding], dict[str, str]]:
+    """Adapt available stages independently and share the stored byte budget across detectors."""
+    # Charge every row a comma, then credit the final comma absent from a non-empty JSON array.
+    budget = findings_payload_budget() + 1
+    batches: dict[str, _DetectorBatch] = {}
     for name, detector in _REGISTRY.items():
-        versions[name] = detector.version
-        for finding in detector.run(ctx):
-            if finding.detector != name:
-                raise ValueError(f"Detector {name} produced a foreign finding")
-            findings[finding.id] = finding
-    return list(findings.values()), versions
+        batch = batches[name] = _DetectorBatch()
+        try:
+            for finding in detector.run(ctx):
+                if finding.detector != name:
+                    raise ValueError(f"Detector {name} produced a foreign finding")
+                batch.add(finding, budget)
+        except Exception:
+            logger.exception("Detector %s failed", name)
+            if warnings is not None:
+                warnings.append(f"detector_failed:{name}")
+
+    total = sum(batch.size for batch in batches.values())
+    while total > budget:
+        # The largest byte consumer gives up its lowest-confidence finding. Ties use stable names and IDs.
+        largest = batches[max(batches, key=lambda name: (batches[name].size, name))]
+        before = largest.size
+        largest.drop_lowest()
+        total -= before - largest.size
+
+    omitted = {name: len(batch.omitted) for name, batch in batches.items() if batch.omitted}
+    if omitted and warnings is not None:
+        warnings.append("findings_truncated")
+    if omitted_by_detector is not None:
+        omitted_by_detector.update(omitted)
+    return [row for batch in batches.values() for row, _ in batch.rows.values()], {
+        name: detector.version for name, detector in _REGISTRY.items()
+    }
 
 
 def _finding(
@@ -181,14 +288,19 @@ def _tls(ctx: DetectionContext) -> list[Finding]:
         kind = str(row.get("type") or "")
         if not kind:
             continue
+        severity = row.get("severity")
+        if severity not in ("low", "medium", "high", "critical"):
+            severity = "high" if kind in {"expired", "self_signed"} else "medium"
         finding = _finding(
             "tls_cert_alerts",
             {"dst": dst, "type": kind, "subject": row.get("subject")},
             category="tls",
-            severity="high" if kind in {"expired", "self_signed"} else "medium",
+            severity=severity,
             confidence=0.8,
             title=f"TLS certificate: {kind.replace('_', ' ')}",
-            summary=str(row.get("reason") or kind),
+            summary=": ".join(
+                str(value) for value in (row.get("reason") or kind.replace("_", " "), row.get("cert")) if value
+            ),
             entities={"ips": [dst] if dst else []},
             ref=_evidence_refs(
                 row, EvidenceRef(source="zeek:ssl.log", uid=row.get("uid"), src=row.get("src_ip"), dst=dst)
@@ -205,8 +317,7 @@ def _tls(ctx: DetectionContext) -> list[Finding]:
     return list(result.values())
 
 
-def _ja3(ctx: DetectionContext) -> list[Finding]:
-    result = []
+def _ja3(ctx: DetectionContext) -> Iterable[Finding]:
     for row in ctx.ja3_records:
         client, server = str(row.get("ja3") or "").lower(), str(row.get("ja3s") or "").lower()
         family = corroborated_ja3_family(client, server)
@@ -216,57 +327,52 @@ def _ja3(ctx: DetectionContext) -> list[Finding]:
         src, dst = str(row.get("src") or ""), str(row.get("dst") or "")
         label = family or str(standalone["client"])
         observation = zeek_observation("zeek.ssl", uid=row.get("uid"), ts=row.get("ts"), src=src, dst=dst)
-        result.append(
-            _finding(
-                "ja3",
-                {"src": src, "dst": dst, "ja3": client, "ja3s": server},
-                category="tls",
-                severity="high",
-                confidence=0.9 if family else 0.8,
-                title=f"JA3 fingerprint: {label}",
-                summary=f"{label} TLS fingerprint corroboration" if family else label,
-                entities={"ips": [item for item in (src, dst) if item], "ja3": [client]},
-                ref=EvidenceRef.from_dict(observation)
-                if observation
-                else EvidenceRef(source="zeek:ssl.log", src=src, dst=dst),
-                techniques=["T1071.001"] if family else [],
-            )
+        yield _finding(
+            "ja3",
+            {"src": src, "dst": dst, "ja3": client, "ja3s": server},
+            category="tls",
+            severity="high",
+            confidence=0.9 if family else 0.8,
+            title=f"JA3 fingerprint: {label}",
+            summary=f"{label} TLS fingerprint corroboration" if family else label,
+            entities={"ips": [item for item in (src, dst) if item], "ja3": [client]},
+            ref=EvidenceRef.from_dict(observation)
+            if observation
+            else EvidenceRef(source="zeek:ssl.log", src=src, dst=dst),
+            techniques=["T1071.001"] if family else [],
         )
-    return result
 
 
-def _exfil(ctx: DetectionContext) -> list[Finding]:
+def _exfil(ctx: DetectionContext) -> Iterable[Finding]:
     suspicious = {(row.src, row.dst): row for row in ctx.asymmetry if row.is_suspicious}
-    supporting_flows: dict[tuple[str, str], list[dict]] = {}
+    samples = {pair: _EvidenceSample() for pair in suspicious}
     for flow in ctx.features.get("flows") or []:
-        pair = (flow.get("src"), flow.get("dst"))
-        if pair in suspicious and flow.get("dport"):
-            supporting_flows.setdefault(pair, []).append(flow)
+        src, dst = flow.get("src"), flow.get("dst")
+        sample = samples.get((src, dst))
+        if sample is None or (sample.sampled and len(sample.refs) == _MAX_FINDING_REFS):
+            continue
+        fallback = EvidenceRef(
+            source="flow", uid=flow.get("uid"), src=src, dst=dst, t0=flow.get("first_ts"), t1=flow.get("last_ts")
+        )
+        sample.include(
+            _evidence_refs(flow, fallback),
+            sampled=flow.get("evidence_sampled") is True or flow.get("frames_sampled") is True,
+        )
 
-    result = []
     for (src, dst), row in suspicious.items():
-        for flow in supporting_flows.get((src, dst), [{}]):
-            key = {"src": src, "dst": dst}
-            uid = flow.get("uid")
-            if port := flow.get("dport"):
-                key["dport"] = str(port)
-            if flow_id := flow.get("flow_id") or uid:
-                key["flow_id"] = str(flow_id)
-            result.append(
-                _finding(
-                    "flow_exfil",
-                    key,
-                    category="flow",
-                    severity="high",
-                    confidence=row.score,
-                    title="Outbound traffic asymmetry",
-                    summary=row.reason,
-                    entities={"ips": [src, dst]},
-                    ref=_evidence_refs(flow, EvidenceRef(source="flow", uid=uid, src=src, dst=dst)),
-                    evidence_sampled=flow.get("evidence_sampled") is True,
-                )
-            )
-    return result
+        sample = samples[src, dst]
+        yield _finding(
+            "flow_exfil",
+            {"src": src, "dst": dst},
+            category="flow",
+            severity="high",
+            confidence=row.score,
+            title="Outbound traffic asymmetry",
+            summary=row.reason,
+            entities={"ips": [src, dst]},
+            ref=sample.refs or [EvidenceRef(source="flow", src=src, dst=dst)],
+            evidence_sampled=sample.sampled,
+        )
 
 
 def _yara(ctx: DetectionContext) -> list[Finding]:
@@ -274,20 +380,30 @@ def _yara(ctx: DetectionContext) -> list[Finding]:
     for row in (ctx.yara or {}).get("results") or []:
         if not isinstance(row, dict) or not row.get("matches"):
             continue
-        filename = str(row.get("file") or row.get("filename") or "")
+        filename = Path(str(row.get("file_path") or row.get("file") or row.get("filename") or "")).name
+        digest = row.get("file_hash") or row.get("sha256")
+        ips = [ip for ip in (row.get("src_ip"), row.get("dst_ip")) if ip]
         for match in row["matches"]:
-            rule = str(match.get("rule") if isinstance(match, dict) else match)
+            rule = (match.get("rule_name") or match.get("rule")) if isinstance(match, dict) else match
+            if not isinstance(rule, str) or not rule:
+                continue
+            identity = {"sha256": str(digest)} if digest else {"file": filename}
             result.append(
                 _finding(
                     "yara",
-                    {"file": filename, "rule": rule},
+                    {**identity, "rule": rule},
                     category="file",
                     severity="high",
                     confidence=0.9,
                     title=f"YARA match: {rule}",
                     summary=f"Rule {rule} matched {filename}",
-                    entities={"hashes": [str(row["sha256"])] if row.get("sha256") else []},
-                    ref=EvidenceRef(source="carved"),
+                    entities={"hashes": [str(digest)] if digest else [], "ips": ips},
+                    ref=EvidenceRef(
+                        source="carved",
+                        src=row.get("src_ip"),
+                        dst=row.get("dst_ip"),
+                        t0=parse_zeek_timestamp(row.get("observed_time")),
+                    ),
                 )
             )
     return result
@@ -300,12 +416,15 @@ def _osint(ctx: DetectionContext) -> list[Finding]:
             if not isinstance(providers, dict):
                 continue
             signals = []
-            if (providers.get("greynoise") or {}).get("classification") == "malicious":
+            if provider_payload("greynoise", providers.get("greynoise")).get("classification") == "malicious":
                 signals.append("GreyNoise malicious")
-            vt = (providers.get("vt") or {}).get("data", {}).get("attributes", {})
+            vt = provider_payload("vt", providers.get("vt")).get("data", {}).get("attributes", {})
             if vt.get("reputation", 0) < 0 or vt.get("last_analysis_stats", {}).get("malicious", 0) > 0:
                 signals.append("VirusTotal malicious")
-            if (providers.get("abuseipdb") or {}).get("data", {}).get("abuseConfidenceScore", 0) > 50:
+            if (
+                provider_payload("abuseipdb", providers.get("abuseipdb")).get("data", {}).get("abuseConfidenceScore", 0)
+                > 50
+            ):
                 signals.append("AbuseIPDB abuse score")
             if signals:
                 result.append(
@@ -347,30 +466,26 @@ def _correlation(ctx: DetectionContext) -> list[Finding]:
     return result
 
 
-def _notice(ctx: DetectionContext) -> list[Finding]:
-    result = []
+def _notice(ctx: DetectionContext) -> Iterable[Finding]:
     for row in (ctx.features.get("notice_analysis") or {}).get("findings", []):
         note, src, dst = row["note"], row["src"], row["dst"]
-        result.append(
-            _finding(
-                "notice",
-                {"note": note, "src": src, "dst": dst},
-                category="notice",
-                severity=row["severity"],
-                confidence=0.7,
-                title=f"Zeek notice: {note}",
-                summary=row["msg"] or note,
-                entities={"ips": [ip for ip in (src, dst) if ip]},
-                ref=_evidence_refs(
-                    row,
-                    EvidenceRef(
-                        source="zeek:notice.log", uid=row["uid"] or None, t0=row["ts"], t1=row["ts"], src=src, dst=dst
-                    ),
+        yield _finding(
+            "notice",
+            {"note": note, "src": src, "dst": dst},
+            category="notice",
+            severity=row["severity"],
+            confidence=0.7,
+            title=f"Zeek notice: {note}",
+            summary=row["msg"] or note,
+            entities={"ips": [ip for ip in (src, dst) if ip]},
+            ref=_evidence_refs(
+                row,
+                EvidenceRef(
+                    source="zeek:notice.log", uid=row["uid"] or None, t0=row["ts"], t1=row["ts"], src=src, dst=dst
                 ),
-                evidence_sampled=row.get("evidence_sampled") is True,
-            )
+            ),
+            evidence_sampled=row.get("evidence_sampled") is True,
         )
-    return result
 
 
 _HTTP_FINDINGS = (
@@ -454,6 +569,10 @@ for _name, _inputs, _function in (
     ("http", ("features.http_analysis",), _http),
 ):
     _version = (
-        "2.0.0" if _name in {"beacon", "dns_fast_flux", "flow_exfil", "notice", "http", "correlation"} else "1.0.0"
+        "2.0.0"
+        if _name in {"beacon", "dns_fast_flux", "ja3", "yara", "tls_cert_alerts", "notice", "http", "correlation"}
+        else "1.0.0"
     )
+    if _name == "flow_exfil":
+        _version = "3.0.0"
     register(_Adapter(_name, _version, _inputs, _function))

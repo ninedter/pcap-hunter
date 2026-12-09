@@ -287,7 +287,8 @@ def detect_port_anomalies(
     for flow in flows:
         src = flow.get("src", "")
         dst = flow.get("dst", "")
-        proto = flow.get("proto", "").lower()
+        proto = (flow.get("proto") or "").lower()
+        transport = (flow.get("transport", proto) or "").lower()
 
         try:
             dport = int(flow.get("dport", 0))
@@ -302,10 +303,10 @@ def detect_port_anomalies(
         key = (dst, src, dport)
         if key in seen:
             continue
-        seen.add(key)
 
         # Check known C2 ports
         if dport in (profile.get("c2_ports") if profile else C2_COMMON_PORTS):
+            seen.add(key)
             results.append(
                 PortAnomalyResult(
                     src=src,
@@ -324,6 +325,7 @@ def detect_port_anomalies(
         if sport > HIGH_PORT_THRESHOLD and dport > HIGH_PORT_THRESHOLD:
             count = flow.get("count", 0)
             if count > 10:  # Only flag if sustained
+                seen.add(key)
                 results.append(
                     PortAnomalyResult(
                         src=src,
@@ -341,9 +343,10 @@ def detect_port_anomalies(
         if dport in KNOWN_SERVICES:
             expected = KNOWN_SERVICES[dport]
             # HTTP/HTTPS traffic on DNS port, etc.
-            if dport == 53 and proto == "tcp":
+            if dport == 53 and transport == "tcp":
                 count = flow.get("count", 0)
                 if count > 20:
+                    seen.add(key)
                     results.append(
                         PortAnomalyResult(
                             src=src,
@@ -356,7 +359,8 @@ def detect_port_anomalies(
                             reason=f"TCP traffic on DNS port 53 ({count} packets) - possible DNS-over-TCP tunneling",
                         )
                     )
-            elif dport == 80 and proto == "udp":
+            elif dport == 80 and transport == "udp":
+                seen.add(key)
                 results.append(
                     PortAnomalyResult(
                         src=src,

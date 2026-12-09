@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
@@ -451,6 +452,14 @@ def load_zeek_any(path: str, max_rows: int | None = None) -> pd.DataFrame:
     return df
 
 
+def valid_dns_artifact(value: str) -> bool:
+    """Accept DNS owner names, including service labels, but exclude Zeek placeholders."""
+    name = value.removesuffix(".")
+    return 0 < len(name) <= 253 and all(
+        re.fullmatch(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?", label) for label in name.split(".")
+    )
+
+
 def merge_zeek_dns(zeek_tables: dict, features: dict) -> dict:
     """Merge DNS queries from Zeek logs into features artifacts."""
     if not isinstance(features, dict):
@@ -470,7 +479,8 @@ def merge_zeek_dns(zeek_tables: dict, features: dict) -> dict:
             from app.utils.common import uniq_sorted
 
             current = list(features["artifacts"]["domains"])
-            features["artifacts"]["domains"] = uniq_sorted(current + list(queries))
+            domains = (value for value in current + queries if isinstance(value, str))
+            features["artifacts"]["domains"] = uniq_sorted(value for value in domains if valid_dns_artifact(value))
 
     return features
 

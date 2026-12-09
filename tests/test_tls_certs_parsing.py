@@ -60,6 +60,7 @@ def make_der_cert(
     not_before: datetime | None = None,
     not_after: datetime | None = None,
     organization: str | None = None,
+    dns_name: str | None = None,
 ) -> bytes:
     """Generate a real DER certificate (self-signed unless ``issuer_name`` differs)."""
     from cryptography import x509
@@ -81,9 +82,10 @@ def make_der_cert(
         .serial_number(x509.random_serial_number())
         .not_valid_before(not_before or CAPTURE_TIME - timedelta(days=90))
         .not_valid_after(not_after or CAPTURE_TIME + timedelta(days=275))
-        .sign(key, hashes.SHA256())
     )
-    return cert.public_bytes(serialization.Encoding.DER)
+    if dns_name:
+        cert = cert.add_extension(x509.SubjectAlternativeName([x509.DNSName(dns_name)]), critical=False)
+    return cert.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
 
 
 def tshark_line(
@@ -679,3 +681,90 @@ class TestCertificateAlerts:
         }
         derived = certificate_alerts_from_analysis(aggregate)
         assert [(a["type"], a["dst_ip"], a["cert"]) for a in derived] == [("self_signed", SERVER_IP, "c2.example.net")]
+
+
+def test_review_failed_decoder_yields_partial_coverage(tmp_path, monkeypatch):
+    def unavailable(_):
+        raise ValueError("decoder rejected certificate")
+
+    monkeypatch.setattr(tls_mod.x509, "load_der_x509_certificate", unavailable)
+    with patch.object(tls_mod, "_parse_cert_with_openssl_fallback", return_value={}) as fallback:
+        result = run_analysis([tshark_line([make_der_cert("inventory.example")])], tmp_path)
+    fallback.assert_not_called()
+    assert result["total_certificates"] == 0
+    assert result["parse_failures"] == 1
+
+
+def test_review_future_certificate_label_and_timeline(tmp_path):
+    from app.analysis.narrator import AttackNarrator
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    leaf = make_der_cert("inventory.example", issuer_name="CA", not_before=CAPTURE_TIME + timedelta(days=1))
+    tls = run_analysis([tshark_line([leaf])], tmp_path)
+    finding = run_detectors(DetectionContext(features={}, tls=tls))[0][0]
+    assert finding.severity == tls["certificate_alerts"][0]["severity"]
+    assert "inventory.example" in finding.summary
+    assert any("inventory.example" in e.description for e in AttackNarrator().create_timeline(tls_analysis=tls))
+
+
+def test_review_fused_decoder_coverage_survives_transfer(tmp_path, monkeypatch):
+    from app.pipeline import tshark_fused
+    from app.services.capture_schema import EvidenceValidator
+    from tests.test_carve_streaming import FakePopen as FusedPopen
+
+    line = tshark_line([make_der_cert("inventory.example")]).rstrip("\n") + "|" * (
+        len(tshark_fused.FUSED_FIELDS) - len(tls_mod.TSHARK_CERT_FIELDS)
+    )
+    pcap = tmp_path / "capture.pcap"
+    pcap.touch()
+
+    def unavailable(_):
+        raise ValueError("decoder rejected certificate")
+
+    monkeypatch.setattr(tls_mod.x509, "load_der_x509_certificate", unavailable)
+    monkeypatch.setattr("app.utils.common.find_bin", lambda *args, **kwargs: "/usr/bin/tshark")
+    monkeypatch.setattr(tshark_fused.subprocess, "Popen", lambda *args, **kwargs: FusedPopen([line + "\n"]))
+    session = tshark_fused.FusedSession(str(pcap), str(tmp_path))
+    session.run_once()
+    evidence = {"tls_analysis": analyze_certificates(pcap_path=pcap, extracted=session.certificates)}
+    validator = EvidenceValidator(flow_rows=10, analysis_rows=10)
+    validator._tls(evidence)
+    assert validator.dropped == 0
+    assert evidence["tls_analysis"]["parse_failures"] == 1
+    assert evidence["tls_analysis"]["total_certificates"] == 0
+
+
+def test_loadable_certificate_keeps_independent_fields_when_san_cannot_decode(tmp_path):
+    der = make_der_cert("inventory.example", not_after=CAPTURE_TIME - timedelta(days=1), dns_name="optional.example")
+    der = der.replace(b"optional.example", b"\xffptional.example")
+    assert tls_mod.x509.load_der_x509_certificate(der).subject
+    with patch.object(tls_mod, "_parse_cert_with_openssl_fallback") as fallback:
+        extracted = run_extract([tshark_line([der])], tmp_path)
+    fallback.assert_not_called()
+    assert extracted.parse_failures == 0
+    (cert,) = extracted
+    assert cert.subject_cn == cert.issuer_cn == "inventory.example"
+    assert cert.sans == [] and cert.key_type == "EC" and cert.serial
+    assert cert.is_expired and cert.is_self_signed
+    assert cert.fingerprint_sha256 == hashlib.sha256(der).hexdigest()
+
+
+def test_unsupported_public_key_keeps_certificate_and_alerts(tmp_path, monkeypatch):
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    der = make_der_cert("inventory.example")
+    cert = tls_mod.x509.load_der_x509_certificate(der)
+
+    class UnsupportedKeyCertificate:
+        def __getattr__(self, name):
+            return getattr(cert, name)
+
+        def public_key(self):
+            raise UnsupportedAlgorithm("unsupported key")
+
+    monkeypatch.setattr(tls_mod.x509, "load_der_x509_certificate", lambda data: UnsupportedKeyCertificate())
+    extracted = run_extract([tshark_line([der])], tmp_path)
+    assert extracted.parse_failures == 0
+    (record,) = extracted
+    assert record.subject_cn == "inventory.example" and record.is_self_signed
+    assert record.key_type == "" and record.key_bits == 0

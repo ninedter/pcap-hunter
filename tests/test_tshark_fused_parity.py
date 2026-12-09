@@ -200,7 +200,7 @@ def test_zeek_first_exact_fields_reproduce_fixture_tls_records(tmp_path):
 
 
 def test_fused_carve_preserves_multiple_http_occurrences(tmp_path):
-    """Keep TShark's comma-joined body and metadata for pipelined responses."""
+    """Two HTTP responses in one frame retain their separate payloads and aligned lengths."""
     request = b"GET /one HTTP/1.1\r\nHost: bench.example\r\n\r\nGET /two HTTP/1.1\r\nHost: bench.example\r\n\r\n"
     response = (
         b'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream; name="one,two|three"\r\n'
@@ -217,14 +217,14 @@ def test_fused_carve_preserves_multiple_http_occurrences(tmp_path):
             output.write(packet)
 
     separate = carve_http_payloads(str(capture), str(tmp_path / "separate"))
-    assert len(separate) == 1
-    assert separate[0]["content_length"] == "3,3"
-    assert read_carved(separate[0]["path"]) == b"666f6f,626172"
+    assert [row["content_length"] for row in separate] == ["3", "3"]
+    assert [row["content_type"] for row in separate] == ["", ""]  # Parameter contains an ambiguous comma.
+    assert [read_carved(row["path"]) for row in separate] == [b"foo", b"bar"]
 
     session = FusedSession(str(capture), str(tmp_path / "fused"))
     session.run_once()
     assert _manifest(session.carved) == _manifest(separate)
-    assert read_carved(session.carved[0]["path"]) == read_carved(separate[0]["path"])
+    assert [read_carved(row["path"]) for row in session.carved] == [b"foo", b"bar"]
 
 
 @pytest.mark.parametrize("cutoff", ["carve-timeout", "job-deadline", "tls-timeout"])

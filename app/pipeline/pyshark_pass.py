@@ -275,6 +275,13 @@ def parse_pcap_pyshark(
             proto_list = protos.split(":")
             proto = proto_list[-1] if proto_list else "unknown"
 
+            # Payload dissectors may appear after ICMP on ordinary echo traffic.
+            if not transport:
+                for control_proto in ("icmp", "icmpv6"):
+                    if control_proto in proto_list:
+                        proto = control_proto
+                        break
+
             key = (src, dst, str(sport), str(dport), proto)
             idx = flow_index.get(key, -1)
 
@@ -314,7 +321,8 @@ def parse_pcap_pyshark(
                 flow["transport"] = None
             flow["count"] += 1
             flow["bytes"] += pkt_len
-            flow["last_ts"] = ts
+            flow["first_ts"] = min(flow["first_ts"], ts)
+            flow["last_ts"] = max(flow["last_ts"], ts)
             if len(flow["pkt_times"]) < C.MAX_FLOW_SAMPLES:
                 flow["pkt_times"].append(ts)
                 flow["pkt_lens"].append(pkt_len)

@@ -921,6 +921,8 @@ def _run_llm_stage(
         )
         if existing_egress is not None:
             result.capture_metrics["egress"] = existing_egress
+        if "findings_omitted" in previous_metrics:
+            result.capture_metrics["findings_omitted"] = previous_metrics["findings_omitted"]
         copy_perf(previous_metrics, result.capture_metrics)
     except Exception:
         logger.exception("Job %s: capture metrics for LLM context failed", job_id)
@@ -1135,6 +1137,7 @@ def _persist_analysis(
         result.features = {**result.features, "artifacts": analysis.features["artifacts"]}
         result.attack_mapping = analysis.attack_mapping
         result.capture_metrics = analysis.capture_metrics
+        result.warnings = list(analysis.session_artifacts["pipeline_warnings"])
         result.mitre_techniques = [
             item["technique_id"]
             for item in (analysis.attack_mapping or {}).get("techniques", [])

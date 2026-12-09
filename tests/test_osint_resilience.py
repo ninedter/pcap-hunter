@@ -101,7 +101,7 @@ def test_inflight_osint_request_uses_remaining_job_budget_and_keeps_prior_result
 
     cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
     monkeypatch.setattr(osint, "_get_cache", lambda: cache)
-    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn: query_fn())
+    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn, **kwargs: query_fn())
     monkeypatch.setattr(osint, "_get_session", Session)
     monkeypatch.setattr(osint, "_IP_PROVIDERS", [osint._IP_PROVIDERS[0]])
     monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
@@ -152,7 +152,7 @@ def test_slow_trickle_osint_response_stops_at_absolute_deadline_and_keeps_prior_
 
     cache = SimpleNamespace(set_enabled=lambda enabled: None, invalidate_on_key_change=lambda key: None)
     monkeypatch.setattr(osint, "_get_cache", lambda: cache)
-    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn: query_fn())
+    monkeypatch.setattr(osint, "_cached_query", lambda indicator, provider, query_fn, **kwargs: query_fn())
     monkeypatch.setattr(osint, "_get_session", Session)
     monkeypatch.setattr(osint, "_IP_PROVIDERS", [osint._IP_PROVIDERS[0]])
     monkeypatch.setattr(osint, "_DOMAIN_PROVIDERS", [])
@@ -528,7 +528,7 @@ class TestCacheSetting:
         arts = {"ips": [], "domains": ["a.example.org", "b.example.org"]}
 
         first = enrich(arts, keys, cache_enabled=True)
-        assert harness.cache.enabled is True
+        assert harness.cache.enabled is False
         assert router.count("virustotal.com") == 2
 
         second = enrich(arts, keys, cache_enabled=True)
@@ -679,3 +679,84 @@ def test_provider_request_counts_exclude_cache_hits_and_internal_ptr(harness):
     assert first["request_counts"] == {"vt": 1}
     assert second["request_counts"] == {}
     assert router.count("virustotal.com") == 1
+
+
+def test_review_non_object_response_is_provider_error(harness):
+    harness.install([("", lambda u: FakeResponse(200, ["one"]))])
+    assert "_error" in _j("https://provider.example/lookup")
+
+
+def test_review_credential_generation_survives_late_write(harness):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, release = threading.Event(), threading.Event()
+
+    def fetch_old(url):
+        entered.set()
+        assert release.wait(10)
+        return FakeResponse(200, {"generation": "old"})
+
+    arts = {"domains": ["inventory.example"]}
+    harness.install([("", fetch_old)])
+
+    def run(suffix):
+        return enrich(arts, {"VT_KEY": "common-prefix-" + suffix}, cache_enabled=True, throttle=0)["domains"][
+            "inventory.example"
+        ]["vt"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(run, "first")
+        try:
+            assert entered.wait(10)
+            harness.install([("", lambda u: FakeResponse(200, {"generation": "current"}))])
+            assert run("second")["generation"] == "current"
+        finally:
+            release.set()
+        assert first.result()["generation"] == "old"
+    assert run("second")["generation"] == "current"
+
+
+def test_review_cache_off_run_does_not_disable_inflight_cache_write(harness):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, release = threading.Event(), threading.Event()
+
+    def fetch(url):
+        if "first.example" in url:
+            entered.set()
+            assert release.wait(10)
+        return FakeResponse(200, {"data": {}})
+
+    router = harness.install([("", fetch)])
+
+    def run(domain, enabled):
+        return enrich({"domains": [domain]}, {"VT_KEY": "fixture"}, cache_enabled=enabled, throttle=0)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(run, "first.example", True)
+        try:
+            assert entered.wait(10)
+            run("second.example", False)
+        finally:
+            release.set()
+        first.result()
+    assert run("first.example", True)["domains"]["first.example"]["vt"]["_cached"]
+    assert router.count("virustotal.com") == 2
+
+
+def test_review_invalid_provider_fields_are_uncached_and_service_labels_stay_local(harness):
+    router = harness.install(
+        [("", lambda url: FakeResponse(200, {"data": {"attributes": {"last_analysis_stats": None}}}))]
+    )
+    artifacts = {"domains": ["_ldap._tcp.inventory.example", ".", "inventory.example"]}
+    for _ in range(2):
+        result = enrich(artifacts, {"VT_KEY": "fixture"}, cache_enabled=True, throttle=0)
+        assert list(result["domains"]) == ["inventory.example"]
+        assert "_error" in result["domains"]["inventory.example"]["vt"]
+    assert router.count("virustotal.com") == 2
+
+
+def test_rate_limit_keeps_plain_text_with_a_deadline():
+    session = Router([("example", lambda _: FakeResponse(429, text="Too Many Requests"))])
+    response = osint._j_once("https://provider.example", session=session, deadline=JobDeadline.after(5))
+    assert response["_detail"] == "Too Many Requests"

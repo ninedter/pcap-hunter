@@ -36,3 +36,9 @@ def test_merge_zeek_dns_no_query_col():
 
     updated = merge_zeek_dns(zeek_tables, features)
     assert updated["artifacts"]["domains"] == []
+
+
+def test_review_domain_artifacts_drop_missing_fields_and_preserve_service_names():
+    rows = pd.DataFrame({"query": ["-", "(empty)", ".", "_ldap._tcp.example.test", "bad name", "example.test", None]})
+    result = merge_zeek_dns({"dns.log": rows}, {"artifacts": {"domains": []}})
+    assert result["artifacts"]["domains"] == ["_ldap._tcp.example.test", "example.test"]

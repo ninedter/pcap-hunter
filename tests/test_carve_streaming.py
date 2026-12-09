@@ -930,3 +930,25 @@ class TestRunnerTimeoutWarnings:
         assert result.carved_items[0]["src_ip"] == "10.0.0.5"
         assert result.carved_items[0]["dst_ip"] == "198.51.100.7"
         assert expected_sha in result.features["artifacts"]["hashes"]
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_review_each_http_body_has_its_own_bytes(tmp_path, fused):
+    from app.pipeline.carve import CarveAccumulator
+    from app.pipeline.tshark_fused import FUSED_FIELDS, _consume_carve, _field_bounds
+
+    acc = CarveAccumulator(str(tmp_path))
+    if fused:
+        cells = {
+            "frame.time_epoch": "123",
+            "tcp.stream": "3",
+            "http.content_type": "text/plain,text/html",
+            "http.content_length": "1,2",
+            "http.file_data": "41,4243",
+        }
+        line = "|".join(f'"{cells[n]}"' if n in cells else "" for n in FUSED_FIELDS)
+        _consume_carve(line, _field_bounds(line), acc)
+    else:
+        acc.consume_line("123\t3\ttext/plain,text/html\t1,2\t41,4243\n")
+    assert [read_carved(row["path"]) for row in acc.results] == [b"A", b"BC"]
+    assert [row["content_length"] for row in acc.results] == ["1", "2"]

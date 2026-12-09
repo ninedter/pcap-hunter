@@ -312,6 +312,8 @@ def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(g
                     path.unlink(missing_ok=True)
         (paths.reports / f"{case_id}.pdf").unlink(missing_ok=True)
         (paths.reports / f"{case_id}.pdf.findings").unlink(missing_ok=True)
+        if paths.reports.is_dir():
+            remove_selected_report_caches(paths.reports, case_id)
 
         # Only an unchanged case ID maps unambiguously to this run-dir prefix.
         # Sanitized or truncated IDs can collide with another case's prefix.

@@ -462,6 +462,14 @@ def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     (uploads / f"{case_id}_not-a-number.pcap").write_bytes(b"unrelated")
     (reports / f"{case_id}.pdf").write_bytes(b"%PDF-fake")
     (reports / f"{case_id}.pdf.findings").write_text("old marker")
+    # Selected-analysis report caches for this case, and one for another case that must survive.
+    from app.api.routers.cases import _selected_report_prefix
+
+    selected = reports / f"{_selected_report_prefix(case_id)}{'a' * 64}.pdf"
+    selected.write_bytes(b"%PDF-selected")
+    selected.with_name(selected.name + ".findings").write_text("marker")
+    other_selected = reports / f"{_selected_report_prefix('othercase')}{'b' * 64}.pdf"
+    other_selected.write_bytes(b"%PDF-other")
     # Per-run output dirs as the pipeline runner creates them: <sanitized-case>_<uuid8>
     (zeek_base / f"{case_id}_deadbeef").mkdir(parents=True)
     (zeek_base / f"{case_id}_deadbeef" / "conn.log").write_text("zeek log")
@@ -482,6 +490,9 @@ def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     assert (uploads / f"{case_id}_not-a-number.pcap").exists()
     assert not (reports / f"{case_id}.pdf").exists()
     assert not (reports / f"{case_id}.pdf.findings").exists()
+    assert not selected.exists()
+    assert not selected.with_name(selected.name + ".findings").exists()
+    assert other_selected.exists()
     assert not (zeek_base / f"{case_id}_deadbeef").exists()
     assert not (carve_base / f"{case_id}_deadbeef").exists()
     assert (carve_base / f"{case_id}_not-a-run").exists()

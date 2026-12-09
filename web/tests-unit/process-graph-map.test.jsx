@@ -1,9 +1,13 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import * as Flow from "@xyflow/react";
 import { expect, it, vi } from "vitest";
 import { ProcessGraphMap } from "../src/features/dashboard/processGraph/ProcessGraphMap.jsx";
 import { layoutGraph } from "../src/features/dashboard/processGraph/layout.js";
 import { LEVELS, buildHierarchy, capturePairLinks } from "../src/features/dashboard/processGraph/model.js";
+
+// Keep the real map and replace only its viewport API during focus tests.
+vi.mock("@xyflow/react", async (importOriginal) => ({ ...await importOriginal() }));
 
 // Count layout runs: dragging must move nodes without recomputing the layout.
 vi.mock("../src/features/dashboard/processGraph/layout.js", async (importOriginal) => {
@@ -242,6 +246,29 @@ it("selects a node from the keyboard", async () => {
   onSelect.mockClear();
   await user.keyboard(" ");
   expect(onSelect).toHaveBeenLastCalledWith({ kind: "node", id: JSON.stringify(["mini", ["process", "sshd-session"]]) });
+});
+
+it.each([
+  { scenario: "keyboard focus beyond the right edge", x: 40, y: 0, keyboard: true, pan: true },
+  { scenario: "keyboard focus on a clipped bottom edge", x: -240, y: 180, keyboard: true, pan: true },
+  { scenario: "keyboard focus fully inside", x: -240, y: 0, keyboard: true, pan: false },
+  { scenario: "pointer focus outside", x: 40, y: 0, keyboard: false, pan: false },
+])("uses flow coordinates for $scenario", ({ x, y, keyboard, pan }) => {
+  const setCenter = vi.fn();
+  vi.spyOn(Flow, "useReactFlow").mockReturnValue({
+    getViewport: () => ({ x, y, zoom: 1.25 }), getZoom: () => 1.25, setCenter,
+  });
+  savePerspective({ positions: { "process>ip>port>pid": { [JSON.stringify(["mac"])]: { x: 640, y: 320 } } } });
+  renderMap();
+  const button = within(map()).getByText(machines[0].name).closest("button");
+  const frame = button.closest(".react-flow");
+  // Chromium can scroll the focused button inside the frame before React Flow resets the scroll.
+  vi.spyOn(frame, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 800, 600));
+  vi.spyOn(button, "getBoundingClientRect").mockReturnValue(new DOMRect(480, 320, 160, 38));
+  vi.spyOn(button, "matches").mockImplementation((selector) => selector === ":focus-visible" && keyboard);
+  fireEvent.focus(button);
+  if (pan) expect(setCenter).toHaveBeenCalledExactlyOnceWith(732, 340, { zoom: 1.25, duration: 200 });
+  else expect(setCenter).not.toHaveBeenCalled();
 });
 
 it("selects a process link by click and keyboard", async () => {

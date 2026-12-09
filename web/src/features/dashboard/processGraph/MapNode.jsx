@@ -58,13 +58,18 @@ function MapNodeView({ id, data, positionAbsoluteX, positionAbsoluteY }) {
     } catch {
       // Older engines without :focus-visible still pan.
     }
-    const frame = target.closest(".react-flow")?.getBoundingClientRect();
-    if (!keyboard || !frame || !frame.width) return;
-    const box = target.getBoundingClientRect();
-    if (box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom)
-      return;
+    if (!keyboard) return;
+    const frame = target.closest(".react-flow");
+    if (!frame?.clientWidth || !frame.clientHeight) return;
+    // Native focus can temporarily scroll the frame. The flow transform still describes the settled viewport.
+    const { x, y, zoom } = flow.getViewport();
+    const left = positionAbsoluteX * zoom + x;
+    const top = positionAbsoluteY * zoom + y;
+    const right = left + NODE_WIDTH * zoom;
+    const bottom = top + NODE_HEIGHT * zoom;
+    if (left >= 0 && top >= 0 && right <= frame.clientWidth && bottom <= frame.clientHeight) return;
     flow.setCenter(positionAbsoluteX + NODE_WIDTH / 2, positionAbsoluteY + NODE_HEIGHT / 2, {
-      zoom: flow.getZoom(),
+      zoom,
       duration: 200,
     });
   }

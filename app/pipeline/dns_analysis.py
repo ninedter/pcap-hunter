@@ -330,6 +330,9 @@ class DNSRecord:
     answers: list[str] = field(default_factory=list)
     ttls: list[int] = field(default_factory=list)
     uid: str = ""
+    # False when the log row had no usable time. ``ts`` is then a 0.0 placeholder that keeps
+    # ordering code working and must not be reported as a time.
+    timed: bool = True
 
 
 @dataclass
@@ -796,8 +799,8 @@ def detect_tunneling(
         score=min(score, 1.0),
         is_tunneling=is_tunneling,
         reason="; ".join(reasons) if reasons else "normal",
-        first_seen=min(r.ts for r in relevant),
-        last_seen=max(r.ts for r in relevant),
+        first_seen=min((r.ts for r in relevant if r.timed), default=None),
+        last_seen=max((r.ts for r in relevant if r.timed), default=None),
     )
 
 
@@ -1122,7 +1125,11 @@ def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
     for row in df.to_dict(orient="records"):
         try:
             # Handle different column naming conventions
-            ts = float(row.get("ts", 0))
+            if "ts" in row:
+                ts = float(row["ts"])
+                timed = math.isfinite(ts)
+            else:
+                ts, timed = 0.0, False
             src = str(row.get("id.orig_h", row.get("id_orig_h", "")))
             dst = str(row.get("id.resp_h", row.get("id_resp_h", "")))
             query = str(row.get("query", ""))
@@ -1158,6 +1165,7 @@ def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
                         answers=answers,
                         ttls=ttls,
                         uid=clean_uid(row.get("uid")) or "",
+                        timed=timed,
                     )
                 )
         except (ValueError, TypeError) as e:
@@ -1246,7 +1254,7 @@ def analyze_dns(
     for r in records:
         domain_records_index[registrable_domain(r.query)].append(r)
         query_records_index[r.query].append(r)
-        if r.query not in first_seen_by_query or r.ts < first_seen_by_query[r.query]:
+        if r.timed and (r.query not in first_seen_by_query or r.ts < first_seen_by_query[r.query]):
             first_seen_by_query[r.query] = r.ts
 
     # Tunneling detection (per base domain)
@@ -1290,7 +1298,7 @@ def analyze_dns(
     query_velocity = analyze_query_velocity(records)
 
     # Build result
-    record_times = [r.ts for r in records if r.ts]
+    record_times = [r.ts for r in records if r.timed]
     result: dict[str, Any] = {
         "total_records": len(records),
         # Observed capture span of the DNS records (epoch seconds), so consumers

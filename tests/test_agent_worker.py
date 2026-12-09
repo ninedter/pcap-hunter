@@ -170,11 +170,12 @@ def test_collection_recovery_reuses_analysis_and_snapshot(tmp_path, monkeypatch)
 
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     successful_output(root, source, job)
-    original = repo.complete_job
-    monkeypatch.setattr(repo, "complete_job", lambda *a, **kw: (_ for _ in ()).throw(SystemExit("restart")))
+    original = repo._finish_job
+    # The broker stops while it writes the job's completion inside the analysis transaction.
+    monkeypatch.setattr(repo, "_finish_job", lambda *a, **kw: (_ for _ in ()).throw(SystemExit("restart")))
     with pytest.raises(SystemExit, match="restart"):
         collect(repo)
-    monkeypatch.setattr(repo, "complete_job", original)
+    monkeypatch.setattr(repo, "_finish_job", original)
     collect(repo)
     with repo._get_conn() as conn:
         assert conn.execute("SELECT count(*) FROM analyses").fetchone()[0] == 1
@@ -187,14 +188,16 @@ def test_finishing_worker_does_not_revive_concurrent_cancellation(tmp_path, monk
     successful_output(root, source, job)
     original = repo.save_analysis
 
-    def save_then_cancel(analysis):
-        result = original(analysis)
+    def cancel_then_save(analysis, **kwargs):
+        # The analysis and the job's completion commit together, so the only window left for a
+        # cancellation is before that transaction.
         repo.update_job_status(job.id, JobStatus.CANCELLED)
-        return result
+        return original(analysis, **kwargs)
 
-    monkeypatch.setattr(repo, "save_analysis", save_then_cancel)
+    monkeypatch.setattr(repo, "save_analysis", cancel_then_save)
     collect(repo)
     assert repo.get_job(job.id).status == JobStatus.CANCELLED
+    assert repo.get_case(job.case_id).analyses == []
     assert source.is_file()
 
 

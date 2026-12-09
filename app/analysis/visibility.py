@@ -9,34 +9,37 @@ They intentionally distinguish an observed zero from an unavailable detector.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
-
-def _as_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+from app.contracts.epoch import epoch_datetime, exact_epoch
 
 
-def _flow_bounds(flow: Mapping[str, Any]) -> tuple[float | None, float | None]:
-    first = _as_float(flow.get("first_ts"))
-    last = _as_float(flow.get("last_ts"))
+def _epoch_seconds(value: Any) -> Decimal | None:
+    """Capture time as exact epoch seconds, or None unless it has a calendar date.
+
+    Saved and legacy features are not revalidated, so a time may be text such as
+    ``"inf"`` or an integer too large for a float. Text is read exactly, as transfer
+    validation reads it, so both agree at the year 1 and year 9999 limits.
+    """
+    return exact_epoch(value)
+
+
+def _flow_bounds(flow: Mapping[str, Any]) -> tuple[Decimal | None, Decimal | None]:
+    first = _epoch_seconds(flow.get("first_ts"))
+    last = _epoch_seconds(flow.get("last_ts"))
     samples = flow.get("pkt_times") or []
-    if first is None and samples:
-        sample_values = [value for item in samples if (value := _as_float(item)) is not None]
-        first = min(sample_values, default=None)
-    if last is None and samples:
-        sample_values = [value for item in samples if (value := _as_float(item)) is not None]
-        last = max(sample_values, default=None)
+    if (first is None or last is None) and isinstance(samples, (list, tuple)):
+        sample_values = [value for item in samples if (value := _epoch_seconds(item)) is not None]
+        first = min(sample_values, default=None) if first is None else first
+        last = max(sample_values, default=None) if last is None else last
     return first, last
 
 
-def _iso_utc(timestamp: float | None) -> str | None:
-    if timestamp is None:
-        return None
-    return datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
+def _iso_utc(timestamp: Decimal | None) -> str | None:
+    """ISO time for epoch seconds, or None when no calendar date can represent them."""
+    when = epoch_datetime(timestamp) if timestamp is not None else None
+    return when.isoformat() if when is not None else None
 
 
 def _as_int(value: Any) -> int:
@@ -152,7 +155,7 @@ def build_capture_metrics(state: Mapping[str, Any]) -> dict[str, Any]:
     last_values = [last for _, last in flow_bounds if last is not None]
     first_seen = min(first_values, default=None)
     last_seen = max(last_values, default=None)
-    duration = max(0.0, last_seen - first_seen) if first_seen is not None and last_seen is not None else None
+    duration = max(0.0, float(last_seen - first_seen)) if first_seen is not None and last_seen is not None else None
 
     sampled_flows = sum(1 for flow in flows if int(flow.get("count") or 0) > len(flow.get("pkt_times") or []))
     parse_ratio = parsed_packets / packet_count if packet_count > 0 else None

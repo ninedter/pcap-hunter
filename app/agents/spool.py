@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -40,6 +41,11 @@ MAX_ACTIVE_SECONDS = 24 * 3600
 # this grace the broker removes the never-dispatched input itself.
 UNDISPATCHED_GRACE_SECONDS = 30
 DEADLINE_EXCEEDED = "agent_job_deadline_exceeded"
+INPUT_UNAVAILABLE = "worker_input_unavailable"
+# Failures meaning the launcher never answered. A published result overrides them.
+UNANSWERED_REASONS = frozenset({DEADLINE_EXCEEDED, INPUT_UNAVAILABLE})
+# A published result the broker could not read, retried until the job's hard deadline.
+RESULT_UNREADABLE = "worker_result_unreadable"
 # Reported by the launcher when Docker repeatedly refuses to create or start a job.
 LAUNCHER_FAILED = "agent_launcher_failed"
 CANCELLED_ABORT = "agent_job_cancelled"
@@ -50,6 +56,16 @@ DEADLINE_CONFIRM_SECONDS = 10
 # The migrated kind column owns dispatch. The principal in options is still
 # validated against the authenticated agent job before any result is accepted.
 AGENT_JOB_SQL = "kind='agent_analysis'"
+# The broker saves each agent job's analysis under a fixed ID in the same transaction that
+# completes the job, so a saved analysis is the job's durable completion receipt.
+SAVED_ANALYSIS_SQL = (
+    "EXISTS (SELECT 1 FROM analyses WHERE analyses.id = jobs.id || '_analysis' AND analyses.case_id = jobs.case_id)"
+)
+# Broker status writes (a failure, a completion, a staging decision) are retried on a later
+# pass, so each waits briefly for the SQLite write lock. The 30-second connection default
+# would hold up every other job in the pass.
+STATUS_WRITE_BUSY_MS = 1000
+_monotonic = time.monotonic  # Measures time spent within a pass; replaceable in tests.
 _overdue: dict[tuple[str, str], float] = {}  # (database, job id) -> first pass that saw it overdue
 MAX_PARSER_ASSERTED_BYTES = 16 * 1024
 _PARSER_ASSERTED_KEYS = (
@@ -136,10 +152,24 @@ def atomic_json(path, payload):
 
 
 @contextmanager
+def _broker_transaction(repo):
+    """Open one broker bookkeeping transaction that gives up quickly when another writer holds the lock.
+
+    The short timeout is set before the write lock is requested. Expiry maintenance in
+    ``_get_conn`` claims its own lock without waiting, so it never extends this wait.
+    The collector is serial: a blocked bookkeeping write is retried on a later pass rather
+    than delaying the other jobs' results.
+    """
+    with closing(repo._get_conn()) as conn:
+        conn.execute(f"PRAGMA busy_timeout={int(STATUS_WRITE_BUSY_MS)}")
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+
+
+@contextmanager
 def _dispatchable(repo, job):
     """Fence short filesystem changes against case deletion and job cancellation."""
-    with closing(repo._get_conn()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with _broker_transaction(repo) as conn:
         yield (
             conn.execute(
                 "SELECT 1 FROM jobs WHERE id=? AND case_id=? AND kind='agent_analysis' "
@@ -178,7 +208,11 @@ def dispatch(job, repo):
                     },
                 )
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            # Cleanup is not staging: a published request stays valid, and reaping removes the inbox later.
+            logger.warning("Could not remove a staging file for agent job %s", job.id, exc_info=True)
 
 
 @contextmanager
@@ -225,6 +259,21 @@ def _warn_retirement_once(folder, exc):
     if folder not in _retirement_warnings:
         _retirement_warnings.add(folder)
         logger.warning("Agent input cleanup pending for %s: %s", folder.name, exc)
+
+
+_failing_steps: set[tuple[str, str]] = set()  # (database, broker step) failing on every pass
+
+
+def _step_failed(repo, step, exc):
+    """Warn once while a broker cleanup step keeps failing; every pass retries it."""
+    key = (str(repo._db_path), step)
+    if key not in _failing_steps:
+        _failing_steps.add(key)
+        logger.warning("Agent %s failed and is retried every pass: %s", step, exc, exc_info=exc)
+
+
+def _step_succeeded(repo, step):
+    _failing_steps.discard((str(repo._db_path), step))
 
 
 def retire_case_inputs(repo, case_id=None):
@@ -327,16 +376,63 @@ def fail_active(repo, job_id, reason):
     Failing the job is what releases its queue-depth slot. Daily submission
     quota is counted per accepted submission and is not refunded on any failure.
 
+    A job whose analysis is saved is never failed: that analysis completes it instead. A
+    reason that means the launcher never answered also yields to a published result, checked
+    under the same write lock: the collector then owns the job.
+
     Returns:
         True when this call moved the job to ``failed``.
+
+    Raises:
+        OSError: The result lookup failed for a reason other than absence. Nothing was
+            written; the decision belongs to a later pass.
     """
-    with closing(repo._get_conn()) as conn:
-        changed = conn.execute(
-            "UPDATE jobs SET status='failed',finished_at=?,error_code=? WHERE id=? AND status IN ('queued','running')",
+    with _status_write(repo) as conn:
+        if reason in UNANSWERED_REASONS and _exists(output_root() / (job_id + ".json")):
+            return False
+        return _fail_unsaved(conn, job_id, reason)
+
+
+def _exists(path):
+    """Whether a spool entry exists, without following links.
+
+    Only a confirmed absence returns False. Any other lookup error propagates, because a
+    published request or result the broker cannot see must never be treated as missing.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def _status_write(repo):
+    """Write transaction for one broker status decision; contention defers it to a later pass."""
+    with _broker_transaction(repo) as conn:
+        yield conn
+        conn.commit()
+
+
+def _relay_heartbeat(repo, job_id):
+    """Relay launcher progress in one short write. A job closed meanwhile is left as it is.
+
+    Returns:
+        False once the job is closed, so nothing about it is relayed.
+    """
+    with _status_write(repo) as conn:
+        return repo._relay_progress(conn, job_id, "Offline packet analysis", 25, "Running in a private job container")
+
+
+def _fail_unsaved(conn, job_id, reason):
+    return (
+        conn.execute(
+            "UPDATE jobs SET status='failed',finished_at=?,error_code=? "
+            f"WHERE id=? AND status IN ('queued','running') AND NOT {SAVED_ANALYSIS_SQL}",
             (datetime.now().isoformat(), reason, job_id),
         ).rowcount
-        conn.commit()
-    return changed > 0
+        > 0
+    )
 
 
 def job_options(job):
@@ -410,7 +506,15 @@ def reap_inputs(repo, now):
     dispatch), and otherwise only after the job's full deadline has passed in
     silence, because a parser container may still be attached to it.
     """
-    _, pending = retire_case_inputs(repo)
+    try:
+        _, pending = retire_case_inputs(repo)
+    except Exception as exc:
+        # Deletion receipts are durable, so the next pass retries them. Keep reaping
+        # meanwhile: an inbox whose job row is gone is discarded below as an orphan.
+        _step_failed(repo, "input retirement", exc)
+        pending = set()
+    else:
+        _step_succeeded(repo, "input retirement")
     root, results = input_root(), output_root()
     try:
         folders = sorted(root.iterdir())
@@ -421,7 +525,7 @@ def reap_inputs(repo, now):
         if match := re.fullmatch(r"\.retire-(j_[a-f0-9]{16})-[a-f0-9]{32}", name):
             try:
                 _recover_quarantine(repo, folder, match[1])
-            except OSError as exc:
+            except (OSError, sqlite3.Error) as exc:
                 _warn_retirement_once(folder, exc)
             else:
                 _retirement_warnings.discard(folder)
@@ -453,13 +557,12 @@ def reap_inputs(repo, now):
 
 def _backfill_cancelled(repo):
     """Give legacy agent cancellations a ``finished_at`` so job retention can reap them."""
-    with closing(repo._get_conn()) as conn:
+    with _status_write(repo) as conn:
         conn.execute(
             "UPDATE jobs SET finished_at=COALESCE(heartbeat_at,started_at,submitted_at,?) "
             "WHERE status='cancelled' AND finished_at IS NULL AND " + AGENT_JOB_SQL,
             (datetime.now().isoformat(),),
         )
-        conn.commit()
 
 
 def completion_time(repo, analysis_id, case_id):
@@ -537,23 +640,127 @@ class _CollectionRetry:
     attempts: int
     retry_at: float
     terminal_error: str | None = None
+    reads: int = 0  # Consecutive passes on which a read the result needs failed.
+    unreadable_since: float | None = None
+
+
+class _ResultUnreadable(Exception):
+    """A read needed to check a published result failed. The result may be valid, so it is kept."""
+
+
+def _read_for_collection(read, *args, missing=None):
+    """Run one read the collector needs, telling read faults apart from invalid content.
+
+    A link where a regular file belongs, or a receipt confirmed missing (``missing`` is its
+    error message), is content that fails validation. Any other filesystem error is a read
+    fault: the collector keeps the job and the file and tries again on a later pass.
+    """
+    try:
+        return read(*args)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("linked worker output") from exc
+        if missing is not None and isinstance(exc, FileNotFoundError):
+            raise ValueError(missing) from exc
+        raise _ResultUnreadable(str(exc)) from exc
 
 
 _collection_retries: dict[tuple[str, str], _CollectionRetry] = {}
+_staging_failures: dict[tuple[str, str], float] = {}  # (database, job id) -> when to settle a failed dispatch
 _MAX_COLLECTION_ATTEMPTS = 3
 _COLLECTION_BACKOFF_SECONDS = 5
+_MAX_RESULT_READ_BACKOFF_SECONDS = 60
 
 
-def _close_failed_result(repo, key, reason, now):
-    """When SQLite cannot record failure yet, retry only the status write."""
+def _close_failed_result(repo, key, reason, clock):
+    """When SQLite cannot record a result's failure yet, retry only the status write."""
     try:
         fail_active(repo, key[1], reason)
     except Exception:
         logger.exception("Could not record terminal failure for agent job %s", key[1])
-        _collection_retries[key] = _CollectionRetry(_MAX_COLLECTION_ATTEMPTS, now + _COLLECTION_BACKOFF_SECONDS, reason)
+        _collection_retries[key] = _CollectionRetry(
+            _MAX_COLLECTION_ATTEMPTS, clock() + _COLLECTION_BACKOFF_SECONDS, reason
+        )
+        return
+    _collection_retries.pop(key, None)
+    # The launcher has answered, so nothing reads this disposable input copy again.
+    discard_input(key[1])
+
+
+def completion_receipt(job_id, case_id):
+    """Result recorded on an agent job that is done; its analysis ID is fixed by the job ID."""
+    return canonical(
+        {
+            "schema_version": 1,
+            "kind": "agent_analysis",
+            "analysis_id": job_id + "_analysis",
+            "case_id": case_id,
+            "offline": True,
+            "evidence_saved": True,
+        }
+    ).encode()
+
+
+def _complete_saved(repo, key, case_id):
+    """Complete an active job from its saved analysis, without reading or saving evidence again.
+
+    New analyses commit together with their job's completion. An older broker saved first and
+    completed in a separate write, which a restart could interrupt.
+    """
+    try:
+        with _status_write(repo) as conn:
+            repo._finish_job(conn, key[1], completion_receipt(key[1], case_id))
+    except Exception:
+        logger.warning("Analysis for agent job %s is saved; completing it next pass", key[1], exc_info=True)
         return
     _collection_retries.pop(key, None)
     discard_input(key[1])
+
+
+@contextmanager
+def _staging_fence(repo, job_id):
+    """Hold the write lock that publishers hold, so a request is either published or never will be."""
+    with _status_write(repo) as conn:
+        yield conn
+
+
+def _settle_staging(repo, key, clock, error=None):
+    """Decide a failed dispatch from the inbox and the database, never from the error alone.
+
+    A published result belongs to the collector, and a ``request.json`` belongs to the launcher:
+    another dispatcher may have published it, or this one failed only while cleaning up
+    afterwards. Otherwise the job fails if it is still active. The decision is made under the
+    write lock publishers take. Only a confirmed absence of both files lets the job fail: a
+    lookup error, like a refused write, is settled again on a later pass the same way.
+    """
+    job_id = key[1]
+    request = input_root() / job_id / "request.json"
+    answer = output_root() / (job_id + ".json")
+    try:
+        with _staging_fence(repo, job_id) as conn:
+            if _exists(answer):
+                outcome = "answered"
+            elif _exists(request):
+                outcome = "published"
+            elif _fail_unsaved(conn, job_id, INPUT_UNAVAILABLE):
+                outcome = "failed"
+            else:
+                outcome = "closed"
+    except Exception:
+        logger.warning("Could not settle a failed dispatch for agent job %s; retrying", job_id, exc_info=True)
+        _staging_failures[key] = clock() + _COLLECTION_BACKOFF_SECONDS
+        return
+    _staging_failures.pop(key, None)
+    if outcome == "failed":
+        logger.error("Could not stage the capture for agent job %s", job_id, exc_info=error)
+        # The committed failure stops every publisher, so this transition owns the unpublished inbox.
+        discard_input(job_id)
+    elif outcome == "answered":
+        logger.info("Agent job %s has a published result; the collector completes it", job_id, exc_info=error)
+    elif outcome == "published":
+        logger.info("Agent job %s is published; a failed staging attempt left it queued", job_id, exc_info=error)
+    else:
+        logger.info("Agent job %s was deleted or closed while its capture was staged", job_id)
 
 
 def _worker_evidence(data, limits):
@@ -618,74 +825,123 @@ def collect(repo, now=None):
     """
     from app.api.queue import _sha256_file
     from app.contracts.analysis import FinalizationInput
+    from app.database.job_store import JobClosedError
     from app.services.analysis import finalize_analysis
     from app.services.capture_transfer import TransferLimits
 
     now = time.time() if now is None else now
+    started = _monotonic()
+
+    def clock():
+        # ``now`` plus the time this pass has spent, so each retry backs off from its own attempt.
+        return now + (_monotonic() - started)
+
     results = output_root()
     results.mkdir(parents=True, exist_ok=True)
-    ensure_once(repo, "agent_cancel_backfill", lambda: _backfill_cancelled(repo))
-    with closing(repo._get_conn()) as conn:
-        pending = conn.execute(
-            "SELECT id FROM jobs WHERE status IN ('queued','running') AND " + AGENT_JOB_SQL
-        ).fetchall()
+    try:
+        ensure_once(repo, "agent_cancel_backfill", lambda: _backfill_cancelled(repo))
+    except sqlite3.Error as exc:
+        # Optional bookkeeping. It is not cached until it succeeds, so a later pass runs it.
+        _step_failed(repo, "cancellation backfill", exc)
+    else:
+        _step_succeeded(repo, "cancellation backfill")
+    try:
+        with closing(repo._get_conn()) as conn:
+            pending = conn.execute(
+                f"SELECT id,case_id,{SAVED_ANALYSIS_SQL} AS saved FROM jobs "
+                "WHERE status IN ('queued','running') AND " + AGENT_JOB_SQL
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        _step_failed(repo, "job enumeration", exc)
+        return
+    _step_succeeded(repo, "job enumeration")
     launcher_seen = launcher_last_seen(results)
     database = str(repo._db_path)
     active = {(database, row["id"]) for row in pending}
-    for observed in [key for key in _overdue if key[0] == database and key not in active]:
-        del _overdue[observed]
-    for key in [key for key in _collection_retries if key[0] == database and key not in active]:
-        del _collection_retries[key]
+    saved = {(database, row["id"]) for row in pending if row["saved"]}
+    for remembered in (_overdue, _collection_retries, _staging_failures):
+        for key in [key for key in remembered if key[0] == database and key not in active]:
+            del remembered[key]
     for row in pending:
-        if os.path.lexists(results / (row["id"] + ".json")):
-            _overdue.pop((database, row["id"]), None)
-            continue  # The result handler owns published jobs, including database retries.
-        job = repo.get_job(row["id"])
-        if not job or job.status not in ACTIVE:
-            continue
-        options = job_options(job)
-        if not options.get("_agent_id"):
-            fail_active(repo, job.id, "job_kind_mismatch")
-            continue
-        # A published output is the launcher's answer; never time out a job that has one.
-        observed = (database, job.id)
-        if not os.path.lexists(results / (job.id + ".json")) and deadline_passed(job, options, launcher_seen, now):
-            if now - _overdue.setdefault(observed, now) >= DEADLINE_CONFIRM_SECONDS:
-                _overdue.pop(observed, None)
-                if fail_active(repo, job.id, DEADLINE_EXCEEDED):
-                    logger.warning("Agent job %s exceeded its deadline without launcher progress", job.id)
-                    request_stop(job.id)
-                continue
-        else:
+        observed = (database, row["id"])
+        if observed in saved:
+            # Its saved analysis is the durable receipt: complete it before any deadline or dispatch.
             _overdue.pop(observed, None)
-        try:
-            dispatch(job, repo)
-        except OSError:
-            fail_active(repo, job.id, "worker_input_unavailable")
+            _complete_saved(repo, observed, row["case_id"])
             continue
-        heartbeat = results / (job.id + ".heartbeat")
-        if heartbeat.is_file() and not heartbeat.is_symlink() and time.time() - heartbeat.stat().st_mtime < 15:
-            try:
-                current = read_output(job.id + ".heartbeat", 4096)
-                if abs(time.time() - float(current["heartbeat"])) > 15:
-                    continue
-            except (ValueError, TypeError, KeyError, OSError):
+        if os.path.lexists(results / (row["id"] + ".json")):
+            # A published result belongs to the collector below, including its database retries.
+            _overdue.pop(observed, None)
+            _staging_failures.pop(observed, None)
+            continue
+        if observed in _staging_failures:
+            if clock() >= _staging_failures[observed]:
+                _settle_staging(repo, observed, clock)
+            continue
+        retry = _collection_retries.get(observed)
+        if retry is not None and retry.terminal_error:
+            # SQLite refused to record this job's failure. Retry only that write, after its backoff.
+            if clock() >= retry.retry_at:
+                _close_failed_result(repo, observed, retry.terminal_error, clock)
+            continue
+        try:
+            job = repo.get_job(row["id"])
+            if not job or job.status not in ACTIVE:
                 continue
-            if job.status == JobStatus.QUEUED:
-                repo.start_job_if_queued(job.id)
-            repo.touch_job_heartbeat(job.id)
-            repo.update_job_stage(job.id, "Offline packet analysis", 25, "Running in a private job container")
+            options = job_options(job)
+            if not options.get("_agent_id"):
+                fail_active(repo, job.id, "job_kind_mismatch")
+                continue
+            # A published output is the launcher's answer; never time out a job that has one.
+            if not os.path.lexists(results / (job.id + ".json")) and deadline_passed(job, options, launcher_seen, now):
+                if now - _overdue.setdefault(observed, now) >= DEADLINE_CONFIRM_SECONDS:
+                    # Recheck under the write lock: a result published since the check above
+                    # belongs to the collector, which runs later in this pass.
+                    if fail_active(repo, job.id, DEADLINE_EXCEEDED):
+                        logger.warning("Agent job %s exceeded its deadline without launcher progress", job.id)
+                        request_stop(job.id)
+                    _overdue.pop(observed, None)
+                    continue
+            else:
+                _overdue.pop(observed, None)
+            try:
+                dispatch(job, repo)
+            except sqlite3.OperationalError:
+                raise  # Contention: the job stays queued for the next pass (below).
+            except Exception as error:
+                # dispatch() closes each fence connection, rolling its transaction back, before an
+                # error leaves it, so settling never waits on the broker's own lock.
+                _settle_staging(repo, observed, clock, error)
+                continue
+            heartbeat = results / (job.id + ".heartbeat")
+            if heartbeat.is_file() and not heartbeat.is_symlink() and time.time() - heartbeat.stat().st_mtime < 15:
+                try:
+                    current = read_output(job.id + ".heartbeat", 4096)
+                    if abs(time.time() - float(current["heartbeat"])) > 15:
+                        continue
+                except (ValueError, TypeError, KeyError, OSError):
+                    continue
+                if not _relay_heartbeat(repo, job.id):
+                    logger.info("Agent job %s closed; its launcher heartbeat is not relayed", job.id)
+        except sqlite3.OperationalError:
+            # Lock contention on one queued job must not hold back other jobs or the published
+            # results below. Nothing is failed: the next pass retries, and the deadline above
+            # still bounds a job that never dispatches.
+            logger.warning("Database unavailable for agent job %s; retrying next pass", row["id"], exc_info=True)
+        except Exception:
+            # Any other fault stays with this job too. It is kept for the next pass, never failed blind.
+            logger.exception("Could not process agent job %s; retrying next pass", row["id"])
     for output in results.glob("j_*.json"):
         job_id = output.stem
         key = (database, job_id)
-        if key not in active:
+        if key not in active or key in saved:
             continue
         retry = _collection_retries.get(key)
         if retry is not None:
-            if now < retry.retry_at:
+            if clock() < retry.retry_at:
                 continue
             if retry.terminal_error:
-                _close_failed_result(repo, key, retry.terminal_error, now)
+                _close_failed_result(repo, key, retry.terminal_error, clock)
                 continue
         try:
             job = repo.get_job(job_id)
@@ -693,13 +949,15 @@ def collect(repo, now=None):
                 continue
             opts = job_options(job)
             if not opts.get("_agent_id"):
-                _close_failed_result(repo, key, "job_kind_mismatch", now)
+                _close_failed_result(repo, key, "job_kind_mismatch", clock)
                 continue
-            limits = TransferLimits.for_capture(opts.get("pyshark_packet_limit"), os.path.getsize(job.pcap_path))
-            payload = read_output(output.name, min(32 * 1024 * 1024, limits.max_bytes))
+            limits = TransferLimits.for_capture(
+                opts.get("pyshark_packet_limit"), _read_for_collection(os.path.getsize, job.pcap_path)
+            )
+            payload = _read_for_collection(read_output, output.name, min(32 * 1024 * 1024, limits.max_bytes))
             if not isinstance(payload, dict):
                 raise ValueError("invalid worker result")
-            expected_hash = _sha256_file(job.pcap_path)
+            expected_hash = _read_for_collection(_sha256_file, job.pcap_path)
             if payload.get("input_sha256") != expected_hash or not payload.get("ok"):
                 reason = payload.get("error_code")
                 # Parser bytes are only ever published beside an isolation receipt, so a
@@ -710,9 +968,11 @@ def collect(repo, now=None):
                     or (reason == LAUNCHER_FAILED and from_launcher)
                 ):
                     reason = "offline_worker_failed"
-                _close_failed_result(repo, key, reason, now)
+                _close_failed_result(repo, key, reason, clock)
                 continue
-            isolation = read_output(job_id + ".isolation", 4096)
+            isolation = _read_for_collection(
+                read_output, job_id + ".isolation", 4096, missing="Missing trusted job isolation receipt"
+            )
             if (
                 not isinstance(isolation, dict)
                 or isolation.get("job_id") != job_id
@@ -758,46 +1018,59 @@ def collect(repo, now=None):
                 perf=(data["capture_metrics"] or {}).get("perf"),
             )
             try:
-                analysis = finalize_analysis(source, repo=repo)
+                # The job's done state commits in the analysis transaction, so saved evidence
+                # never sits beside an active or failed job.
+                finalize_analysis(source, repo=repo, complete_job=(job.id, completion_receipt(job.id, job.case_id)))
             except sqlite3.IntegrityError as error:
                 if CANCELLED_ABORT not in str(error):
                     raise
                 # The cancellation committed first; the database refused the analysis.
                 logger.info("Agent job %s was cancelled before its result was saved", job_id)
                 continue
-            repo.complete_job(
-                job_id,
-                canonical(
-                    {
-                        "schema_version": 1,
-                        "kind": "agent_analysis",
-                        "analysis_id": analysis.id,
-                        "case_id": job.case_id,
-                        "offline": True,
-                        "evidence_saved": True,
-                    }
-                ).encode(),
-                only_active=True,
-            )
+            except JobClosedError:
+                # A deadline or another terminal decision committed first; it stands, and nothing is saved.
+                logger.info("Agent job %s was closed before its result was saved", job_id)
+                continue
+            _collection_retries.pop(key, None)
             # This is only the disposable worker copy. The original capture remains in app data.
             discard_input(job_id)
-            _collection_retries.pop(key, None)
         except sqlite3.OperationalError:
             attempts = retry.attempts + 1 if retry else 1
             if attempts >= _MAX_COLLECTION_ATTEMPTS:
                 logger.exception("Agent job %s exhausted its database retries", job_id)
-                _close_failed_result(repo, key, "evidence_persistence_failed", now)
+                _close_failed_result(repo, key, "evidence_persistence_failed", clock)
             else:
                 delay = _COLLECTION_BACKOFF_SECONDS * 2 ** (attempts - 1)
-                _collection_retries[key] = _CollectionRetry(attempts, now + delay)
+                _collection_retries[key] = _CollectionRetry(attempts, clock() + delay)
                 logger.warning("Database unavailable for agent job %s; retry in %ss", job_id, delay, exc_info=True)
         except (sqlite3.IntegrityError, sqlite3.DataError):
             logger.exception("Could not persist evidence for agent job %s", job_id)
-            _close_failed_result(repo, key, "evidence_persistence_failed", now)
+            _close_failed_result(repo, key, "evidence_persistence_failed", clock)
+        except _ResultUnreadable:
+            # The job and its published files stay. Retries back off, and the job fails with its own
+            # code only once it reaches its hard deadline, so one transient error never loses a result.
+            reads = (retry.reads if retry else 0) + 1
+            since = retry.unreadable_since if retry and retry.unreadable_since is not None else clock()
+            submitted = _epoch(job.submitted_at)
+            if clock() - (since if submitted is None else submitted) > MAX_ACTIVE_SECONDS:
+                logger.exception("Result of agent job %s stayed unreadable until its hard deadline", job_id)
+                _close_failed_result(repo, key, RESULT_UNREADABLE, clock)
+            else:
+                delay = min(_COLLECTION_BACKOFF_SECONDS * 2 ** (reads - 1), _MAX_RESULT_READ_BACKOFF_SECONDS)
+                _collection_retries[key] = _CollectionRetry(
+                    retry.attempts if retry else 0, clock() + delay, reads=reads, unreadable_since=since
+                )
+                logger.warning("Could not read the result of agent job %s; retry in %ss", job_id, delay, exc_info=True)
         except Exception:
             logger.exception("Could not collect result for agent job %s", job_id)
-            _close_failed_result(repo, key, "worker_result_invalid", now)
-    reap_inputs(repo, now)
+            _close_failed_result(repo, key, "worker_result_invalid", clock)
+    try:
+        reap_inputs(repo, now)
+    except Exception as exc:
+        # Results are already saved by now; reaping is retried on the next pass.
+        _step_failed(repo, "input reaping", exc)
+    else:
+        _step_succeeded(repo, "input reaping")
 
 
 async def broker_loop(repo):

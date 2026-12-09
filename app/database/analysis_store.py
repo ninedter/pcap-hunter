@@ -25,11 +25,13 @@ from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts, ja3_artifact_servers, with_ja3_artifacts
 from app.database.evidence_store import EvidenceStore
 from app.database.ioc_severity import apply_finding_severities, ioc_lookup_alias
+from app.database.job_store import JobClosedError
 from app.database.models import (
     IOC,
     Analysis,
     Case,
     IOCType,
+    JobKind,
     Severity,
 )
 from app.utils.ioc_export import file_hash_contexts
@@ -69,15 +71,25 @@ class AnalysisStore:
                 _flow_count_cache.popitem(last=False)
         return count
 
-    def save_analysis(self, analysis: Analysis) -> str:
+    def save_analysis(self, analysis: Analysis, *, complete_job: tuple[str, bytes] | None = None) -> str:
         """
         Save analysis to database.
 
         Args:
             analysis: Analysis object.
+            complete_job: Optional ``(job_id, result_json)`` to mark that agent job done in
+                the same transaction, so the evidence is saved exactly when its job completes.
+                If the job's analysis is already saved, for example by another broker, that
+                analysis is its receipt: the job is completed and nothing is rewritten.
 
         Returns:
             Analysis ID.
+
+        Raises:
+            JobClosedError: ``complete_job`` named a job that is no longer active; nothing
+                was saved.
+            ValueError: ``complete_job`` is not the agent job this analysis and receipt
+                belong to; nothing was saved.
         """
         if not analysis.id:
             analysis.id = str(uuid.uuid4())[:12]
@@ -174,6 +186,21 @@ class AnalysisStore:
                 datetime.now(UTC).isoformat(),
             )
             prepared_evidence = self._prepare_evidence_for_save(conn, evidence, analysis)
+            if complete_job is not None:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                try:
+                    saved = self._completion_saved(conn, analysis, *complete_job)
+                    if saved and not self._finish_job(conn, *complete_job):
+                        raise JobClosedError(complete_job[0])
+                except (JobClosedError, ValueError):
+                    conn.rollback()
+                    raise
+                if saved:
+                    # The saved analysis and its snapshot stand. Rebuilding them would add a second snapshot.
+                    conn.commit()
+                    logger.info("Analysis %s was already saved; completed its job", analysis.id)
+                    return analysis.id
             conn.execute(
                 """
                 INSERT INTO analyses
@@ -235,11 +262,40 @@ class AnalysisStore:
             )
 
             evidence.persist(prepared_evidence, connection=conn)
+            if complete_job is not None and not self._finish_job(conn, *complete_job):
+                conn.rollback()
+                raise JobClosedError(complete_job[0])
             conn.commit()
             logger.info("Saved analysis: %s", analysis.id)
             return analysis.id
         finally:
             conn.close()
+
+    @staticmethod
+    def _completion_saved(conn: sqlite3.Connection, analysis: Analysis, job_id: str, result_json: bytes) -> bool:
+        """Check that a completion names this analysis's agent job, and whether it is already saved.
+
+        Raises:
+            JobClosedError: The job no longer exists.
+            ValueError: The job, the analysis or the receipt do not belong together.
+        """
+        job = conn.execute("SELECT case_id,kind FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if job is None:
+            raise JobClosedError(job_id)
+        expected = job_id + "_analysis"
+        receipt = decode_blob("job_result", result_json)
+        saved = conn.execute("SELECT case_id FROM analyses WHERE id=?", (expected,)).fetchone()
+        if (
+            job["kind"] != JobKind.AGENT_ANALYSIS.value
+            or analysis.id != expected
+            or analysis.case_id != job["case_id"]
+            or not isinstance(receipt, dict)
+            or receipt.get("analysis_id") != expected
+            or receipt.get("case_id") != job["case_id"]
+            or (saved is not None and saved["case_id"] != job["case_id"])
+        ):
+            raise ValueError(f"Completion for job {job_id} does not match analysis {analysis.id}")
+        return saved is not None
 
     def save_analysis_report(self, analysis: Analysis, narrative: str, report_artifacts: dict) -> None:
         """Update report fields on the saved analysis, preserving its evidence snapshots and IOC rows."""

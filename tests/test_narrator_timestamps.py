@@ -93,8 +93,53 @@ class TestParseObservedTime:
         assert parse_observed_time("2019-09-15 09:13:50.500000") == T0_UTC
 
     def test_unusable_values(self):
-        for value in (None, "", "-", "nan-ish", 0, 0.0, -5, float("nan"), True, [], {}):
+        for value in (None, "", "-", "nan-ish", "1e", "+", "1_000", float("nan"), float("inf"), True, [], {}):
             assert parse_observed_time(value) is None, value
+
+    def test_epoch_zero_is_a_time(self):
+        # Producers leave a missing time unset; an explicit zero is the capture's clock.
+        for value in (0, 0.0, "0", "0.000000000"):
+            assert parse_observed_time(value) == datetime(1970, 1, 1, tzinfo=UTC), value
+
+    def test_legacy_numeric_text_is_read_exactly(self):
+        when = datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC)
+        for value in ("1.7e9", "+1700000000", "1700000000.", "17E8", " +1.7e+9 "):
+            assert parse_observed_time(value) == when, value
+        assert parse_observed_time(".5") == datetime(1970, 1, 1, 0, 0, 0, 500000, tzinfo=UTC)
+        # Exponent text is exact at the calendar limits too: no float rounding either way.
+        assert parse_observed_time("2.53402300799999999e11") == datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+        assert parse_observed_time("-6.21355968000000001e10") is None
+        assert parse_observed_time("2.534023008e11") is None
+
+    def test_signed_epochs_within_the_calendar_are_observations(self):
+        # Transfer accepts signed capture clocks.
+        assert parse_observed_time(-5) == datetime(1969, 12, 31, 23, 59, 55, tzinfo=UTC)
+        assert parse_observed_time("-1") == datetime(1969, 12, 31, 23, 59, 59, tzinfo=UTC)
+        assert parse_observed_time(-62135596800) == datetime(1, 1, 1, tzinfo=UTC)
+
+    def test_epoch_text_is_read_exactly_at_the_calendar_limits(self):
+        last = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+        assert parse_observed_time("253402300799.999999") == last  # a float would round it into year 10000
+        assert parse_observed_time("-62135596800") == datetime(1, 1, 1, tzinfo=UTC)
+        for outside in ("253402300800", "253402300800.000000", "-62135596800.000001", "1e400"):
+            assert parse_observed_time(outside) is None, outside
+
+    def test_yara_times_accepted_by_transfer_are_dated_on_the_timeline(self):
+        from app.services.capture_schema import _tshark_epoch
+
+        expected = {
+            "0.000000000": datetime(1970, 1, 1, tzinfo=UTC),  # An explicit carve time keeps its date.
+            "-1": datetime(1969, 12, 31, 23, 59, 59, tzinfo=UTC),
+            "253402300799.999999": datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC),
+        }
+        for observed, when in expected.items():
+            assert _tshark_epoch(observed)
+            evidence = _yara_results(with_carve_context=True)
+            for row in evidence["results"]:
+                if row.get("matches"):
+                    row["observed_time"] = observed
+            (event,) = AttackNarrator().create_timeline(yara_results=evidence)
+            assert event.time_observed and event.timestamp == when, observed
 
 
 class TestCaptureStart:
@@ -175,6 +220,17 @@ class TestTimelineTimes:
         assert timeline["dga_detection"].timestamp == datetime.fromtimestamp(T0 + 20, tz=UTC)
         assert timeline["dns_tunneling"].timestamp == datetime.fromtimestamp(T0 + 90, tz=UTC)
         assert timeline["dns_tunneling"].iocs == ["t.example"]
+
+    def test_dns_placeholder_zero_from_earlier_saves_is_no_time(self):
+        # DNS analyses saved before the parser left missing query times unset used 0.
+        dns_analysis = {
+            "alerts": {"dga_count": 1, "tunneling_count": 1},
+            "dga_detections": [{"domain": "a.example", "is_dga": True, "first_seen": 0.0}],
+            "tunneling_detections": [{"domain": "t.example", "is_tunneling": True, "first_seen": 0}],
+        }
+        timeline = AttackNarrator().create_timeline(dns_analysis=dns_analysis)
+        assert {e.event_type for e in timeline} == {"dga_detection", "dns_tunneling"}
+        assert all(not e.time_observed and e.timestamp == NO_OBSERVED_TIME for e in timeline)
 
     def test_tls_counter_dict_does_not_raise(self):
         """``alerts`` from the TLS stage is a dict of counters; slicing it used to raise."""

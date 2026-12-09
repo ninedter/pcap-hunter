@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import uuid
 
@@ -19,6 +20,7 @@ from app.database.models import JobKind
 from app.detectors.profiles import load_detection_profile
 from app.utils.config_manager import get_config_manager
 
+logger = logging.getLogger(__name__)
 _upload_slot = asyncio.Semaphore(1)
 
 
@@ -93,10 +95,20 @@ async def submit(request: Request, principal=Depends(actor), repo=Depends(get_re
             )
         finally:
             if not retained:
-                filename.unlink(missing_ok=True)
-    job = repo.get_job(result["job_id"])
-    if job and job.status.value == "queued":
-        get_queue().dispatch(job.id)
+                try:
+                    filename.unlink(missing_ok=True)
+                except OSError:
+                    # Admission has decided the response (a replay, a conflict or an error). A spare
+                    # upload left behind is removed by upload retention, so cleanup cannot change it.
+                    logger.warning("Could not remove an unadmitted agent upload %s", filename.name, exc_info=True)
+    try:
+        job = repo.get_job(result["job_id"])
+        if job and job.status.value == "queued":
+            get_queue().dispatch(job.id)
+    except Exception:
+        # Admission committed the job and its receipt, so this request was accepted. Staging here is
+        # only a head start: the broker stages every queued agent job on its next pass.
+        logger.warning("Agent job %s is queued; the broker will stage it", result["job_id"], exc_info=True)
     return receipt(request, result)
 
 

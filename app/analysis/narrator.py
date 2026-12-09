@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
+from app.contracts.epoch import EPOCH_TEXT, epoch_datetime, exact_epoch
 from app.contracts.tls import certificate_alerts_from_analysis
 
 if TYPE_CHECKING:
@@ -51,31 +52,23 @@ def parse_observed_time(value: Any) -> datetime | None:
         value: Epoch seconds (number or numeric string), ISO-8601 string, or datetime.
 
     Returns:
-        Aware UTC datetime, or None when the value is empty or unparseable. Naive
-        datetimes and offset-less ISO strings are taken to be UTC (capture
-        timestamps are epoch-based).
+        Aware UTC datetime, or None when the value is empty, unparseable or outside
+        years 1 to 9999. Times before 1970 and epoch zero are observations, as transfer
+        validation accepts them: producers leave a missing time unset. Numeric text is
+        read exactly, including a sign and an exponent. Naive datetimes and offset-less
+        ISO strings are taken to be UTC (capture timestamps are epoch-based).
     """
     if value is None or isinstance(value, bool) or value == "":
         return None
-    try:
-        if isinstance(value, datetime):
-            parsed = value
-        elif isinstance(value, (int, float)):
-            if value <= 0 or value != value:  # zero/negative epoch or NaN: not an observation
-                return None
-            parsed = datetime.fromtimestamp(float(value), tz=UTC)
-        elif isinstance(value, str):
-            text = value.strip()
-            try:
-                epoch = float(text)
-            except ValueError:
-                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            else:
-                return parse_observed_time(epoch)
-        else:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and EPOCH_TEXT.fullmatch(value.strip()) is None:
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
             return None
-    except (ValueError, OverflowError, OSError):
-        return None
+    else:
+        return epoch_datetime(value)
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
@@ -331,7 +324,7 @@ class AttackNarrator:
                     "dga_detection",
                     f"DGA domains detected: {', '.join(domains)}",
                     "high",
-                    observed=self._earliest_time(dga_list),
+                    observed=self._earliest_time(dga_list, legacy_dns=True),
                     iocs=domains,
                 )
 
@@ -343,7 +336,7 @@ class AttackNarrator:
                     "dns_tunneling",
                     f"DNS tunneling indicators ({alerts['tunneling_count']} suspicious queries)",
                     "high",
-                    observed=self._earliest_time(tunnels),
+                    observed=self._earliest_time(tunnels, legacy_dns=True),
                     iocs=[t.get("domain", "") for t in tunnels[:MAX_DNS_DETECTIONS]],
                 )
 
@@ -423,8 +416,20 @@ class AttackNarrator:
                 return when
         return None
 
-    def _earliest_time(self, records: list[dict]) -> datetime | None:
-        """Earliest observed time across a list of records, or None."""
+    def _earliest_time(self, records: list[dict], *, legacy_dns: bool = False) -> datetime | None:
+        """Earliest observed time across a list of records, or None.
+
+        Args:
+            records: Detection records.
+            legacy_dns: The records are DNS detections, which analyses saved before the
+                DNS parser left a missing query time unset may carry as ``first_seen`` 0.
+        """
+        if legacy_dns:
+            records = [
+                {key: value for key, value in r.items() if not (key in EVENT_TIME_FIELDS and exact_epoch(value) == 0)}
+                for r in records
+                if isinstance(r, dict)
+            ]
         times = [t for t in (self._get_event_timestamp(r) for r in records if isinstance(r, dict)) if t is not None]
         return min(times) if times else None
 

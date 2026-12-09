@@ -420,7 +420,8 @@ def evidence_from_dns_records(records: Iterable[Any], *, limit: int = _EVIDENCE_
         uid = clean_uid(getattr(record, "uid", None))
         if not uid:
             continue
-        ts = _float_or_none(getattr(record, "ts", None))
+        # A DNS record without a time holds a placeholder ``ts`` that must not become one.
+        ts = _float_or_none(getattr(record, "ts", None)) if getattr(record, "timed", True) else None
         src = _host(getattr(record, "src", None))
         dst = _host(getattr(record, "dst", None))
         refs.append(EvidenceRef(source="zeek.dns", uid=uid, frames=[], t0=ts, t1=ts, src=src, dst=dst).to_dict())

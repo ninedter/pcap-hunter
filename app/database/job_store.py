@@ -47,6 +47,10 @@ class JobLeaseLostError(Exception):
     """A worker attempted to persist evidence after losing its lease."""
 
 
+class JobClosedError(Exception):
+    """A job's result arrived after the job was failed, cancelled or deleted; nothing was saved."""
+
+
 def _lease_cutoff() -> str:
     return (datetime.now() - timedelta(seconds=JOB_LEASE_SECONDS)).isoformat()
 
@@ -363,22 +367,27 @@ class JobStore:
             True when the job was marked done by this call.
         """
         del only_active  # always enforced
-        now = datetime.now().isoformat()
-        guard, lease_params = self._job_write_guard(job_id)
         conn = self._get_conn()
         try:
-            result_json = self._version_result(conn, job_id, result_json)
-            cur = conn.execute(
-                "UPDATE jobs SET status='done', finished_at=?, heartbeat_at=?, error_code=NULL, "
-                "error_detail=NULL, result_json=?, progress_stage='Complete', progress_done=progress_total, "
-                "progress_percent=100, progress_message='All stages completed' "
-                f"WHERE id=? AND status IN ('queued','running'){guard}",
-                (now, now, result_json, job_id, *lease_params),
-            )
+            finished = self._finish_job(conn, job_id, result_json)
             conn.commit()
-            return cur.rowcount > 0
+            return finished
         finally:
             conn.close()
+
+    def _finish_job(self, conn, job_id: str, result_json: bytes) -> bool:
+        """Mark an active job done on ``conn`` without committing; the caller owns the transaction."""
+        now = datetime.now().isoformat()
+        guard, lease_params = self._job_write_guard(job_id)
+        result_json = self._version_result(conn, job_id, result_json)
+        cur = conn.execute(
+            "UPDATE jobs SET status='done', finished_at=?, heartbeat_at=?, error_code=NULL, "
+            "error_detail=NULL, result_json=?, progress_stage='Complete', progress_done=progress_total, "
+            "progress_percent=100, progress_message='All stages completed' "
+            f"WHERE id=? AND status IN ('queued','running'){guard}",
+            (now, now, result_json, job_id, *lease_params),
+        )
+        return cur.rowcount > 0
 
     def fail_job_if_active(
         self,
@@ -476,7 +485,7 @@ class JobStore:
         try:
             conn.execute(
                 "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, "
-                "heartbeat_at=? WHERE id=?" + guard,
+                "heartbeat_at=? WHERE id=? AND status IN ('queued','running')" + guard,
                 (
                     stage,
                     max(0, min(int(progress_percent), 100)),
@@ -489,6 +498,28 @@ class JobStore:
             conn.commit()
         finally:
             conn.close()
+
+    def _relay_progress(
+        self, conn, job_id: str, stage: str, progress_percent: int, progress_message: str | None
+    ) -> bool:
+        """Start a queued job and record its progress in the caller's transaction.
+
+        Returns:
+            True while the job is active; False once it is missing or terminal, in which
+            case nothing is written.
+        """
+        now = datetime.now().isoformat()
+        guard, lease_params = self._job_write_guard(job_id)
+        conn.execute(
+            "UPDATE jobs SET status='running', started_at=?, heartbeat_at=? WHERE id=? AND status='queued'",
+            (now, now, job_id),
+        )
+        cur = conn.execute(
+            "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, heartbeat_at=? "
+            "WHERE id=? AND status IN ('queued','running')" + guard,
+            (stage, max(0, min(int(progress_percent), 100)), progress_message, now, job_id, *lease_params),
+        )
+        return cur.rowcount > 0
 
     def complete_job_stage(self, job_id: str, stage: str, progress_message: str | None = None) -> None:
         """Atomically finish one stage so parallel workers cannot lose increments."""

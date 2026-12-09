@@ -181,6 +181,32 @@ class TestDGAScoring:
         assert result["first_record_ts"] == 1700000000.0
 
 
+class TestMissingQueryTimes:
+    """A dns.log row without ``ts`` has no time; the parser's placeholder never becomes one."""
+
+    @staticmethod
+    def _untimed(rows: list[dict]) -> pd.DataFrame:
+        return _dns_log(rows).drop(columns=["ts"]).assign(uid=[f"C{i}abc" for i in range(len(rows))])
+
+    def test_detections_and_evidence_from_untimed_rows_carry_no_time(self):
+        rows = [{"ts": None, "query": "www.xkqjzvbnmwpl.com"}, {"ts": None, "query": "google.com"}]
+        result = analyze_dns({"dns.log": self._untimed(rows)})
+        hit = {d["domain"]: d for d in result["dga_detections"]}["www.xkqjzvbnmwpl.com"]
+        assert hit["first_seen"] is None
+        assert result["first_record_ts"] is None and result["last_record_ts"] is None
+        assert [ref["t0"] for ref in hit["evidence"]] == [None]
+
+    def test_untimed_tunnel_rows_leave_its_bounds_unset(self):
+        rows = TestTunnelingGrouping._tunnel_rows("abc.com")
+        hit = {d["domain"]: d for d in analyze_dns({"dns.log": self._untimed(rows)})["tunneling_detections"]}["abc.com"]
+        assert hit["first_seen"] is None and hit["last_seen"] is None
+
+    def test_an_explicit_zero_time_is_kept(self):
+        result = analyze_dns({"dns.log": _dns_log([{"ts": 0.0, "query": "www.xkqjzvbnmwpl.com"}])})
+        assert result["dga_detections"][0]["first_seen"] == 0.0
+        assert result["first_record_ts"] == 0.0
+
+
 class TestTunnelingGrouping:
     @staticmethod
     def _tunnel_rows(base: str, count: int = 150) -> list[dict]:

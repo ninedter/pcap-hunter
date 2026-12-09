@@ -154,3 +154,17 @@ def test_list_jobs_filters_by_case_and_status(tmp_path):
     jobs = repo.list_jobs(case_id=case_a, statuses=[JobStatus.QUEUED])
 
     assert [job.id for job in jobs] == [queued_a]
+
+
+def test_stage_update_never_moves_a_finished_jobs_progress(tmp_path):
+    repo = _setup_repo(tmp_path)
+    case_id = repo.create_case(Case(title="T"))
+    job_id = repo.create_job(Job(case_id=case_id, pcap_path="/tmp/x.pcap"))
+    repo.update_job_status(job_id, JobStatus.RUNNING)
+    assert repo.complete_job(job_id, b'{"schema_version":1,"analysis_id":"a1"}')
+
+    repo.update_job_stage(job_id, "Offline packet analysis", 25, "Running in a private job container")
+
+    job = repo.get_job(job_id)
+    assert job.status == JobStatus.DONE
+    assert (job.progress_stage, job.progress_percent) == ("Complete", 100)

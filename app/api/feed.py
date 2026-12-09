@@ -308,6 +308,8 @@ def query_ioc_page(
 
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _StixVersionKey = tuple[str, str]
+# Ledger row: content digest, ``modified`` and ``created`` in UTC milliseconds (``created`` is NULL on older rows).
+_StixVersion = tuple[str, int, int | None]
 
 
 def stix_millis(stamp: str) -> int:
@@ -335,21 +337,29 @@ def publish_stix_versions(
     indicator before, including releases without this ledger. Those used the
     sighting time.
 
+    ``created`` is the ``created`` of the first publication the ledger holds,
+    because STIX 2.1 keeps it across versions. An earlier first sighting moves
+    ``valid_from`` and is a new version.
+
     Args:
         repo: Case repository holding ``ioc_stix_versions``.
-        indicators: ``(ioc_type, indicator)`` pairs. ``indicator["modified"]`` is replaced.
+        indicators: ``(ioc_type, indicator)`` pairs. ``indicator["created"]`` and ``indicator["modified"]``
+            are replaced.
         now: Publication time. Defaults to the current time.
     """
     if not indicators:
         return
     now_ms = _epoch_micros(now or datetime.now(UTC)) // 1000
-    entries = []
-    for ioc_type, indicator in indicators:
-        content = {key: value for key, value in indicator.items() if key != "modified"}
-        canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode()).hexdigest()
-        entries.append(((str(indicator["id"]), ioc_type), digest, stix_millis(indicator["modified"])))
-    ids = sorted({key[0] for key, _digest, _sighted in entries})
+    entries = [
+        (
+            (str(indicator["id"]), ioc_type),
+            indicator,
+            stix_millis(indicator["modified"]),
+            stix_millis(indicator["created"]),
+        )
+        for ioc_type, indicator in indicators
+    ]
+    ids = sorted({key[0] for key, _indicator, _sighted, _created in entries})
     conn = repo._get_conn()
     try:
         versions, writes = _plan_stix_versions(entries, _stored_stix_versions(conn, ids), now_ms)
@@ -358,43 +368,56 @@ def publish_stix_versions(
             conn.execute("BEGIN IMMEDIATE")
             versions, writes = _plan_stix_versions(entries, _stored_stix_versions(conn, ids), now_ms)
             conn.executemany(
-                "INSERT INTO ioc_stix_versions (indicator_id, ioc_type, content_sha256, modified_ms) "
-                "VALUES (?, ?, ?, ?) ON CONFLICT(indicator_id, ioc_type) DO UPDATE SET "
-                "content_sha256 = excluded.content_sha256, modified_ms = excluded.modified_ms",
-                [(*key, digest, millis) for key, (digest, millis) in writes.items()],
+                "INSERT INTO ioc_stix_versions (indicator_id, ioc_type, content_sha256, modified_ms, created_ms) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(indicator_id, ioc_type) DO UPDATE SET "
+                "content_sha256 = excluded.content_sha256, modified_ms = excluded.modified_ms, "
+                "created_ms = COALESCE(ioc_stix_versions.created_ms, excluded.created_ms)",
+                [(*key, digest, modified, created) for key, (digest, modified, created) in writes.items()],
             )
             conn.commit()
     finally:
         conn.close()
-    for (_ioc_type, indicator), millis in zip(indicators, versions, strict=True):
-        indicator["modified"] = stix_stamp(millis)
+    for (_ioc_type, indicator), (created, modified) in zip(indicators, versions, strict=True):
+        indicator["created"] = stix_stamp(created)
+        indicator["modified"] = stix_stamp(modified)
 
 
-def _stored_stix_versions(conn: sqlite3.Connection, ids: list[str]) -> dict[_StixVersionKey, tuple[str, int]]:
+def _stored_stix_versions(conn: sqlite3.Connection, ids: list[str]) -> dict[_StixVersionKey, _StixVersion]:
     placeholders = ",".join("?" * len(ids))
     rows = conn.execute(
-        "SELECT indicator_id, ioc_type, content_sha256, modified_ms FROM ioc_stix_versions "
+        "SELECT indicator_id, ioc_type, content_sha256, modified_ms, created_ms FROM ioc_stix_versions "
         f"WHERE indicator_id IN ({placeholders})",
         ids,
     ).fetchall()
-    return {(row[0], row[1]): (row[2], int(row[3])) for row in rows}
+    return {(row[0], row[1]): (row[2], int(row[3]), None if row[4] is None else int(row[4])) for row in rows}
+
+
+def _stix_content_digest(indicator: dict[str, Any], created_ms: int) -> str:
+    """SHA-256 of every indicator property except ``modified``, with the published ``created``."""
+    content = {key: value for key, value in indicator.items() if key != "modified"}
+    content["created"] = stix_stamp(created_ms)
+    return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _plan_stix_versions(
-    entries: list[tuple[_StixVersionKey, str, int]],
-    stored: dict[_StixVersionKey, tuple[str, int]],
+    entries: list[tuple[_StixVersionKey, dict[str, Any], int, int]],
+    stored: dict[_StixVersionKey, _StixVersion],
     now_ms: int,
-) -> tuple[list[int], dict[_StixVersionKey, tuple[str, int]]]:
-    """Return each entry's ``modified`` in milliseconds and the ledger rows that change."""
-    versions: list[int] = []
-    writes: dict[_StixVersionKey, tuple[str, int]] = {}
-    for key, digest, sighted in entries:
+) -> tuple[list[tuple[int, int]], dict[_StixVersionKey, _StixVersion]]:
+    """Return each entry's ``(created, modified)`` in milliseconds and the ledger rows that change."""
+    versions: list[tuple[int, int]] = []
+    writes: dict[_StixVersionKey, _StixVersion] = {}
+    for key, indicator, sighted, first_created in entries:
         previous = stored.get(key)
+        # A row from before ``created_ms`` pins the current sighting-derived ``created`` on its next poll.
+        created = previous[2] if previous is not None and previous[2] is not None else first_created
+        digest = _stix_content_digest(indicator, created)
         if previous is not None and previous[0] == digest:
-            millis = max(previous[1], sighted)
+            modified = max(previous[1], sighted)
         else:
-            millis = max(now_ms, sighted + 1, previous[1] + 1 if previous is not None else sighted + 1)
-        if previous != (digest, millis):
-            stored[key] = writes[key] = (digest, millis)
-        versions.append(millis)
+            modified = max(now_ms, sighted + 1, previous[1] + 1 if previous is not None else sighted + 1)
+        row = (digest, modified, created)
+        if previous != row:
+            stored[key] = writes[key] = row
+        versions.append((created, modified))
     return versions, writes

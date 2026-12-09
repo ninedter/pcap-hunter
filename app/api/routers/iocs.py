@@ -23,7 +23,7 @@ from app.api.feed import (
     query_ioc_page,
 )
 from app.utils.export import _sanitize_csv_value
-from app.utils.stix_export import determine_hash_type, ip_observable_type
+from app.utils.stix_export import MALICIOUS_SEVERITIES, determine_hash_type, feed_indicator_id, ip_observable_type
 
 router = APIRouter(prefix="/api/v1", tags=["egress"])
 
@@ -278,7 +278,7 @@ def iocs_stix(
 
 def _stix_label(severity: str) -> str:
     """Map a feed severity to a STIX label. Only high and critical are malicious."""
-    if severity in {"high", "critical"}:
+    if severity in MALICIOUS_SEVERITIES:
         return "malicious-activity"
     if severity == "low":
         return "benign"
@@ -317,7 +317,7 @@ def _stix_indicators(rows: list[dict]) -> list[tuple[str, dict]]:
                 {
                     "type": "indicator",
                     "spec_version": "2.1",
-                    "id": f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, r['value'])}",
+                    "id": feed_indicator_id(r["value"]),
                     "created": created,
                     "modified": modified,
                     "pattern_type": "stix",

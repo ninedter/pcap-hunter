@@ -494,3 +494,44 @@ def test_stix_publication_replans_under_the_write_lock(client, monkeypatch):
     second = client.get("/api/v1/iocs.stix", headers=FEED)
     assert len(reads) == 2
     assert second.content == first.content
+
+
+def _stix_objects(client) -> list[dict]:
+    return client.get("/api/v1/iocs.stix", headers=FEED).json()["objects"]
+
+
+def test_stix_created_stays_fixed_when_an_earlier_sighting_arrives(client):
+    """STIX 2.1 keeps ``created`` across versions; an earlier first sighting is a new version, not a new birth."""
+    _seed(datetime(2026, 4, 27, tzinfo=UTC), "moved.example")
+    (published,) = _stix_objects(client)
+    assert published["created"] == published["valid_from"] == "2026-04-27T00:00:00.000Z"
+
+    _seed(datetime(2026, 4, 20, tzinfo=UTC), "moved.example")  # a later import of an older capture
+    (republished,) = _stix_objects(client)
+
+    assert republished["id"] == published["id"]
+    assert republished["created"] == published["created"]
+    assert republished["valid_from"] == "2026-04-20T00:00:00.000Z"
+    assert republished["modified"] > published["modified"] >= published["created"]
+    imported: dict = {}
+    _ingest(imported, [published, republished])
+    assert imported[published["id"]] == republished
+    assert _stix_objects(client) == [republished]
+
+
+def test_ledger_rows_from_before_the_created_column_keep_their_version(client):
+    """Rows published before ``created_ms`` existed keep their content version and pin the created they served."""
+    from app.api.deps import get_repo
+
+    _seed(datetime(2026, 4, 27, tzinfo=UTC), "ledger.example")
+    before = client.get("/api/v1/iocs.stix", headers=FEED)
+    with get_repo()._get_conn() as conn:
+        conn.execute("ALTER TABLE ioc_stix_versions DROP COLUMN created_ms")
+    get_repo.cache_clear()  # the next repository open migrates the older ledger shape
+
+    after = client.get("/api/v1/iocs.stix", headers=FEED)
+
+    assert after.content == before.content
+    with get_repo()._get_conn() as conn:
+        (created_ms,) = conn.execute("SELECT created_ms FROM ioc_stix_versions").fetchone()
+    assert created_ms == int(datetime(2026, 4, 27, tzinfo=UTC).timestamp() * 1000)

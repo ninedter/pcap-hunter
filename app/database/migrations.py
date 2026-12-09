@@ -143,8 +143,10 @@ def _core_cases(conn: sqlite3.Connection) -> None:
         "owner_token TEXT)",
         # Last STIX version the IOC feed published per indicator, so a changed
         # indicator gets a later ``modified`` and an unchanged one repeats it.
+        # ``created_ms`` is the ``created`` of the first publication, kept for every later version.
         "CREATE TABLE IF NOT EXISTS ioc_stix_versions (indicator_id TEXT NOT NULL,ioc_type TEXT NOT NULL,"
-        "content_sha256 TEXT NOT NULL,modified_ms INTEGER NOT NULL,PRIMARY KEY(indicator_id,ioc_type))",
+        "content_sha256 TEXT NOT NULL,modified_ms INTEGER NOT NULL,created_ms INTEGER,"
+        "PRIMARY KEY(indicator_id,ioc_type))",
     )
     for statement in statements:
         conn.execute(statement)
@@ -200,6 +202,7 @@ def _core_cases(conn: sqlite3.Connection) -> None:
                 "owner_token": "TEXT",
             },
         ),
+        ("ioc_stix_versions", {"created_ms": "INTEGER"}),
     ):
         _columns(conn, table, declarations)
     for statement in (
@@ -246,7 +249,10 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
         "findings_json",
         "detector_versions_json",
         "detection_profile_hash",
-    } <= _table_columns(conn, "analyses") and {"kind", "owner_token"} <= _table_columns(conn, "jobs")
+    } <= _table_columns(conn, "analyses") and (
+        {"kind", "owner_token"} <= _table_columns(conn, "jobs")
+        and "created_ms" in _table_columns(conn, "ioc_stix_versions")
+    )
 
 
 def prepare_cases_db(conn: sqlite3.Connection) -> int:

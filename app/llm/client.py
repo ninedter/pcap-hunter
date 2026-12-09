@@ -1247,6 +1247,9 @@ def generate_report(
     reducing token waste and improving output quality.
     """
 
+    # providers imports this module at load time, so take its request-target minimizer here.
+    from app.llm.providers import _minimize_request_targets
+
     limits = evidence_limits(context_window_tokens)
 
     # --- Extract raw data from context ---
@@ -1334,9 +1337,12 @@ def generate_report(
         "top_flows": _deep_sanitize(
             _sanitize_for_llm(_select_top_flows(flows, limits.flows), max_list=limits.sanitize_list)
         ),
+        # Zeek rows keep request paths and parameter names, not query values (as the cited prompt does).
         "zeek_samples": _deep_sanitize(
             _sanitize_for_llm(
-                {k: (rows[: limits.zeek_rows] if isinstance(rows, list) else []) for k, rows in zeek.items()},
+                _minimize_request_targets(
+                    {k: (rows[: limits.zeek_rows] if isinstance(rows, list) else []) for k, rows in zeek.items()}
+                ),
                 max_list=limits.sanitize_list,
             )
         ),

@@ -396,6 +396,14 @@ Compose notes:
   starting Compose. If your host UID is not `1000`, run a privileged ownership
   change such as `mkdir -p ./data && sudo chown -R 1000:1000 ./data` (or grant
   equivalent write access to `uid 1000` on that bind path).
+- **Docker socket group (`DOCKER_GID`):** the jobs service and the agent
+  launcher join the Docker socket's group. Compose refuses to start without
+  `DOCKER_GID` instead of falling back to the root group. `make docker-up` looks
+  the group up from the image, so it needs no setup. `make docker-down` starts
+  no container and needs neither the group nor the image.
+  Before running `docker compose` yourself, export it: `0` on Docker Desktop,
+  or `export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"` with Docker
+  Engine on Linux. A `.env` file next to `docker-compose.yml` also works.
 - The workbench (`POST /api/ui/uploads`) and Integrations API capture upload
   (`POST /api/v1/pcaps`) stream multipart request chunks **directly** into
   destination files under `./data/api_uploads` by default (`/app/data/api_uploads`
@@ -557,7 +565,7 @@ python3 scripts/install.py --yes        # non-interactive (assume yes)
 tshark pipeline but skip the Zeek protocol-analysis stage. For the complete
 pipeline on Windows, use:
 
-- **Docker** (simplest) — `make docker-up` or `docker compose up --build`
+- **Docker** (simplest) — `make docker-up`, or `docker compose up --build` with `DOCKER_GID=0` set for Docker Desktop
 - **WSL2** — `wsl --install -d Ubuntu`, then run `python3 scripts/install.py` inside Ubuntu
 
 ### Verifying your install
@@ -636,8 +644,9 @@ socket on `pcap-hunter-jobs` and on the separate agent launcher. The UI, API
 and parser containers have no socket. The jobs service uses the disk-backed
 `pcap-hunter-job-input-staging` volume for one snapshot per active capture and
 the bounded `pcap-hunter-job-staging` tmpfs volume for parser results. Both are
-temporary. On Linux, set `DOCKER_GID` to the socket's group. Use Docker Engine
-API 1.47 or newer with the default seccomp profile.
+temporary. Compose requires `DOCKER_GID`, the socket's group; `make docker-up`
+sets it (see the Compose notes above). Use Docker Engine API 1.47 or newer with
+the default seccomp profile.
 
 A standalone Docker worker needs `PCAP_HUNTER_JOB_IMAGE` set to a trusted local
 runtime image and `PCAP_HUNTER_JOB_STAGING` set to an existing private directory

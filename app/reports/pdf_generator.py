@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import html
+import math
+import numbers
 import os
 import re
 import sys
@@ -52,6 +54,14 @@ def _category_text(categories: object) -> str:
         values = [categories]
     labels = [value.strip() for value in values if isinstance(value, str) and value.strip()]
     return ", ".join(labels[:3])
+
+
+def _finite_number(value: object) -> float | None:
+    """Return a saved measurement as a float, or ``None`` when it is not a finite real number (bools included)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def _packet_count(flow: dict) -> int:
@@ -291,6 +301,12 @@ class PDFReportGenerator:
             return "N/A"
         return html.escape(str(value))
 
+    @classmethod
+    def _score(cls, value: object) -> str:
+        """Show a saved score to two decimals, or escape it when it is not a finite number."""
+        number = _finite_number(value)
+        return f"{number:.2f}" if number is not None else cls._escape(value)
+
     def generate(
         self,
         report_md: str,
@@ -484,7 +500,7 @@ class PDFReportGenerator:
 
         # YARA Results - show if available flag is set OR if there are actual results
         if self.config.include_yara and yara_results:
-            has_results = yara_results.get("yara_available") or yara_results.get("scanned", 0) > 0
+            has_results = yara_results.get("yara_available") or (_finite_number(yara_results.get("scanned")) or 0) > 0
             if has_results:
                 candidates.append(("yara", self._render_yara_section(yara_results)))
 
@@ -1014,15 +1030,15 @@ class PDFReportGenerator:
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
-                <span class="stat-value">{dns_analysis.get("total_records", 0)}</span>
+                <span class="stat-value">{self._escape(dns_analysis.get("total_records", 0))}</span>
                 <span class="stat-label">DNS Records</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{dns_analysis.get("unique_domains", 0)}</span>
+                <span class="stat-value">{self._escape(dns_analysis.get("unique_domains", 0))}</span>
                 <span class="stat-label">Unique Domains</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{dns_analysis.get("unique_dns_servers", 0)}</span>
+                <span class="stat-value">{self._escape(dns_analysis.get("unique_dns_servers", 0))}</span>
                 <span class="stat-label">DNS Servers</span>
             </div>
         </div>
@@ -1033,21 +1049,21 @@ class PDFReportGenerator:
         if alerts.get("dga_count") or alerts.get("tunneling_count") or alerts.get("fast_flux_count"):
             alert_items = []
             if alerts.get("dga_count"):
-                dga_cnt = alerts["dga_count"]
+                dga_cnt = self._escape(alerts["dga_count"])
                 alert_items.append(f"<li class='alert-high'>DGA Detection: {dga_cnt} suspicious domains</li>")
             if alerts.get("tunneling_count"):
-                alert_items.append(
-                    f"<li class='alert-high'>DNS Tunneling: {alerts['tunneling_count']} potential tunneling</li>"
-                )
+                tunneling_cnt = self._escape(alerts["tunneling_count"])
+                alert_items.append(f"<li class='alert-high'>DNS Tunneling: {tunneling_cnt} potential tunneling</li>")
             if alerts.get("fast_flux_count"):
-                alert_items.append(f"<li class='alert-medium'>Fast Flux: {alerts['fast_flux_count']} domains</li>")
+                flux_cnt = self._escape(alerts["fast_flux_count"])
+                alert_items.append(f"<li class='alert-medium'>Fast Flux: {flux_cnt} domains</li>")
             alert_section = f"<ul class='alert-list'>{''.join(alert_items)}</ul>"
 
         # DGA detections table
         dga_rows = []
         dga_rows.extend(
             f"<tr><td>{self._escape(d.get('domain', ''))}</td>"
-            f"<td>{d.get('score', 0):.2f}</td>"
+            f"<td>{self._score(d.get('score', 0))}</td>"
             f"<td>{self._escape(d.get('reason', ''))}</td></tr>"
             for d in dns_analysis.get("dga_detections", [])[:10]
         )
@@ -1078,15 +1094,15 @@ class PDFReportGenerator:
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
-                <span class="stat-value">{tls_analysis.get("total_certificates", 0)}</span>
+                <span class="stat-value">{self._escape(tls_analysis.get("total_certificates", 0))}</span>
                 <span class="stat-label">Certificates</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{tls_analysis.get("self_signed", 0)}</span>
+                <span class="stat-value">{self._escape(tls_analysis.get("self_signed", 0))}</span>
                 <span class="stat-label">Self-Signed</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{tls_analysis.get("expired", 0)}</span>
+                <span class="stat-value">{self._escape(tls_analysis.get("expired", 0))}</span>
                 <span class="stat-label">Expired</span>
             </div>
         </div>
@@ -1094,14 +1110,14 @@ class PDFReportGenerator:
 
         cert_rows = []
         for cert in tls_analysis.get("certificates", [])[:15]:
-            risk_class = "risk-high" if cert.get("risk_score", 0) >= 0.5 else ""
+            risk_class = "risk-high" if (_finite_number(cert.get("risk_score")) or 0) >= 0.5 else ""
             cert_rows.append(
                 f"<tr class='{risk_class}'>"
                 f"<td>{self._escape(cert.get('subject_cn', 'N/A'))}</td>"
                 f"<td>{self._escape(cert.get('issuer_cn', 'N/A'))}</td>"
                 f"<td>{self._escape(cert.get('not_after', 'N/A'))}</td>"
                 f"<td>{'Yes' if cert.get('is_self_signed') else 'No'}</td>"
-                f"<td>{cert.get('risk_score', 0):.2f}</td>"
+                f"<td>{self._score(cert.get('risk_score', 0))}</td>"
                 f"</tr>"
             )
 
@@ -1132,15 +1148,15 @@ class PDFReportGenerator:
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
-                <span class="stat-value">{yara_results.get("scanned", 0)}</span>
+                <span class="stat-value">{self._escape(yara_results.get("scanned", 0))}</span>
                 <span class="stat-label">Files Scanned</span>
             </div>
-            <div class="stat-box {"alert-box" if yara_results.get("matched", 0) > 0 else ""}">
-                <span class="stat-value">{yara_results.get("matched", 0)}</span>
+            <div class="stat-box {"alert-box" if (_finite_number(yara_results.get("matched")) or 0) > 0 else ""}">
+                <span class="stat-value">{self._escape(yara_results.get("matched", 0))}</span>
                 <span class="stat-label">Matches Found</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{yara_results.get("rule_count", 0)}</span>
+                <span class="stat-value">{self._escape(yara_results.get("rule_count", 0))}</span>
                 <span class="stat-label">Rules Loaded</span>
             </div>
         </div>
@@ -1149,11 +1165,11 @@ class PDFReportGenerator:
         by_severity = yara_results.get("by_severity", {})
         severity_section = f"""
         <div class="severity-breakdown">
-            <span class="severity critical">Critical: {by_severity.get("critical", 0)}</span>
-            <span class="severity high">High: {by_severity.get("high", 0)}</span>
-            <span class="severity medium">Medium: {by_severity.get("medium", 0)}</span>
-            <span class="severity low">Low: {by_severity.get("low", 0)}</span>
-            <span class="severity clean">Clean: {by_severity.get("clean", 0)}</span>
+            <span class="severity critical">Critical: {self._escape(by_severity.get("critical", 0))}</span>
+            <span class="severity high">High: {self._escape(by_severity.get("high", 0))}</span>
+            <span class="severity medium">Medium: {self._escape(by_severity.get("medium", 0))}</span>
+            <span class="severity low">Low: {self._escape(by_severity.get("low", 0))}</span>
+            <span class="severity clean">Clean: {self._escape(by_severity.get("clean", 0))}</span>
         </div>
         """
 
@@ -1315,15 +1331,15 @@ class PDFReportGenerator:
                 rows = []
                 for _, row in top.iterrows():
                     score = row.get("score", 0)
-                    risk_cls = "risk-high" if score >= 0.5 else ""
+                    risk_cls = "risk-high" if (_finite_number(score) or 0) >= 0.5 else ""
                     rows.append(
                         f"<tr class='{risk_cls}'>"
                         f"<td>{self._escape(str(row.get('src', '')))}</td>"
                         f"<td>{self._escape(str(row.get('dst', '')))}</td>"
                         f"<td>{self._escape(str(row.get('dport', '')))}</td>"
-                        f"<td>{score:.2f}</td>"
+                        f"<td>{self._score(score)}</td>"
                         # rank_beaconing emits "pkts" (true packet total); "count" kept for legacy frames
-                        f"<td>{row.get('pkts', row.get('count', ''))}</td>"
+                        f"<td>{self._escape(row.get('pkts', row.get('count', '')))}</td>"
                         f"</tr>"
                     )
 
@@ -1366,7 +1382,7 @@ class PDFReportGenerator:
             f"<td>{self._escape(f.get('dst', 'N/A'))}</td>"
             f"<td>{self._escape(str(f.get('dport', 'N/A')))}</td>"
             f"<td>{self._escape(f.get('proto', 'N/A'))}</td>"
-            f"<td>{f.get('count', 0)}</td>"
+            f"<td>{self._escape(f.get('count', 0))}</td>"
             f"</tr>"
             for f in flows
         )

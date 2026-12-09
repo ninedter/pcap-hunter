@@ -219,7 +219,7 @@ def install_windows(dry_run: bool, assume_yes: bool) -> None:
     warn("Zeek has NO native Windows build. The zeek stage will be disabled.")
     warn("  For the full pipeline, use WSL2 or Docker instead:")
     warn("    WSL2:    wsl --install -d Ubuntu && re-run this installer inside Ubuntu")
-    warn("    Docker:  docker compose up --build")
+    warn("    Docker:  set DOCKER_GID=0 (Docker Desktop), then docker compose up --build")
 
 
 # ---------------------------------------------------------------------------

@@ -49,6 +49,43 @@ def _min_context() -> dict:
     return {"features": {}, "osint": {}, "zeek": {}, "packet_count": 7}
 
 
+def _zeek_http_context() -> dict:
+    """LLM context whose ``zeek`` block is a Zeek http.log as the job worker converts it for the prompt."""
+    import pandas as pd
+
+    from app.services.job_worker import _json_safe_records
+
+    http_log = pd.DataFrame(
+        [
+            {
+                "ts": 1_700_000_000.0,
+                "uid": "CexportTok1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.9",
+                "method": "GET",
+                "host": "intranet.example",
+                "uri": "/api/export?session_token=ZEEKSECRET-0123&format=csv",
+                "referrer": "https://portal.example/login?next=%2Fadmin&sso=ZEEKSSO-55#ZEEKFRAG",
+                "user_agent": "curl/8.4.0",
+                "status_code": 200,
+            },
+            {
+                "ts": 1_700_000_060.0,
+                "uid": "CstageTwo1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "203.0.113.9",
+                "method": "GET",
+                "host": "203.0.113.9",
+                "uri": "http://svc:ZEEKUSERINFO@203.0.113.9/stage2?id=ZEEKID-777",
+                "referrer": "-",
+                "user_agent": "python-requests/2.31",
+                "status_code": 200,
+            },
+        ]
+    )
+    return {"features": {}, "osint": {}, "zeek": {"http.log": _json_safe_records(http_log)}, "packet_count": 40}
+
+
 @contextmanager
 def _expire_after_response_starts(response_started):
     """Drive the real deadline wrapper through its wait and close path."""
@@ -161,6 +198,19 @@ class TestSingleShotPrompt(unittest.TestCase):
         prompt = P.build_single_shot_prompt(ctx, "US English")
         self.assertIn("45.33.32.156", prompt)
         self.assertIn("beacon_score", prompt)
+
+    def test_zeek_http_samples_keep_paths_and_parameter_names_but_not_query_values(self):
+        ctx = _zeek_http_context()
+        self.assertIn("ZEEKSECRET-0123", str(ctx["zeek"]))  # the context still holds the full URI
+
+        prompt = P.build_single_shot_prompt(ctx, "US English")
+
+        for secret in ("ZEEKSECRET", "ZEEKSSO", "ZEEKFRAG", "ZEEKUSERINFO", "ZEEKID"):
+            self.assertNotIn(secret, prompt)
+        self.assertIn("/api/export?session_token=[removed]&format=[removed]", prompt)
+        self.assertIn("https://portal.example/login?next=[removed]&sso=[removed]", prompt)
+        self.assertIn("http://203.0.113.9/stage2?id=[removed]", prompt)
+        self.assertIn("intranet.example", prompt)
 
     def test_language_instruction_traditional_chinese(self):
         prompt = P.build_single_shot_prompt(_min_context(), "Tradition Chinese (zh-tw)")

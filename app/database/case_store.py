@@ -19,6 +19,41 @@ from app.database.models import (
 logger = logging.getLogger(__name__)
 
 
+def prune_stix_versions(conn: sqlite3.Connection, removed: list[tuple[str, str]] | None = None) -> int:
+    """Delete IOC feed STIX version rows that no remaining IOC row corresponds to.
+
+    Args:
+        conn: Connection inside the caller's transaction.
+        removed: ``(ioc_type, value)`` pairs whose IOC rows the caller just deleted. Only those
+            indicators are checked. ``None`` checks every ledger row.
+
+    Returns:
+        Number of ledger rows deleted.
+    """
+    from app.utils.stix_export import feed_indicator_id
+
+    if removed is None:
+        live = {
+            (feed_indicator_id(row[1]), row[0]) for row in conn.execute("SELECT DISTINCT ioc_type, value FROM iocs")
+        }
+        stale = [
+            (row[0], row[1])
+            for row in conn.execute("SELECT indicator_id, ioc_type FROM ioc_stix_versions")
+            if (row[0], row[1]) not in live
+        ]
+    else:
+        stale = [
+            (feed_indicator_id(value), ioc_type)
+            for ioc_type, value in set(removed)
+            if conn.execute("SELECT 1 FROM iocs WHERE ioc_type = ? AND value = ? LIMIT 1", (ioc_type, value)).fetchone()
+            is None
+        ]
+    if not stale:
+        return 0
+    cursor = conn.executemany("DELETE FROM ioc_stix_versions WHERE indicator_id = ? AND ioc_type = ?", stale)
+    return cursor.rowcount
+
+
 class CaseHasRunningJob(Exception):
     """An active worker owns this case."""
 
@@ -347,7 +382,13 @@ class CaseStore:
         """Delete case children on a caller-owned connection and transaction."""
         # FK pragma is off (INSERT OR REPLACE in save_analysis would
         # cascade-wipe children if enabled) -> delete related rows explicitly.
+        removed_iocs = conn.execute(
+            "SELECT DISTINCT ioc_type, value FROM iocs "
+            "WHERE analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)",
+            (case_id,),
+        ).fetchall()
         conn.execute("DELETE FROM iocs WHERE analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)", (case_id,))
+        prune_stix_versions(conn, [(row[0], row[1]) for row in removed_iocs])
         conn.execute(
             "DELETE FROM notes WHERE case_id = ? OR analysis_id IN (SELECT id FROM analyses WHERE case_id = ?)",
             (case_id, case_id),
@@ -395,6 +436,7 @@ class CaseStore:
         try:
             conn.execute("DELETE FROM notes")
             conn.execute("DELETE FROM iocs")
+            conn.execute("DELETE FROM ioc_stix_versions")
             conn.execute("DELETE FROM analyses")
             conn.execute("DELETE FROM case_tags")
             conn.execute("DELETE FROM tags")

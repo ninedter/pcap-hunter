@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from app import config as C
 from app.api.feed import parse_feed_timestamp
 from app.api.settings import APISettings
+from app.database.case_store import prune_stix_versions
 from app.database.repository import CaseRepository
 from app.services.paths import DataPaths
 from app.utils.retention import carved_ttl_days
@@ -43,6 +44,7 @@ def gc_sweep(
     pdfs_deleted = _gc_files(reports_dir, settings.artifact_ttl_days)
     jobs_deleted = _gc_old_jobs(repo, settings.job_ttl_days)
     orphaned_rows_deleted = _gc_orphaned_case_rows(repo)
+    stix_versions_pruned = _gc_stix_versions(repo)
     stats = {
         "cases_deleted": cases_deleted,
         "pcaps_deleted": pcaps_deleted,
@@ -50,6 +52,7 @@ def gc_sweep(
         "pdfs_deleted": pdfs_deleted,
         "jobs_deleted": jobs_deleted,
         "orphaned_rows_deleted": orphaned_rows_deleted,
+        "stix_versions_pruned": stix_versions_pruned,
     }
     logger.info("gc_sweep complete: %s", stats)
     return stats
@@ -233,5 +236,26 @@ def _gc_orphaned_case_rows(repo: CaseRepository) -> int:
         if deleted:
             logger.info("gc: reconciled %d orphaned case rows", deleted)
         return deleted
+    finally:
+        conn.close()
+
+
+def _gc_stix_versions(repo: CaseRepository) -> int:
+    """Remove IOC feed STIX version rows whose indicator no IOC row holds any more.
+
+    Case deletion prunes the indicators it removes. This sweep also covers rows that older
+    releases left behind and IOCs dropped when an analysis is saved again.
+    """
+    conn = repo._get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        pruned = prune_stix_versions(conn)
+        conn.commit()
+        if pruned:
+            logger.info("gc: pruned %d STIX version rows", pruned)
+        return pruned
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()

@@ -156,12 +156,19 @@ lock-check:
 docker-build:
 	docker build --target runtime -t pcap-hunter:latest .
 
+# Compose requires DOCKER_GID, the group the jobs service and agent launcher need on the Docker socket,
+# and has no root-group fallback. An exported DOCKER_GID wins. Otherwise the local image reports the
+# socket's group as containers see it: 0 on Docker Desktop, the docker group on Linux. A failed lookup
+# leaves it empty, so Compose stops. `docker-down` starts no container, so it skips the lookup (which
+# needs the local image) and passes a placeholder that only satisfies Compose's check, never a group.
+COMPOSE_DOCKER_GID = $${DOCKER_GID:-$$(docker run --rm --pull never --network none -v /var/run/docker.sock:/var/run/docker.sock:ro $${PCAP_HUNTER_IMAGE:-pcap-hunter:latest} python -c 'import os, sys; print(os.stat(sys.argv[1]).st_gid)' /var/run/docker.sock)}
+
 docker-up: docker-build
-	docker compose up -d pcap-hunter-ui
+	DOCKER_GID=$(COMPOSE_DOCKER_GID) docker compose up -d pcap-hunter-ui
 	@echo "UI running at http://localhost:8501 (docker compose logs -f pcap-hunter-ui)"
 
 docker-down:
-	docker compose down
+	DOCKER_GID=$${DOCKER_GID:-unused-by-docker-down} docker compose down
 
 # Build-backed verification gate: format check + lint + full test suite,
 # executed inside the runtime image (same env the app ships in).

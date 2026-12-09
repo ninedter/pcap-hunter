@@ -6,7 +6,7 @@
 
 Compose 檔案與映像檔請使用相同的發行標籤。將 `vX.Y.Z` 換成已發布的標籤（可在 GitHub Releases 頁面查詢）。GHCR 套件必須設為公開，才能免登入下載；若首次發布後下載遭拒，請聯絡維護者將套件可見度設為公開。
 
-在 Linux 上，容器以非特權身分 `uid 1000`（`gid 1000`）執行，啟動 Compose 前請先確認 `./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）已存在且可由 `uid 1000` 寫入——若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。`pcap-hunter-jobs` 與獨立的代理程式啟動器都需要 Docker socket 的群組權限。若 socket 的群組不是 `0`，請在啟動前執行 `export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"`。
+在 Linux 上，容器以非特權身分 `uid 1000`（`gid 1000`）執行，啟動 Compose 前請先確認 `./data`（或 `PCAP_HUNTER_DATA_BIND` 指定的目錄）已存在且可由 `uid 1000` 寫入——若您的主機 UID 不是 `1000`，請以提權方式變更擁有者（例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`），或對該綁定路徑授予 `uid 1000` 等效寫入權限。`pcap-hunter-jobs` 與獨立的代理程式啟動器都需要 Docker socket 的群組權限，因此 Compose 需要 `DOCKER_GID`（容器所見的 socket 群組 ID），未設定時會拒絕啟動。下方的 `export DOCKER_GID=…` 指令會向剛下載的映像檔查詢此群組（Docker Desktop 為 `0`）。之後執行 `docker compose` 時也要保留此環境變數。
 
 ```bash
 git clone https://github.com/ninedter/pcap-hunter.git
@@ -16,6 +16,7 @@ VERSION=vX.Y.Z
 git checkout "$VERSION"
 export PCAP_HUNTER_IMAGE="ghcr.io/ninedter/pcap-hunter:$VERSION"
 docker pull "$PCAP_HUNTER_IMAGE"
+export DOCKER_GID="$(docker run --rm --pull never --network none -v /var/run/docker.sock:/var/run/docker.sock:ro "$PCAP_HUNTER_IMAGE" python -c 'import os, sys; print(os.stat(sys.argv[1]).st_gid)' /var/run/docker.sock)"
 docker compose pull
 docker compose up -d --no-build
 curl -fsS http://127.0.0.1:8501/healthz

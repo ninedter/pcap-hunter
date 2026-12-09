@@ -596,6 +596,78 @@ class TestSTIXExporter:
         assert "malicious" in labels["198.51.100.21"]
         assert labels["ef" * 16][0] == "malicious-activity"
 
+    def test_persisted_high_or_critical_severity_labels_a_download_indicator_like_the_feed(self, tmp_path):
+        """A saved IOC verdict of high or critical is malicious in the download, as the IOC feed labels it."""
+        from app.api.routers.iocs import _stix_label
+        from app.database.models import IOC, Analysis, Case, IOCType, Severity
+        from app.database.repository import CaseRepository
+
+        repo = CaseRepository(str(tmp_path / "cases.db"))
+        repo.create_case(Case(id="verdicts", title="Verdicts"))
+        analysis = Analysis(
+            case_id="verdicts",
+            pcap_path="/tmp/verdicts.pcap",
+            features={"artifacts": {"ips": ["203.0.113.66", "198.51.100.7"], "domains": ["c2.example"]}},
+            iocs=[
+                IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.HIGH, context="osint_reputation"),
+                IOC(ioc_type=IOCType.DOMAIN, value="c2.example", severity=Severity.CRITICAL, context="osint"),
+                IOC(ioc_type=IOCType.IP, value="198.51.100.7", context="Extracted from PCAP"),
+            ],
+        )
+        repo.save_analysis(analysis)
+        saved = repo.get_analysis(analysis.id)
+
+        # The exporter reads each saved IOC's own severity: no separate severity map.
+        exporter = IOCExporter(saved.features, saved.osint, saved_iocs=saved.iocs)
+        for bundle in (json.loads(exporter.export_stix()), json.loads(exporter._export_stix_basic())):
+            labels = {
+                obj["pattern"].split("'")[-2]: obj["labels"] for obj in bundle["objects"] if obj["type"] == "indicator"
+            }
+
+            assert labels["203.0.113.66"][0] == _stix_label("high") == "malicious-activity"
+            assert labels["c2.example"][0] == _stix_label("critical") == "malicious-activity"
+            assert labels["198.51.100.7"] == ["network-activity"]  # medium, no adverse OSINT tag: unchanged
+
+    def test_saved_iocs_from_several_analyses_label_by_the_worst_severity(self):
+        """As in the IOC feed, the worst saved sighting decides the label, whatever the order."""
+        from app.database.models import IOC, IOCType, Severity
+
+        sightings = [
+            IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.CRITICAL, context="analysis 1"),
+            IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.LOW, context="analysis 2"),
+        ]
+        features = {"artifacts": {"ips": ["203.0.113.66"]}}
+
+        for saved_iocs in (sightings, sightings[::-1]):
+            (record,) = IOCExporter(features, saved_iocs=saved_iocs).extract_iocs()
+            assert record.severity == "critical"
+
+    def test_basic_fallback_labels_match_the_stix_exporter(self):
+        """Without the STIX module, the basic bundle labels each indicator exactly as the main path does."""
+        features = {
+            "artifacts": {
+                "ips": ["198.51.100.20", "198.51.100.21"],
+                "domains": ["quiet.example"],
+                "hashes": ["ab" * 16],
+                "urls": ["http://quiet.example/a"],
+            }
+        }
+        osint = {"ips": {"198.51.100.21": {"greynoise": {"classification": "malicious"}}}}
+        exporter = IOCExporter(features, osint)
+
+        def labels(payload: bytes) -> dict[str, list[str]]:
+            return {
+                obj["pattern"].split("'")[-2]: obj["labels"]
+                for obj in json.loads(payload)["objects"]
+                if obj["type"] == "indicator"
+            }
+
+        basic = labels(exporter._export_stix_basic())
+        assert basic == labels(exporter.export_stix())
+        assert basic["198.51.100.20"] == ["network-activity"]
+        assert basic["ab" * 16] == ["anomalous-activity"]  # an observed hash is not a verdict
+        assert basic["198.51.100.21"][:2] == ["malicious-activity", "malicious"]
+
 
 def test_generate_stix_filename():
     filename = generate_stix_filename()

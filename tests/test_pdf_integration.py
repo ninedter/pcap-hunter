@@ -768,6 +768,97 @@ class TestDetectorFindingsSection:
         assert "1 malformed finding could not be shown." in section
 
 
+_HOSTILE_COUNT = '<img src=x onerror=alert(1)><b class="injected">'
+
+
+def _report_section(html: str, sec_id: str) -> str:
+    return html.split(f'<section id="{sec_id}">', 1)[1].split("</section>", 1)[0]
+
+
+class TestHostileCountFields:
+    """Saved counts and scores are report text, so a result that skipped validation cannot inject markup (N-2)."""
+
+    def test_hostile_counts_and_scores_render_as_escaped_text(
+        self, realistic_features, realistic_yara_results, realistic_beacon_df
+    ):
+        from app.pipeline.dns_analysis import analyze_dns
+        from app.pipeline.tls_certs import analyze_certificates
+
+        # Real stage output, then the count fields replaced the way an unvalidated agent result could hold them.
+        dns_log = pd.DataFrame(
+            [
+                {
+                    "ts": 1_700_000_000.0 + index,
+                    "query": query,
+                    "qtype_name": "A",
+                    "id.orig_h": "10.0.0.5",
+                    "id.resp_h": "10.0.0.1",
+                    "rcode_name": "NOERROR",
+                    "answers": "-",
+                    "TTLs": "-",
+                }
+                for index, query in enumerate(["xkqzvbwtplmrnf.com", "www.google.com"])
+            ]
+        )
+        dns = analyze_dns({"dns.log": dns_log})
+        assert dns["dga_detections"], "the DGA-like name must reach the DGA table"
+        dns.update(total_records=_HOSTILE_COUNT, unique_domains=_HOSTILE_COUNT, unique_dns_servers=_HOSTILE_COUNT)
+        dns["alerts"].update(dga_count=_HOSTILE_COUNT, tunneling_count=_HOSTILE_COUNT, fast_flux_count=_HOSTILE_COUNT)
+        dns["dga_detections"][0]["score"] = _HOSTILE_COUNT
+
+        tls = analyze_certificates(zeek_tables={})
+        tls.update(total_certificates=_HOSTILE_COUNT, self_signed=_HOSTILE_COUNT, expired=_HOSTILE_COUNT)
+        tls["certificates"] = [
+            {
+                "subject_cn": "c2-panel.net",
+                "issuer_cn": "c2-panel.net",
+                "not_after": "2027-01-01T00:00:00+00:00",
+                "is_self_signed": True,
+                "risk_score": _HOSTILE_COUNT,
+            }
+        ]
+
+        severities = ("critical", "high", "medium", "low", "clean")
+        yara = {
+            **realistic_yara_results,
+            "scanned": _HOSTILE_COUNT,
+            "matched": _HOSTILE_COUNT,
+            "rule_count": _HOSTILE_COUNT,
+            "by_severity": dict.fromkeys(severities, _HOSTILE_COUNT),
+        }
+        beacons = realistic_beacon_df.assign(pkts=_HOSTILE_COUNT)
+        features = {
+            **realistic_features,
+            "flows": [{**flow, "count": _HOSTILE_COUNT} for flow in realistic_features["flows"]],
+        }
+
+        html = PDFReportGenerator(ReportConfig(include_charts=False)).render_html_document(
+            report_md="",
+            features=features,
+            yara_results=yara,
+            dns_analysis=dns,
+            tls_analysis=tls,
+            beacon_df=beacons,
+        )
+
+        assert '<b class="injected">' not in html and "<img src=x" not in html
+        escaped = "&lt;img src=x onerror=alert(1)&gt;&lt;b class=&quot;injected&quot;&gt;"
+        expected = {"dns": 7, "tls": 4, "yara": 8, "beacons": len(beacons), "flows": len(features["flows"])}
+        assert {sec_id: _report_section(html, sec_id).count(escaped) for sec_id in expected} == expected
+        assert "<td>c2-panel.net</td>" in _report_section(html, "tls")
+        assert "<td>CobaltStrike_Beacon</td>" in _report_section(html, "yara")
+
+    def test_numeric_counts_and_scores_keep_their_display(self, full_report_html):
+        dns = _report_section(full_report_html, "dns")
+        assert '<span class="stat-value">106</span>' in dns
+        assert "DGA Detection: 1 suspicious domains" in dns and "Fast Flux: 2 domains" in dns
+        assert "<td>malicious.dga.xyz</td><td>0.92</td>" in dns
+        assert "<td>0.96</td><td>120</td>" in _report_section(full_report_html, "beacons")  # numpy score and pkts
+        yara = _report_section(full_report_html, "yara")
+        assert '<div class="stat-box alert-box">' in yara and "Clean: 7" in yara
+        assert "<td>1200</td>" in _report_section(full_report_html, "flows")
+
+
 class TestExecutiveSummaryFallback:
     """An analysis without a saved narrative must not open on a blank section (F-2)."""
 

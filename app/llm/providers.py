@@ -573,9 +573,12 @@ def build_single_shot_evidence(
         "top_flows": _client._deep_sanitize(
             _client._sanitize_for_llm(_client._select_top_flows(flows, limits.flows), max_list=limits.sanitize_list)
         ),
+        # Zeek rows keep request paths and parameter names, not query values (as the cited prompt does).
         "zeek_samples": _client._deep_sanitize(
             _client._sanitize_for_llm(
-                {k: (rows[: limits.zeek_rows] if isinstance(rows, list) else []) for k, rows in zeek.items()},
+                _minimize_request_targets(
+                    {k: (rows[: limits.zeek_rows] if isinstance(rows, list) else []) for k, rows in zeek.items()}
+                ),
                 max_list=limits.sanitize_list,
             )
         ),

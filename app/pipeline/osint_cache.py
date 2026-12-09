@@ -167,7 +167,7 @@ class OSINTCache:
         except Exception as e:
             logger.warning("Cache key-change check failed: %s", e)
 
-    def get(self, indicator: str, provider: str) -> dict | None:
+    def get(self, indicator: str, provider: str, *, enabled: bool | None = None) -> dict | None:
         """
         Get cached response for an indicator and provider.
 
@@ -178,7 +178,7 @@ class OSINTCache:
         Returns:
             Cached data dict or None if not found/expired/disabled
         """
-        if not self.enabled:
+        if not (self.enabled if enabled is None else enabled):
             return None
 
         cutoff = time.time() - self.ttl_seconds
@@ -207,7 +207,9 @@ class OSINTCache:
 
         return None
 
-    def set(self, indicator: str, provider: str, data: dict, *, commit: bool = True) -> None:
+    def set(
+        self, indicator: str, provider: str, data: dict, *, commit: bool = True, enabled: bool | None = None
+    ) -> None:
         """
         Store response in cache.
 
@@ -219,7 +221,7 @@ class OSINTCache:
                 Set to False when batching multiple writes, then call
                 ``flush()`` or ``set_batch()`` to commit once.
         """
-        if not self.enabled:
+        if not (self.enabled if enabled is None else enabled):
             return
 
         with self._get_conn() as conn:
@@ -276,13 +278,13 @@ class OSINTCache:
         with self._get_conn() as conn:
             if indicator and provider:
                 cursor = conn.execute(
-                    "DELETE FROM osint_cache WHERE indicator = ? AND provider = ?",
-                    (indicator.lower(), provider.lower()),
+                    "DELETE FROM osint_cache WHERE (indicator = ? OR instr(indicator, ?) = 1) AND provider = ?",
+                    (indicator.lower(), indicator.lower() + "|", provider.lower()),
                 )
             elif indicator:
                 cursor = conn.execute(
-                    "DELETE FROM osint_cache WHERE indicator = ?",
-                    (indicator.lower(),),
+                    "DELETE FROM osint_cache WHERE indicator = ? OR instr(indicator, ?) = 1",
+                    (indicator.lower(), indicator.lower() + "|"),
                 )
             elif provider:
                 cursor = conn.execute(

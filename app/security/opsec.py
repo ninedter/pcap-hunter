@@ -8,16 +8,35 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import requests
+
+MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 def _check_scheme_downgrade(response: requests.Response, *args: Any, **kwargs: Any) -> None:
     """Block HTTPS → HTTP redirect downgrades."""
     if response.is_redirect:
         location = response.headers.get("Location", "")
-        if response.url.startswith("https://") and location.startswith("http://"):
+        if urlsplit(response.url).scheme == "https" and urlsplit(urljoin(response.url, location)).scheme == "http":
+            response.close()
             raise ValueError("Blocked HTTPS to HTTP redirect downgrade")
+
+
+def _bound_body(response: requests.Response, *args: Any, **kwargs: Any) -> None:
+    """Buffer at most the decoded byte limit, before Requests processes redirects."""
+    body = bytearray()
+    try:
+        if not response.is_redirect:
+            for chunk in response.iter_content(chunk_size=32 * 1024):
+                if len(chunk) > MAX_HTTP_RESPONSE_BYTES - len(body):
+                    raise ValueError("HTTP response size limit exceeded")
+                body.extend(chunk)
+    finally:
+        response.close()
+    response._content = bytes(body)
+    response._content_consumed = True
 
 
 def hardened_session(timeout: int = 15) -> requests.Session:
@@ -25,7 +44,7 @@ def hardened_session(timeout: int = 15) -> requests.Session:
 
     Features:
         - SSL verification enforced
-        - Maximum 3 redirects (no cross-scheme)
+        - Automatic redirects disabled and decoded response bodies bounded
         - System proxy ignored
         - Default timeout on all requests
         - Consistent ``User-Agent``
@@ -43,6 +62,7 @@ def hardened_session(timeout: int = 15) -> requests.Session:
     s.max_redirects = 3
     s.trust_env = False  # ignore system proxies by default
     s.hooks["response"].append(_check_scheme_downgrade)
+    s.hooks["response"].append(_bound_body)
     s.request = _wrap_request(s.request, timeout=timeout)  # type: ignore[assignment]
     return s
 
@@ -52,6 +72,8 @@ def _wrap_request(fn: Callable[..., Any], timeout: int = 15) -> Callable[..., An
 
     def _inner(method: str, url: str, **kwargs: Any) -> Any:
         kwargs.setdefault("timeout", timeout)
+        kwargs["allow_redirects"] = False
+        kwargs["stream"] = True
         return fn(method, url, **kwargs)
 
     return _inner

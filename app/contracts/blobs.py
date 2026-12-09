@@ -157,6 +157,15 @@ def _decoded_limit(kind: BlobKind) -> int:
     return min(_MAX_DECODED_BYTES, _SMALL_DECODED_BYTES)
 
 
+def findings_payload_budget() -> int:
+    """Bytes available for findings and their separators inside the stored envelope."""
+    return _decoded_limit("findings") - len(encode_blob("findings", []))
+
+
+def json_bytes(value: object) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 def encode_blob(kind: BlobKind, payload: JsonValue, *, gzip_bytes: bool = False) -> bytes:
     """Encode a current-version payload, preserving its historical wire layout."""
     data = _check_shape(kind, _clean(_upgrade_nested(kind, payload)))
@@ -167,7 +176,7 @@ def encode_blob(kind: BlobKind, payload: JsonValue, *, gzip_bytes: bool = False)
             envelope.setdefault("kind", "analysis")
     else:
         envelope = {"schema_version": _VERSION, "kind": kind, "data": data}
-    raw = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    raw = json_bytes(envelope)
     if len(raw) > _decoded_limit(kind):
         raise ValueError("JSON blob size limit exceeded")
     return gzip.compress(raw, compresslevel=6, mtime=0) if gzip_bytes else raw

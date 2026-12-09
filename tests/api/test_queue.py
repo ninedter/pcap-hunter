@@ -647,7 +647,7 @@ def test_expired_deadline_completes_partial_job_without_optional_stages(tmp_path
     job = repo.get_job(job_id)
     assert job.status == JobStatus.DONE
     result = json.loads(job.result_json)
-    assert result["warnings"] == ["job_deadline", "ja3_unavailable"]
+    assert result["warnings"] == ["job_deadline", "ja3_unavailable", "zeek_log_scrub_failed"]
     assert result["analysis_id"]
     egress = result["capture_metrics"]["egress"]
     assert egress["policy"] == "intel-only"
@@ -706,6 +706,7 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     with collector.stage("pyshark_pass", bytes_read=24):
         pass
     perf = collector.to_block()
+    monkeypatch.setattr("app.detectors.registry._MAX_GROUPED_FINDINGS", 0)
     default = profiles.load_detection_profile()
     monkeypatch.setattr(profiles, "_ROOT", tmp_path)
     (tmp_path / "default.yaml").write_text(default.path.read_text())
@@ -786,6 +787,9 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     persisted = repo.get_analysis(result["analysis_id"])
     assert result["summary_narrative"] == "# Durable report"
     assert persisted.report == "# Durable report"
+    assert result["capture_metrics"]["findings_omitted"] == persisted.capture_metrics["findings_omitted"] == {"ja3": 1}
+    assert "findings_truncated" in result["warnings"]
+    assert "findings_truncated" in captured_llm_context["pipeline_warnings"]
     stages = persisted.capture_metrics["perf"]["stages"]
     assert result["capture_metrics"]["perf"]["stages"] == stages
     assert stages["pyshark_pass"] == perf["stages"]["pyshark_pass"]
@@ -800,7 +804,8 @@ def test_worker_llm_opt_in_persists_report(tmp_path, monkeypatch):
     assert "correlations" in captured_llm_context
     (asymmetry,) = captured_llm_context["flow_asymmetry"]
     assert asymmetry.is_suspicious and asymmetry.outbound_bytes == 900_000
-    assert sum(finding.detector == "flow_exfil" for finding in persisted.findings) == 2
+    (pair,) = [finding for finding in persisted.findings if finding.detector == "flow_exfil"]
+    assert pair.entities["ips"] == [asymmetry.src, asymmetry.dst]
     assert [item.port for item in captured_llm_context["port_anomalies"]] == [9443]
     assert persisted.session_artifacts["detection_profile"] == "triage"
     assert persisted.detection_profile_hash == profiles.load_detection_profile("triage").sha256

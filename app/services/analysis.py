@@ -120,6 +120,24 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
         mapping = None
         warnings.append(WARNING_ATTACK_MAPPING_UNAVAILABLE)
 
+    omitted_by_detector: dict[str, int] = {}
+    findings, detector_versions = run_detectors(
+        DetectionContext(
+            features=features,
+            dns=source.dns_analysis,
+            tls=source.tls_analysis,
+            beacons=beacons,
+            yara=source.yara_results,
+            osint=osint,
+            correlations=correlations,
+            asymmetry=asymmetry,
+            ja3_records=source.ja3.records,
+            profile=profile,
+        ),
+        warnings=warnings,
+        omitted_by_detector=omitted_by_detector,
+    )
+
     metrics = build_capture_metrics(
         {
             "features": features,
@@ -133,25 +151,12 @@ def finalize_analysis(source: FinalizationInput, *, repo: CaseRepository) -> Ana
             "pipeline_warnings": warnings,
         }
     )
+    if omitted_by_detector:
+        metrics["findings_omitted"] = omitted_by_detector
     provenance = dict(source.provenance) if source.provenance is not None else None
     if provenance is not None and isinstance(provenance.get("egress"), dict):
         metrics["egress"] = provenance["egress"]
     attach_perf(metrics, source.perf)
-
-    findings, detector_versions = run_detectors(
-        DetectionContext(
-            features=features,
-            dns=source.dns_analysis,
-            tls=source.tls_analysis,
-            beacons=beacons,
-            yara=source.yara_results,
-            osint=osint,
-            correlations=correlations,
-            asymmetry=asymmetry,
-            ja3_records=source.ja3.records,
-            profile=profile,
-        )
-    )
 
     if source.ja3.coverage not in {"complete", "not_run", "unavailable"}:
         raise ValueError("invalid JA3 coverage")

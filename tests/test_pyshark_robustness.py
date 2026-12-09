@@ -216,3 +216,20 @@ class TestWatchdogAndStderr:
 
         assert out["parse_stats"]["timed_out"] is False
         assert out["flows"][0]["count"] == 3
+
+
+def test_review_flow_extent_includes_reordered_packets():
+    flow = _parse(FakePopen([_line(i, ts=str(ts)) for i, ts in enumerate((3, 1, 6, 2))]))["flows"][0]
+    assert (flow["first_ts"], flow["last_ts"]) == (1, 6)
+
+
+def test_review_echo_with_payload_keeps_the_icmp_prior():
+    from app.pipeline.beacon import rank_beaconing
+
+    lines = []
+    for i in range(20):
+        fields = _line(i, ts=str(100 + 10 * i)).rstrip("\n").split("\t")
+        fields[5:10] = ["", "", "", "", "eth:ethertype:ip:icmp:hipercontracer"]
+        lines.append("\t".join(fields) + "\n")
+    ranked = rank_beaconing(_parse(FakePopen(lines))["flows"])
+    assert ranked.iloc[0]["score"] <= 0.15

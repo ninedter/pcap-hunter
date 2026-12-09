@@ -354,7 +354,9 @@ class AttackNarrator:
                 alert_type = alert.get("type", "")
                 cert = alert.get("cert", "unknown")
                 severity = alert.get("severity", "medium")
-                label = {"self_signed": "Self-signed", "expired": "Expired"}.get(alert_type)
+                label = {"self_signed": "Self-signed", "expired": "Expired", "not_yet_valid": "Not-yet-valid"}.get(
+                    alert_type
+                )
                 if label is None:
                     continue
                 add(

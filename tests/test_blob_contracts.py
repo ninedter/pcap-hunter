@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import gzip
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -113,10 +114,11 @@ def test_corrupt_gzip_is_normalized_to_value_error(bad_gzip):
 def test_bad_osint_cache_row_is_deleted_before_fresh_provider_query(tmp_path, monkeypatch, bad_data):
     cache = OSINTCache(tmp_path / "cache.db")
     monkeypatch.setattr(blobs, "_MAX_DECODED_BYTES", 128)
+    stored_indicator = "198.51.100.7|" + hashlib.sha256(b"test-key").hexdigest()
     with cache._get_conn() as conn:
         conn.execute(
             "INSERT INTO osint_cache (indicator,provider,data,created_at) VALUES (?,?,?,?)",
-            ("198.51.100.7", "greynoise", bad_data, time.time()),
+            (stored_indicator, "greynoise", bad_data, time.time()),
         )
         conn.commit()
 
@@ -134,7 +136,7 @@ def test_bad_osint_cache_row_is_deleted_before_fresh_provider_query(tmp_path, mo
     result, hits = osint._query_providers("198.51.100.7", definitions, {"GREYNOISE_KEY": "test-key"})
     assert result == {"greynoise": {"fresh": True}}
     assert hits == 0 and fetched == ["https://example.invalid/198.51.100.7"]
-    assert cache.get("198.51.100.7", "greynoise") == {"fresh": True}
+    assert cache.get(stored_indicator, "greynoise") == {"fresh": True}
 
 
 def test_cache_gzip_expansion_is_rejected_before_json_parse(tmp_path, monkeypatch):

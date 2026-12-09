@@ -179,6 +179,44 @@ class CarveAccumulator:
         metadata: tuple[str, ...],
         endpoints: list[str],
     ) -> None:
+        """Carve each byte-field occurrence, retaining only unambiguous metadata."""
+        occurrences = raw_line.count(",", start, end) + 1
+        if occurrences == 1:
+            self._write_body(raw_line, start, end, metadata, endpoints)
+            return
+
+        # Older producers can expose literal text. A comma there is data, while
+        # TShark byte-field occurrences contain only hexadecimal digits and separators.
+        if re.compile(r"[^0-9A-Fa-f:, ]").search(raw_line, start, end):
+            self._write_body(raw_line, start, end, metadata, endpoints)
+            return
+
+        ts, stream, media_type, length = metadata
+        if "," in stream:
+            stream = ""
+        types = media_type.split(",")
+        lengths = length.split(",")
+        types_aligned = len(types) == occurrences and all(
+            re.fullmatch(r"[\w.+-]+/[\w.+-]+", item.strip()) for item in types
+        )
+        lengths_aligned = len(lengths) == occurrences and all(item.isdecimal() for item in lengths)
+        available = max(0, C.CARVE_MAX_FILES - len(self.results))
+        if occurrences > available:
+            self.truncated = True
+        for index in range(min(occurrences, available)):
+            separator = raw_line.find(",", start, end)
+            stop = end if separator < 0 else separator
+            if stop > start:
+                details = (
+                    ts,
+                    stream,
+                    types[index].strip() if types_aligned else "",
+                    lengths[index] if lengths_aligned else "",
+                )
+                self._write_body(raw_line, start, stop, details, endpoints)
+            start = stop + 1
+
+    def _write_body(self, raw_line: str, start: int, end: int, metadata: tuple[str, ...], endpoints: list[str]) -> None:
         """Write one body from offsets in the original parser line."""
         import hashlib
 

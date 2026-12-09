@@ -10,6 +10,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.contracts.osint import provider_payload
 from app.contracts.tls import certificate_alerts_from_analysis
 from app.pipeline.http_analysis import host_is_ip_literal
 from app.pipeline.zeek_notice import notice_subject
@@ -27,6 +28,7 @@ SIGNAL_WEIGHTS = {
     "dns_tunneling": 0.10,
     "self_signed_cert": 0.06,
     "expired_cert": 0.04,
+    "not_yet_valid_cert": 0.04,
     "yara_match": 0.08,
     "flow_asymmetry": 0.04,
     "shodan_vulns": 0.10,
@@ -104,7 +106,7 @@ def _collect_ip_signals(
     ip_osint = osint.get("ips", {}).get(ip, {})
 
     # VirusTotal
-    vt = ip_osint.get("vt", {})
+    vt = provider_payload("vt", ip_osint.get("vt", {}))
     vt_attr = vt.get("data", {}).get("attributes", {})
     vt_rep = vt_attr.get("reputation", 0)
     if isinstance(vt_rep, (int, float)) and vt_rep < 0:
@@ -112,13 +114,13 @@ def _collect_ip_signals(
         signals.append(CorrelationSignal("vt_detections", vt_rep, normalised, "virustotal"))
 
     # GreyNoise
-    gn = ip_osint.get("greynoise", {})
+    gn = provider_payload("greynoise", ip_osint.get("greynoise", {}))
     classification = gn.get("classification", "")
     if classification == "malicious":
         signals.append(CorrelationSignal("greynoise_malicious", classification, 1.0, "greynoise"))
 
     # AbuseIPDB
-    abuse = ip_osint.get("abuseipdb", {})
+    abuse = provider_payload("abuseipdb", ip_osint.get("abuseipdb", {}))
     abuse_data = abuse.get("data", {})
     abuse_score = abuse_data.get("abuseConfidenceScore", 0)
     if isinstance(abuse_score, (int, float)) and abuse_score > 0:
@@ -149,6 +151,8 @@ def _collect_ip_signals(
                 signals.append(CorrelationSignal("self_signed_cert", True, 1.0, "tls"))
             elif alert_type == "expired":
                 signals.append(CorrelationSignal("expired_cert", True, 1.0, "tls"))
+            elif alert_type == "not_yet_valid":
+                signals.append(CorrelationSignal("not_yet_valid_cert", True, 1.0, "tls"))
 
     # YARA
     if ip in yara_ips:
@@ -173,7 +177,7 @@ def _collect_domain_signals(
     dom_osint = osint.get("domains", {}).get(domain, {})
 
     # VirusTotal
-    vt = dom_osint.get("vt", {})
+    vt = provider_payload("vt", dom_osint.get("vt", {}))
     vt_attr = vt.get("data", {}).get("attributes", {})
     last_analysis = vt_attr.get("last_analysis_stats", {})
     malicious = last_analysis.get("malicious", 0)
@@ -279,6 +283,7 @@ _TIER3_CONTEXTUAL = {
     "abuseipdb",
     "self_signed_cert",
     "expired_cert",
+    "not_yet_valid_cert",
     "yara_match",
     "shodan_vulns",
     "shodan_exposure",

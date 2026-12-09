@@ -182,6 +182,7 @@ class FusedSession:
         carve_phase=None,
     ) -> None:
         self.pcap_path = pcap_path
+        self._tls_parse_failures = 0
         self.out_dir = out_dir
         self.deadline = deadline
         self.tls_phase = tls_phase
@@ -254,6 +255,7 @@ class FusedSession:
             try:
                 cert = certificate_from_tshark_line(raw_line[: fields[len(TSHARK_CERT_FIELDS) - 1][1]])
             except Exception as exc:
+                self._tls_parse_failures += 1
                 logger.debug("Failed to parse certificate line: %s", exc)
             else:
                 if cert is not None:
@@ -517,7 +519,10 @@ class FusedSession:
 
         scan_complete = proc is not None and not skipped_early and proc.returncode == 0
         self.certificates = CertificateResults(
-            certs, timed_out=tls_timed_out, scan_complete=scan_complete and not tls_timed_out
+            certs,
+            timed_out=tls_timed_out,
+            scan_complete=scan_complete and not tls_timed_out,
+            parse_failures=self._tls_parse_failures,
         )
         # The peer can finish the read after carving stops consuming rows.
         carve_complete = scan_complete and not (

@@ -1758,3 +1758,9 @@ def test_integrations_api_requires_full_scope_and_rejects_filter_injection(api_c
     refused = client.post("/api/v1/analyses/analysis1/supporting.zip", json={"frames": [1]}, headers=headers)
     assert refused.status_code == 422
     assert calls == []
+
+
+def test_review_saved_inverted_extent_can_use_explicit_frames():
+    analysis = Analysis(pcap_path="sample.pcap", pcap_hash="ab" * 32)
+    result = build_lineage_filters(analysis, LineageQuery(frames=[9, 7], t0=101, t1=99))
+    assert result.filter == "frame.number in {7, 9}"

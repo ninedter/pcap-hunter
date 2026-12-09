@@ -72,7 +72,10 @@ def test_get_whois_info_uses_direct_sockets_with_ambient_proxy_configured(monkey
     proxy = MagicMock()
     proxy.socksocket.side_effect = OSError("the test has no proxy")
     monkeypatch.setitem(sys.modules, "socks", proxy)
-    dns = MagicMock(return_value=[])
+    public = {"whois.iana.org": "8.8.8.8", "whois.verisign-grs.com": "1.1.1.1", "whois.registrar.example": "9.9.9.9"}
+    dns = MagicMock(
+        side_effect=lambda host, port, *_: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public[host], port))]
+    )
     monkeypatch.setattr(socket, "getaddrinfo", dns)
     iana = MagicMock()
     iana.recv.side_effect = [b"whois: whois.verisign-grs.com\n", b""]
@@ -87,11 +90,11 @@ def test_get_whois_info_uses_direct_sockets_with_ambient_proxy_configured(monkey
     assert info["domain_name"].lower() == "example.com"
     assert "Example Registrar" in info.text
     assert make_socket.call_args_list == [call(socket.AF_INET, socket.SOCK_STREAM)] * 2
-    iana.connect.assert_called_once_with(("whois.iana.org", 43))
-    registry.connect.assert_called_once_with(("whois.verisign-grs.com", 43))
-    registry.send.assert_called_once_with(b"example.com\r\n")
+    iana.connect.assert_called_once_with(("8.8.8.8", 43))
+    registry.connect.assert_called_once_with(("1.1.1.1", 43))
+    registry.sendall.assert_called_once_with(b"example.com\r\n")
     registry.close.assert_called_once()
-    dns.assert_not_called()
+    assert dns.call_count == make_socket.call_count
     proxy.socksocket.assert_not_called()
 
 
@@ -99,6 +102,9 @@ def test_get_whois_info_handles_direct_socket_error(monkeypatch):
     from app.utils.common import get_whois_info
 
     monkeypatch.delenv("SOCKS", raising=False)
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *_: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 43))]
+    )
     monkeypatch.setattr(socket, "socket", MagicMock(side_effect=OSError("lookup failed")))
 
     assert "WHOIS lookup failed" in get_whois_info("example.com")
@@ -111,7 +117,10 @@ def test_whois_keeps_registry_fields_when_registrar_lookup_fails(monkeypatch, re
     monkeypatch.setenv("SOCKS", "proxy.example:1080")
     proxy = MagicMock()
     monkeypatch.setitem(sys.modules, "socks", proxy)
-    dns = MagicMock(return_value=[])
+    public = {"whois.iana.org": "8.8.8.8", "whois.verisign-grs.com": "1.1.1.1", "whois.registrar.example": "9.9.9.9"}
+    dns = MagicMock(
+        side_effect=lambda host, port, *_: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public[host], port))]
+    )
     monkeypatch.setattr(socket, "getaddrinfo", dns)
     iana = MagicMock()
     iana.recv.side_effect = [b"whois: whois.verisign-grs.com\n", b""]
@@ -141,9 +150,9 @@ def test_whois_keeps_registry_fields_when_registrar_lookup_fails(monkeypatch, re
         assert "registrar_lookup_status" not in info
         assert info["org"] == "Example Organization"
     assert make_socket.call_args_list == [call(socket.AF_INET, socket.SOCK_STREAM)] * 3
-    registrar.connect.assert_called_once_with(("whois.registrar.example", 43))
+    registrar.connect.assert_called_once_with(("9.9.9.9", 43))
     registrar.close.assert_called_once()
-    dns.assert_not_called()
+    assert dns.call_count == make_socket.call_count
     proxy.socksocket.assert_not_called()
 
 
@@ -284,3 +293,46 @@ def test_filter_flows_by_time():
 
     # Test None inputs
     assert len(filter_flows_by_time(flows, None, None)) == 4
+
+
+def test_review_whois_pins_resolved_public_destination_and_bounds_reply(monkeypatch):
+    from app.utils import network_utils as network
+
+    monkeypatch.setattr(network, "_WHOIS_MAX_BYTES", 8, raising=False)
+    dns = MagicMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 43))])
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    sock = MagicMock()
+    sock.recv.side_effect = [b"ordinary registration record", b""]
+    monkeypatch.setattr(socket, "socket", MagicMock(return_value=sock))
+    result = network.get_whois_info("example.com")
+    sock.connect.assert_called_once_with(("8.8.8.8", 43))
+    assert "size limit" in str(result)
+
+
+def test_review_whois_requires_all_resolved_candidates_to_be_public(monkeypatch):
+    from app.utils import network_utils as network
+
+    candidates = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 43)) for ip in ("8.8.8.8", "192.0.2.7")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_: candidates)
+    connect = MagicMock()
+    monkeypatch.setattr(socket, "socket", connect)
+    assert "must resolve to public addresses" in str(network.get_whois_info("example.com"))
+    connect.assert_not_called()
+
+
+def test_review_whois_read_timeout_uses_remaining_wall_clock(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.utils import network_utils as network
+
+    ticks = iter((0, 1, 2, 3, 4, 11))
+    monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *_: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 43))]
+    )
+    sock = MagicMock()
+    sock.recv.return_value = b"registry notice"
+    monkeypatch.setattr(socket, "socket", MagicMock(return_value=sock))
+    assert "deadline" in str(network.get_whois_info("example.com"))
+    sock.recv.assert_called_once()
+    sock.close.assert_called_once()

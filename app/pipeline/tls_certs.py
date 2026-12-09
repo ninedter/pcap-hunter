@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from app.utils.common import find_bin
 # Optional: Use cryptography library for robust certificate parsing
 try:
     from cryptography import x509
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives.asymmetric import ec, rsa
     from cryptography.x509.oid import NameOID
 
@@ -83,10 +85,13 @@ _FIELD_INDEX = {name: idx for idx, name in enumerate(TSHARK_CERT_FIELDS)}
 class CertificateResults(list):
     """Certificates with TShark scan coverage."""
 
-    def __init__(self, iterable=(), *, timed_out: bool = False, scan_complete: bool = False) -> None:
+    def __init__(
+        self, iterable=(), *, timed_out: bool = False, scan_complete: bool = False, parse_failures: int = 0
+    ) -> None:
         super().__init__(iterable)
         self.timed_out = timed_out
         self.scan_complete = scan_complete
+        self.parse_failures = parse_failures
 
 
 @dataclass
@@ -510,14 +515,14 @@ def extract_certificates_tshark(
         )
         if phase:
             phase.set(80, f"Timed out (found {len(certificates)} certificates)")
-        return CertificateResults(certificates, timed_out=True)
+        return CertificateResults(certificates, timed_out=True, parse_failures=parse_failures)
 
     # A killed process exits non-zero and tshark sometimes writes warnings to
     # stderr with rc=0, so only treat a non-zero rc as failure when it produced
     # no parseable certificates at all.
     if proc is not None and proc.returncode != 0 and not certificates:
         logger.warning("tshark returned %s: %s", proc.returncode, "".join(stderr_lines).strip())
-        return CertificateResults([], timed_out=False)
+        return CertificateResults([], timed_out=False, parse_failures=parse_failures)
 
     if parse_failures:
         logger.warning(
@@ -527,7 +532,9 @@ def extract_certificates_tshark(
     if phase:
         phase.set(80, f"Found {len(certificates)} certificates")
 
-    return CertificateResults(certificates, scan_complete=proc is not None and proc.returncode == 0)
+    return CertificateResults(
+        certificates, scan_complete=proc is not None and proc.returncode == 0, parse_failures=parse_failures
+    )
 
 
 def _parse_cert_with_cryptography(cert_der: bytes) -> dict[str, Any]:
@@ -543,62 +550,43 @@ def _parse_cert_with_cryptography(cert_der: bytes) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
     if not HAS_CRYPTOGRAPHY:
-        return _parse_cert_with_openssl_fallback(cert_der)
+        parsed = _parse_cert_with_openssl_fallback(cert_der)
+        if not parsed or not parsed.get("serial"):
+            raise ValueError("OpenSSL could not decode the X.509 certificate")
+        return parsed
 
     try:
         cert = x509.load_der_x509_certificate(cert_der)
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ValueError("Invalid X.509 certificate") from exc
 
-        # Extract subject attributes
-        subject_attrs = {attr.oid._name: attr.value for attr in cert.subject}
-        result["subject_cn"] = subject_attrs.get("commonName", "")
-        result["subject_o"] = subject_attrs.get("organizationName", "")
-
-        # Extract issuer attributes
-        issuer_attrs = {attr.oid._name: attr.value for attr in cert.issuer}
-        result["issuer_cn"] = issuer_attrs.get("commonName", "")
-        result["issuer_o"] = issuer_attrs.get("organizationName", "")
-
-        # Serial number
+    # cryptography decodes several fields lazily. Keep independent evidence from a loadable certificate.
+    field_errors = (TypeError, ValueError, OverflowError, UnsupportedAlgorithm)
+    for role in ("subject", "issuer"):
+        with suppress(*field_errors):
+            attrs = {attr.oid._name: attr.value for attr in getattr(cert, role)}
+            result[f"{role}_cn"] = attrs.get("commonName", "")
+            result[f"{role}_o"] = attrs.get("organizationName", "")
+    with suppress(*field_errors):
         result["serial"] = format(cert.serial_number, "x")
-
-        # Validity dates (already timezone-aware in cryptography >= 42.0)
-        try:
-            result["not_before"] = cert.not_valid_before_utc
-            result["not_after"] = cert.not_valid_after_utc
-        except AttributeError:
-            # Fallback for older cryptography versions
-            result["not_before"] = cert.not_valid_before.replace(tzinfo=UTC)
-            result["not_after"] = cert.not_valid_after.replace(tzinfo=UTC)
-
-        # Key info
+    for bound in ("before", "after"):
+        with suppress(*field_errors):
+            try:
+                value = getattr(cert, f"not_valid_{bound}_utc")
+            except AttributeError:
+                value = getattr(cert, f"not_valid_{bound}").replace(tzinfo=UTC)
+            result[f"not_{bound}"] = value
+    with suppress(*field_errors):
         public_key = cert.public_key()
-        if isinstance(public_key, rsa.RSAPublicKey):
-            result["key_type"] = "RSA"
+        if isinstance(public_key, (rsa.RSAPublicKey, ec.EllipticCurvePublicKey)):
+            result["key_type"] = "RSA" if isinstance(public_key, rsa.RSAPublicKey) else "EC"
             result["key_bits"] = public_key.key_size
-        elif isinstance(public_key, ec.EllipticCurvePublicKey):
-            result["key_type"] = "EC"
-            result["key_bits"] = public_key.key_size
-
-        # Signature algorithm
+    with suppress(*field_errors):
         result["sig_alg"] = cert.signature_algorithm_oid._name
-
-        # Subject Alternative Names
-        try:
-            san_ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-            dns_names = san_ext.value.get_values_for_type(x509.DNSName)
-            result["sans"] = list(dns_names)
-        except x509.ExtensionNotFound:
-            result["sans"] = []
-
-    except ValueError as e:
-        logger.debug("Invalid certificate format: %s, falling back to openssl", e)
-        return _parse_cert_with_openssl_fallback(cert_der)
-    except TypeError as e:
-        logger.debug("Certificate data type error: %s, falling back to openssl", e)
-        return _parse_cert_with_openssl_fallback(cert_der)
-    except Exception as e:
-        logger.warning("Unexpected certificate parsing error: %s", e)
-        return _parse_cert_with_openssl_fallback(cert_der)
+    result["sans"] = []
+    with suppress(*field_errors, x509.ExtensionNotFound, x509.DuplicateExtension, x509.UnsupportedGeneralNameType):
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        result["sans"] = san.value.get_values_for_type(x509.DNSName)
 
     return result
 
@@ -683,7 +671,7 @@ def _parse_cert_with_openssl_fallback(cert_der: bytes) -> dict[str, Any]:
             result["sans"] = dns_names
 
     except Exception as e:
-        logger.debug("OpenSSL parsing failed: %s", e)
+        raise ValueError("OpenSSL could not decode the X.509 certificate") from e
 
     return result
 
@@ -1270,6 +1258,7 @@ def analyze_certificates(
 
     result: dict[str, Any] = {
         "total_certificates": len(unique_certs),
+        "parse_failures": getattr(certificates, "parse_failures", 0),
         "unique_fingerprints": len(seen_fingerprints),
         "self_signed": self_signed_count,
         "expired": expired_count,

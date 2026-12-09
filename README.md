@@ -163,7 +163,7 @@ secrets stay write-only and are encrypted at rest.
   - **LM Studio** (local) — privacy-first, air-gapped friendly; reports are generated section-by-section to fit small context windows.
   - **OpenAI** (cloud) — single-shot report with the entire evidence corpus in one full-context call.
   - **Anthropic** (cloud) — Claude via the official `anthropic` SDK (`claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5`), single-shot with streaming.
-  - OpenAI and Anthropic can authenticate with an **API key** (default) or your own **Subscription** (signed-in `codex` / `claude` CLI); see [LLM subscription mode](#llm-subscription-mode).
+  - OpenAI and Anthropic support **API key** authentication. Anthropic also supports **Subscription** through Claude Code. See [LLM subscription mode](#llm-subscription-mode).
 - **Configurable Context Budget** — select a 10K–1M-token model window with a conservative 50% input ceiling, or explicitly enable unlimited mode to send all sanitized evidence at once.
 - **Evidence-Grounded Reporting** — SOC-ready reports with severity-calibrated assessments, false-positive awareness, confidence qualifiers, a Risk Matrix rendered as a real Markdown table, and an IOC Summary table.
 - **LLM-Optional Evidence View** — parsed packet, flow, IOC, correlation, stage, and warning evidence remains visible when generation is skipped or the provider is unavailable.
@@ -752,11 +752,14 @@ verified snapshot. [Running the jobs service](#running-the-jobs-service) ·
 
 ### LLM subscription mode
 
-OpenAI and Anthropic can write the report through your own subscription instead of an API key.
-Install and sign in to `codex` (ChatGPT subscription) or `claude` (Claude Code, Claude subscription)
-on the host yourself. In **Settings → LLM & reports**, choose OpenAI or Anthropic, set
-**Authentication** to **Subscription**, optionally set a model (blank uses the CLI's default;
-Anthropic suggests `opus`, `sonnet`, `fable`), then press **Check subscription**.
+Anthropic reports can use your Claude subscription. Install Claude Code on the host and sign in.
+In **Settings → LLM & reports**, choose **Anthropic** and set **Authentication** to **Subscription**.
+Choose a model (such as `opus`, `sonnet` or `fable`) or leave it blank for the CLI default, then press
+**Check subscription**.
+
+Codex subscription reports are unavailable until Codex supports a verified tool-free profile.
+On codex-cli 0.174.0, `unified_exec` stays enabled even when every listed feature is disabled.
+A ChatGPT subscription login still appears in the status check with `ready: false`.
 
 pcap-hunter never reads or stores subscription credentials; the CLI uses its own login (an exported
 `CLAUDE_CODE_OAUTH_TOKEN` is passed to the CLI untouched). A CLI signed in with an API key or a
@@ -776,9 +779,8 @@ that starts the helper.
 
 Security model:
 
-- Every CLI run is locked down. Claude Code runs with all tools off (`--tools ""`). Codex runs with its
-  shell, apply-patch writes, web search and apps / plugins / MCP configuration off, a read-only sandbox
-  and no network.
+- Subscription reports require a verified tool-free CLI. Claude Code runs with an empty tool list
+  (`--tools ""`), strict MCP configuration and account connectors disabled. Update and restart the Docker host helper with the app.
 - Each run starts in an empty temporary directory, and API-key variables (`ANTHROPIC_API_KEY`,
   `OPENAI_API_KEY`) are stripped, so the run uses the subscription.
 - The helper requires a bearer token stored in `data/.subscription-bridge-token` (created automatically,
@@ -879,7 +881,7 @@ containers share the host kernel. [Agent guide](docs/AGENT_USAGE.md)
 | `make run-api` / `make run-api-dev` | Start the Integrations API on :8000 (dev adds --reload) |
 | `make run-jobs` | Run the shared jobs service for servers using external jobs mode |
 | `make smoke-api` | End-to-end smoke test against the local API |
-| `make subscription-bridge` | Run the host helper that lets the Docker workbench use your signed-in Claude Code / Codex subscription |
+| `make subscription-bridge` | Run the host helper that lets the Docker workbench use your signed-in Claude Code subscription |
 | `make lock` | Recompile the three hash-pinned lock files with `uv` |
 | `make lock-check` | Recompile into a scratch copy and fail on any difference |
 | `make fix-permissions` | Grant macOS BPF capture permissions |

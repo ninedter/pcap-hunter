@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import time
 from base64 import b64decode
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -76,6 +77,128 @@ def test_pdf_narrative_defangs_links_and_indicators():
     assert "https://" not in html
     assert "example[.]com" in html
     assert "8[.]8[.]8[.]8" in html
+
+
+def test_dense_narrative_renders_promptly():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    started = time.perf_counter()
+    result = generator._render_executive_summary("[" * 20_000 + " <unsafe>")
+    assert time.perf_counter() - started < 0.8
+    assert "<unsafe>" not in result and "&lt;unsafe&gt;" in result
+
+
+def test_indicator_rich_narrative_keeps_its_markdown_structure():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    rows = [
+        "## Findings",
+        "",
+        "**Observed** repeated connections from `10.0.5.23`.",
+        "",
+        "## Indicators of Compromise",
+        "",
+        "| Host | Address | Evidence |",
+        "|---|---|---|",
+    ]
+    rows.extend(f"| cdn{i}.update-check.example.net | 203.0.113.{i} | `conn_log` **observed** |" for i in range(1, 121))
+    rows.extend(["", "## Recommended Actions", "", "Review *outbound* connections."])
+    result = generator._render_executive_summary("\n".join(rows))
+    assert "<h4>Indicators of Compromise</h4>" in result
+    assert "<strong>Observed</strong>" in result and "<em>outbound</em>" in result
+    assert "<table>" in result and result.count("<td>") == 360
+    assert "203[.]0[.]113[.]120" in result and "cdn120[.]update-check[.]example[.]net" in result
+    assert "<code>conn_log</code>" in result and "<pre>" not in result
+
+
+def test_large_indicator_table_and_finding_paragraphs_keep_markdown():
+    addresses = [f"203.0.{i // 250}.{i % 250 + 1}" for i in range(300)]
+    paragraphs = []
+    for group in range(10):
+        observations = " ".join(
+            f"Host `10.0.{group}.{i + 1}` contacted {address} at *regular intervals* with a low jitter_score. "
+            f"Evidence from `dns_log` links cdn{i + 1}.example.net to this host."
+            for i, address in enumerate(addresses[group * 8 : (group + 1) * 8])
+        )
+        paragraphs.append(f"**Finding {group + 1}.** {observations}")
+    table = ["| Indicator | Source | Context |", "|---|---|---|"]
+    table.extend(
+        f"| {address} | `conn_log` | Observed during the capture, first seen at 2026-12-01T10:00:00Z. "
+        "DNS correlation is pending. |"
+        for address in addresses
+    )
+    narrative = "\n\n".join(["## Findings", *paragraphs, "## Indicators of Compromise", "\n".join(table)])
+    assert 46_000 <= len(narrative) <= 51_000
+
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    rendered = generator._render_executive_summary(narrative)
+    assert "<h4>Indicators of Compromise</h4>" in rendered
+    assert "<strong>Finding 10.</strong>" in rendered and rendered.count("<em>regular intervals</em>") == 80
+    assert rendered.count("<td>") == 900 and rendered.count("<code>conn_log</code>") == 300
+    assert "<td>203[.]0[.]1[.]50</td>" in rendered
+
+
+@pytest.mark.parametrize(
+    ("pattern", "copies", "tail"),
+    [
+        ("a\n-\n", 16_000, ""),
+        ("a\n=\n", 16_000, ""),
+        ("---\n", 16_000, ""),
+        ("# a\n", 16_000, ""),
+        ("[", 500, "a " * 32_000),
+        ("`", 500, "a " * 32_000),
+        ('"', 65_536, ""),
+        ("<", 65_536, ""),
+        ("&", 65_536, ""),
+        (">", 65_536, ""),
+    ],
+    ids=[
+        "setext-dash",
+        "setext-equals",
+        "rules",
+        "atx-headings",
+        "open-brackets",
+        "backticks",
+        "quotes",
+        "less-than",
+        "ampersands",
+        "greater-than",
+    ],
+)
+def test_costly_narrative_renders_promptly_as_wrapped_plain_text(pattern, copies, tail):
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    started = time.perf_counter()
+    result = generator._render_executive_summary(pattern * copies + tail)
+    assert time.perf_counter() - started < 0.8
+    assert "<pre>" in result and "plain text" in result.lower()
+    if pattern == "<":
+        assert "&lt;&lt;" in result
+
+
+def test_wide_sparse_markdown_table_is_bounded_before_cell_expansion():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    # Markdown pads each short row to the width of the header before processing any cell.
+    rows = ["| Field " * 160 + "|", "|---" * 160 + "|", *(["| value |"] * 160)]
+    rendered = generator._render_executive_summary("\n".join(rows))
+    assert "plain text" in rendered and "<table>" not in rendered
+
+
+def test_plain_text_wraps_in_html_and_pdf_styles():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    for source in [generator._get_styles(), generator.render_html_document(report_md="ok", features={})]:
+        assert re.search(r"pre\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;", source)
+
+
+def test_report_narrative_caps_text_before_rendering(monkeypatch):
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    source = "Normal finding. " * 8192 + "PRIVATE_END"
+
+    def render(text):
+        assert len(text) < len(source)
+        return "<p>Visible finding.</p>"
+
+    monkeypatch.setattr(generator, "_markdown_to_html", render)
+    result = generator._render_executive_summary(source)
+    assert "Visible finding." in result and "truncated" in result.lower()
+    assert "PRIVATE_END" not in result
 
 
 def test_pdf_narrative_renders_all_generated_anchors_as_text():

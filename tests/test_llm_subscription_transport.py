@@ -79,7 +79,7 @@ def test_bridge_mode_posts_contract(monkeypatch):
     local.assert_not_called()
     (request,) = requests
     assert request.method == "POST"
-    assert str(request.url) == BRIDGE + "/v1/generate"
+    assert str(request.url) == BRIDGE + "/v2/generate"
     assert request.headers["Authorization"] == "Bearer tok"
     assert json.loads(request.content) == {"cli": "codex", "model": "gpt-5", "system_prompt": "sys", "prompt": "usr"}
     assert seen["trust_env"] is False and seen["follow_redirects"] is False
@@ -147,7 +147,7 @@ def test_bridge_503_busy_maps_to_timeout(monkeypatch):
     with ctx, pytest.raises(SubscriptionCliError) as info:
         subscription.generate("claude", system_prompt="s", prompt="p")
 
-    assert (info.value.kind, info.value.message) == ("timeout", busy)
+    assert info.value.kind == "timeout" and "time" in info.value.message.lower()
 
 
 def test_blank_token_does_not_send_request(monkeypatch, tmp_path):
@@ -179,13 +179,40 @@ def test_bridge_401_is_unauthorized(monkeypatch):
     assert info.value.message == UNAUTHORIZED_MESSAGE
 
 
-def test_bridge_error_body_is_propagated(monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "version", "needle"),
+    [
+        ("codex_tool_lockdown", "codex-cli 0.176.2", "codex-cli 0.176.2"),
+        ("codex_tool_lockdown", "codex-cli 0.176.2 PRIVATE_CASE_TOKEN", "Codex"),
+        ("tool_lockdown", None, "too old for tool lockdown"),
+        ("rate_limited", None, "usage limit"),
+    ],
+)
+def test_bridge_diagnostics_preserve_only_safe_metadata(monkeypatch, kind, version, needle):
+    _bridge_env(monkeypatch)
+    ctx, _ = _mock_client(
+        lambda _: httpx.Response(
+            502,
+            json={
+                "error": kind,
+                "message": "PRIVATE_CASE_TOKEN",
+                "cli_version": version,
+            },
+        )
+    )
+    with ctx, pytest.raises(SubscriptionCliError) as error:
+        subscription.generate("codex" if kind == "codex_tool_lockdown" else "claude", system_prompt="s", prompt="p")
+    assert error.value.kind == kind and needle in error.value.message
+    assert "0.174.0" not in error.value.message and "PRIVATE_CASE_TOKEN" not in error.value.message
+
+
+def test_bridge_error_kind_survives_but_message_is_private(monkeypatch):
     _bridge_env(monkeypatch)
     ctx, _ = _mock_client(lambda request: httpx.Response(502, json={"error": "not_logged_in", "message": "x"}))
     with ctx, pytest.raises(SubscriptionCliError) as info:
         subscription.generate("claude", system_prompt="s", prompt="p")
 
-    assert (info.value.kind, info.value.message) == ("not_logged_in", "x")
+    assert info.value.kind == "not_logged_in" and info.value.message != "x"
 
 
 def test_bridge_garbage_response_becomes_cli_error(monkeypatch):
@@ -207,6 +234,7 @@ def test_status_bridge_mode_uses_get_with_bearer(monkeypatch):
         "logged_in": True,
         "subscription": True,
         "detail": "ok",
+        "tools_disabled": True,
     }
 
     def handler(request):
@@ -224,6 +252,29 @@ def test_status_bridge_mode_uses_get_with_bearer(monkeypatch):
     assert seen["timeout"].connect == 5.0
     assert seen["timeout"].read == cli_mod.STATUS_TIMEOUT_SECONDS + 10 == 30.0
     assert status == {**payload, "transport": "bridge"}
+
+
+def test_old_helper_cannot_claim_readiness_or_run_a_report(monkeypatch):
+    _bridge_env(monkeypatch)
+    requested = []
+
+    def old_helper(request):
+        requested.append(request.url.path)
+        if request.url.path == "/v1/status":
+            return httpx.Response(
+                200, json={"installed": True, "logged_in": True, "subscription": True, "detail": "ok"}
+            )
+        if request.url.path == "/v1/generate":
+            pytest.fail("old generate endpoint can run a tool-enabled CLI")
+        return httpx.Response(404, json={"error": "not_found", "message": "Unknown path."})
+
+    ctx, _ = _mock_client(old_helper)
+    with ctx:
+        info = subscription.status("codex")
+        assert not subscription.is_ready(info) and "restart" in info["detail"]
+        with pytest.raises(SubscriptionCliError):
+            subscription.generate("codex", system_prompt="s", prompt="p")
+    assert requested == ["/v1/status", "/v2/generate"]
 
 
 def test_status_never_raises_when_bridge_down(monkeypatch):

@@ -177,12 +177,12 @@ def defang_report_text(text: str) -> str:
     """
     value = str(text or "")
     value = re.sub(
-        r"(?m)^\s*\[([^\]]+)\]:\s*(\S+).*$",
+        r"(?m)^[ \t]*\[([^\[\]\r\n]+)\]:[ \t]*(\S+).*$",
         lambda match: f"{match.group(1)}: {match.group(2)}",
         value,
     )
     value = re.sub(
-        r"(?<!!)\[([^\]]+)\]\(([^)\r\n]*)\)",
+        r"(?<!!)\[([^\[\]\r\n]+)\]\(([^()\r\n]*)\)",
         lambda match: (
             f"{match.group(1)} ({match.group(2)})"
             if match.group(2).lower().startswith(("http://", "https://", "www."))
@@ -191,12 +191,12 @@ def defang_report_text(text: str) -> str:
         value,
         flags=re.IGNORECASE,
     )
-    value = re.sub(r"</?a\b[^>]*>", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"</?a\b[^<>]*>", "", value, flags=re.IGNORECASE)
     value = re.sub(r"\bhttps://", "hxxps://", value, flags=re.IGNORECASE)
     value = re.sub(r"\bhttp://", "hxxp://", value, flags=re.IGNORECASE)
     value = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", lambda match: match.group().replace(".", "[.]"), value)
     value = re.sub(
-        r"\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b",
+        r"\b(?:[a-z0-9-]{1,63}+\.){1,126}[a-z]{2,63}\b",
         lambda match: match.group().replace(".", "[.]"),
         value,
         flags=re.IGNORECASE,
@@ -219,7 +219,13 @@ def defang_report_text(text: str) -> str:
     return value
 
 
+_MAX_NARRATIVE_CHARS = 65_536
+
+
 def render_defanged_report(text: str, markdown_to_html) -> str:
-    """Defang indicators and replace every generated HTML anchor with its text."""
-    html = markdown_to_html(defang_report_text(text))
-    return re.sub(r"</?a\b[^>]*>", "", html, flags=re.IGNORECASE)
+    """Cap the displayed narrative and strip generated anchors for HTML and PDF."""
+    value = defang_report_text(text[:_MAX_NARRATIVE_CHARS])
+    rendered = re.sub(r"</?a\b[^<>]*>", "", markdown_to_html(value), flags=re.IGNORECASE)
+    if len(text) > _MAX_NARRATIVE_CHARS:
+        rendered += "<p>Narrative truncated for display at 65,536 characters.</p>"
+    return rendered

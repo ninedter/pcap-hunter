@@ -308,6 +308,29 @@ class TestSynthesizeDispatch(unittest.TestCase):
         # The legitimate first section heading must survive post-processing
         self.assertIn("Executive Summary", out)
 
+    def test_openai_error_redacts_sdk_body_and_preserves_failure_type(self):
+        import httpx
+        from openai import BadRequestError
+
+        marker = "PRIVATE_CASE_TOKEN"
+        response = httpx.Response(
+            400, request=httpx.Request("POST", "https://example.test"), headers={"x-request-id": "req_123"}
+        )
+        error = BadRequestError(marker, response=response, body={"error": marker})
+        with patch("openai.OpenAI") as sdk, self.assertLogs("app.llm.providers", level="ERROR") as logs:
+            sdk.return_value.chat.completions.create.side_effect = error
+            report = P.synthesize_report(
+                P.PROVIDER_OPENAI,
+                base_url="",
+                api_key="test",
+                model="test",
+                context=_min_context(),
+                language="US English",
+            )
+        self.assertIsInstance(report, llm_deadline.ReportFailure)
+        self.assertIn("BadRequestError (status 400, request req_123)", logs.output[0])
+        self.assertNotIn(marker, str(report) + str(logs.output))
+
     def test_openai_timeout_respects_remaining_job_budget(self):
         fake_openai = MagicMock()
         completion = MagicMock()
@@ -720,10 +743,25 @@ class TestSubscriptionMode(unittest.TestCase):
     def test_subscription_failure_is_graceful(self):
         from app.llm.subscription_cli import SubscriptionCliError
 
-        err = SubscriptionCliError("bridge_unavailable", "not running. run: make subscription-bridge")
-        out, _ = self._run(P.PROVIDER_ANTHROPIC, side_effect=err)
+        err = SubscriptionCliError("bridge_unavailable", "PRIVATE_CASE_TOKEN")
+        err.status_code = 503
+        err.request_id = "req_bridge_12"
+        with self.assertLogs("app.llm.providers", level="ERROR") as logs:
+            out, _ = self._run(P.PROVIDER_ANTHROPIC, side_effect=err)
+        logged = " ".join(logs.output)
+        for detail in ("bridge_unavailable", "SubscriptionCliError", "status 503", "request req_bridge_12"):
+            self.assertIn(detail, logged)
+        self.assertNotIn("PRIVATE_CASE_TOKEN", logged)
         self.assertTrue(out.startswith("_Claude Code subscription report failed:"))
         self.assertIn("make subscription-bridge", out)
+        self.assertNotIn("PRIVATE_CASE_TOKEN", out)
+
+    def test_codex_tool_lockdown_explains_version_and_feature(self):
+        err = P.SubscriptionCliError("codex_tool_lockdown", "PRIVATE_CASE_TOKEN", cli_version="codex-cli 0.174.0")
+        out, _ = self._run(P.PROVIDER_OPENAI, side_effect=err)
+        self.assertIn("0.174.0", out)
+        self.assertIn("unified_exec", out)
+        self.assertNotIn("PRIVATE_CASE_TOKEN", out)
 
     def test_unexpected_failure_is_graceful_and_generic(self):
         out, _ = self._run(P.PROVIDER_OPENAI, side_effect=RuntimeError("secret detail"))
@@ -767,7 +805,13 @@ class TestSubscriptionMode(unittest.TestCase):
         self.assertEqual(out, "## api")
 
     def test_probe_subscription_mode(self):
-        ready = {"installed": True, "logged_in": True, "subscription": True, "detail": "Signed in."}
+        ready = {
+            "tools_disabled": True,
+            "installed": True,
+            "logged_in": True,
+            "subscription": True,
+            "detail": "Signed in.",
+        }
         with patch("app.llm.subscription.status", return_value=ready) as st:
             ok, msg = P.probe_provider(
                 P.PROVIDER_ANTHROPIC, base_url="", api_key="", model="", auth_mode=P.AUTH_SUBSCRIPTION

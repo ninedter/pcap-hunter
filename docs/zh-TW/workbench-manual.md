@@ -197,7 +197,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 在 **Settings → LLM & reports** 選擇 **LM Studio**、**OpenAI** 或 **Anthropic**。使用 LM Studio 時，先啟動本機伺服器並設定 OpenAI 相容的 base URL；Docker 對主機伺服器的預設值是 `http://host.docker.internal:1234/v1`（在 **Offline** 對外連線政策下亦可使用）。使用雲端供應商時，選擇 **API key**、輸入供應商金鑰與模型，或按 **Load model list**，並將預設或單次執行的對外連線政策設為 **Full**。設定報告語言與上下文視窗，最後選取 **Save changes**。瀏覽器不會重新顯示已保存的祕密值；金鑰會以 `pcap-hunter-config-keys` 中的金鑰加密保存，且若將供應商 base URL 改指不同主機卻未重新輸入金鑰，系統會自動清除原本保存的金鑰。
 
-OpenAI 與 Anthropic 的 **Subscription** 模式使用您已登入的 `codex` 或 `claude` CLI（歸類為雲端對外連線，須設定為 **Full** 政策）。先在主機安裝並登入，選擇供應商與驗證模式，視需要填入模型，再選取 **Check subscription**。使用 Docker 時，須先在主機執行 `make subscription-bridge`；主機開發模式則直接執行本機 CLI。橋接程式使用受保護的權杖，將經過清理的報告輸入交給停用工具功能的 CLI。Linux 及資料目錄搬移的設定請參閱[訂閱模式說明](README.md#llm-訂閱模式)。仍須遵守方案使用量限制與供應商條款。
+Anthropic 的 **Subscription** 模式使用您已登入的 `claude` CLI，須設定為 **Full** 政策。Codex 0.174.0 即使停用清單中的所有功能，`unified_exec` 仍會啟用。在確認 Codex 可停用所有工具前，無法透過 Codex 訂閱產生報告。先在主機安裝並登入，選擇供應商與驗證模式，視需要填入模型，再選取 **Check subscription**。使用 Docker 時，須先在主機執行 `make subscription-bridge`；主機開發模式則直接執行本機 CLI。橋接程式使用受保護的權杖，將經過清理的報告輸入交給停用工具功能的 CLI。Linux 及資料目錄搬移的設定請參閱[訂閱模式說明](README.md#llm-訂閱模式)。仍須遵守方案使用量限制與供應商條款。
 
 ### OSINT 與 YARA
 

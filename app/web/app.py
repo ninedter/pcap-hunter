@@ -893,7 +893,7 @@ def create_app() -> FastAPI:
             "subscription": has_subscription,
             "version": version if isinstance(version, str) else None,
             "transport": "bridge" if info.get("transport") == "bridge" else "local",
-            "ready": installed and logged_in and has_subscription,
+            "ready": subscription.is_ready(info),
             "message": str(info.get("detail") or "")[:500],
             "models": list(CLAUDE_MODEL_ALIASES) if provider == "anthropic" else [],
         }

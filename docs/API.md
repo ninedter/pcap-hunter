@@ -1450,6 +1450,7 @@ Render the case's PDF report **on demand**. Pass `analysis_id` to select a saved
 Side effects and caching:
 
 - Rendered PDFs are cached under `PCAP_HUNTER_API_REPORTS_DIR` (default `data/reports/`; legacy alias `PCAP_HUNTER_REPORTS_DIR`) and served from cache on subsequent requests, with separate cache entries for explicitly selected analyses.
+- HTML and PDF render the first 65,536 characters of the saved narrative and mark truncation in the report. If Markdown exceeds the renderer’s work limits, a note introduces the retained text, which wraps across lines.
 - The default report regenerates when a newer analysis arrives. Each analysis's report also regenerates when its narrative changes or a detector finding is marked benign. The server checks the analysis and narrative timestamps and the saved findings, including their current dispositions.
 - Writes are atomic (temp file + rename), so a concurrent reader never sees a torn PDF.
 - The PDF rendering stack (WeasyPrint) is imported lazily on the first cache miss — it is not required for the API to boot.
@@ -2514,6 +2515,10 @@ The AI report is rendered as Markdown in this origin, so the policy blocks inlin
 discovery need at least `intel-only`. Cloud model discovery and subscription
 checks require `full`. These routes return HTTP `403` when the operator policy
 denies the request. Local report synthesis is allowed under `offline`.
+
+**`POST /api/ui/llm/subscription-status`** returns `ready: true` only for a subscription login with a verified tool-free report mode. A signed-in CLI can return `subscription: true` and `ready: false`. Codex 0.174.0 keeps `unified_exec` enabled when all listed features are disabled. Codex subscription reports are unavailable until a tool-free profile is verified. For Docker, update and restart the host subscription helper along with the app.
+
+The Codex refusal identifies the installed CLI version when available. For Claude Code, the status detail distinguishes missing lockdown flags from a failed capability check. A usage-limit failure tells the user to retry after the limit resets.
 
 **`GET /api/ui/bootstrap`** identifies the selected capture in `active_capture_name`. The dashboard's `finding_counts` groups saved, active detector findings by severity. Its alert count counts each high or critical finding once. A null `finding_counts` identifies a historical capture without detector records, whose verdict uses stored indicator severities and raw stage counters. Provider answers remain visible in Threat intel. Intel rows distinguish provider answers, failed or skipped requests, and absent scores. The system's worker readiness is `null` until the jobs service publishes a heartbeat for this database.
 

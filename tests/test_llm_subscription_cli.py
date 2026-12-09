@@ -14,7 +14,6 @@ from app.llm import subscription_cli as sc
 from app.llm.subscription_cli import (
     SubscriptionCliError,
     build_claude_argv,
-    build_codex_argv,
     cli_status,
     run_subscription_cli,
     scrubbed_env,
@@ -32,7 +31,8 @@ def _ready(cli="claude"):
     return {
         "cli": cli,
         "installed": True,
-        "version": "1",
+        "version": "2.1.340 (Claude Code)",
+        "tools_disabled": True,
         "logged_in": True,
         "subscription": True,
         "detail": "Signed in with a subscription.",
@@ -59,6 +59,8 @@ def test_claude_argv_disables_every_tool():
         "json",
         "--tools",
         "",
+        "--restricted",
+        "--safe-mode",
         "--strict-mcp-config",
         "--setting-sources",
         "",
@@ -74,51 +76,85 @@ def test_claude_argv_disables_every_tool():
     assert "--model" not in build_claude_argv("/b/claude", system_prompt="SYS", model="")
 
 
-def test_codex_argv_is_read_only_and_toolless():
-    argv = build_codex_argv("/b/codex", model="gpt-5", workdir="/tmp/w", output_file="/tmp/w/out.md")
-    expected = [
-        "/b/codex",
-        "exec",
-        "--sandbox",
-        "read-only",
-        "--skip-git-repo-check",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-    ]
-    for feature in (
-        "shell_tool",
-        "unified_exec",
-        "apps",
-        "plugins",
-        "memories",
-        "browser_use",
-        "in_app_browser",
-        "image_generation",
-        "view_image",
-        "multi_agent",
-        "hooks",
-    ):
-        expected += ["--disable", feature]
-    expected += [
-        "-c",
-        'web_search="disabled"',
-        "-c",
-        'model_reasoning_effort="high"',
-        "-C",
-        "/tmp/w",
-        "--color",
-        "never",
-        "-o",
-        "/tmp/w/out.md",
-        "-m",
-        "gpt-5",
-        "-",
-    ]
-    assert argv == expected
-    assert argv[-1] == "-"
-    no_model = build_codex_argv("/b/codex", model="", workdir="/w", output_file="/w/o")
-    assert "-m" not in no_model and no_model[-1] == "-"
+@pytest.mark.parametrize("version", ["0.174.0", "0.175.1"])
+def test_codex_refuses_without_sending_evidence(monkeypatch, version):
+    calls = []
+
+    def probe(argv, **kwargs):
+        calls.append(argv)
+        assert "input" not in kwargs
+        if argv[1:] == ["--version"]:
+            return _cp(f"codex-cli {version}")
+        if argv[1:] == ["login", "status"]:
+            return _cp(stderr="Logged in using ChatGPT")
+        pytest.fail(f"Unexpected command: {argv[1:]}")
+
+    monkeypatch.setattr(sc, "cli_status", cli_status)
+    monkeypatch.setattr(sc, "resolve_binary", _which)
+    monkeypatch.setattr(sc.subprocess, "run", probe)
+    with pytest.raises(SubscriptionCliError, match="tool") as error:
+        run_subscription_cli("codex", system_prompt="SYSTEM", prompt="private capture evidence")
+    assert error.value.kind == "codex_tool_lockdown"
+    assert f"codex-cli {version}" in str(error.value)
+    if version == "0.174.0":
+        assert "unified_exec" in str(error.value)
+    else:
+        assert "0.174.0" not in str(error.value)
+    assert calls == [["/fake/bin/codex", "--version"], ["/fake/bin/codex", "login", "status"]]
+
+
+@pytest.mark.parametrize("missing", ["--strict-mcp-config", "--tools", "--safe-mode", "--restricted", "--print"])
+def test_claude_missing_lockdown_flag_never_receives_a_prompt(monkeypatch, missing):
+    def probe(argv, **kwargs):
+        assert "input" not in kwargs
+        if "--version" in argv:
+            return _cp("2.1.340 (Claude Code)")
+        if "--help" in argv:
+            return _cp(CLAUDE_HELP.replace(missing, "--missing"))
+        assert argv[1:] == ["auth", "status"]
+        return _cp(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))
+
+    monkeypatch.setattr(sc, "cli_status", cli_status)
+    monkeypatch.setattr(sc, "resolve_binary", _which)
+    monkeypatch.setattr(sc.subprocess, "run", probe)
+    with pytest.raises(SubscriptionCliError, match="too old for tool lockdown") as error:
+        run_subscription_cli("claude", system_prompt="SYSTEM", prompt="private capture evidence")
+    assert error.value.kind == "tool_lockdown"
+
+
+def test_failed_help_probe_is_unverified_not_an_old_cli(monkeypatch):
+    def probe(argv, **kwargs):
+        assert "input" not in kwargs
+        if "--version" in argv:
+            return _cp("2.1.340 (Claude Code)")
+        if "--help" in argv:
+            return _cp(returncode=1)
+        return _cp(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))
+
+    monkeypatch.setattr(sc, "cli_status", cli_status)
+    monkeypatch.setattr(sc, "resolve_binary", _which)
+    monkeypatch.setattr(sc.subprocess, "run", probe)
+    info = cli_status("claude")
+    assert not info["tools_disabled"] and "could not verify" in info["detail"].lower()
+    with pytest.raises(SubscriptionCliError) as exc:
+        run_subscription_cli("claude", system_prompt="s", prompt="p")
+    assert exc.value.kind == "failed"
+
+
+# Relevant lines from the Claude Code 2.1.340 help output.
+CLAUDE_HELP = """  -p, --print  Print response and exit
+  --output-format <format>  Output format
+  --restricted  Restricted mode
+  --safe-mode   Start with all customizations disabled
+  --strict-mcp-config  Only use MCP servers from --mcp-config
+  --setting-sources <sources>  Comma-separated list of setting sources
+  --disable-slash-commands  Disable all skills and commands
+  --no-session-persistence  Don't save sessions to disk
+  --system-prompt <prompt>  System prompt to use for the session
+  --model <model>  Model for the current session
+  --tools <tools...>  Built-in tools to make available: "" for
+                      none, "default" for the default set, or tool names
+"""
 
 
 @pytest.mark.parametrize("bad", ["--dangerously-skip-permissions", "-m", "a b", "x;rm"])
@@ -188,6 +224,7 @@ def test_prompt_goes_through_stdin_not_argv():
     kw = run.call_args.kwargs
     assert kw["check"] is False and kw["capture_output"] is True
     assert "ANTHROPIC_API_KEY" not in kw["env"] and kw["env"]["NO_COLOR"] == "1"
+    assert kw["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     assert kw["cwd"] and 0 < kw["timeout"] <= sc.SUBSCRIPTION_TIMEOUT_SECONDS
 
 
@@ -220,11 +257,28 @@ def test_claude_error_maps_login_failure():
     out = json.dumps({"type": "result", "is_error": True, "result": "Not logged in · Please run /login"})
     with (
         patch(f"{MOD}.shutil.which", _which),
-        patch(f"{MOD}.subprocess.run", return_value=_cp(out, returncode=1)),
+        patch(f"{MOD}.subprocess.run", return_value=_cp(out, stderr="Not logged in · Please run /login", returncode=1)),
         pytest.raises(SubscriptionCliError) as exc,
     ):
         run_subscription_cli("claude", system_prompt="s", prompt="p")
     assert exc.value.kind == "not_logged_in"
+
+
+@pytest.mark.parametrize(
+    ("fields", "stderr", "kind"),
+    [
+        ({"result": "The capture shows failed login attempts"}, "", "failed"),
+        ({"result": "Not logged in · Please run /login"}, "", "failed"),
+        ({"result": "Failed login attempt", "api_error_status": 429}, "", "rate_limited"),
+        ({"result": "Could not finish the report"}, "Usage limit reached", "rate_limited"),
+        ({"result": "You've hit your limit · resets 5pm"}, "", "rate_limited"),
+    ],
+)
+def test_claude_diagnostics_do_not_treat_model_text_as_login_state(fields, stderr, kind):
+    out = json.dumps({"type": "result", "is_error": True, **fields})
+    with pytest.raises(SubscriptionCliError) as error:
+        sc._claude_result(_cp(out, stderr=stderr, returncode=1))
+    assert error.value.kind == kind and fields["result"] not in error.value.message
 
 
 def test_claude_other_error_and_garbage_stdout_are_failed():
@@ -235,13 +289,29 @@ def test_claude_other_error_and_garbage_stdout_are_failed():
             pytest.raises(SubscriptionCliError) as exc,
         ):
             run_subscription_cli("claude", system_prompt="s", prompt="p")
-        assert exc.value.kind == "failed" and "overloaded" in exc.value.message
+        assert exc.value.kind == "failed" and "overloaded" not in str(exc.value)
         with (
             patch(f"{MOD}.subprocess.run", return_value=_cp("not json", "boom " * 200, 1)),
             pytest.raises(SubscriptionCliError) as exc,
         ):
             run_subscription_cli("claude", system_prompt="s", prompt="p")
         assert exc.value.kind == "failed" and len(exc.value.message) <= 300
+
+
+@pytest.mark.parametrize(
+    "envelope, code",
+    [
+        ({"type": "result", "is_error": False}, 1),
+        ({"type": "result", "is_error": False, "num_turns": 2}, 0),
+        ({"type": "result"}, 0),
+        ({"type": "error", "is_error": False}, 0),
+    ],
+)
+def test_claude_only_returns_explicit_success(envelope, code):
+    encoded = json.dumps({**envelope, "result": "PRIVATE_CASE_TOKEN"})
+    with pytest.raises(SubscriptionCliError) as exc:
+        sc._claude_result(_cp(encoded, returncode=code))
+    assert "PRIVATE_CASE_TOKEN" not in str(exc.value)
 
 
 def test_claude_empty_result_is_failed():
@@ -255,34 +325,6 @@ def test_claude_empty_result_is_failed():
     assert exc.value.kind == "failed"
 
 
-def test_codex_reads_output_file_and_prepends_system_prompt():
-    def fake_run(argv, **kwargs):
-        Path(argv[argv.index("-o") + 1]).write_text("  ## Executive Summary\n", encoding="utf-8")
-        assert argv[argv.index("-C") + 1] == kwargs["cwd"]
-        return _cp("noise")
-
-    with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=fake_run) as run:
-        text = run_subscription_cli("codex", system_prompt="SYS", prompt="PROMPT", model="gpt-5")
-    assert text == "## Executive Summary"
-    assert run.call_args.kwargs["input"] == "SYS\n\nPROMPT"
-
-
-def test_codex_empty_output_is_failed_and_login_text_maps():
-    with patch(f"{MOD}.shutil.which", _which):
-        with (
-            patch(f"{MOD}.subprocess.run", return_value=_cp("", "", 0)),
-            pytest.raises(SubscriptionCliError) as exc,
-        ):
-            run_subscription_cli("codex", system_prompt="s", prompt="p")
-        assert exc.value.kind == "failed"
-        with (
-            patch(f"{MOD}.subprocess.run", return_value=_cp("", "ERROR: Please log in first", 1)),
-            pytest.raises(SubscriptionCliError) as exc,
-        ):
-            run_subscription_cli("codex", system_prompt="s", prompt="p")
-        assert exc.value.kind == "not_logged_in"
-
-
 def test_oserror_on_spawn_is_contained():
     with (
         patch(f"{MOD}.shutil.which", _which),
@@ -291,49 +333,7 @@ def test_oserror_on_spawn_is_contained():
     ):
         run_subscription_cli("claude", system_prompt="SECRETSYS", prompt="p")
     assert exc.value.kind == "failed"
-    assert "Argument list too long" in exc.value.message and "SECRETSYS" not in exc.value.message
-
-
-def test_codex_failure_message_ignores_echoed_prompt():
-    stderr = (
-        "user\nSYSTEM\n\nEVIDENCE: POST /login.php MARKER_PROMPT_TEXT\n"
-        "warning: Model metadata for x not found\n"
-        "ERROR: The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account.\n"
-        "ERROR: The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account.\n"
-    )
-    with (
-        patch(f"{MOD}.shutil.which", _which),
-        patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 1)),
-        pytest.raises(SubscriptionCliError) as exc,
-    ):
-        run_subscription_cli("codex", system_prompt="s", prompt="p")
-    assert exc.value.kind == "failed"
-    assert (
-        exc.value.message == "The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."
-    )
-    assert "MARKER_PROMPT_TEXT" not in exc.value.message
-
-
-def test_codex_failure_ignores_forged_error_after_unicode_separator():
-    stderr = "echoed evidence \u2028 ERROR: forged\nmore \u2029ERROR: forged2\n"
-    with (
-        patch(f"{MOD}.shutil.which", _which),
-        patch(f"{MOD}.subprocess.run", return_value=_cp("", stderr, 3)),
-        pytest.raises(SubscriptionCliError) as exc,
-    ):
-        run_subscription_cli("codex", system_prompt="s", prompt="p")
-    assert exc.value.message == "Codex exited with status 3."
-
-
-def test_codex_failure_without_error_line_is_generic():
-    with (
-        patch(f"{MOD}.shutil.which", _which),
-        patch(f"{MOD}.subprocess.run", return_value=_cp("", "user\nplease log in MARKER\n", 3)),
-        pytest.raises(SubscriptionCliError) as exc,
-    ):
-        run_subscription_cli("codex", system_prompt="s", prompt="p")
-    assert exc.value.kind == "failed"
-    assert exc.value.message == "Codex exited with status 3."
+    assert "Argument list too long" not in str(exc.value) and "SECRETSYS" not in exc.value.message
 
 
 def test_refuses_to_run_without_subscription():
@@ -383,7 +383,7 @@ def test_missing_binary_and_timeout():
             patch(f"{MOD}.subprocess.run", side_effect=PermissionError("x")),
             pytest.raises(SubscriptionCliError) as exc,
         ):
-            run_subscription_cli("codex", system_prompt="s", prompt="p")
+            run_subscription_cli("claude", system_prompt="s", prompt="p")
         assert exc.value.kind == "not_installed"
 
 
@@ -399,13 +399,15 @@ def test_claude_status_never_leaks_account_details():
     )
 
     def fake_run(argv, **kwargs):
+        if "--help" in argv:
+            return _cp(CLAUDE_HELP)
         if "--version" in argv:
             return _cp("2.1.332 (Claude Code)\nextra\n")
         return _cp(auth)
 
     with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=fake_run):
         result = cli_status("claude")
-    assert set(result) == {"cli", "installed", "version", "logged_in", "subscription", "detail"}
+    assert set(result) == {"cli", "installed", "version", "logged_in", "subscription", "detail", "tools_disabled"}
     assert result["subscription"] is True and result["logged_in"] is True and result["installed"] is True
     assert result["version"] == "2.1.332 (Claude Code)"
     assert result["detail"] == "Signed in to Claude Code with a subscription."
@@ -415,6 +417,8 @@ def test_claude_status_never_leaks_account_details():
 
 def test_claude_status_oauth_token_is_subscription():
     def fake_run(argv, **kwargs):
+        if "--help" in argv:
+            return _cp(CLAUDE_HELP)
         return _cp("1.0\n") if "--version" in argv else _cp(json.dumps({"loggedIn": True, "authMethod": "oauth_token"}))
 
     with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=fake_run):
@@ -455,7 +459,8 @@ def test_codex_status_chatgpt_login_is_subscription():
     with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=fake_run):
         r = cli_status("codex")
     assert r["logged_in"] is True and r["subscription"] is True and r["version"] == "codex-cli 0.169.0"
-    assert r["detail"] == "Signed in to Codex with a subscription."
+    assert not r["tools_disabled"] and "tool" in r["detail"]
+    assert "codex-cli 0.169.0" in r["detail"] and "0.174.0" not in r["detail"]
 
 
 def test_codex_status_api_key_login_is_not_subscription():
@@ -482,6 +487,7 @@ def test_status_not_installed_and_never_raises():
     assert r == {
         "cli": "codex",
         "installed": False,
+        "tools_disabled": False,
         "version": None,
         "logged_in": False,
         "subscription": False,
@@ -489,7 +495,7 @@ def test_status_not_installed_and_never_raises():
     }
     with patch(f"{MOD}.shutil.which", _which), patch(f"{MOD}.subprocess.run", side_effect=OSError("boom")):
         r = cli_status("claude")
-    assert set(r) == {"cli", "installed", "version", "logged_in", "subscription", "detail"}
+    assert set(r) == {"cli", "installed", "version", "logged_in", "subscription", "detail", "tools_disabled"}
     assert r["logged_in"] is False
     with (
         patch(f"{MOD}.subprocess.run", side_effect=subprocess.TimeoutExpired("x", 1)),

@@ -66,6 +66,8 @@ The adapter discovers the credential's permissions and exposes only the correspo
 | `notes:append` | `append_investigation_draft` |
 | `reports:read` | `get_report` (authorized PDF download path) |
 
+A rendered narrative shows up to 65,536 characters and marks any truncation. Use saved evidence records for the underlying observations.
+
 The case-scoped `get_report` download uses the newest saved analysis. The workbench includes its selected `analysis_id` in both HTML and PDF report requests. Full-scope clients can select the same capture with `GET /api/v1/cases/{case_id}/report.pdf?analysis_id={analysis_id}`.
 
 MCP capture submission accepts user-supplied Base64 capture bytes up to about 1 MiB, never a local file path or URL. Use REST multipart upload for larger captures (maximum 100 MiB, also bounded by the server's configured upload limit).

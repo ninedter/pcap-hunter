@@ -1330,7 +1330,7 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
 .cover-page .classification {
     font-size: 14pt;
     font-weight: bold;
-    color: #e94560;
+    color: #d43f58;
     border: 2px solid #e94560;
     display: inline-block;
     padding: 0.3em 1em;
@@ -1369,7 +1369,7 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
     text-align: center;
     font-size: 12pt;
     font-weight: bold;
-    color: #e94560;
+    color: #d43f58;
 }
 
 .page-break {
@@ -1531,6 +1531,10 @@ code {
     background-color: #f5f5f5;
     padding: 0.1em 0.3em;
     border-radius: 2px;
+}
+
+th code {
+    color: #707070;
 }
 
 .summary-content {

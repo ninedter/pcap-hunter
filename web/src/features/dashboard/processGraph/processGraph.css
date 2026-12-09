@@ -195,8 +195,11 @@
   box-shadow: 0 2px 6px rgba(13, 33, 70, 0.08);
 }
 .process-graph-canvas .react-flow__attribution {
-  background: rgba(255, 255, 255, 0.7);
+  background: var(--surface);
   font-size: 10px;
+}
+.process-graph-canvas .react-flow__attribution a {
+  color: var(--subtle);
 }
 
 /* Edges */
@@ -205,6 +208,11 @@
 }
 .process-graph-canvas .react-flow__edge.map-link-edge {
   cursor: pointer;
+}
+/* React Flow applies the line's inline opacity to its count and backing rectangle too. */
+.map-link-edge .react-flow__edge-text,
+.map-link-edge .react-flow__edge-textbg {
+  opacity: 1 !important;
 }
 .process-graph-canvas .react-flow__edge.map-link-edge:hover .react-flow__edge-path {
   stroke: #176696;

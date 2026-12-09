@@ -51,17 +51,25 @@ class EvidenceService:
         return EvidenceStore(self.repo).capture(analysis, provenance=provenance, connection=connection)
 
     def manifest(self, analysis, snapshot_id=None):
+        store = EvidenceStore(self.repo)
         with self.registry.connection() as conn:
-            sql = "SELECT manifest FROM evidence_snapshots WHERE analysis_id=?"
-            params = [analysis.id]
-            if snapshot_id:
-                sql += " AND snapshot_id=?"
-                params.append(snapshot_id)
-            row = conn.execute(sql + " ORDER BY created_at DESC,rowid DESC LIMIT 1", params).fetchone()
-        if row:
-            return json.loads(row[0])
-        if snapshot_id is not None:
-            return self._missing()
+            if snapshot_id is None:
+                # Saving A, then B, then A reuses A's snapshot without moving created_at.
+                # The store already resolves that sequence from the current analysis row.
+                # The snapshot list, the analysis row and its IOCs are separate statements;
+                # one read transaction keeps a concurrent save from mixing two revisions.
+                conn.execute("BEGIN")
+                current = store._current_manifest(conn, analysis.id)
+                if current is not None:
+                    return current
+            else:
+                row = conn.execute(
+                    "SELECT manifest FROM evidence_snapshots WHERE analysis_id=? AND snapshot_id=?",
+                    (analysis.id, snapshot_id),
+                ).fetchone()
+                if row:
+                    return json.loads(row[0])
+                return self._missing()
         return self.capture(self.repo.get_analysis(analysis.id))
 
     @staticmethod

@@ -532,6 +532,70 @@ class TestSTIXExporter:
         assert is_valid is False
         assert len(errors) > 0
 
+    def test_bundle_observables_follow_the_indicator_acceptance_rules(self):
+        md5, sha1 = "ab" * 16, "cd" * 20
+        iocs = [
+            IOCRecord(ioc_type="ip", value="198.51.100.7", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="2001:db8::7", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="::ffff:198.51.100.8", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="198.51.100.9:443", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="not-an-ip", context="Network flow"),
+            IOCRecord(ioc_type="hash", value=md5, context="Carved file"),
+            IOCRecord(ioc_type="hash", value=sha1, context="Carved file"),
+            IOCRecord(ioc_type="hash", value="zz" * 16, context="Carved file"),
+            IOCRecord(ioc_type="hash", value="abc", context="Carved file"),
+        ]
+        bundle = json.loads(STIXExporter().export_bundle(iocs).decode("utf-8"))
+        indicators = [obj["pattern"] for obj in bundle["objects"] if obj["type"] == "indicator"]
+        observables = [obj for obj in bundle["objects"] if obj["type"] in {"ipv4-addr", "ipv6-addr", "file"}]
+
+        assert sorted(indicators) == sorted(
+            [
+                "[ipv4-addr:value = '198.51.100.7']",
+                "[ipv6-addr:value = '2001:db8::7']",
+                "[ipv6-addr:value = '::ffff:198.51.100.8']",
+                f"[file:hashes.MD5 = '{md5}']",
+                f"[file:hashes.'SHA-1' = '{sha1}']",
+            ]
+        )
+        described = sorted((obj["type"], obj.get("value") or next(iter(obj["hashes"].items()))) for obj in observables)
+        assert described == sorted(
+            [
+                ("ipv4-addr", "198.51.100.7"),
+                ("ipv6-addr", "2001:db8::7"),
+                ("ipv6-addr", "::ffff:198.51.100.8"),
+                ("file", ("MD5", md5)),
+                ("file", ("SHA-1", sha1)),
+            ]
+        )
+        assert all("UNKNOWN" not in obj.get("hashes", {}) for obj in bundle["objects"])
+        assert validate_stix_bundle(json.dumps(bundle).encode()) == (True, [])
+
+    def test_only_an_adverse_verdict_labels_a_download_indicator_malicious(self):
+        """The download bundle follows the feed: an observation alone is not a malicious verdict."""
+        features = {
+            "artifacts": {
+                "ips": ["198.51.100.20", "198.51.100.21"],
+                "domains": [],
+                "hashes": ["ab" * 16],
+                "ja3": ["cd" * 16, "ef" * 16],
+            }
+        }
+        osint = {
+            "ips": {"198.51.100.21": {"greynoise": {"classification": "malicious"}}},
+            "ja3": {"ef" * 16: {"malware": "TrickBot"}},
+        }
+        bundle = json.loads(IOCExporter(features, osint).export_stix().decode("utf-8"))
+        labels = {
+            obj["pattern"].split("'")[-2]: obj["labels"] for obj in bundle["objects"] if obj["type"] == "indicator"
+        }
+        assert "malicious-activity" not in labels["198.51.100.20"]
+        assert "malicious-activity" not in labels["ab" * 16]
+        assert "malicious-activity" not in labels["cd" * 16]
+        assert labels["198.51.100.21"][0] == "malicious-activity"
+        assert "malicious" in labels["198.51.100.21"]
+        assert labels["ef" * 16][0] == "malicious-activity"
+
 
 def test_generate_stix_filename():
     filename = generate_stix_filename()

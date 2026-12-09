@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -116,7 +117,7 @@ def test_legacy_numeric_cursor_still_pages(client):
         _seed(datetime(2026, 4, 27, 12, index, tzinfo=UTC), f"d{index}.example")
 
     first = client.get("/api/v1/iocs.json", params={"limit": 2}, headers=FEED).json()
-    assert first["next_cursor"].startswith("v1.")
+    assert first["next_cursor"].startswith("v2.")
     response = client.get("/api/v1/iocs.json", params={"limit": 2, "cursor": "2"}, headers=FEED)
     assert response.status_code == 200
     second = response.json()
@@ -185,3 +186,311 @@ def test_cursor_keeps_original_page_membership_during_inserts(client):
     cursor = first["next_cursor"]
     for params in ({"cursor": cursor + "x"}, {"cursor": cursor, "min_score": 50}):
         assert client.get(url, params=params, headers=FEED).json()["code"] == "invalid_cursor"
+
+
+def test_sighting_interval_and_cursor_follow_utc_instants(client):
+    """09:00+08 is 01:00Z and sorts before 02:00Z, even though its text is greater."""
+    early = datetime(2026, 1, 1, 9, 0, tzinfo=timezone(timedelta(hours=8)))
+    later = datetime(2026, 1, 1, 2, 0, tzinfo=UTC)
+    _seed(early, "mixed.example")
+    _seed(later, "mixed.example")
+    _seed(early, "early.example")
+    _seed(later, "later.example")
+
+    rows = client.get("/api/v1/iocs.json", headers=FEED).json()["iocs"]
+    mixed = next(row for row in rows if row["value"] == "mixed.example")
+    assert mixed["first_seen"] == early.isoformat()
+    assert mixed["last_seen"] == later.isoformat()
+
+    first = client.get("/api/v1/iocs.json", params={"limit": 1, "type": "domain"}, headers=FEED).json()
+    # later.example and mixed.example share the later instant; value order is the tie-break.
+    assert [row["value"] for row in first["iocs"]] == ["later.example"]
+    assert first["next_cursor"].startswith("v2.")
+    second = client.get(
+        "/api/v1/iocs.json",
+        params={"limit": 1, "type": "domain", "cursor": first["next_cursor"]},
+        headers=FEED,
+    )
+    assert second.status_code == 200
+    assert second.json()["iocs"][0]["value"] == "mixed.example"
+    assert client.get("/api/v1/iocs.json", params={"cursor": "v1.obsolete"}, headers=FEED).status_code == 422
+
+
+def test_last_modified_uses_the_newest_instant_not_the_greatest_text(client):
+    from email.utils import parsedate_to_datetime
+
+    from app.api.routers.iocs import _last_modified
+
+    early = "2026-01-01T09:00:00+08:00"  # 01:00Z, but greater as text
+    later = "2026-01-01T02:00:00+00:00"
+    assert _last_modified([{"last_seen": early}, {"last_seen": later}]) == later
+
+    _seed(datetime.fromisoformat(early), "text-greater.example")
+    _seed(datetime.fromisoformat(later), "instant-greater.example")
+    response = client.get("/api/v1/iocs.json", headers=FEED)
+    assert parsedate_to_datetime(response.headers["Last-Modified"]) == datetime.fromisoformat(later)
+
+
+def test_case_tag_commas_survive_json_and_csv(client):
+    import csv
+
+    from app.api.deps import get_repo
+
+    repo = get_repo()
+    repo.create_case(Case(id="tagged", title="Tagged", tags=["triage, west"]))
+    repo.save_analysis(
+        Analysis(
+            case_id="tagged",
+            pcap_path="/tmp/tagged.pcap",
+            analyzed_at=datetime(2026, 1, 1, tzinfo=UTC),
+            iocs=[IOC(ioc_type=IOCType.DOMAIN, value="tagged.example", severity=Severity.HIGH)],
+        )
+    )
+
+    row = next(
+        item
+        for item in client.get("/api/v1/iocs.json", headers=FEED).json()["iocs"]
+        if item["value"] == "tagged.example"
+    )
+    assert row["tags"] == ["triage, west"]
+    table = list(csv.reader(client.get("/api/v1/iocs.csv", headers=FEED).text.splitlines()))
+    header = table[0]
+    tagged = next(record for record in table[1:] if record[header.index("value")] == "tagged.example")
+    assert tagged[header.index("tags")] == "triage, west"
+
+
+def test_stix_patterns_distinguish_ip_version_and_hash_algorithm():
+    assert _row_to_stix_pattern({"type": "ip", "value": "2001:db8::1"}) == "[ipv6-addr:value = '2001:db8::1']"
+    assert _row_to_stix_pattern({"type": "ip", "value": "not-an-ip"}) is None
+    assert _row_to_stix_pattern({"type": "hash", "value": "ab" * 16}) == "[file:hashes.MD5 = '" + "ab" * 16 + "']"
+    assert _row_to_stix_pattern({"type": "hash", "value": "ab" * 20}) == "[file:hashes.'SHA-1' = '" + "ab" * 20 + "']"
+    assert _row_to_stix_pattern({"type": "hash", "value": "cd" * 32}) == "[file:hashes.'SHA-256' = '" + "cd" * 32 + "']"
+    assert _row_to_stix_pattern({"type": "hash", "value": "ef" * 64}) == "[file:hashes.'SHA-512' = '" + "ef" * 64 + "']"
+    assert _row_to_stix_pattern({"type": "hash", "value": "zz" * 32}) is None
+    assert _row_to_stix_pattern({"type": "hash", "value": "abc"}) is None
+
+
+def test_ordinary_observation_is_not_a_malicious_stix_indicator(client):
+    from app.api.deps import get_repo
+
+    repo = get_repo()
+    repo.create_case(Case(id="observed", title="Observed"))
+    repo.save_analysis(
+        Analysis(
+            case_id="observed",
+            pcap_path="/tmp/observed.pcap",
+            iocs=[IOC(ioc_type=IOCType.IP, value="203.0.113.10")],
+        )
+    )
+    bundle = client.get("/api/v1/iocs.stix", headers=FEED).json()
+    indicator = next(obj for obj in bundle["objects"] if "203.0.113.10" in obj["pattern"])
+    assert indicator["labels"] == ["anomalous-activity"]
+    assert "medium" in indicator["description"]
+
+    high = _to_stix_bundle(
+        [
+            {
+                "type": "domain",
+                "value": "bad.example",
+                "severity": "high",
+                "score": 75,
+                "first_seen": "2026-01-01T00:00:00+00:00",
+                "last_seen": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+    )["objects"][0]
+    assert high["labels"] == ["malicious-activity"]
+    low = _to_stix_bundle(
+        [
+            {
+                "type": "domain",
+                "value": "quiet.example",
+                "severity": "low",
+                "score": 25,
+                "first_seen": "2026-01-01T00:00:00+00:00",
+                "last_seen": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+    )["objects"][0]
+    assert low["labels"] == ["benign"]
+
+
+def test_unchanged_stix_page_matches_its_etag(client):
+    empty_a = client.get("/api/v1/iocs.stix", headers=FEED)
+    empty_b = client.get("/api/v1/iocs.stix", headers=FEED)
+    assert empty_a.status_code == 200
+    assert empty_a.content == empty_b.content
+    assert empty_a.headers["ETag"] == empty_b.headers["ETag"]
+    not_modified = client.get(
+        "/api/v1/iocs.stix",
+        headers={**FEED, "If-None-Match": empty_a.headers["ETag"]},
+    )
+    assert not_modified.status_code == 304
+    assert not_modified.content == b""
+
+    _seed(datetime(2026, 4, 27, tzinfo=UTC), "stable.example")
+    first = client.get("/api/v1/iocs.stix", headers=FEED)
+    second = client.get("/api/v1/iocs.stix", headers=FEED)
+    assert first.content == second.content
+    cached = client.get(
+        "/api/v1/iocs.stix",
+        headers={**FEED, "If-None-Match": first.headers["ETag"]},
+    )
+    assert cached.status_code == 304
+    assert _to_stix_bundle([])["id"] == _to_stix_bundle([])["id"]
+
+
+def _eb347fe_indicator(value: str, pattern: str, stored_at: str) -> dict:
+    """The indicator eb347fe published for one stored row: same id, sighting-time ``modified``, always malicious."""
+    created = _stix_timestamp(stored_at)
+    return {
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, value)}",
+        "created": created,
+        "modified": created,
+        "pattern_type": "stix",
+        "pattern": pattern,
+        "valid_from": created,
+        "labels": ["malicious-activity"],
+    }
+
+
+def _ingest(store: dict, objects: list[dict]) -> None:
+    """A STIX consumer that keeps one version per id and only replaces it with a later ``modified``."""
+    for obj in objects:
+        current = store.get(obj["id"])
+        if current is None or obj["modified"] > current["modified"]:
+            store[obj["id"]] = obj
+
+
+def test_corrected_indicators_supersede_previously_imported_versions(client):
+    from app.api.deps import get_repo
+
+    repo = get_repo()
+    repo.create_case(Case(id="versions", title="Versions"))
+    seen = datetime(2026, 4, 27, 12, 0, tzinfo=UTC)
+    ipv6, md5 = "2001:db8::1", "ab" * 16
+    analysis = Analysis(
+        case_id="versions",
+        pcap_path="/tmp/versions.pcap",
+        analyzed_at=seen,
+        iocs=[
+            IOC(ioc_type=IOCType.IP, value=ipv6, context="Extracted from PCAP"),
+            IOC(ioc_type=IOCType.HASH, value=md5, context="Carved file"),
+        ],
+    )
+    repo.save_analysis(analysis)
+    ipv6_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, ipv6)}"
+    md5_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, md5)}"
+    imported: dict = {}
+    _ingest(
+        imported,
+        [
+            _eb347fe_indicator(ipv6, f"[ipv4-addr:value = '{ipv6}']", seen.isoformat()),
+            _eb347fe_indicator(md5, f"[file:hashes.'SHA-256' = '{md5}']", seen.isoformat()),
+        ],
+    )
+
+    first = client.get("/api/v1/iocs.stix", headers=FEED)
+    _ingest(imported, first.json()["objects"])
+    assert imported[ipv6_id]["pattern"] == f"[ipv6-addr:value = '{ipv6}']"
+    assert imported[ipv6_id]["labels"] == ["anomalous-activity"]
+    assert imported[md5_id]["pattern"] == f"[file:hashes.MD5 = '{md5}']"
+    assert imported[md5_id]["labels"] == ["anomalous-activity"]
+
+    # Unchanged polls repeat the same versions, bytes and validator.
+    again = client.get("/api/v1/iocs/stix", headers=FEED)
+    assert again.content == first.content
+    assert client.get("/api/v1/iocs.stix", headers={**FEED, "If-None-Match": first.headers["ETag"]}).status_code == 304
+
+    def versions() -> dict:
+        return {obj["id"]: obj for obj in client.get("/api/v1/iocs.stix", headers=FEED).json()["objects"]}
+
+    # A stronger verdict with the same sighting times is a later version.
+    published = versions()
+    analysis.iocs[0].severity = Severity.HIGH
+    repo.save_analysis(analysis)
+    raised = versions()
+    assert raised[ipv6_id]["created"] == published[ipv6_id]["created"]
+    assert raised[ipv6_id]["modified"] > published[ipv6_id]["modified"]
+    assert raised[md5_id] == published[md5_id]
+    _ingest(imported, list(raised.values()))
+    assert imported[ipv6_id]["labels"] == ["malicious-activity"]
+
+    # Returning to the earlier assessment (A, B, A) is later again, not a replay of A's version.
+    analysis.iocs[0].severity = Severity.MEDIUM
+    repo.save_analysis(analysis)
+    lowered = versions()
+    assert lowered[ipv6_id]["modified"] > raised[ipv6_id]["modified"]
+    _ingest(imported, list(lowered.values()))
+    assert imported[ipv6_id]["labels"] == ["anomalous-activity"]
+    assert versions() == lowered
+
+
+def test_same_value_under_two_types_keeps_stable_stix_versions(client):
+    at = datetime(2026, 4, 27, tzinfo=UTC)
+    _seed(at, "tie.example", IOCType.DOMAIN)
+    _seed(at, "tie.example", IOCType.URL)
+    first = client.get("/api/v1/iocs.stix", headers=FEED)
+    second = client.get("/api/v1/iocs.stix", headers=FEED)
+    assert first.content == second.content
+    assert len(first.json()["objects"]) == 2
+
+
+def test_persisted_ioc_severity_sets_the_feed_score_and_stix_label(client):
+    """Once finalization stores a verdict on the IOC row, every feed format carries the worst sighting."""
+    from app.api.deps import get_repo
+
+    repo = get_repo()
+    repo.create_case(Case(id="verdicts", title="Verdicts"))
+    for at, iocs in (
+        (
+            datetime(2026, 5, 1, tzinfo=UTC),
+            [
+                IOC(ioc_type=IOCType.IP, value="203.0.113.66", context="Extracted from PCAP"),
+                IOC(ioc_type=IOCType.DOMAIN, value="c2.example", severity=Severity.CRITICAL, context="osint"),
+                IOC(ioc_type=IOCType.DOMAIN, value="quiet.example", severity=Severity.LOW, context="allowlisted"),
+            ],
+        ),
+        (
+            datetime(2026, 5, 2, tzinfo=UTC),
+            [IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.HIGH, context="osint_reputation")],
+        ),
+    ):
+        repo.save_analysis(Analysis(case_id="verdicts", pcap_path="/tmp/verdicts.pcap", analyzed_at=at, iocs=iocs))
+
+    rows = {row["value"]: row for row in client.get("/api/v1/iocs.json", headers=FEED).json()["iocs"]}
+    assert (rows["203.0.113.66"]["severity"], rows["203.0.113.66"]["score"]) == ("high", 75)
+    assert (rows["c2.example"]["severity"], rows["c2.example"]["score"]) == ("critical", 100)
+    assert (rows["quiet.example"]["severity"], rows["quiet.example"]["score"]) == ("low", 25)
+    indicators = {obj["pattern"]: obj for obj in client.get("/api/v1/iocs.stix", headers=FEED).json()["objects"]}
+    ip = indicators["[ipv4-addr:value = '203.0.113.66']"]
+    assert ip["labels"] == ["malicious-activity"]
+    assert ip["description"] == "PCAP Hunter severity high, score 75."
+    assert indicators["[domain-name:value = 'c2.example']"]["labels"] == ["malicious-activity"]
+    assert indicators["[domain-name:value = 'quiet.example']"]["labels"] == ["benign"]
+    strong = client.get("/api/v1/iocs.stix", params={"min_score": 75}, headers=FEED).json()["objects"]
+    assert {obj["pattern"] for obj in strong} == {
+        "[ipv4-addr:value = '203.0.113.66']",
+        "[domain-name:value = 'c2.example']",
+    }
+
+
+def test_stix_publication_replans_under_the_write_lock(client, monkeypatch):
+    """A poll whose first ledger read predates another poll's write still publishes the stored version."""
+    from app.api import feed
+
+    _seed(datetime(2026, 4, 27, tzinfo=UTC), "raced.example")
+    first = client.get("/api/v1/iocs.stix", headers=FEED)
+    read_ledger = feed._stored_stix_versions
+    reads = []
+
+    def stale_then_current(conn, ids):
+        reads.append(ids)
+        return {} if len(reads) == 1 else read_ledger(conn, ids)
+
+    monkeypatch.setattr(feed, "_stored_stix_versions", stale_then_current)
+    second = client.get("/api/v1/iocs.stix", headers=FEED)
+    assert len(reads) == 2
+    assert second.content == first.content

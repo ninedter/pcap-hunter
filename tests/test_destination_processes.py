@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from app.agents.evidence import EvidenceService
 from app.analysis.process_correlation import process_instance
 from app.database.evidence_store import EvidenceStore
-from app.database.models import Analysis, Case
+from app.database.models import IOC, Analysis, Case, IOCType
 from app.database.repository import CaseRepository
 
 
@@ -202,3 +202,71 @@ def test_instance_map_includes_unnamed_reverse_and_uncited_flows_and_pins_raw_pa
     with pytest.raises(HTTPException) as error:
         svc.query(run, "agent", **scope)
     assert error.value.status_code == 422
+
+
+def test_default_manifest_follows_the_resaved_revision(tmp_path):
+    """Saving A, then B, then A again must expose A, while B stays addressable."""
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case", title="Revisions"))
+    analysis = Analysis(id="rev", case_id="case", pcap_path="rev.pcap", packet_count=1)
+    repo.save_analysis(analysis)
+    analysis.packet_count = 2
+    repo.save_analysis(analysis)
+    service = EvidenceService(repo)
+    revision_b = service.manifest(analysis)
+    assert revision_b["coverage"]["packet_count"] == 2
+
+    analysis.packet_count = 1
+    repo.save_analysis(analysis)
+    current = service.manifest(analysis)
+    assert repo.get_analysis(analysis.id).packet_count == 1
+    assert current["coverage"]["packet_count"] == 1
+    assert current["snapshot_id"] != revision_b["snapshot_id"]
+    historical = service.manifest(analysis, revision_b["snapshot_id"])
+    assert historical["snapshot_id"] == revision_b["snapshot_id"]
+    assert historical["coverage"]["packet_count"] == 2
+    page = service.query(analysis, "local")
+    assert page["snapshot_id"] == current["snapshot_id"]
+    assert page["coverage"]["packet_count"] == 1
+
+
+def test_default_manifest_reads_the_analysis_and_its_iocs_from_one_snapshot(tmp_path, monkeypatch):
+    """A revision committed between the analysis-row read and its IOC read must not leak into the result."""
+    path = str(tmp_path / "cases.db")
+    repo = CaseRepository(path)
+    repo.create_case(Case(id="case", title="Concurrent revisions"))
+    ioc_a = [IOC(ioc_type=IOCType.IP, value="198.51.100.1", context="Extracted from PCAP")]
+    ioc_b = [IOC(ioc_type=IOCType.IP, value="198.51.100.2", context="Extracted from PCAP")]
+    analysis = Analysis(id="rev", case_id="case", pcap_path="rev.pcap", packet_count=1, iocs=ioc_b)
+    repo.save_analysis(analysis)
+    service = EvidenceService(repo)
+    historical = service.manifest(analysis)
+    analysis.iocs = ioc_a
+    repo.save_analysis(analysis)
+    start = service.manifest(analysis)
+    assert start["snapshot_id"] != historical["snapshot_id"]
+
+    # A second process saves count 2 with IOC B between the reader's two statements.
+    writer = CaseRepository(path)
+    concurrent = Analysis(
+        id="rev", case_id="case", pcap_path="rev.pcap", packet_count=2, iocs=ioc_b, analyzed_at=analysis.analyzed_at
+    )
+    read_row = repo._row_to_analysis
+    interleaved = []
+
+    def save_after_the_row_read(row, conn, *args, **kwargs):
+        if not interleaved:
+            interleaved.append(row["packet_count"])
+            writer.save_analysis(concurrent)
+        return read_row(row, conn, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "_row_to_analysis", save_after_the_row_read)
+    during = service.manifest(analysis)
+    assert interleaved == [1]
+    # The reader saw count 1 with IOC A when it started; count 1 with IOC B never existed at once.
+    assert during["snapshot_id"] == start["snapshot_id"]
+    assert during["snapshot_id"] != historical["snapshot_id"]
+
+    after = service.manifest(analysis)
+    assert after["coverage"]["packet_count"] == 2
+    assert after["snapshot_id"] not in {start["snapshot_id"], historical["snapshot_id"]}

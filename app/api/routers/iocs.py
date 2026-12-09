@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -14,8 +15,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from app.api.deps import get_repo, require_feed_scope
-from app.api.feed import InvalidFeedCursor, IOCFilter, parse_feed_timestamp, query_ioc_page
+from app.api.feed import (
+    InvalidFeedCursor,
+    IOCFilter,
+    parse_feed_timestamp,
+    publish_stix_versions,
+    query_ioc_page,
+)
 from app.utils.export import _sanitize_csv_value
+from app.utils.stix_export import determine_hash_type, ip_observable_type
 
 router = APIRouter(prefix="/api/v1", tags=["egress"])
 
@@ -82,8 +90,23 @@ def _etag_for(payload: bytes) -> str:
 
 
 def _last_modified(rows: list[dict]) -> str | None:
-    timestamps = [r["last_seen"] for r in rows if r.get("last_seen")]
-    return max(timestamps) if timestamps else None
+    """Stored text of the newest sighting instant on the page.
+
+    Text order of ISO timestamps is not time order once offsets differ.
+    """
+    best_text = None
+    best_instant = None
+    for row in rows:
+        text = row.get("last_seen")
+        if not isinstance(text, str) or not text:
+            continue
+        instant = parse_feed_timestamp(text)
+        if instant is None:
+            continue
+        if best_instant is None or instant > best_instant:
+            best_instant = instant
+            best_text = text
+    return best_text
 
 
 def _http_date(iso_ts: str | None) -> str | None:
@@ -100,11 +123,37 @@ def _http_date(iso_ts: str | None) -> str | None:
     return format_datetime(dt.astimezone(UTC), usegmt=True)
 
 
+# One If-None-Match list member: an entity-tag, weak or strong, or a bare token as
+# older clients of this API sent it. Quoted tags may contain commas.
+_ENTITY_TAG = re.compile(r'(?:W/)?"([^"]*)"|([^\s,]+)')
+
+
+def _if_none_match(values: list[str], etag: str) -> bool:
+    """Whether ``If-None-Match`` names the current representation (RFC 9110 section 13.1.2).
+
+    Args:
+        values: Every ``If-None-Match`` field line. Repeated lines form one list.
+        etag: Opaque tag of the response that would be sent.
+
+    Returns:
+        True for ``*``, or when any listed tag equals ``etag`` under weak comparison
+        (``W/`` is ignored on both sides). A GET then gets ``304 Not Modified``.
+    """
+    header = ",".join(values).strip()
+    if header == "*":
+        return True
+    for match in _ENTITY_TAG.finditer(header):
+        quoted, bare = match.groups()
+        tag = quoted if quoted is not None else bare.removeprefix("W/").strip('"')
+        if tag == etag:
+            return True
+    return False
+
+
 def _conditional_response(request: Request, body: bytes, media_type: str, last_modified: str | None) -> Response:
     etag = _etag_for(body)
-    inm = request.headers.get("If-None-Match")
     headers = {"ETag": f'W/"{etag}"', "Cache-Control": "private, max-age=60"}
-    if inm and inm.removeprefix("W/").strip('"') == etag:
+    if _if_none_match(request.headers.getlist("If-None-Match"), etag):
         return Response(status_code=304, headers=headers | {"Vary": "Accept-Encoding"})
     http_date = _http_date(last_modified)
     if http_date:
@@ -219,13 +268,40 @@ def iocs_stix(
     """
     rows, _ = _feed_page(repo, since, min_score, type, tag, case_id, limit, cursor)
 
-    bundle = _to_stix_bundle(rows)
+    indicators = _stix_indicators(rows)
+    # Consumers keep one version per id and take only a later ``modified``.
+    publish_stix_versions(repo, indicators)
+    bundle = _stix_bundle([indicator for _ioc_type, indicator in indicators])
     body = json.dumps(bundle).encode("utf-8")
     return _conditional_response(request, body, "application/json", _last_modified(rows))
 
 
+def _stix_label(severity: str) -> str:
+    """Map a feed severity to a STIX label. Only high and critical are malicious."""
+    if severity in {"high", "critical"}:
+        return "malicious-activity"
+    if severity == "low":
+        return "benign"
+    return "anomalous-activity"
+
+
+def _stix_provenance(row: dict) -> str:
+    """Record the severity and score that justified the indicator label."""
+    severity = str(row.get("severity") or "").strip().lower()
+    text = f"PCAP Hunter severity {severity or 'unspecified'}"
+    score = row.get("score")
+    if type(score) is int:
+        text += f", score {score}"
+    return text + "."
+
+
 def _to_stix_bundle(rows: list[dict]) -> dict:
-    """Build a minimal STIX 2.1 bundle of indicator objects."""
+    """Build a minimal STIX 2.1 bundle of indicator objects, versioned by sighting time."""
+    return _stix_bundle([indicator for _ioc_type, indicator in _stix_indicators(rows)])
+
+
+def _stix_indicators(rows: list[dict]) -> list[tuple[str, dict]]:
+    """``(ioc_type, indicator)`` for each row with a STIX pattern. ``modified`` is the sighting time."""
     objects = []
     for r in rows:
         pattern = _row_to_stix_pattern(r)
@@ -234,22 +310,35 @@ def _to_stix_bundle(rows: list[dict]) -> dict:
         created = _stix_timestamp(r["first_seen"])
         # Same fixed-width UTC format on both sides, so text order is time order.
         modified = max(created, _stix_timestamp(r["last_seen"] or r["first_seen"]))
+        severity = str(r.get("severity") or "").strip().lower()
         objects.append(
-            {
-                "type": "indicator",
-                "spec_version": "2.1",
-                "id": f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, r['value'])}",
-                "created": created,
-                "modified": modified,
-                "pattern_type": "stix",
-                "pattern": pattern,
-                "valid_from": created,
-                "labels": ["malicious-activity"],
-            }
+            (
+                r["type"],
+                {
+                    "type": "indicator",
+                    "spec_version": "2.1",
+                    "id": f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, r['value'])}",
+                    "created": created,
+                    "modified": modified,
+                    "pattern_type": "stix",
+                    "pattern": pattern,
+                    "valid_from": created,
+                    "labels": [_stix_label(severity)],
+                    "description": _stix_provenance(r),
+                },
+            )
         )
+    return objects
+
+
+def _stix_bundle(objects: list[dict]) -> dict:
+    """Wrap indicator objects in a bundle whose id is a function of the objects."""
+    # The bundle id is part of the bytes hashed for the ETag, so it has to be a
+    # pure function of the page. A random id made every unchanged page miss 304.
+    canonical = json.dumps(objects, sort_keys=True, separators=(",", ":"))
     return {
         "type": "bundle",
-        "id": f"bundle--{uuid.uuid4()}",
+        "id": f"bundle--{uuid.uuid5(uuid.NAMESPACE_URL, canonical)}",
         "spec_version": "2.1",
         "objects": objects,
     }
@@ -267,21 +356,33 @@ def _stix_timestamp(value: str | None) -> str:
     parsed = parse_feed_timestamp(value)
     if parsed is None:
         return _STIX_EPOCH
-    return parsed.strftime("%Y-%m-%dT%H:%M:%S.") + f"{parsed.microsecond // 1000:03d}Z"
+    return parsed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _hash_pattern_key(algorithm: str) -> str:
+    """STIX pattern key. MD5 is a bare identifier; the others are quoted strings."""
+    return "MD5" if algorithm == "MD5" else f"'{algorithm}'"
 
 
 def _row_to_stix_pattern(r: dict) -> str | None:
     t = r["type"]
+    raw = r.get("value")
+    if not isinstance(raw, str):
+        return None
     # STIX string literals escape backslash and single quote with a backslash.
     # Backslash must go first, or the quote's own escape would be re-escaped
     # and a value ending in a backslash could close the literal early.
-    v = r["value"].replace("\\", "\\\\").replace("'", "\\'")
+    v = raw.replace("\\", "\\\\").replace("'", "\\'")
     if t == "ip":
-        return f"[ipv4-addr:value = '{v}']"
+        family = ip_observable_type(raw)
+        return f"[{family}:value = '{v}']" if family else None
     if t == "domain":
         return f"[domain-name:value = '{v}']"
     if t == "url":
         return f"[url:value = '{v}']"
     if t == "hash":
-        return f"[file:hashes.'SHA-256' = '{v}']"
+        algorithm = determine_hash_type(raw)
+        if algorithm is None:
+            return None
+        return f"[file:hashes.{_hash_pattern_key(algorithm)} = '{v}']"
     return None

@@ -124,7 +124,7 @@ async function renderResults(data = rows) {
 it("filters socket pairs from a map selection", async () => {
   const { user, map, list } = await renderResults();
   expect(within(list).getAllByRole("button")).toHaveLength(3);
-  await user.click(within(map).getByRole("button", { name: /^ssh\s*Process/ }));
+  await user.click(await within(map).findByRole("button", { name: /^ssh\s*Process/ }, { timeout: 8000 }));
   expect(screen.getByText("Map selection: macbook.pcapng › ssh · 1 socket pair")).toBeInTheDocument();
   await waitFor(() => expect(within(list).getAllByRole("button")).toHaveLength(1));
   expect(within(list).getByText("ssh ↔ sshd-session")).toBeInTheDocument();

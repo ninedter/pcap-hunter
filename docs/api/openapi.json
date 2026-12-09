@@ -3257,6 +3257,22 @@
             }
           },
           {
+            "in": "query",
+            "name": "analysis_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Analysis Id"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,

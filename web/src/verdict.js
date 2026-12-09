@@ -4,7 +4,7 @@
 
 import { getLlmFieldKeys } from "./llmSettings.js";
 
-const RISK_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3 };
+const RISK_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
 const BEACON_ELEVATED_THRESHOLD = 3;
 
 const count = (value) => Math.max(0, Math.floor(Number(value) || 0));
@@ -55,16 +55,21 @@ export function deriveFindingsVerdict({ loading = false, loaded = true, error = 
   }
 
   const alerts = count(dashboard.alerts);
-  const yara = count(dashboard.yara_issues);
-  const beacons = count(dashboard.beacons);
-  const certs = count(dashboard.cert_issues);
+  const findings = dashboard.finding_counts;
+  const yara = findings == null ? count(dashboard.yara_issues) : 0;
+  const beacons = findings == null ? count(dashboard.beacons) : 0;
+  const certs = findings == null ? count(dashboard.cert_issues) : 0;
   const warnings = Array.isArray(dashboard.warnings) ? dashboard.warnings.length : 0;
 
   const derivedRisk = alerts || yara ? "HIGH" : beacons >= BEACON_ELEVATED_THRESHOLD || certs ? "MEDIUM" : "LOW";
   const risk = RISK_RANK[serverRisk] >= RISK_RANK[derivedRisk] ? serverRisk : derivedRisk;
 
   const signals = [];
-  if (alerts) signals.push(plural(alerts, "high-severity indicator"));
+  for (const severity of ["critical", "high", "medium"]) {
+    if (count(findings?.[severity])) signals.push(plural(count(findings?.[severity]), `${severity}-severity detector finding`));
+  }
+  const indicatorAlerts = findings == null ? alerts : 0;
+  if (indicatorAlerts) signals.push(plural(indicatorAlerts, "high-severity indicator"));
   if (yara) signals.push(plural(yara, "YARA match", "YARA matches"));
   if (beacons) signals.push(plural(beacons, "beacon candidate"));
   if (certs) signals.push(plural(certs, "certificate issue"));
@@ -76,9 +81,10 @@ export function deriveFindingsVerdict({ loading = false, loaded = true, error = 
 
   let title;
   let body;
-  if (risk === "HIGH") {
-    title = signals.length ? `High risk: ${signals.slice(0, 2).join(" and ")}` : "High risk reported for this analysis";
-    body = signals.length ? `Signals: ${signals.join(", ")}. Review the evidence inventory and supporting traffic.` : "The analysis service rated this capture HIGH. Review the evidence inventory and supporting traffic.";
+  if (risk === "HIGH" || risk === "CRITICAL") {
+    const label = risk === "CRITICAL" ? "Critical risk" : "High risk";
+    title = signals.length ? `${label}: ${signals.slice(0, 2).join(" and ")}` : `${label} reported for this analysis`;
+    body = signals.length ? `Signals: ${signals.join(", ")}. Review the evidence inventory and supporting traffic.` : `The analysis service rated this capture ${risk}. Review the evidence inventory and supporting traffic.`;
   } else if (risk === "MEDIUM") {
     title = signals.length ? `Medium risk: ${signals.slice(0, 2).join(" and ")}` : "Medium risk reported for this analysis";
     body = signals.length ? `Signals: ${signals.join(", ")}. Review them before treating this capture as clean.` : "The analysis service rated this capture MEDIUM. Review the supporting evidence.";
@@ -86,12 +92,12 @@ export function deriveFindingsVerdict({ loading = false, loaded = true, error = 
     title = "No elevated risk detected";
     body = signals.length
       ? `Below the elevated threshold, but recorded: ${signals.join(", ")}.`
-      : "No high-severity indicators, YARA matches, beacon candidates, or certificate issues were recorded by the stages that ran.";
+      : findings == null ? "No high-severity indicators, YARA matches, beacon candidates, or certificate issues were recorded by the stages that ran." : "No active detector findings of medium or higher severity.";
   }
 
   return {
     state: "verdict",
-    tone: risk.toLowerCase(),
+    tone: risk === "CRITICAL" ? "high" : risk.toLowerCase(),
     title,
     detail: [scope, body, ...caveats].join(" "),
     signals,
@@ -143,6 +149,14 @@ export function deriveHeaderStatus({ loaded = true, error = "", analysisComplete
   }
   if (analysisComplete) return { state: "complete", label: "Analysis complete" };
   return { state: "ready", label: "Ready to analyze" };
+}
+
+export function systemHealthLabel(system) {
+  if (system?.healthy) return "System healthy";
+  const worker = system?.tools?.find(tool => tool.name === "worker");
+  if (worker?.ready === null) return "Worker status unknown";
+  if (worker?.ready === false) return "Worker heartbeat stale";
+  return "Tool check needed";
 }
 
 const hasStage = (stages, pattern) => stages.some((stage) => pattern.test(stage));

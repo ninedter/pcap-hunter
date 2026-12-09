@@ -332,8 +332,7 @@ _url_origin = url_origin
 def _apply_settings_update(current: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
     """Validate ``payload`` and merge it into ``current`` in place.
 
-    The browser sends its whole settings draft on every save: every non-secret
-    value (changed or not) plus a secret only when the analyst typed one.
+    The browser sends edited fields only.
     Unknown keys are ignored, ``null`` leaves a value unchanged, and a blank
     secret keeps the stored one.
 
@@ -357,6 +356,9 @@ def _apply_settings_update(current: dict[str, Any], payload: dict[str, Any]) -> 
             errors[key] = "not supported by the v3 workbench"
             continue
         if key not in CONFIG_KEYS or value is None:
+            continue
+        if isinstance(value, str) and re.search(r"\[[A-Z][A-Z ]* (?:\d{2,}|REDACTED)\]", value):
+            errors[key] = "replace the privacy placeholder with an actual value"
             continue
         if key in SENSITIVE_KEYS:
             if not isinstance(value, str):
@@ -621,13 +623,13 @@ def create_app() -> FastAPI:
         return create_suppression(get_repo(), analysis_id, finding_id, body, "local analyst")
 
     @app.get("/api/ui/cases/{case_id}/report.pdf")
-    def case_report_pdf(case_id: str) -> FileResponse:
-        return build_case_report_response(case_id, get_repo())
+    def case_report_pdf(case_id: str, analysis_id: str | None = None) -> FileResponse:
+        return build_case_report_response(case_id, get_repo(), analysis_id)
 
     @app.get("/api/ui/cases/{case_id}/report.html", response_class=HTMLResponse)
-    def case_report_html(case_id: str) -> HTMLResponse:
+    def case_report_html(case_id: str, analysis_id: str | None = None) -> HTMLResponse:
         # LocalWorkbenchMiddleware gives this document its own sandboxed, script-free policy.
-        return build_case_report_html(case_id, get_repo())
+        return build_case_report_html(case_id, get_repo(), analysis_id)
 
     @app.get("/api/ui/geo/continents", response_model=UiItemsResponse)
     def geo_continents() -> dict[str, Any]:

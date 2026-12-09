@@ -24,6 +24,7 @@ from app.contracts.bootstrap import BOOTSTRAP_CHART_KEY, packet_sample_charts
 from app.contracts.findings import Finding
 from app.contracts.ja3 import ja3_artifact_contexts, ja3_artifact_servers, with_ja3_artifacts
 from app.database.evidence_store import EvidenceStore
+from app.database.ioc_severity import apply_finding_severities
 from app.database.models import (
     IOC,
     Analysis,
@@ -216,6 +217,14 @@ class AnalysisStore:
                 params,
             )
 
+            if analysis.findings:
+                disposition_time = datetime.now(UTC)
+                analysis.findings = self._apply_finding_suppressions(
+                    conn, analysis.id, analysis.findings, at=disposition_time
+                )
+                apply_finding_severities(analysis.iocs, analysis.findings)
+                self._schedule_ioc_expiries(conn, disposition_time)
+
             # Save IOCs as a replacement set for this analysis ID.
             conn.execute("DELETE FROM iocs WHERE analysis_id = ?", (analysis.id,))
             conn.executemany(
@@ -293,6 +302,7 @@ class AnalysisStore:
             for value, context in ja3_artifact_contexts(artifacts).items()
         )
 
+        apply_finding_severities(iocs, analysis.findings)
         return iocs
 
     def search_iocs(self, value: str, ioc_type: IOCType | None = None) -> list[tuple[IOC, Case]]:

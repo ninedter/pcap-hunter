@@ -34,14 +34,14 @@ const ReportMarkdown = lazy(() => import("../../ReportMarkdown.jsx"));
  * The PDF's content as a page in the workbench. The server sends the document with a
  * script-free, sandboxed policy; the frame adds sandbox="" so it also gets no permissions here.
  */
-function FullReportView({ caseId, hasAnalysis, privacyMode, onDownloadPdf }) {
+function FullReportView({ reportUrl, hasAnalysis, privacyMode, onDownloadPdf }) {
   const [revision, setRevision] = useState(0);
   const [loaded, setLoaded] = useState(false);
-  const src = caseId ? `/api/ui/cases/${encodeURIComponent(caseId)}/report.html${revision ? `?render=${revision}` : ""}` : "";
+  const src = reportUrl ? reportUrl + (revision ? `&render=${revision}` : "") : "";
   useEffect(() => { setLoaded(false); }, [src]);
 
   let body;
-  if (!caseId || !hasAnalysis) {
+  if (!hasAnalysis) {
     body = <p className="report-frame-empty">Analyze a capture to generate the full report.</p>;
   } else if (privacyMode) {
     body = <p className="report-frame-empty">The full report shows capture IPs, hostnames and case details, so it is hidden in privacy view.</p>;
@@ -53,7 +53,7 @@ function FullReportView({ caseId, hasAnalysis, privacyMode, onDownloadPdf }) {
       </div>
     );
   }
-  const ready = Boolean(caseId && hasAnalysis && !privacyMode);
+  const ready = Boolean(reportUrl && hasAnalysis && !privacyMode);
 
   return (
     <section className="panel full-report">
@@ -61,7 +61,7 @@ function FullReportView({ caseId, hasAnalysis, privacyMode, onDownloadPdf }) {
         <div>
           <span className="eyebrow">Same content as the PDF</span>
           <h2>Full analysis report</h2>
-          <p>The latest analysis in this case: narrative, cited claims, charts, indicators, OSINT, DNS, TLS, YARA, beacons and flows.</p>
+          <p>The selected capture’s narrative, cited claims, charts, indicators, OSINT, DNS, TLS, YARA, beacons and flows.</p>
         </div>
         <div className="report-actions">
           <button type="button" className="button secondary" disabled={!ready} onClick={() => setRevision((value) => value + 1)}>
@@ -74,7 +74,7 @@ function FullReportView({ caseId, hasAnalysis, privacyMode, onDownloadPdf }) {
           ) : (
             <button type="button" className="button secondary" disabled><ArrowSquareOut size={17} /> Open in new tab</button>
           )}
-          <button type="button" className="button primary" disabled={!caseId} onClick={onDownloadPdf}>
+          <button type="button" className="button primary" disabled={!ready} onClick={onDownloadPdf}>
             <FileArrowDown size={17} /> Download PDF
           </button>
         </div>
@@ -137,11 +137,16 @@ export function ReportsScreen({ workbench }) {
     || skippedByPolicy.find((item) => item.startsWith("Cloud AI report"))
     || "No AI narrative has been generated for the active analysis. Deterministic findings and exports remain available.";
 
+  const privacyMode = isPrivacyMode(window.location.search);
+  const reportUrl = (format) => !privacyMode && workbench.active_case_id && analysisId
+    ? `/api/ui/cases/${encodeURIComponent(workbench.active_case_id)}/report.${format}?analysis_id=${encodeURIComponent(analysisId)}`
+    : "";
+  const pdfUrl = reportUrl("pdf");
   const downloadPdf = () => {
-    if (!workbench.active_case_id) return;
+    if (!pdfUrl) return;
     const link = document.createElement("a");
-    link.href = `/api/ui/cases/${workbench.active_case_id}/report.pdf`;
-    link.download = `pcap-hunter-${workbench.active_case_id}.pdf`;
+    link.href = pdfUrl;
+    link.download = `pcap-hunter-${analysisId}.pdf`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -181,9 +186,9 @@ export function ReportsScreen({ workbench }) {
       <TabPanel idPrefix={tabsId} id={tab}>
       {tab === "full" && (
         <FullReportView
-          caseId={workbench.active_case_id}
+          reportUrl={reportUrl("html")}
           hasAnalysis={Boolean(workbench.analysis_complete || workbench.active_analysis_id)}
-          privacyMode={isPrivacyMode(window.location.search)}
+          privacyMode={privacyMode}
           onDownloadPdf={downloadPdf}
         />
       )}
@@ -195,7 +200,7 @@ export function ReportsScreen({ workbench }) {
                 <span className="eyebrow">Saved with the active analysis</span>
                 <h2>PCAP analysis report</h2>
                 <p>
-                  {workbench.capture_count} captures · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators
+                  {workbench.active_capture_name || "Selected capture"} · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators
                   {indicators.capped ? ` (${indicators.loaded.toLocaleString()} loaded in the workbench)` : ""}
                 </p>
               </div>
@@ -203,7 +208,7 @@ export function ReportsScreen({ workbench }) {
                 <button type="button" className="button secondary" onClick={workbench.refresh}>
                   <ClockCounterClockwise size={17} /> Refresh
                 </button>
-                <button type="button" className="button primary" disabled={!workbench.active_case_id} onClick={downloadPdf}>
+                <button type="button" className="button primary" disabled={!pdfUrl} onClick={downloadPdf}>
                   <FileArrowDown size={17} /> Download PDF
                 </button>
               </div>
@@ -223,7 +228,7 @@ export function ReportsScreen({ workbench }) {
                   key={JSON.stringify([analysisId, dashboard.llm_report.snapshot_id, dashboard.llm_report.claims])}
                   report={dashboard.llm_report}
                   analysisId={analysisId}
-                  privacyMode={isPrivacyMode(window.location.search)}
+                  privacyMode={privacyMode}
                 />
               )}
             </div>
@@ -268,7 +273,7 @@ export function ReportsScreen({ workbench }) {
             <article className="panel export-card" key={title}>
               <span><FileArrowDown size={25} weight="duotone" /></span>
               <div><h2>{title}</h2><p>{copy}</p></div>
-              <button type="button" className="button secondary" onClick={action}>Download<DownloadSimple size={16} /></button>
+              <button type="button" className="button secondary" disabled={action === downloadPdf && !pdfUrl} onClick={action}>Download<DownloadSimple size={16} /></button>
             </article>
           ))}
         </div>

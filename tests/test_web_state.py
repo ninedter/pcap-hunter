@@ -660,3 +660,254 @@ def test_saved_packet_charts_are_versioned_and_legacy_rows_recompute(tmp_path):
         fresh = build_workbench_state(repo)["dashboard"]
         for field in ("packet_sizes", "inter_arrivals", "heatmap"):
             assert fresh[field] == expected[field]
+
+
+def test_detector_alerts_use_active_persisted_reputation_findings(tmp_path):
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="OSINT verdict"))
+    analysis = Analysis(
+        case_id=case_id,
+        features={"artifacts": {"ips": ["203.0.113.9"]}},
+        osint={"ips": {"203.0.113.9": {"greynoise": {"classification": "malicious"}}}},
+    )
+    analysis.findings, analysis.detector_versions = run_detectors(
+        DetectionContext(features=analysis.features, osint=analysis.osint)
+    )
+    analysis.iocs = repo.extract_iocs(analysis)
+    repo.save_analysis(analysis)
+    dashboard = build_workbench_state(repo)["dashboard"]
+    assert dashboard["risk"] == "HIGH"
+    assert dashboard["alerts"] == 1
+    assert dashboard["finding_counts"] == {"high": 1}
+    repo.mark_finding_benign(
+        analysis_id=analysis.id,
+        finding_id=analysis.findings[0].id,
+        scope="finding",
+        reason="Expected lab traffic",
+        actor="analyst",
+    )
+    dashboard = build_workbench_state(repo)["dashboard"]
+    assert (dashboard["risk"], dashboard["alerts"], dashboard["finding_counts"]) == ("LOW", 0, {})
+
+
+def test_provider_rows_project_saved_ip_and_domain_answers():
+    from app.web.state import _osint_rows
+
+    analysis = Analysis(
+        osint={
+            "ips": {
+                "203.0.113.9": {
+                    "ptr": "gateway.example.",
+                    "abuseipdb": {"data": {"isp": "Example ISP", "abuseConfidenceScore": 87}},
+                    "vt": {"data": {"attributes": {"as_owner": "Example AS", "last_analysis_stats": {"malicious": 4}}}},
+                    "shodan": {"_error": "rate limited", "_skipped": True},
+                }
+            },
+            "domains": {
+                "quiet.example": {
+                    "vt": {"data": {"attributes": {"last_analysis_stats": {"malicious": 0}}}},
+                    "otx": {"_error": "request failed"},
+                }
+            },
+        }
+    )
+    ip, domain = _osint_rows(analysis)
+    assert (ip["verdict"], ip["hostname"], ip["organization"], ip["score"]) == (
+        "Malicious",
+        "gateway.example",
+        "Example AS",
+        87,
+    )
+    assert ip["providers"] == {"VirusTotal": "ok", "AbuseIPDB": "ok", "Shodan": "skipped"}
+    assert (domain["kind"], domain["score"], domain["providers"]) == ("Domain", 0, {"VirusTotal": "ok", "OTX": "error"})
+
+
+def test_evidence_source_and_hash_type_match_workbench_labels(tmp_path):
+    import json
+
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Batch analysis"))
+    analysis = Analysis(
+        case_id=case_id, pcap_path="/data/api_uploads/case_2.pcapng", features={"artifacts": {"hashes": ["ab" * 32]}}
+    )
+    analysis.iocs = repo.extract_iocs(analysis)
+    repo.save_analysis(analysis)
+    repo.create_job(
+        Job(
+            case_id=case_id,
+            pcap_path=analysis.pcap_path,
+            options_json=json.dumps({"display_name": "Office capture.pcapng"}),
+        )
+    )
+    state = build_workbench_state(repo)
+    row = state["dashboard"]["evidence"][0]
+    assert row["source"] == state["cases"][0]["analyses"][0]["name"] == "Office capture.pcapng"
+    assert state["active_capture_name"] == row["source"]
+    assert row["type"] == "Hash"
+
+
+def test_visible_indicator_keeps_reputation_beyond_osint_preview():
+    from app.web.state import _dashboard_state
+
+    ip = "192.0.2.103"
+    ips = {f"192.0.2.{n}": {"ptr": f"host-{n}.example"} for n in range(1, 103)}
+    ips[ip] = {"greynoise": {"classification": "malicious"}}
+    analysis = Analysis(features={"artifacts": {"ips": [ip]}}, osint={"ips": ips})
+    dashboard = _dashboard_state(analysis)
+    assert dashboard["evidence"][0]["value"] == ip
+    assert any(row["value"] == ip and row["verdict"] == "Malicious" for row in dashboard["osint_rows"])
+
+
+@pytest.mark.parametrize("severity", ["medium", "critical"])
+def test_dashboard_exposes_highest_active_detector_severity(severity):
+    from app.contracts.findings import Finding
+    from app.web.state import _dashboard_state
+
+    finding = Finding.create(
+        detector="tls_cert_alerts",
+        detector_version="1.0.0",
+        key={"cert": "review"},
+        category="tls",
+        severity=severity,
+        confidence=0.9,
+        title="Certificate alert",
+        summary="Saved detector result",
+        entities={},
+    )
+    dashboard = _dashboard_state(Analysis(findings=[finding]))
+    assert dashboard["risk"] == severity.upper()
+    assert dashboard["finding_counts"] == {severity: 1}
+
+
+def test_bootstrap_tolerates_malformed_provider_fields(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.detectors.registry import DetectionContext, run_detectors
+    from app.web import app as web_app
+
+    repo = CaseRepository(str(tmp_path / "provider.db"))
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    cid = repo.create_case(Case(title="Provider shapes"))
+    ips = {
+        "192.0.2.1": {
+            "vt": {"data": {"attributes": {"as_owner": {"name": "x"}, "last_analysis_stats": {"malicious": 3}}}}
+        },
+        "192.0.2.2": {"abuseipdb": {"data": {"isp": ["x"], "abuseConfidenceScore": "99"}}},
+        "192.0.2.3": {"abuseipdb": {"data": None}, "vt": {"data": {"attributes": {"last_analysis_stats": None}}}},
+        "192.0.2.4": {
+            "vt": {"data": {"attributes": {"as_owner": "Example AS", "reputation": False}}},
+            "abuseipdb": {"data": {"isp": "Example ISP", "abuseConfidenceScore": 0}},
+        },
+        "192.0.2.5": {"vt": {"data": None}, "abuseipdb": {"data": {"abuseConfidenceScore": True}}},
+    }
+    analysis = Analysis(case_id=cid, features={"artifacts": {"ips": list(ips)}}, osint={"ips": ips})
+    # Save the reviewer's real reputation finding alongside historical provider replies.
+    analysis.findings, analysis.detector_versions = run_detectors(
+        DetectionContext(features=analysis.features, osint={"ips": {"192.0.2.1": ips["192.0.2.1"]}})
+    )
+    repo.save_analysis(analysis)
+    client = TestClient(web_app.create_app(), base_url="http://localhost", raise_server_exceptions=False)
+    response = client.get("/api/ui/bootstrap")
+    assert response.status_code == 200
+    dashboard = response.json()["dashboard"]
+    assert dashboard["risk"] == "HIGH"
+    rows = {row["value"]: row for row in dashboard["osint_rows"]}
+    assert (rows["192.0.2.1"]["organization"], rows["192.0.2.1"]["score"], rows["192.0.2.1"]["verdict"]) == (
+        "No organization data",
+        3,
+        "Malicious",
+    )
+    assert (rows["192.0.2.4"]["organization"], rows["192.0.2.4"]["score"]) == ("Example AS", 0)
+    for ip in ("192.0.2.2", "192.0.2.3", "192.0.2.5"):
+        assert (rows[ip]["organization"], rows[ip]["score"], rows[ip]["verdict"]) == (
+            "No organization data",
+            None,
+            "Observed",
+        )
+
+
+@pytest.mark.parametrize("stage", ["yara", "tls", "beacon"])
+def test_disposition_removes_raw_stage_from_verdict(tmp_path, stage):
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    repo = CaseRepository(str(tmp_path / "dispositions.db"))
+    cid = repo.create_case(Case(title="Detector verdicts"))
+    ip = "192.0.2.1"
+    yara = (
+        {"matched": 1, "results": [{"file": "a.bin", "sha256": "ab" * 32, "matches": [{"rule": "Example"}]}]}
+        if stage == "yara"
+        else {}
+    )
+    tls = {"self_signed": 1, "certificate_alerts": [{"type": "self_signed", "dst_ip": ip}]} if stage == "tls" else {}
+    beacons = (
+        [{"src": ip, "dst": "192.0.2.2", "score": 0.95, "dport": port} for port in range(100, 103)]
+        if stage == "beacon"
+        else []
+    )
+    analysis = Analysis(
+        case_id=cid,
+        features={"artifacts": {"hashes": ["ab" * 32], "ips": [ip]}, "beacon_records": beacons},
+        yara_results=yara,
+        tls_analysis=tls,
+    )
+    analysis.findings, analysis.detector_versions = run_detectors(
+        DetectionContext(features=analysis.features, yara=yara, tls=tls, beacons=beacons)
+    )
+    analysis.iocs = repo.extract_iocs(analysis)
+    repo.save_analysis(analysis)
+    count = len(analysis.findings)
+    assert count > 0
+    before = build_workbench_state(repo)["dashboard"]
+    assert (before["alerts"], before["risk"]) == (count, "HIGH")
+    for finding in analysis.findings:
+        repo.mark_finding_benign(
+            analysis_id=analysis.id, finding_id=finding.id, scope="finding", reason="Expected", actor="analyst"
+        )
+    after = build_workbench_state(repo)["dashboard"]
+    assert (after["risk"], after["alerts"], after["finding_counts"]) == ("LOW", 0, {})
+    assert (after["yara_issues"], after["cert_issues"], after["beacons"]) == (
+        before["yara_issues"],
+        before["cert_issues"],
+        before["beacons"],
+    )
+
+
+def test_legacy_verdict_does_not_cite_unsaved_reputation(tmp_path):
+    from app.web.state import _dashboard_state
+
+    repo = CaseRepository(str(tmp_path / "legacy.db"))
+    cid = repo.create_case(Case(title="Pre-detector capture"))
+    ip = "192.0.2.4"
+    analysis = Analysis(case_id=cid, osint={"ips": {ip: {"greynoise": {"classification": "malicious"}}}})
+    repo.save_analysis(analysis)
+    saved = repo.get_analysis(analysis.id)
+    assert saved.findings == []
+    dashboard = _dashboard_state(saved)
+    assert (dashboard["risk"], dashboard["alerts"], dashboard["finding_counts"]) == ("LOW", 0, None)
+    assert dashboard["osint_rows"][0]["verdict"] == "Malicious"
+    from app.api.routers.cases import _report_inputs
+    from app.api.routers.findings import finding_payload
+
+    assert finding_payload(repo, analysis.id)["findings"] == []
+    assert _report_inputs(cid, saved)["findings"] is None
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -(10**400), True, "99", {}, []])
+def test_invalid_reputation_scores_are_absent(bad):
+    from app.web.state import _osint_rows
+
+    (row,) = _osint_rows(
+        Analysis(
+            osint={
+                "domains": {
+                    "lab.test": {
+                        "vt": {"data": {"attributes": {"last_analysis_stats": {"malicious": bad}, "reputation": bad}}},
+                        "abuseipdb": {"data": {"abuseConfidenceScore": bad}},
+                    }
+                }
+            }
+        )
+    )
+    assert (row["score"], row["score_source"], row["verdict"]) == (None, None, "Observed")

@@ -92,13 +92,13 @@ describe("full report", () => {
 
     expect(await screen.findByRole("tab", { name: "Full report", selected: true })).toBeVisible();
     const frame = screen.getByTitle("Full analysis report");
-    expect(frame.getAttribute("src")).toBe("/api/ui/cases/case-1/report.html");
+    expect(frame.getAttribute("src")).toBe("/api/ui/cases/case-1/report.html?analysis_id=analysis-1");
     expect(frame.getAttribute("sandbox")).toBe("");
-    expect(screen.getByRole("link", { name: /Open in new tab/ })).toHaveAttribute("href", "/api/ui/cases/case-1/report.html");
+    expect(screen.getByRole("link", { name: /Open in new tab/ })).toHaveAttribute("href", "/api/ui/cases/case-1/report.html?analysis_id=analysis-1");
     expect(screen.getAllByRole("button", { name: /Download PDF/ })[0]).toBeEnabled();
 
     await user.click(screen.getByRole("button", { name: /Re-render/ }));
-    await waitFor(() => expect(screen.getByTitle("Full analysis report").getAttribute("src")).toBe("/api/ui/cases/case-1/report.html?render=1"));
+    await waitFor(() => expect(screen.getByTitle("Full analysis report").getAttribute("src")).toBe("/api/ui/cases/case-1/report.html?analysis_id=analysis-1&render=1"));
   });
 });
 

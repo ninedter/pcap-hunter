@@ -53,7 +53,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
       </button>
       <PageHeading
         title="Findings"
-        description={`${workbench.capture_count} ${workbench.capture_count === 1 ? "capture" : "captures"} · ${workbench.analysis_complete ? "Analysis complete" : "Waiting for analysis"} · ${summarizeStageCoverage(dashboard.stages).available} stages recorded`}
+        description={`${workbench.active_capture_name ? `${workbench.active_capture_name} · ` : ""}${workbench.analysis_complete ? "Analysis complete" : "Waiting for analysis"} · ${summarizeStageCoverage(dashboard.stages).available} stages recorded`}
         actions={(
           <button type="button" className="button secondary" onClick={() => onNavigate("reports")}>
             <FileText size={17} /> Open report
@@ -103,7 +103,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
           </article>
         ))}
       </section>
-      {analysisId && <DetectorFindings key={analysisId} analysisId={analysisId}
+      {analysisId && <DetectorFindings key={analysisId} analysisId={analysisId} onDisposition={workbench.refresh}
         onOpenMap={mapProcess => onNavigate("dashboard", { mapProcess })} />}
       <section className="recommended-section">
         <h2>Recommended next steps</h2>

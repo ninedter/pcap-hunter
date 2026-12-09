@@ -15,7 +15,7 @@ import { FindingProcessEvidence, FrameSet } from "./FindingProcessEvidence.jsx";
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiWorkbenchFindingsResponse"]} FindingsResponse */
 /** @typedef {import("../../generated/ui-api").components["schemas"]["FindingProcessLink"]} ProcessLink */
 
-export function DetectorFindings({ analysisId, onOpenMap = undefined }) {
+export function DetectorFindings({ analysisId, onOpenMap = undefined, onDisposition = undefined }) {
   const headingId = useId();
   const filterRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
   const [findings, setFindings] = useState(/** @type {Finding[]} */ ([]));
@@ -98,6 +98,7 @@ export function DetectorFindings({ analysisId, onOpenMap = undefined }) {
     }));
     setSelected(null);
     setNotice("Finding marked benign.");
+    onDisposition?.();
     setRevision((value) => value + 1);
     requestAnimationFrame(() => filterRef.current?.focus());
   }

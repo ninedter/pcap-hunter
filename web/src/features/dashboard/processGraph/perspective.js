@@ -1,5 +1,5 @@
 // @ts-check
-// Saved per-browser perspective for the process connections map.
+// Saved per-tab perspective for the process connections map.
 
 import { LEVELS } from "./model.js";
 
@@ -17,6 +17,18 @@ const KEY_PREFIX = "pcap-hunter.process-map.v1.";
 const MAX_POSITIONS_PER_KEY = 2000;
 const MAX_ORDER_KEYS = 8;
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Old workbench versions persisted endpoint identities across browser sessions. */
+export function clearLegacyPerspectives() {
+  try {
+    const storage = window.localStorage;
+    for (const key of Object.keys(storage)) {
+      if (key.startsWith(KEY_PREFIX)) storage.removeItem(key);
+    }
+  } catch {
+    // Storage can be disabled by the browser.
+  }
+}
 
 /**
  * Machine ids in their given order: swapping First and Second capture puts each machine on the other side,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "../src/verdict.js";
+import { systemHealthLabel, buildEvidenceCoverage, deriveFindingsVerdict, deriveHeaderStatus, describeEgressSkippedStages, describeMappedDestinations, describeRunSetup, shouldShowEgressPolicyNotice, summarizeIndicatorCount } from "../src/verdict.js";
 
 const clean = { risk: "LOW", packets: 1200, flows: 40, alerts: 0, beacons: 0, yara_issues: 0, cert_issues: 0, warnings: [] };
 const verdict = (dashboard, extra = {}) => deriveFindingsVerdict({ loading: false, loaded: true, error: "", hasAnalysis: true, dashboard, ...extra });
@@ -155,4 +155,27 @@ test("the header never claims readiness before the bootstrap has loaded", () => 
   assert.deepEqual(deriveHeaderStatus({ loading: false, loaded: true, error: "", analysisComplete: true }), { state: "complete", label: "Analysis complete" });
   // A failed background refresh after a successful load keeps the last known state; the global banner reports the error.
   assert.equal(deriveHeaderStatus({ loading: false, loaded: true, error: "Service unavailable", analysisComplete: true }).state, "complete");
+});
+
+test("a critical detector finding retains its severity in the headline", () => {
+  const result = verdict({ ...clean, risk: "CRITICAL", alerts: 1, finding_counts: { critical: 1 } });
+  assert.equal(result.tone, "high");
+  assert.match(result.title, /Critical risk: 1 critical-severity detector finding/);
+});
+
+test("detector verdicts count each finding once and respect benign dispositions", () => {
+  const stages = { ...clean, yara_issues: 1, cert_issues: 1, beacons: 3 };
+  const flagged = verdict({ ...stages, risk: "HIGH", finding_counts: { high: 1 }, alerts: 1 });
+  assert.deepEqual(flagged.signals, ["1 high-severity detector finding"]);
+  const benign = verdict({ ...stages, risk: "LOW", finding_counts: {}, alerts: 0 });
+  assert.equal(benign.tone, "low");
+  assert.deepEqual(benign.signals, []);
+  assert.doesNotMatch(benign.detail, /no.*YARA matches/i);
+});
+
+
+test("the worker heartbeat explains degraded tool health", () => {
+  const tools = ready => [{ name: "tshark", ready: true }, { name: "Zeek", ready: true }, { name: "worker", ready }];
+  assert.equal(systemHealthLabel({ healthy: false, tools: tools(null) }), "Worker status unknown");
+  assert.equal(systemHealthLabel({ healthy: false, tools: tools(false) }), "Worker heartbeat stale");
 });

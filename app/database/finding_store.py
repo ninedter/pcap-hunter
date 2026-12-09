@@ -5,10 +5,18 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from app.contracts.findings import Finding
+from app.contracts.blobs import decode_blob
+from app.contracts.findings import Finding
+from app.database.ioc_severity import apply_finding_severities
+
+
+def _matches(rule, analysis_id: str, finding: Finding) -> bool:
+    if rule["scope"] == "finding":
+        return rule["analysis_id"] == analysis_id and rule["finding_id"] == finding.id
+    return rule["entity_value"] in finding.entities.get(rule["entity_type"], []) and (
+        rule["scope"] == "entity" or rule["detector"] == finding.detector
+    )
 
 
 class FindingStore:
@@ -91,6 +99,13 @@ class FindingStore:
                     expires_at.isoformat() if expires_at else None,
                 ),
             )
+            rule = conn.execute("SELECT * FROM finding_suppressions WHERE id=?", (suppression_id,)).fetchone()
+            self._refresh_rule_iocs(conn, rule)
+            if rule["expires_at"]:
+                conn.execute(
+                    "INSERT INTO agent_state(name,value) VALUES (?,?)",
+                    (f"ioc_expiry:{suppression_id}", rule["expires_at"]),
+                )
             conn.commit()
             return {
                 "id": suppression_id,
@@ -133,24 +148,51 @@ class FindingStore:
         ).fetchall()
         result = []
         for finding in findings:
-            match = next(
-                (
-                    row
-                    for row in rows
-                    if (
-                        row["scope"] == "finding"
-                        and row["analysis_id"] == analysis_id
-                        and row["finding_id"] == finding.id
-                    )
-                    or (
-                        row["scope"] in {"entity", "detector_entity"}
-                        and row["entity_value"] in finding.entities.get(row["entity_type"], [])
-                        and (row["scope"] == "entity" or row["detector"] == finding.detector)
-                    )
-                ),
-                None,
-            )
+            match = next((rule for rule in rows if _matches(rule, analysis_id, finding)), None)
             result.append(
                 replace(finding, suppressed=bool(match), suppression_reason=match["reason"] if match else None)
             )
         return result
+
+    @staticmethod
+    def _schedule_ioc_expiries(conn: sqlite3.Connection, at: datetime) -> None:
+        """Persist pending expiries, including active rules created before IOC grading existed."""
+        conn.execute(
+            "INSERT OR IGNORE INTO agent_state(name,value) "
+            "SELECT 'ioc_expiry:' || id, expires_at FROM finding_suppressions WHERE expires_at > ?",
+            (at.isoformat(),),
+        )
+
+    def _refresh_rule_iocs(self, conn: sqlite3.Connection, rule: sqlite3.Row) -> None:
+        sql = "SELECT id, findings_json FROM analyses WHERE findings_json IS NOT NULL"
+        params = ()
+        if rule["scope"] == "finding":
+            sql += " AND id=?"
+            params = (rule["analysis_id"],)
+        for aid, blob in conn.execute(sql, params):
+            findings = [Finding.from_dict(item) for item in decode_blob("findings", blob)]
+            matched = [finding for finding in findings if _matches(rule, aid, finding)]
+            if not matched:
+                continue
+            findings = self._apply_finding_suppressions(conn, aid, findings)
+            iocs = [self._row_to_ioc(row) for row in conn.execute("SELECT * FROM iocs WHERE analysis_id=?", (aid,))]
+            changed = apply_finding_severities(iocs, findings, changed_findings=matched)
+            conn.executemany("UPDATE iocs SET severity=? WHERE id=?", [(ioc.severity.value, ioc.id) for ioc in changed])
+
+    def _refresh_expired_iocs(self, conn: sqlite3.Connection) -> None:
+        """Apply due rule expiries before serving database readers, including after a restart."""
+        due = "SELECT name FROM agent_state WHERE name GLOB 'ioc_expiry:*' AND value <= ?"
+        now = (datetime.now(UTC).isoformat(),)
+        if conn.execute(due + " LIMIT 1", now).fetchone() is None:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for (name,) in conn.execute(due, now).fetchall():
+                rule = conn.execute("SELECT * FROM finding_suppressions WHERE id=?", (name.split(":")[1],)).fetchone()
+                if rule is not None:
+                    self._refresh_rule_iocs(conn, rule)
+                conn.execute("DELETE FROM agent_state WHERE name=?", (name,))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise

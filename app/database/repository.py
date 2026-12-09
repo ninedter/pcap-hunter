@@ -65,11 +65,17 @@ class CaseRepository(CaseStore, AnalysisStore, JobStore, FindingStore):
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get database connection."""
-        return connect_sqlite(self._db_path)
+        conn = connect_sqlite(self._db_path)
+        try:
+            self._refresh_expired_iocs(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def _init_schema(self):
         """Migrate the case store before exposing it to other components."""
-        conn = self._get_conn()
+        conn = connect_sqlite(self._db_path)
         try:
             shared = os.getenv("PCAP_HUNTER_API_DB_PATH")
             migrate = (

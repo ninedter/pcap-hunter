@@ -13,7 +13,7 @@ import {
   UploadSimple,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { deriveHeaderStatus } from "../verdict.js";
+import { deriveHeaderStatus, systemHealthLabel } from "../verdict.js";
 
 export const navigation = [
   { id: "analyze", label: "Analyze", icon: UploadSimple },
@@ -91,8 +91,8 @@ export function Sidebar({ active, onChange, system, version }) {
         <div className={`system-health ${system?.healthy ? "" : "degraded"}`}>
           <span aria-hidden="true" />
           <div>
-            <strong>{system?.healthy ? "System healthy" : "Tool check needed"}</strong>
-            <small>{version ? `v${version} · ` : ""}{readyTools.join(" · ") || "worker starting"}</small>
+            <strong>{systemHealthLabel(system)}</strong>
+            <small>{version ? `v${version} · ` : ""}{readyTools.join(" · ") || "Awaiting tool checks"}</small>
           </div>
         </div>
       </div>

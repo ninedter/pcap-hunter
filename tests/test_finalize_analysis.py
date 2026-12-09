@@ -752,3 +752,126 @@ def test_saved_case_and_snapshot_agree_with_exported_zeek_hash_provenance(tmp_pa
     assert {
         row["value"]: row["context"] for (record,) in records if (row := json.loads(record))["type"] == "hash"
     } == contexts
+
+
+def test_finalized_ioc_severities_reach_saved_evidence_and_feed(tmp_path):
+    from app.api.feed import IOCFilter, query_iocs
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.services.analysis import finalize_analysis
+    from app.web.state import _evidence_rows
+
+    repo = CaseRepository(str(tmp_path / "severity.db"))
+    case_id = repo.create_case(Case(title="IOC severity"))
+    ip = "192.0.2.10"
+    digest = "ab" * 32
+    features = {
+        "artifacts": {"ips": [ip, "192.0.2.11"], "domains": ["Example.TEST."], "hashes": [digest], "ja3": ["cd" * 16]},
+        "notice_analysis": {
+            "findings": [
+                {
+                    "src": ip,
+                    "dst": "",
+                    "note": "Example::Critical",
+                    "severity": "critical",
+                    "msg": "Confirmed",
+                    "uid": "",
+                    "ts": 1.0,
+                }
+            ]
+        },
+    }
+    source = FinalizationInput(
+        case_id=case_id,
+        pcap_path="example.pcap",
+        pcap_hash="a" * 64,
+        packet_count=1,
+        features=features,
+        osint={
+            "domains": {"example.test": {"greynoise": {"classification": "malicious"}}},
+            "ips": {ip: {"greynoise": {"classification": "malicious"}}},
+        },
+        yara_results={
+            "matched": 1,
+            "results": [{"file": "sample", "sha256": digest, "matches": [{"rule": "Example"}]}],
+        },
+        dns_analysis=None,
+        tls_analysis=None,
+        beacon_records=[],
+        zeek_tables={},
+        zeek_log_paths={},
+        ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
+        carved_items=[],
+        stages_run=[],
+        warnings=[],
+        duration_seconds=1,
+        report="",
+        provenance=None,
+        rdns_map={},
+    )
+    analysis = finalize_analysis(source, repo=repo)
+    saved = repo.get_analysis(analysis.id)
+    expected = {
+        ("ip", ip): "critical",
+        ("ip", "192.0.2.11"): "medium",
+        ("domain", "Example.TEST."): "high",
+        ("hash", digest): "high",
+        ("ja3", "cd" * 16): "medium",
+    }
+    assert {(item.ioc_type.value, item.value): item.severity.value for item in saved.iocs} == expected
+    assert {(row["type"].lower(), row["value"]): row["status"].lower() for row in _evidence_rows(saved)} == expected
+    assert {
+        (row["type"], row["value"]): row["severity"] for row in query_iocs(repo, IOCFilter(case_id=case_id))
+    } == expected
+
+
+def test_finalized_ioc_feed_restores_after_benign_rule_expires(tmp_path, monkeypatch):
+    from datetime import UTC, timedelta
+
+    from app.api.feed import IOCFilter, query_iocs
+    from app.database import finding_store
+
+    # The existing finalizer helper runs the real HTTP detector.
+    ip = "192.0.2.44"
+    features = {
+        "artifacts": {"ips": [ip]},
+        "http_analysis": {
+            "basic_auth": [
+                {"src": ip, "dst": "192.0.2.45", "host": "lab.test", "uid": "uid-a", "uri": "/", "score": 0.9}
+            ]
+        },
+    }
+    analysis = _finalize(tmp_path, "expiry", [], features)
+    repo = CaseRepository(str(tmp_path / "expiry.db"))
+    finding = next(f for f in analysis.findings if f.detector == "http")
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(finding_store, "datetime", Clock)
+
+    def feed():
+        (row,) = query_iocs(repo, IOCFilter(case_id=analysis.case_id))
+        return row["severity"]
+
+    original_id = repo.get_analysis(analysis.id).iocs[0].id
+    assert feed() == "high"
+    for _ in range(2):
+        repo.mark_finding_benign(
+            analysis_id=analysis.id,
+            finding_id=finding.id,
+            scope="finding",
+            reason="Known service",
+            actor="analyst",
+            expires_at=now + timedelta(minutes=1),
+        )
+        assert feed() == "low"
+    # Restart before expiry. The feed can be the first reader afterwards.
+    repo = CaseRepository(str(tmp_path / "expiry.db"))
+    now += timedelta(minutes=2)
+    assert feed() == feed() == "high"
+    restored = repo.get_analysis(analysis.id)
+    assert restored.iocs[0].id == original_id
+    assert not next(f for f in restored.findings if f.id == finding.id).suppressed

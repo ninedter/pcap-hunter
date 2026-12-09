@@ -9,6 +9,7 @@ import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
 import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary.jsx";
 import { Notice } from "./components/Notice.jsx";
+import { clearLegacyPerspectives } from "./features/dashboard/processGraph/perspective.js";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 
 const SCREEN_LOADERS = {
@@ -44,6 +45,7 @@ function currentRoute() {
 
 export function App() {
   const workbench = useWorkbench();
+  useEffect(clearLegacyPerspectives, []);
   const [egressNoticeDismissed, setEgressNoticeDismissed] = useState(() => {
     try { return window.localStorage.getItem(EGRESS_POLICY_NOTICE_KEY) === "dismissed"; } catch { return false; }
   });

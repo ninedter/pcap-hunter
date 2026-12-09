@@ -624,3 +624,19 @@ def test_worker_loads_subscription_settings_without_a_key(client, manager, monke
     provider, base_url, api_key, model, _, _, _, auth_mode = queue_mod._load_llm_settings()
 
     assert (provider, base_url, api_key, model, auth_mode) == ("anthropic", "", "", "sonnet", "subscription")
+
+
+@pytest.mark.parametrize(
+    ("field", "placeholder"),
+    [
+        ("cfg_home_city", "[HOME LOCATION REDACTED]"),
+        ("cfg_yara_rules_dir", "[PATH 01]"),
+        ("cfg_vt_key", "[SECRET REDACTED]"),
+    ],
+)
+def test_privacy_placeholders_reject_entire_settings_update(client, manager, field, placeholder):
+    before = manager.load()
+    response = client.put("/api/ui/settings", json={field: placeholder, "cfg_osint_top_ips": 40})
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["field"] == field
+    assert manager.load() == before

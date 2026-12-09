@@ -157,6 +157,38 @@ test.describe("workbench smokes", () => {
       expect(violations.filter(({ impact }) => impact === "serious" || impact === "critical")).toEqual([]);
       await expectNoSeriousAxeViolations(page, "dashboard");
     });
+
+    await test.step("Traffic profiling, Investigate traffic, and case IOCs have no serious accessibility violations", async () => {
+      const failures = [];
+      failures.push(await scanPreparedView(page, "dashboard", "Dashboard · Traffic profiling", async () => {
+        await page.getByRole("tablist", { name: "Dashboard visualization" }).getByRole("tab", { name: "Traffic profiling", exact: true }).click();
+        await expect(page.locator(".traffic-heatmap")).toBeVisible();
+      }));
+      failures.push(await scanPreparedView(page, "investigate", "Investigate · Traffic", async () => {
+        await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Investigate", exact: true }).click();
+        await expect(page.getByRole("heading", { level: 1, name: "Investigate" })).toBeVisible();
+        await page.getByRole("tablist", { name: "Investigation workspace" }).getByRole("tab", { name: "Traffic", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "Communication replay", exact: true })).toBeVisible();
+      }));
+      const viewport = page.viewportSize();
+      try {
+        failures.push(await scanPreparedView(page, "cases", "Cases · IOCs", async () => {
+          await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Cases", exact: true }).click();
+          await expect(page.getByRole("heading", { level: 1, name: "Cases" })).toBeVisible();
+          await page.getByRole("button", { name: /Batch analysis · 2 captures/ }).click();
+          await page.getByRole("tablist", { name: "Case detail" }).getByRole("tab", { name: "IOCs", exact: true }).click();
+          await expect(page.getByRole("heading", { name: "Case IOCs", exact: true })).toBeVisible();
+          await page.setViewportSize({ width: 390, height: viewport.height });
+          const table = page.locator(".data-table");
+          await expect.poll(() => table.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+          await expect(page.getByRole("region", { name: "Case IOCs" })).toHaveAttribute("tabindex", "0");
+        }));
+      } finally {
+        await page.setViewportSize(viewport);
+      }
+      const messages = failures.filter(Boolean);
+      expect(messages, messages.join("\n\n")).toEqual([]);
+    });
   });
 });
 
@@ -186,6 +218,17 @@ async function expectSavedEvidence(page, response) {
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function scanPreparedView(page, screen, label, prepare) {
+  try {
+    await prepare();
+    await expectNoSeriousAxeViolations(page, screen);
+    return "";
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `${label}\n${message}`;
+  }
 }
 
 async function expectNoSeriousAxeViolations(page, label) {

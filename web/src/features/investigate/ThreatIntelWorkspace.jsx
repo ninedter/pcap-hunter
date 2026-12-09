@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { WhoisDialog } from "./WhoisDialog.jsx";
+import { ScrollableDataTable } from "../../components/ScrollableDataTable.jsx";
 
 function IndicatorValue({ row }) {
   return (
@@ -58,7 +59,7 @@ export function ThreatIntelWorkspace({ data, config, lookupWhois }) {
         </div>
       </div>
       <section className="panel table-panel">
-        <div className="data-table intel-table">
+        <ScrollableDataTable className="intel-table" label="IOC triage" hasRowButtons={rows.length > 0}>
           <div className="table-row table-head">
             <span>Verdict</span>
             <span>{domainView ? "Domain" : "IP address"}</span>
@@ -85,7 +86,7 @@ export function ThreatIntelWorkspace({ data, config, lookupWhois }) {
               <span>No {domainView ? "domain" : "IP"} indicators are available in the active analysis.</span>
             </div>
           )}
-        </div>
+        </ScrollableDataTable>
       </section>
       {selected && <WhoisDialog indicator={selected} lookupWhois={lookupWhois} onClose={() => setSelected(null)} />}
     </div>

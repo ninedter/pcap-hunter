@@ -5,6 +5,7 @@ import { STAGE_COVERAGE_LABELS, buildStageCoverage } from "../../progress.js";
 import { buildAttackNavigatorLayer } from "../../uiActions.js";
 import { downloadText } from "../../lib/download.js";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
+import { ScrollableDataTable } from "../../components/ScrollableDataTable.jsx";
 import { ExportCards } from "../../components/ExportCards.jsx";
 
 export function MitreWorkspace({ data, initialView = "findings" }) {
@@ -58,7 +59,7 @@ export function MitreWorkspace({ data, initialView = "findings" }) {
       <TabPanel idPrefix={tabsId} id={view}>
       {view === "findings" && (
         <section className="panel table-panel">
-          <div className="data-table mitre-table">
+          <ScrollableDataTable className="mitre-table" label="MITRE ATT&CK hypotheses" hasRowButtons={techniques.length > 0}>
             <div className="table-row table-head">
               <span>ID</span><span>Technique</span><span>Tactic</span><span>Confidence</span><span>Disposition</span>
             </div>
@@ -86,7 +87,7 @@ export function MitreWorkspace({ data, initialView = "findings" }) {
                 <span>No ATT&CK hypotheses were produced for this analysis.</span>
               </div>
             )}
-          </div>
+          </ScrollableDataTable>
           {selectedTechnique && (
             <div className="technique-detail" role="region" aria-live="polite">
               <div className="technique-detail-head">

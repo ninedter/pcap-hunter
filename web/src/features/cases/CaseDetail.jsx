@@ -3,6 +3,7 @@ import { useId, useState } from "react";
 import { ArrowLeft, File, WarningCircle } from "@phosphor-icons/react";
 import { isPrivacyMode } from "../../privacy.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
+import { ScrollableDataTable } from "../../components/ScrollableDataTable.jsx";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Notice } from "../../components/Notice.jsx";
 
@@ -133,7 +134,7 @@ export function CaseDetail({ item, workbench, onBack }) {
               <p>{caseEvidence.length ? "Evidence from the active analysis." : "Open the active case to view its in-memory evidence inventory."}</p>
             </div>
           </div>
-          <div className="data-table">
+          <ScrollableDataTable label="Case IOCs">
             <div className="table-row table-head">
               <span>Value</span><span>Type</span><span>Context</span><span>Severity</span><span>Analysis</span>
             </div>
@@ -146,7 +147,7 @@ export function CaseDetail({ item, workbench, onBack }) {
                 <span>{entry.source}</span>
               </div>
             ))}
-          </div>
+          </ScrollableDataTable>
         </section>
       )}
       </TabPanel>

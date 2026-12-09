@@ -153,10 +153,12 @@ export function FamiliarVisualizations({ data, focusTarget = "", activeCase = nu
             </div>
             <div className="heatmap-wrap dashboard-view-target" id="traffic-heatmap" tabIndex={-1}>
               <div className="chart-heading roomy">
-                <strong>Traffic timeline heatmap · top destination IPs</strong>
-                <span>Brighter cells indicate more packets in that minute.</span>
+                <strong id={`${tabsId}-heatmap-title`}>Traffic timeline heatmap · sampled packet activity</strong>
+                <span id={`${tabsId}-heatmap-description`}>{profileHeat.length
+                  ? "Brighter cells indicate more sampled packets in that interval."
+                  : "No packet samples are available."}</span>
               </div>
-              <div className="traffic-heatmap" aria-label="Traffic timeline heatmap">
+              <div className="traffic-heatmap" role="img" aria-labelledby={`${tabsId}-heatmap-title`} aria-describedby={`${tabsId}-heatmap-description`}>
                 {profileHeat.map((value, index) => <span key={index} data-level={value} />)}
               </div>
               <div className="heatmap-axis"><span>Start</span><span>25%</span><span>50%</span><span>75%</span><span>End</span></div>

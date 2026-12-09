@@ -48,9 +48,9 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
   };
 
   const shortcuts = [
-    /** @type {const} */ (["Cross-file correlation", "Review shared indicators across captures", ShareNetwork, "evidence"]),
-    /** @type {const} */ (["Beacon candidates", `${data.beacons || 0} candidate${data.beacons === 1 ? "" : "s"} detected`, Pulse, "mitre"]),
-    /** @type {const} */ (["Flow anomalies", "Inspect exact packets, ports, and timestamps", Waveform, "raw"]),
+    /** @type {const} */ (["Cross-file correlation", "Review shared indicators across captures", ShareNetwork, "evidence", "Evidence"]),
+    /** @type {const} */ (["Beacon candidates", `${data.beacons || 0} candidate${data.beacons === 1 ? "" : "s"} detected`, Pulse, "mitre", "MITRE ATT&CK"]),
+    /** @type {const} */ (["Flow anomalies", "Inspect exact packets, ports, and timestamps", Waveform, "raw", "Raw data"]),
   ];
 
   const selectProtocol = (value) => {
@@ -176,6 +176,7 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
       />
       <EndpointRanking
         endpoints={scopedReplay.endpoint_ranking}
+        actionLabel="filter replay by this IP"
         onOpen={(nextIp) => {
           setIpQuery(nextIp);
           setProtocol("All");
@@ -187,17 +188,16 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
         description="Known returned-event lengths across the current replay sample; events without sampled lengths are excluded."
       />
       <div className="three-card-grid">
-        {shortcuts.map(([title, copy, Icon, target]) => (
+        {shortcuts.map(([title, copy, Icon, target, targetLabel]) => (
           <button
             type="button"
             className="mini-card"
             key={title}
             onClick={() => onChangeTab(target)}
-            aria-label={`${title}: open ${target === "mitre" ? "MITRE ATT&CK" : target}`}
           >
-            <Icon size={24} weight="duotone" />
-            <div><h3>{title}</h3><p>{copy}</p></div>
-            <ArrowRight size={18} />
+            <Icon size={24} weight="duotone" aria-hidden="true" />
+            <div><h3>{title}<span className="visually-hidden">.</span></h3><p>{copy} <span className="visually-hidden">— open {targetLabel}</span></p></div>
+            <ArrowRight size={18} aria-hidden="true" />
           </button>
         ))}
       </div>

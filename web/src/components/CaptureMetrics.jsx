@@ -68,7 +68,7 @@ export function CaptureMetricCards({ summary = {}, fallback = {}, replayScope = 
   );
 }
 
-export function EndpointRanking({ endpoints = [], onOpen, description = "Combined bytes as source and destination. Open an IP in Traffic to inspect matching replay events." }) {
+export function EndpointRanking({ endpoints = [], onOpen, actionLabel, description }) {
   const largest = Math.max(0, ...endpoints.map((row) => Number(row.bytes) || 0));
   const rankedEndpoints = endpoints.slice(0, 10);
   return (
@@ -88,11 +88,12 @@ export function EndpointRanking({ endpoints = [], onOpen, description = "Combine
             const flows = Number(row.flow_count) || 0;
             const width = largest ? Math.max(2, bytes / largest * 100) : 0;
             return (
-              <button type="button" key={row.ip} onClick={() => onOpen(row.ip)} aria-label={`Open ${row.ip} in Investigate Traffic`}>
-                <span className="endpoint-ip">{row.ip}</span>
-                <span className="endpoint-bytes">{formatTrafficBytes(bytes)}</span>
+              <button type="button" key={row.ip} onClick={() => onOpen(row.ip)}>
+                <span className="endpoint-ip">{row.ip}<span className="visually-hidden">,</span></span>{" "}
+                <span className="endpoint-bytes">{formatTrafficBytes(bytes)}<span className="visually-hidden">,</span></span>{" "}
                 <span className="endpoint-meter" aria-hidden="true"><i style={{ width: `${width}%` }} /></span>
-                <small>{packets.toLocaleString()} packet{packets === 1 ? "" : "s"} · {flows.toLocaleString()} flow{flows === 1 ? "" : "s"}</small>
+                <small>{packets.toLocaleString()} packet{packets === 1 ? "" : "s"}<span className="visually-hidden">,</span> <span aria-hidden="true">·</span> {flows.toLocaleString()} flow{flows === 1 ? "" : "s"}</small>{" "}
+                <span className="visually-hidden">— {actionLabel}</span>
               </button>
             );
           })}

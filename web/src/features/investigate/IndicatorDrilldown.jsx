@@ -121,7 +121,7 @@ export function IndicatorDrilldown({ analysisId, indicator, dashboard, lookupWho
     if (context.dns.queried) facts.push(["DNS queries", Number(context.dns.queried.count || 0).toLocaleString(), "Among the most-queried names"]);
     if (context.dns.dga) facts.push(["DGA score", Number(context.dns.dga.score || 0).toFixed(2), context.dns.dga.is_dga ? "Flagged as algorithmically generated" : String(context.dns.dga.reason || "Not flagged")]);
   }
-  facts.push(["Threat intel", context.osint ? titleCase(context.osint.verdict) || "Observed" : "No enrichment saved", context.osint ? [context.osint.organization, context.osint.score ? `score ${context.osint.score}` : ""].filter(Boolean).join(" · ") : "OSINT may be off under the current network policy"]);
+  facts.push(["Threat intel", context.osint ? titleCase(context.osint.verdict) || "Observed" : "No enrichment saved", context.osint ? [context.osint.organization, context.osint.score != null ? `score ${context.osint.score}` : ""].filter(Boolean).join(" · ") : "OSINT may be off under the current network policy"]);
   if (evidenceContext) facts.push(["Evidence context", evidenceContext, severity ? `${severity} severity` : ""]);
 
   return (

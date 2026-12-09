@@ -68,6 +68,16 @@ class CaseRepository(CaseStore, AnalysisStore, JobStore, FindingStore):
         conn = connect_sqlite(self._db_path)
         try:
             self._refresh_expired_iocs(conn)
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            if "locked" in str(exc) or "busy" in str(exc):
+                # Another connection holds the write lock; it or a later reader applies the expiry.
+                logger.debug("IOC expiry refresh deferred: database busy. Serving the last committed grades.")
+            else:
+                logger.warning("IOC expiry refresh deferred. Serving the last committed grades.", exc_info=True)
+        except Exception:
+            conn.rollback()
+            logger.warning("IOC expiry refresh deferred. Serving the last committed grades.", exc_info=True)
         except BaseException:
             conn.close()
             raise

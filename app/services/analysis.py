@@ -230,16 +230,10 @@ def update_analysis_report(
     Returns:
         The updated analysis object.
     """
-    if narrative:
-        analysis.report = narrative
-    artifacts = dict(analysis.session_artifacts or {})
-    # Capture stages/warnings are part of the immutable evidence snapshot.
-    # Report-only work is tracked separately so re-saving the narrative cannot
-    # change the capture coverage or mint a replacement snapshot.
-    artifacts["report_stages"] = list(stages)
-    artifacts["report_warnings"] = list(warnings)
+    artifacts: dict[str, object] = {"report_stages": list(stages), "report_warnings": list(warnings)}
+    if analysis.session_artifacts and "report_egress" in analysis.session_artifacts:
+        artifacts["report_egress"] = analysis.session_artifacts["report_egress"]
     if cited_report is not None:
         artifacts["llm_report"] = cited_report.model_dump(mode="json")
-    analysis.session_artifacts = artifacts
-    repo.save_analysis(analysis)
+    repo.save_analysis_report(analysis, narrative, artifacts)
     return analysis

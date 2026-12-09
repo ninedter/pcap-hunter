@@ -287,8 +287,11 @@ def test_saved_exfil_scores_ignore_legacy_upload_approval(tmp_path, monkeypatch)
     assert len(_asymmetry(mid_size_theft, theft)) == 1
 
 
-def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
+@pytest.mark.parametrize("reload_for_report", [False, True])
+def test_report_update_preserves_saved_findings_and_snapshot(tmp_path, reload_for_report):
+    from app.agents.evidence import EvidenceService
     from app.contracts.analysis import FinalizationInput, Ja3Evidence
+    from app.contracts.llm import ModelCitedReport, ModelClaim, resolve_claims
     from app.services.analysis import finalize_analysis, update_analysis_report
 
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
@@ -298,12 +301,14 @@ def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
         pcap_path="capture.pcap",
         pcap_hash="b" * 64,
         packet_count=0,
-        features={"flows": [], "artifacts": {"ips": [], "domains": []}},
+        features={"flows": [], "artifacts": {"ips": ["10.0.0.5", "93.184.216.34"]}},
         osint={},
         yara_results=None,
         dns_analysis=None,
         tls_analysis=None,
-        beacon_records=[],
+        beacon_records=[
+            {"src": "10.0.0.5", "dst": "93.184.216.34", "dport": 443, "score": 0.8, "first_ts": 1, "last_ts": 2}
+        ],
         zeek_tables={},
         zeek_log_paths={},
         ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
@@ -322,13 +327,43 @@ def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
             row[0]
             for row in conn.execute("SELECT snapshot_id FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,))
         ]
+    evidence = EvidenceService(repo)
+    page = evidence.query(analysis, "llm-report", value="93.184.216.34")
+    record = next(r for r in page["items"] if r["type"] == "ip")
+    cited = resolve_claims(
+        ModelCitedReport(
+            summary="Beacon",
+            claims=[
+                ModelClaim(
+                    statement="Observed the beacon destination.",
+                    severity="high",
+                    confidence="high",
+                    evidence_ids=[record["id"]],
+                    techniques=[],
+                )
+            ],
+        ),
+        [record],
+        page["snapshot_id"],
+    )
+    repo.mark_finding_benign(
+        analysis_id=analysis.id,
+        finding_id=next(f.id for f in analysis.findings if f.detector == "beacon"),
+        scope="finding",
+        reason="Approved traffic",
+        actor="analyst",
+    )
+    target = repo.get_analysis(analysis.id) if reload_for_report else analysis
+    before_iocs = [(i.id, i.value, i.severity) for i in repo.get_analysis(analysis.id).iocs]
+    target.capture_metrics["report_egress"] = {"policy": "offline"}
+    target.session_artifacts["report_egress"] = {"policy": "offline"}
     updated = update_analysis_report(
-        original, narrative="rewritten", stages=["pcap_count", "llm"], warnings=[], repo=repo
+        target, narrative=cited.summary, stages=["pcap_count", "llm"], warnings=[], cited_report=cited, repo=repo
     )
     reopened = repo.get_analysis(analysis.id)
 
     assert updated.id == original.id == reopened.id
-    assert reopened.report == "rewritten"
+    assert reopened.report == cited.summary
     assert reopened.report_updated_at is not None
     assert reopened.analyzed_at == original.analyzed_at
     assert reopened.features == original.features
@@ -340,7 +375,20 @@ def test_report_update_preserves_saved_findings_and_snapshot(tmp_path):
             row[0]
             for row in conn.execute("SELECT snapshot_id FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,))
         ]
-    assert after_snapshots == before_snapshots
+    assert after_snapshots == before_snapshots == [page["snapshot_id"]]
+    saved_citation = reopened.session_artifacts["llm_report"]
+    assert evidence.manifest(reopened)["snapshot_id"] == saved_citation["snapshot_id"] == page["snapshot_id"]
+    assert (
+        evidence.record(reopened, saved_citation["claims"][0]["evidence_ids"][0], saved_citation["snapshot_id"])
+        == record
+    )
+    assert [(i.id, i.value, i.severity) for i in reopened.iocs] == before_iocs
+    assert reopened.session_artifacts["report_stages"] == ["pcap_count", "llm"]
+    assert (
+        reopened.capture_metrics["report_egress"]
+        == reopened.session_artifacts["report_egress"]
+        == {"policy": "offline"}
+    )
 
 
 def test_finalizer_persists_warning_for_unavailable_ja3(tmp_path):
@@ -762,7 +810,7 @@ def test_finalized_ioc_severities_reach_saved_evidence_and_feed(tmp_path):
 
     repo = CaseRepository(str(tmp_path / "severity.db"))
     case_id = repo.create_case(Case(title="IOC severity"))
-    ip = "192.0.2.10"
+    ip = "93.184.216.34"
     digest = "ab" * 32
     features = {
         "artifacts": {"ips": [ip, "192.0.2.11"], "domains": ["Example.TEST."], "hashes": [digest], "ja3": ["cd" * 16]},
@@ -831,7 +879,7 @@ def test_finalized_ioc_feed_restores_after_benign_rule_expires(tmp_path, monkeyp
     from app.database import finding_store
 
     # The existing finalizer helper runs the real HTTP detector.
-    ip = "192.0.2.44"
+    ip = "93.184.216.44"
     features = {
         "artifacts": {"ips": [ip]},
         "http_analysis": {

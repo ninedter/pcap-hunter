@@ -93,6 +93,7 @@ export function deriveFindingsVerdict({ loading = false, loaded = true, error = 
     body = signals.length
       ? `Below the elevated threshold, but recorded: ${signals.join(", ")}.`
       : findings == null ? "No high-severity indicators, YARA matches, beacon candidates, or certificate issues were recorded by the stages that ran." : "No active detector findings of medium or higher severity.";
+    if (findings == null) body += " See Threat intel for saved provider verdicts.";
   }
 
   return {

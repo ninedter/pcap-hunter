@@ -2415,7 +2415,7 @@ SQLite retains queued jobs across restarts. The jobs service claims available wo
 - A 60-second sweep handles legacy running jobs without a lease. It marks a job failed with `interrupted_restart` after two consecutive sweeps observe the same stale heartbeat.
 - A failed worker process can cause in-flight jobs in the live pool to fail with `worker_crashed`. The service rebuilds a broken pool for later dispatches.
 
-Agent-submitted captures run through the separate offline launcher, which owns their recovery. See [Agent usage and setup](AGENT_USAGE.md).
+Agent-submitted captures run through the separate offline launcher, which owns their recovery. The broker drops invalid evidence rows and records their count in `parser_invalid_rows_dropped:N`. An invalid result envelope or isolation receipt fails the job with `worker_result_invalid`. A database constraint failure or exhausted persistence retries produce `evidence_persistence_failed`. Case evidence retains carve digests and omits disposable worker paths. See [Agent usage and setup](AGENT_USAGE.md).
 
 ### Garbage Collection
 

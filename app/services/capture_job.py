@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import logging
 import os
@@ -13,6 +15,7 @@ import signal
 import stat
 import tempfile
 import time
+import zlib
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
@@ -24,6 +27,7 @@ from app import config as C
 from app.contracts.analysis import CaptureInput, Ja3Evidence
 from app.contracts.blobs import encode_blob
 from app.contracts.perf import perf_block
+from app.pipeline.carve import WRAPPED_CARVE_HEADER
 from app.pipeline.ja3 import derive_ja3_evidence
 from app.pipeline.progress import WARNING_JOB_DEADLINE, CallbackProgress, JobDeadline, Progress
 from app.pipeline.runner import (
@@ -44,6 +48,8 @@ from app.services.capture_transfer import (
     TransferLimits,
     decode_checkpoint,
     publish,
+    restore_yara_paths,
+    valid_packet_count,
     warn_dropped_rows,
 )
 from app.services.job_container import (
@@ -220,7 +226,8 @@ def _restore_carves(items: list[dict], output: Path, paths: DataPaths) -> list[d
     paths.carved.mkdir(parents=True, exist_ok=True)
     restored = {}
     missing = set()
-    total = 0
+    stored_left = C.CARVE_MAX_TOTAL_BYTES + 16 * 1024**2
+    decoded_left = C.CARVE_MAX_TOTAL_BYTES
     with tempfile.TemporaryDirectory(prefix=".collect-", dir=paths.carved) as temporary:
         staged = Path(temporary)
         destination = paths.carved / ("container_" + uuid4().hex)
@@ -230,17 +237,36 @@ def _restore_carves(items: list[dict], output: Path, paths: DataPaths) -> list[d
                 continue
             name = digest + ".carved.gz"
             try:
-                raw = read_job_result(output / name, C.CARVE_MAX_FILE_BYTES + 1024**2)
-            except (ValueError, OSError):
-                raw = None
-            if raw is None or total + len(raw) > C.CARVE_MAX_TOTAL_BYTES + 16 * 1024**2:
+                raw = read_job_result(output / name, min(C.CARVE_MAX_FILE_BYTES + 1024**2, stored_left))
+                if raw is None:
+                    raise ValueError("Missing carved artifact")
+                stored_left -= len(raw)
+                if not raw.startswith(WRAPPED_CARVE_HEADER + b"\x1f\x8b"):
+                    raise ValueError("Invalid carved artifact wrapper")
+                source = io.BytesIO(raw)
+                source.seek(len(WRAPPED_CARVE_HEADER))
+                sha256 = hashlib.sha256()
+                size = 0
+                with gzip.GzipFile(fileobj=source, mode="rb") as wrapped:
+                    while True:
+                        limit = min(C.CARVE_MAX_FILE_BYTES - size, decoded_left)
+                        chunk = wrapped.read1(min(64 * 1024, limit + 1))
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        decoded_left = max(0, decoded_left - len(chunk))
+                        if len(chunk) > limit:
+                            raise ValueError("Decoded carve exceeds the byte budget")
+                        sha256.update(chunk)
+                if sha256.hexdigest() != digest:
+                    raise ValueError("Carved artifact digest mismatch")
+            except (ValueError, OSError, EOFError, zlib.error):
                 missing.add(digest)
                 continue
             file = staged / name
             file.write_bytes(raw)
             file.chmod(0o400)
             restored[digest] = str(destination / name)
-            total += len(raw)
         if restored:
             staged.rename(destination)
     return [dict(item, path=restored[item["sha256"]]) for item in items if item["sha256"] in restored]
@@ -280,17 +306,6 @@ def _stage_rules(source: Path, destination: Path, *, required: bool = False) -> 
     return complete, fingerprint
 
 
-def _restore_yara_paths(yara: dict | None, items: list[dict]) -> dict | None:
-    if yara is None:
-        return None
-    paths = {item["sha256"]: item["path"] for item in items}
-    for row in yara["results"]:
-        row["file_path"] = paths.get(row.get("file_hash"), "")
-        for match in row["matches"]:
-            match["file_path"] = paths.get(match.get("file_hash"), "")
-    return yara
-
-
 def _collect_parser_result(files, limits: TransferLimits = DEFAULT_LIMITS):
     def decode(name, limit, retained_bytes=0):
         source = files.get(name)
@@ -302,7 +317,7 @@ def _collect_parser_result(files, limits: TransferLimits = DEFAULT_LIMITS):
                 raise ValueError("Isolated parser result exceeds its byte budget")
             if name == "packet-count.json":
                 value = json.loads(raw)
-                if type(value) is not int or not 0 <= value < 2**64:
+                if not valid_packet_count(value):
                     raise ValueError("Invalid packet count checkpoint")
                 return value, len(raw), 0
             value, heap = decode_checkpoint(raw, limits=limits, retained_bytes=retained_bytes)
@@ -490,7 +505,7 @@ def run_capture_job(
         result.carved_items = restored
         if not progress_reader.reported:
             phase.done("Offline parsing complete")
-        return result, ja3, _restore_yara_paths(yara, result.carved_items)
+        return result, ja3, restore_yara_paths(yara, result.carved_items)
 
 
 def _publish_result(

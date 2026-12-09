@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -287,6 +289,270 @@ def success(root, source, job_id, **extra):
     atomic_json(root / "results" / (job_id + ".json"), payload | extra)
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("packet_count", 2**63),
+        ("packet_count", -1),
+        ("packet_count", True),
+        ("packet_count", "10"),
+    ],
+)
+def test_invalid_worker_evidence_is_confined_to_one_job(broker, field, value):
+    from app.pipeline.runner import PipelineResult
+
+    repo, root, source, job = broker
+    later = Job(id=JOB_B, case_id=job.case_id, pcap_path=str(source), options_json=job.options_json, kind=job.kind)
+    repo.create_job(later)
+    result = PipelineResult(case_id=job.case_id, packet_count=1).to_dict() | {"features": {}, field: value}
+    success(root, source, job.id, result=result)
+    success(root, source, later.id)
+    collect(repo)
+    assert repo.get_job(job.id).error_code == "worker_result_invalid"
+    assert repo.get_analysis(job.id + "_analysis") is None
+    assert repo.get_job(later.id).status == JobStatus.DONE
+    assert repo.get_analysis(later.id + "_analysis").packet_count == 1
+    assert not (root / "inbox" / job.id).exists()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("dns_analysis", {"alerts": [], "records": 1}),
+        ("zeek_tables", {"conn.log": ["incomplete row", {"uid": "Ctest"}]}),
+        (
+            "ja3",
+            {
+                "records": [{"ja3": "sample", "ja3s": ""}, {"ja3": "missing peer key"}],
+                "summary": {"total_tls_sessions": 2, "unique_ja3": 2, "malware_detected": False},
+                "coverage": "complete",
+            },
+        ),
+        ("yara_results", {"results": [{"matches": [{"rule_name": []}]}]}),
+    ],
+)
+def test_broker_preserves_evidence_after_dropping_invalid_rows(broker, field, value):
+    repo, root, source, job = broker
+    result = {"features": {}, "packet_count": 1, field: value}
+    success(root, source, job.id, result=result)
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert repo.get_job(job.id).status == JobStatus.DONE and saved.packet_count == 1
+    assert "parser_invalid_rows_dropped:1" in saved.session_artifacts["pipeline_warnings"]
+    if field == "dns_analysis":
+        assert saved.dns_analysis["records"] == 1 and "alerts" not in saved.dns_analysis
+    elif field == "zeek_tables":
+        assert saved.session_artifacts["zeek_tables"]["conn.log"] == [{"uid": "Ctest"}]
+    elif field == "ja3":
+        assert saved.session_artifacts["ja3_records"] == [{"ja3": "sample", "ja3s": ""}]
+        assert saved.session_artifacts["ja3_coverage"] == "unavailable"
+        assert saved.session_artifacts["ja3_analysis"] == {}
+    else:
+        assert saved.yara_results["results"][0]["matches"] == []
+
+
+@pytest.mark.parametrize("section", ["dns_analysis", "http_analysis"])
+def test_broker_applies_production_text_limit_to_individual_worker_rows(broker, section):
+    repo, root, source, job = broker
+    if section == "dns_analysis":
+        key, field, row = "top_queried", "domain", {"count": 1}
+    else:
+        key, field = "suspicious_user_agents", "host"
+        row = {"src": "192.0.2.1", "dst": "192.0.2.2", "user_agent": "curl/8.4.0"}
+    within_limit = row | {field: "a" * 256}
+    beyond_limit = row | {field: "a" * 257}
+    success(
+        root, source, job.id, result={"packet_count": 1, "features": {}, section: {key: [within_limit, beyond_limit]}}
+    )
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert repo.get_job(job.id).status == JobStatus.DONE and saved.packet_count == 1
+    evidence = saved.dns_analysis if section == "dns_analysis" else saved.features[section]
+    assert evidence[key] == [within_limit]
+    assert "parser_invalid_rows_dropped:1" in saved.session_artifacts["pipeline_warnings"]
+
+
+def test_broker_recomputes_mapping_without_trusting_worker_claims(broker):
+    repo, root, source, job = broker
+    success(root, source, job.id, result={"features": {}, "attack_mapping": 1, "mitre_techniques": {"x": 1}})
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert saved is not None and isinstance(saved.attack_mapping, dict)
+    assert not any(w.startswith("parser_invalid_rows_dropped:") for w in saved.session_artifacts["pipeline_warnings"])
+
+
+@pytest.mark.parametrize("optional", [{}, {"dns_analysis": None, "tls_analysis": None, "duration_seconds": None}])
+def test_legacy_worker_feature_evidence_is_validated_and_preserved(broker, optional):
+    repo, root, source, job = broker
+    http = {"alerts": {"basic_auth": 1}}
+    success(root, source, job.id, result={"features": {"http_analysis": http}, **optional})
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert saved.features["http_analysis"] == http
+    assert saved.dns_analysis is None and saved.tls_analysis is None
+    assert saved.session_artifacts["duration_seconds"] is None
+
+
+@pytest.mark.skipif(not (shutil.which("zeek") and shutil.which("tshark")), reason="requires Zeek and TShark")
+@pytest.mark.parametrize(
+    "capture,section",
+    [("e2e_small.pcap", None), ("worker-dns.pcap", "dns_analysis"), ("worker-http.pcap", "http_analysis")],
+)
+def test_real_worker_result_reaches_saved_evidence(broker, monkeypatch, capture, section):
+    from types import SimpleNamespace
+
+    from app.agents import worker
+
+    repo, root, source, job = broker
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(root / "work"))
+
+    monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: SimpleNamespace(load_saved=dict))
+    fixture = Path(__file__).parent / "fixtures" / capture
+    for destination in (source, root / "inbox" / job.id / "capture.pcap"):
+        shutil.copyfile(fixture, destination)
+    worker.process(job.id)
+    isolation(root, job.id)
+    output = json.loads((root / "results" / (job.id + ".json")).read_bytes())["result"]
+    assert output["packet_count"] and output["features"]["flows"]
+    if section:
+        # Keep a small fixture while exercising the same per-row drop path as a large capture.
+        key, cap = (
+            ("top_queried", "MAX_TOP_QUERIED")
+            if section == "dns_analysis"
+            else ("suspicious_user_agents", "MAX_HTTP_FINDINGS")
+        )
+        rows = output[section][key]
+        assert len(rows) >= 2
+        monkeypatch.setattr("app.services.capture_schema." + cap, len(rows) - 1)
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert repo.get_job(job.id).status == JobStatus.DONE and saved is not None
+    assert saved.packet_count == output["packet_count"]
+    assert saved.features["flows"] == output["features"]["flows"]
+    assert saved.session_artifacts["zeek_tables"] == output["zeek_tables"]
+    assert saved.session_artifacts["ja3_records"] == output["ja3"]["records"]
+    if section:
+        preserved = saved.dns_analysis if section == "dns_analysis" else saved.features["http_analysis"]
+        assert preserved[key] == rows[:-1]
+        assert "parser_invalid_rows_dropped:1" in saved.session_artifacts["pipeline_warnings"]
+
+
+def test_broker_keeps_carve_and_yara_metadata_without_worker_paths(broker):
+    from app.pipeline.carve import CarveAccumulator
+    from app.pipeline.runner import PipelineResult
+    from app.pipeline.yara_scan import YARAMatch, YARAScanResult
+
+    repo, root, source, job = broker
+    carver = CarveAccumulator(str(root))
+    carver.consume_line("1.25\t0\ttext/plain\t3\t616263\n")
+    carve = carver.results[0]
+    match = YARAMatch("fixture", [], {}, [], carve["path"], carve["sha256"])
+    row = YARAScanResult(carve["path"], carve["sha256"], 3, matches=[match]).to_dict()
+    yara = {"scanned": 1, "matched": 1, "results": [row]}
+    result = PipelineResult(packet_count=1).to_dict() | {"features": {}, "carved_items": [carve], "yara_results": yara}
+    success(root, source, job.id, result=result)
+    collect(repo)
+    saved = repo.get_analysis(job.id + "_analysis")
+    assert saved.session_artifacts["carved"] == [{k: v for k, v in carve.items() if k != "path"}]
+    assert saved.yara_results["results"][0]["file_path"] == ""
+    assert saved.yara_results["results"][0]["matches"][0]["file_path"] == ""
+    assert saved.yara_results["scanned"] == yara["scanned"]
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (sqlite3.IntegrityError("constraint"), "evidence_persistence_failed"),
+        (IndexError("stage"), "worker_result_invalid"),
+    ],
+)
+def test_broker_finishes_later_result_after_one_fails(broker, monkeypatch, error, reason):
+    repo, root, source, job = broker
+    later = Job(id=JOB_B, case_id=job.case_id, pcap_path=str(source), options_json=job.options_json, kind=job.kind)
+    repo.create_job(later)
+    for pending in (job, later):
+        success(root, source, pending.id)
+    save = repo.save_analysis
+    order = []
+
+    def save_one(analysis):
+        order.append(analysis.id)
+        if analysis.id == job.id + "_analysis":
+            raise error
+        return save(analysis)
+
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda path, pattern: iter(sorted(glob(path, pattern))))
+    monkeypatch.setattr(repo, "save_analysis", save_one)
+    collect(repo)
+    assert order == [job.id + "_analysis", later.id + "_analysis"]
+    assert repo.get_job(job.id).error_code == reason
+    assert not (root / "inbox" / job.id).exists()
+    assert repo.get_job(later.id).status == JobStatus.DONE
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_broker_bounds_retries_and_skips_result_reads_during_backoff(broker, monkeypatch, recovers):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    save = repo.save_analysis
+    read = spool.read_output
+    reads = []
+
+    def read_counted(name, maximum):
+        if name == job.id + ".json":
+            reads.append(name)
+        return read(name, maximum)
+
+    def locked(analysis):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(spool, "read_output", read_counted)
+    monkeypatch.setattr(repo, "save_analysis", locked)
+    now = time.time()
+    collect(repo, now)
+    collect(repo, now + 2)
+    assert len(reads) == 1
+    assert (root / "inbox" / job.id).exists()
+    if recovers:
+        monkeypatch.setattr(repo, "save_analysis", save)
+    for offset in (30, 60, 90, 120):
+        collect(repo, now + offset)
+    if recovers:
+        assert repo.get_job(job.id).status == JobStatus.DONE and len(reads) == 2
+    else:
+        assert repo.get_job(job.id).error_code == "evidence_persistence_failed" and len(reads) == 3
+    assert not (root / "inbox" / job.id).exists()
+
+
+def test_broker_retries_only_the_terminal_write_after_sqlite_budget_is_spent(broker, monkeypatch):
+    repo, root, source, job = broker
+    success(root, source, job.id)
+    now = time.time()
+    close = spool.fail_active
+    reads = []
+    read = spool.read_output
+
+    def track(name, maximum):
+        if name == job.id + ".json":
+            reads.append(name)
+        return read(name, maximum)
+
+    def unavailable(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(spool, "read_output", track)
+    monkeypatch.setattr(repo, "save_analysis", unavailable)
+    monkeypatch.setattr(spool, "fail_active", unavailable)
+    for offset in (0, 30, 60, 90):
+        collect(repo, now + offset)
+    assert repo.get_job(job.id).status in spool.ACTIVE and len(reads) == 3
+    monkeypatch.setattr(spool, "fail_active", close)
+    collect(repo, now + 120)
+    assert repo.get_job(job.id).error_code == "evidence_persistence_failed" and len(reads) == 3
+    assert not (root / "inbox" / job.id).exists()
+
+
 def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
     from app.pipeline.ja3 import derive_ja3_evidence
 
@@ -318,7 +584,7 @@ def test_broker_persists_complete_ja3_rows_from_isolated_worker(broker):
                 "packet_count": 1,
                 "features": {"flows": [], "artifacts": {"ips": ["8.8.8.8"], "ja3": [ja3_record["ja3"]]}},
                 "beacon_df_records": [
-                    {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": 443, "score": 0.9, "cv": 0.1, "pkts": 20}
+                    {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": "443", "score": 0.9, "cv": 0.1, "pkts": 20}
                 ],
                 "ja3": {"records": evidence.records, "summary": evidence.summary, "coverage": evidence.coverage},
             },

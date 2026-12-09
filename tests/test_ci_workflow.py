@@ -137,7 +137,13 @@ def test_quick_job_covers_lint_locks_workflows_docs_and_frontend() -> None:
     assert {"npm ci", "npm run build", "npm run test:ui", "npm run test:unit", "npm run typecheck:ui"} <= set(
         _executable_lines(frontend["run"])
     )
-    assert "--require-hashes" in run_text
+    typecheck = next(step for step in quick["steps"] if step.get("name") == "Pipeline and API type check")
+    commands = _executable_lines(typecheck["run"])
+    assert any("--require-hashes" in line and "mypy.lock" in line and "pip install" in line for line in commands)
+    assert any("requirements-test.lock" in line and "mypy.lock" in line for line in commands)
+    assert '"$RUNNER_TEMP/mypy-venv/bin/mypy" --python-executable "$python" app/pipeline app/api' in commands
+    assert "grep -q '^mypy==' \"$RUNNER_TEMP/mypy.lock\"" in commands
+    assert "tool run" not in typecheck["run"]
 
     # Node setup caches npm packages keyed to web/package-lock.json.
     node_step = next(
@@ -732,7 +738,15 @@ def test_dockerfile_native_package_installs_are_bound_to_the_toolchain_snapshot(
     ]
     assert apk_runs, "Dockerfile should install Wolfi packages"
     for run in apk_runs:
-        assert "WOLFI_TOOLCHAIN_ID" in run, f"apk install is not bound to the toolchain snapshot: {run[:160]}"
+        before, _, after = run.rpartition(" add ")
+        assert 'verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"' in before
+        assert 'verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"' in after
+
+    # The native compiler image and the shipped runtime each print their actual package versions.
+    for target in ("native-base", "runtime"):
+        stage = dockerfile.split(f" AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
+        run = next(line for line in _logical_dockerfile_lines(stage) if "apk add --no-cache" in line)
+        assert run.rindex("apk list --installed") > run.rindex("verify_wolfi_toolchain.sh")
 
 
 def test_native_builds_import_only_toolchain_scoped_caches() -> None:

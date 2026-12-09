@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import socket
 import stat
 import sys
@@ -235,6 +236,21 @@ def test_ensure_token_creates_private_file(tmp_path: Path):
     assert subscription_bridge.ensure_token(path) == token
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory fsync")
+def test_bridge_token_syncs_file_then_published_directory(tmp_path, monkeypatch):
+    path = tmp_path / "token"
+    synced = []
+    fsync = os.fsync
+
+    def observe(fd):
+        synced.append((stat.S_ISDIR(os.fstat(fd).st_mode), path.exists()))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", observe)
+    assert subscription_bridge.ensure_token(path) == path.read_text().strip()
+    assert synced == [(False, False), (True, True)]
+
+
 def test_bridge_imports_stdlib_only():
     tree = ast.parse(Path(subscription_bridge.__file__).read_text())
     allowed = set(sys.stdlib_module_names) | {"__future__"}
@@ -266,3 +282,30 @@ def test_deeply_nested_json_is_400(server):
         status, body = _call(server, "/v1/generate", method="POST", body=b"[" * 200_000)
     assert status == 400 and body["error"] == "invalid_request"
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("empty_file", [True, False])
+def test_concurrent_bridge_initializers_share_published_token(tmp_path, monkeypatch, empty_file):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "token"
+    if empty_file:
+        path.touch()
+    first = threading.Event()
+    second = threading.Event()
+    generate = subscription_bridge.secrets.token_urlsafe
+
+    def slow_generation(size):
+        if first.is_set():
+            second.set()
+        first.set()
+        second.wait(timeout=1)
+        return generate(size)
+
+    monkeypatch.setattr(subscription_bridge.secrets, "token_urlsafe", slow_generation)
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(subscription_bridge.ensure_token, path)
+        assert first.wait(timeout=5)
+        b = pool.submit(subscription_bridge.ensure_token, path)
+        assert a.result() == b.result() == path.read_text().strip()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600

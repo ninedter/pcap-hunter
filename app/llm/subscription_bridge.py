@@ -14,6 +14,7 @@ STDLIB ONLY: runs under a bare system ``python3`` with just the repo on ``PYTHON
 from __future__ import annotations
 
 import argparse
+import errno
 import hmac
 import json
 import logging
@@ -23,6 +24,7 @@ import pathlib
 import secrets
 import stat
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,45 +41,72 @@ _GENERATE_LOCK = threading.Semaphore(1)
 _STRING_FIELDS = ("model", "system_prompt", "prompt")
 
 
-def ensure_token(path: pathlib.Path) -> str:
-    """Return the bridge token, creating a private (0600) token file when missing or empty."""
-    path = pathlib.Path(path)
+def _read_token(path: pathlib.Path) -> str | None:
     if path.is_symlink():
         raise ValueError("Bridge token path must not be a symlink")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | nofollow)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
-        fd = None
-    if fd is not None:
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise ValueError("Bridge token path must be a regular file")
-            if hasattr(os, "fchmod"):
-                os.fchmod(fh.fileno(), 0o600)
-            else:
-                os.chmod(path, 0o600)
-            existing = fh.read().strip()
-            if existing:
-                return existing
-    flags = os.O_RDWR | os.O_CREAT | nofollow
-    with os.fdopen(os.open(path, flags, 0o600), "r+", encoding="utf-8") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+        return None
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("Bridge token path must be a regular file")
         if hasattr(os, "fchmod"):
-            os.fchmod(fh.fileno(), 0o600)
+            os.fchmod(fd, 0o600)
         else:
             os.chmod(path, 0o600)
-        existing = fh.read().strip()
-        if existing:
+        return fh.read().strip() or None
+
+
+def ensure_token(path: pathlib.Path) -> str:
+    """Read the private token, publishing one complete value across concurrent first starts."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if existing := _read_token(path):
+        return existing
+    # The token inode changes on publication. Keep a stable lock beside it for all initializers.
+    lock = path.with_name(path.name + ".lock")
+    if lock.is_symlink():
+        raise ValueError("Bridge token lock must not be a symlink")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(lock, flags, 0o600), "r+b") as lease:
+        if not stat.S_ISREG(os.fstat(lease.fileno()).st_mode):
+            raise ValueError("Bridge token lock must be a regular file")
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(lease.fileno(), msvcrt.LK_LOCK, 1)
+            except OSError:
+                # A slow first initializer may have published its token while we waited.
+                if existing := _read_token(path):
+                    return existing
+                raise
+        else:
+            import fcntl
+
+            fcntl.flock(lease.fileno(), fcntl.LOCK_EX)
+        if existing := _read_token(path):
             return existing
         token = secrets.token_urlsafe(32)
-        fh.seek(0)
-        fh.truncate()
-        fh.write(token + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+        fd, pending = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+                temporary.write(token + "\n")
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(pending, path)
+            if os.name != "nt":
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                except OSError as error:
+                    if error.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        raise
+                finally:
+                    os.close(directory)
+        finally:
+            pathlib.Path(pending).unlink(missing_ok=True)
         return token
 
 

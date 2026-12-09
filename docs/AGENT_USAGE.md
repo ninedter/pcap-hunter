@@ -88,6 +88,8 @@ Progress for an agent job is **not stage-accurate**. Stage events stay inside th
 | `agent_launcher_failed` | Docker refused to create or start this job's container three times in a row. Attempts back off (5 s, doubling, at most 60 s) and other jobs are not held up meanwhile. Also reported, once and without retry, when Docker fails a job after its parser container has started. |
 | `agent_time_budget_exceeded` | The parser ran past its wall limit and the launcher stopped it. |
 | `offline_worker_failed` | Any other failure of the isolated parser run. |
+| `evidence_persistence_failed` | The database rejected the evidence or the broker exhausted three persistence attempts. Submit a new job after resolving the database error. |
+| `worker_result_invalid` | The broker could not collect the worker result, for example because its envelope or isolation receipt was invalid. For invalid nested rows, the broker saves the remaining evidence and adds `parser_invalid_rows_dropped:N` to the analysis warnings. |
 | `worker_input_unavailable` | The broker could not stage the capture for the launcher. |
 
 Failing a job releases its queue slot. The daily submission quota counts accepted submissions and is not refunded when a job fails.
@@ -117,5 +119,7 @@ New persisted snapshots carry input identity and ingest receipts, selected optio
 The ingest receipt of an agent-submitted capture (the manifest's `provenance`) is schema version `"2"`. Its top-level fields — `run_id`, `attempt_id`, `input_bytes`, `options`, `completed_at` and `isolation` — come from the broker or the trusted launcher. Everything the untrusted parser said about itself (`schema_version`, `completed_at`, `input_bytes`, `options`, `tool_versions`, `rules_sha256`, `rules_coverage`) is unverifiable and is kept only under `parser_asserted`, bounded to 16 KiB (a larger value is replaced by `{"omitted": "oversized"}`). Treat `parser_asserted` values as claims, not facts. The analysis `analyzed_at` time is stamped by the broker's clock when it collects the result; it is never taken from the parser.
 
 Runtime dependencies are locked with hashes. PDF rendering accepts only bounded embedded PNG URL resources and renders charts as inline SVG. Plotly geographic data is bundled for offline rendering. Saved credentials use a random protected key in `pcap-hunter-config-keys`, separate from `pcap-hunter-home`. Back up both with the data bind. Missing/wrong keys stop decryption rather than silently clearing saved values.
+
+Agent analyses retain carve digests and YARA findings. Paths inside the disposable worker container are removed before persistence.
 
 Compose protects saved cases from automatic expiry. Raw uploads and carved artifacts retain independent cleanup schedules. Agent parsers use separate spool and scratch storage. The workbench and Integrations API use separate parser staging volumes. [Retention configuration](API.md#retention)

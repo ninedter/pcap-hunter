@@ -492,6 +492,7 @@ STATUS_KEYS = {
 
 def _status(**overrides):
     base = {
+        "tools_disabled": True,
         "cli": "claude",
         "installed": True,
         "version": "2.1.0",
@@ -566,6 +567,14 @@ def test_status_route_ready_requires_all_three_flags(client, manager, monkeypatc
     body = client.post("/api/ui/llm/subscription-status", json={"provider": "openai"}).json()
 
     assert body["ready"] is False
+
+
+def test_status_requires_verified_tool_lockdown(client, manager, monkeypatch):
+    manager.set("cfg_egress_policy", "full")
+    monkeypatch.setattr("app.llm.subscription.status", lambda cli: _status(tools_disabled=False))
+    result = client.post("/api/ui/llm/subscription-status", json={"provider": "openai"}).json()
+    assert result["logged_in"] and result["subscription"]
+    assert result["ready"] is False
 
 
 def test_status_route_never_leaks_extra_fields(client, manager, monkeypatch):

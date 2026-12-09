@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import re
 
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import OpenAI
+
+from app.llm.client import _probe_error_message, _provider_error_summary
 
 logger = logging.getLogger(__name__)
 
@@ -329,16 +331,9 @@ class AnalysisQA:
 
             return answer
 
-        except APIConnectionError as e:
-            logger.error("API connection error in Q&A: %s", e)
-            return "Unable to connect to the LLM service. Please check your configuration."
-        except APIStatusError as e:
-            logger.error("API status error in Q&A: %s - %s", e.status_code, e.message)
-            return f"LLM service error (status {e.status_code}): {e.message}"
-        except Exception as e:
-            # Catch-all for unexpected errors (e.g., response parsing issues)
-            logger.error("Unexpected error in Q&A: %s: %s", type(e).__name__, e)
-            return f"Error processing question: {type(e).__name__}"
+        except Exception as exc:
+            logger.error("Q&A request failed: %s", _provider_error_summary(exc))
+            return _probe_error_message(exc)
 
     def get_suggested_questions(self) -> list[str]:
         """

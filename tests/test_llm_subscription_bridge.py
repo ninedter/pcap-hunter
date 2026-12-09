@@ -75,10 +75,11 @@ def test_rejects_browser_origin(server):
     run.assert_not_called()
 
 
-def test_generate_returns_text(server):
+@pytest.mark.parametrize("path", ["/v1/generate", "/v2/generate"])
+def test_generate_returns_text(server, path):
     payload = {"cli": "codex", "model": "gpt-5", "system_prompt": "sys", "prompt": "hello"}
     with patch.object(subscription_cli, "run_subscription_cli", return_value="## Executive Summary") as run:
-        status, body = _call(server, "/v1/generate", method="POST", body=payload)
+        status, body = _call(server, path, method="POST", body=payload)
     assert status == 200 and body == {"text": "## Executive Summary"}
     args, kwargs = run.call_args
     assert args == ("codex",)
@@ -126,6 +127,23 @@ def test_generate_maps_cli_errors(server):
             body={"cli": "claude", "model": "", "system_prompt": "", "prompt": "p"},
         )
     assert status == 502 and body == {"error": "not_logged_in", "message": "Run claude"}
+
+
+def test_bridge_serializes_the_installed_codex_version(server):
+    err = SubscriptionCliError("codex_tool_lockdown", "Codex unavailable.", cli_version="codex-cli 0.175.0")
+    with patch.object(subscription_cli, "run_subscription_cli", side_effect=err):
+        status, body = _call(
+            server,
+            "/v2/generate",
+            method="POST",
+            body={
+                "cli": "codex",
+                "model": "",
+                "system_prompt": "",
+                "prompt": "p",
+            },
+        )
+    assert status == 502 and body["cli_version"] == "codex-cli 0.175.0"
 
 
 def test_every_response_carries_the_identity_header(server):

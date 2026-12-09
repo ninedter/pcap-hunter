@@ -629,6 +629,31 @@ class TestAnalysisQA:
             },
         }
 
+    @pytest.mark.parametrize("kind", ["status", "connection", "unexpected"])
+    def test_provider_errors_disclose_only_metadata(self, sample_context, monkeypatch, caplog, kind):
+        import httpx
+        from openai import APIConnectionError, BadRequestError
+
+        marker = "PRIVATE_CASE_TOKEN"
+        request = httpx.Request("POST", "https://example.test")
+        response = httpx.Response(400, request=request, headers={"x-request-id": "req_456"})
+        errors = {
+            "status": BadRequestError(marker, response=response, body={"error": marker}),
+            "connection": APIConnectionError(message=marker, request=request),
+            "unexpected": RuntimeError(marker),
+        }
+        qa = AnalysisQA("http://localhost:1234/v1", "test", "test", sample_context)
+
+        def reject(**kwargs):
+            raise errors[kind]
+
+        monkeypatch.setattr(qa.client.chat.completions, "create", reject)
+        answer = qa.ask("Summarize the flows")
+        assert marker not in answer + caplog.text
+        assert len(answer) < 160 and type(errors[kind]).__name__ in caplog.text
+        if kind == "status":
+            assert "status 400, request req_456" in caplog.text
+
     def test_build_context_summary(self, sample_context):
         qa = AnalysisQA(
             base_url="http://localhost:1234/v1",

@@ -79,6 +79,26 @@ def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {bridge_token()}"}
 
 
+def error_message(kind: str, *, cli_version: object = None) -> str:
+    """Public messages are selected locally, including for older bridge errors."""
+    if kind == subscription_cli.ERR_CODEX_TOOL_LOCKDOWN:
+        return subscription_cli.codex_lockdown_message(cli_version)
+    return {
+        subscription_cli.ERR_TOOL_LOCKDOWN: subscription_cli.TOOL_LOCKDOWN_MESSAGE,
+        subscription_cli.ERR_RATE_LIMITED: subscription_cli.USAGE_LIMIT_MESSAGE,
+        subscription_cli.ERR_BRIDGE_UNAVAILABLE: BRIDGE_DOWN_MESSAGE,
+        subscription_cli.ERR_BRIDGE_UNAUTHORIZED: BRIDGE_UNAUTHORIZED_MESSAGE,
+        subscription_cli.ERR_TIMEOUT: "The subscription request timed out.",
+        subscription_cli.ERR_NOT_INSTALLED: "The subscription CLI is not installed.",
+        subscription_cli.ERR_NOT_LOGGED_IN: "Sign in to the subscription CLI and retry.",
+        subscription_cli.ERR_INVALID_REQUEST: "The subscription request was invalid.",
+    }.get(kind, "The subscription CLI could not produce a report. Check subscription status.")
+
+
+def is_ready(info: dict) -> bool:
+    return all(info.get(key) is True for key in ("installed", "logged_in", "subscription", "tools_disabled"))
+
+
 def _error_from_response(response: httpx.Response) -> SubscriptionCliError:
     if response.status_code == 401:
         return SubscriptionCliError(subscription_cli.ERR_BRIDGE_UNAUTHORIZED, BRIDGE_UNAUTHORIZED_MESSAGE)
@@ -87,7 +107,9 @@ def _error_from_response(response: httpx.Response) -> SubscriptionCliError:
     except ValueError:
         body = None
     if isinstance(body, dict) and body.get("error"):
-        return SubscriptionCliError(str(body["error"]), str(body.get("message") or "The subscription CLI failed."))
+        kind = str(body["error"])
+        version = body.get("cli_version")
+        return SubscriptionCliError(kind, error_message(kind, cli_version=version), cli_version=version)
     return SubscriptionCliError(
         subscription_cli.ERR_FAILED,
         f"The subscription helper returned an unexpected response ({response.status_code}).",
@@ -142,7 +164,7 @@ def generate(
     if timeout_seconds is not None:
         read_budget = min(read_budget, timeout_seconds)
     timeout = httpx.Timeout(read_budget, connect=min(_CONNECT_TIMEOUT_SECONDS, read_budget))
-    response = _bridge_request("POST", f"{base}/v1/generate", timeout=timeout, json=payload)
+    response = _bridge_request("POST", f"{base}/v2/generate", timeout=timeout, json=payload)
     if response.status_code != 200:
         raise _error_from_response(response)
     try:
@@ -172,8 +194,8 @@ def status(cli: str) -> dict:
     if not base:
         try:
             return {**subscription_cli.cli_status(cli), "transport": "local"}
-        except Exception:
-            logger.exception("Local subscription CLI status check failed")
+        except Exception as exc:
+            logger.error("Local subscription CLI status check failed: %s", type(exc).__name__)
             return _unavailable_status(cli, "Could not check the local CLI.", "local")
 
     try:
@@ -184,6 +206,8 @@ def status(cli: str) -> dict:
         body = response.json()
         if not isinstance(body, dict):
             raise ValueError("status body is not an object")
+        if "tools_disabled" not in body and body.get("subscription") is True:
+            body["detail"] = "Update and restart the subscription helper to verify tool-free report mode."
         return {**body, "transport": "bridge"}
     except SubscriptionCliError as exc:
         return _unavailable_status(cli, exc.message, "bridge")

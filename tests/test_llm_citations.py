@@ -518,6 +518,27 @@ def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(
 @pytest.mark.parametrize(
     ("target", "expected"),
     [
+        ("/?a8Kq2ZpL0x", "/"),
+        ("/?4111111111111111", "/"),
+        ("/?1234567890123456789012345678=1", "/"),
+        ("/?5f4dcc3b5aa765d61d8327deb882cf99&wsdl", "/?wsdl"),
+        ("/?deadbeefdeadbeef=1", "/"),
+        ("/?dG9rZW4tc2VjcmV0LXZhbHVl==", "/"),
+        ("/?c2VjcmV0LXNlc3Npb24taWQtMDAwMQ=", "/"),
+        ("/?YWJjZGU=", "/"),
+        ("/?YWJjZGU==private&sort=", "/?sort=[removed]"),
+        ("/?YWJjZA===private", "/"),
+        ("/?eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc=", "/"),
+        ("/?SESSIONTOKENa8Kq2ZpL0xYw=1", "/"),
+        ("/?q=1&S3cr3tT0k3n9", "/?q=[removed]"),
+        ("/?%64ebug=1&a+b=1&=x", "/"),
+        ("/?WSDL&x&sort=&a=b=c", "/?WSDL&x&sort=[removed]&a=[removed]"),
+        ("/?alice.smith&john.doe-1987&v2.test_flag&hunter2", "/?alice.smith&john.doe-1987&v2.test_flag&hunter2"),
+        ("/?Ab7Xr2Qk9Np4Vj8M", "/"),
+        ("/?abcdefghijklmnopqrstuvwxyz1234567890", "/"),
+        ("/?debug%2Ftoken&x=1", "/?x=[removed]"),
+        ("http://[bad/path?Ab7Xr2Qk9Np4Vj8M", "http://[bad/path"),
+        ("/?dry-run&v2.test_flag&flag=123", "/?dry-run&v2.test_flag&flag=[removed]"),
         ("/download?file", "/download?file"),
         ("/search?q&x=1", "/search?q&x=[removed]"),
         ("/a?flag&token=FAKE-TOKEN#FAKE-FRAGMENT", "/a?flag&token=[removed]"),
@@ -543,7 +564,7 @@ def test_cited_prompt_keeps_flag_parameter_names_and_unparsed_paths(tmp_path):
         }
         for offset, (uid, host, uri) in enumerate(
             [
-                ("CflagOnly1", "198.51.100.20", "/download?file&key=FAKE-KEY-31"),
+                ("CflagOnly1", "198.51.100.20", "/download?file&Ab7Xr2Qk9Np4Vj8M&deadbeefdeadbeef=1&key=FAKE-KEY-31"),
                 ("CbadBracket1", "198.51.100.21", "http://[::1/admin/export?token=FAKE-TOKEN-99"),
             ]
         )
@@ -556,6 +577,8 @@ def test_cited_prompt_keeps_flag_parameter_names_and_unparsed_paths(tmp_path):
 
     assert "/download?file&key=[removed]" in prompt
     assert "http://[::1/admin/export?token=[removed]" in prompt
+    assert "deadbeefdeadbeef" in saved and "deadbeefdeadbeef" not in prompt
+    assert "Ab7Xr2Qk9Np4Vj8M" in saved and "Ab7Xr2Qk9Np4Vj8M" not in prompt
     assert "FAKE-KEY-31" not in prompt and "FAKE-TOKEN-99" not in prompt
     assert "[unparsed request target]" not in prompt
 

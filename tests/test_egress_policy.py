@@ -75,6 +75,16 @@ def test_report_text_defangs_urls_domains_and_ips():
     assert "2001[:]db8" in rendered
 
 
+@pytest.mark.parametrize("prefix", ["a-" * 32_000, "a." * 16_000])
+def test_defanging_long_dns_like_text_is_bounded(prefix):
+    import time
+
+    started = time.perf_counter()
+    rendered = defang_report_text(prefix + " portal.example")
+    assert time.perf_counter() - started < 0.8
+    assert rendered == prefix + " portal[.]example"
+
+
 def test_report_text_defangs_compressed_ipv6_literals():
     rendered = defang_report_text("loopback ::1 and network 2001:db8:: remain visible")
     assert "[:][:]1" in rendered

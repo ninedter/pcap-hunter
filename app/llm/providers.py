@@ -18,8 +18,10 @@ unsupported incident conclusions.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import re
 import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -112,21 +114,37 @@ def _minimize_request_target(target: str) -> str:
         # A malformed authority, such as an unclosed IPv6 bracket, defeats urlsplit. Split by
         # hand so the path and parameter names stay while userinfo, values and fragment still go.
         head, _, _fragment = target.partition("#")
-        head, separator, query = head.partition("?")
+        head, _, query = head.partition("?")
         scheme, delimiter, rest = head.partition("://")
         if delimiter:
             authority, slash, path = rest.partition("/")
             head = f"{scheme}{delimiter}{authority.rpartition('@')[2]}{slash}{path}"
-        return f"{head}?{_minimize_query(query)}" if separator else head
+        query = _minimize_query(query)
+        return f"{head}?{query}" if query else head
     return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, _minimize_query(parts.query), ""))
 
 
 def _minimize_query(query: str) -> str:
-    """Keep every parameter name, flag-only names included, and replace each value with ``[removed]``."""
-    return "&".join(
-        f"{name}=[removed]" if separator else name
-        for name, separator, _value in (pair.partition("=") for pair in query.split("&") if pair)
-    )
+    """Keep readable flag and parameter names. Drop opaque tokens and redact values."""
+    kept = []
+    for pair in query.split("&"):
+        name, separator, value = pair.partition("=")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", name):
+            continue
+        if name.isdigit() or re.fullmatch(r"[A-Fa-f0-9]{8,32}", name):
+            continue
+        if re.search(r"[a-z]", name) and re.search(r"[A-Z]", name) and re.search(r"[0-9]", name):
+            continue
+        # Padding in a token used as a parameter name can precede the real '='.
+        if value.startswith("="):
+            continue
+        # A single trailing '=' is ambiguous with an empty parameter. Drop
+        # canonical padded base64url, while preserving ordinary names like sort=.
+        padded = separator and not value and "." not in name and len(pair) % 4 == 0
+        if padded and base64.urlsafe_b64encode(base64.urlsafe_b64decode(pair)).decode("ascii") == pair:
+            continue
+        kept.append(f"{name}=[removed]" if separator else name)
+    return "&".join(kept)
 
 
 def _minimize_request_targets(value: Any, *, is_target: bool = False) -> Any:
@@ -747,9 +765,9 @@ def _synthesize_openai(
         kwargs["base_url"] = normalized
     if EgressPolicy(egress_policy) is not EgressPolicy.FULL:
         kwargs["max_retries"] = 0
-    with policy_http_client(egress_policy) as http_client:
-        oai = OpenAI(**kwargs, http_client=http_client)
-        try:
+    try:
+        with policy_http_client(egress_policy) as http_client:
+            oai = OpenAI(**kwargs, http_client=http_client)
             resp = call_until_deadline(
                 lambda: oai.chat.completions.create(
                     model=model,
@@ -767,14 +785,15 @@ def _synthesize_openai(
                 deadline_monotonic,
                 close=getattr(oai, "close", http_client.close),
             )
-        except TimeoutError:
-            return ""
-        except Exception as exc:
-            denied = egress_denial(exc)
-            if denied is not None:
-                raise denied from exc
-            raise
-    content = resp.choices[0].message.content if resp and resp.choices else ""
+            content = resp.choices[0].message.content if resp and resp.choices else ""
+    except TimeoutError:
+        return ""
+    except Exception as exc:
+        denied = egress_denial(exc)
+        if denied is not None:
+            raise denied from None
+        logger.error("OpenAI report failed: %s", _client._provider_error_summary(exc))
+        return ReportFailure(f"_OpenAI report failed. {_client._probe_error_message(exc)}_")
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
         return ""
     return _postprocess_single_shot(content)
@@ -925,8 +944,10 @@ def _synthesize_subscription(
         )
         return _postprocess_single_shot(text)
     except SubscriptionCliError as exc:
-        logger.error("%s subscription report failed: %s", label, exc.kind)
-        return ReportFailure(f"_{label} subscription report failed: {exc.message}_")
+        logger.error("%s subscription report failed: %s (%s)", label, _client._provider_error_summary(exc), exc.kind)
+        return ReportFailure(
+            f"_{label} subscription report failed: {subscription.error_message(exc.kind, cli_version=exc.cli_version)}_"
+        )
     except Exception as exc:  # never crash the pipeline on an unexpected failure
         logger.error("%s subscription report failed: %s", label, _client._provider_error_summary(exc))
         return ReportFailure(f"_{label} subscription report failed._")
@@ -1075,7 +1096,7 @@ def probe_provider(
     """
     if provider in CLI_FOR_PROVIDER and auth_mode == AUTH_SUBSCRIPTION:
         info = subscription.status(CLI_FOR_PROVIDER[provider])
-        return bool(info["installed"] and info["logged_in"] and info["subscription"]), str(info["detail"])
+        return subscription.is_ready(info), str(info["detail"])
     if provider == PROVIDER_ANTHROPIC:
         return _probe_anthropic(api_key=api_key, model=model, egress_policy=egress_policy)
 

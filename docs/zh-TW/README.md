@@ -132,7 +132,7 @@ VirusTotal、AbuseIPDB、GreyNoise、OTX 與 Shodan 的涵蓋狀態，會和供�
   - **LM Studio**（本地）— 隱私優先、適合實體隔離環境；報告採逐節產生以配合較小的上下文視窗。
   - **OpenAI**（雲端）— 單次完整上下文呼叫，一次送入全部證據語料產生報告。
   - **Anthropic**（雲端）— 透過官方 `anthropic` SDK 使用 Claude（`claude-opus-4-8`、`claude-sonnet-4-6`、`claude-haiku-4-5`），單次呼叫並支援串流。
-  - OpenAI 與 Anthropic 可選擇以 **API 金鑰**（預設）或你自己的 **訂閱**（已登入的 `codex` / `claude` CLI）進行驗證；請見 [LLM 訂閱模式](#llm-訂閱模式)。
+  - OpenAI 與 Anthropic 支援 **API 金鑰** 驗證。Anthropic 也支援透過 Claude Code 使用自己的 **訂閱**。請見 [LLM 訂閱模式](#llm-訂閱模式)。
 - **可設定的上下文預算** — 可選擇 10K–1M token 的模型視窗並採保守的 50% 輸入上限，或明確啟用無限制模式，一次送出所有已清理證據。
 - **以證據為本的報告** — SOC 就緒的報告，包含嚴重程度校準評估、誤報意識、信心度修飾語、以真正 Markdown 表格呈現的風險矩陣，以及 IOC 摘要表。
 - **LLM 選用的證據檢視** — 即使略過或無法使用模型，解析封包、流量、IOC、關聯、階段與警告證據仍然可見。
@@ -509,7 +509,9 @@ WHOIS／RDAP 查詢、舊版介面的情資供應商測試、模型清單與訂�
 
 ### LLM 訂閱模式
 
-OpenAI 與 Anthropic 也可以不使用 API 金鑰，改以你自己的訂閱產生報告。請先在主機上自行安裝並登入 `codex`（ChatGPT 訂閱）或 `claude`（Claude Code，Claude 訂閱）。在 **Settings → LLM & reports** 中選擇 OpenAI 或 Anthropic，將 **Authentication** 設為 **Subscription**，可選填模型（留空則使用 CLI 預設值；Anthropic 建議 `opus`、`sonnet`、`fable`），然後按下 **Check subscription**。
+產生 Anthropic 報告時，可以使用自己的 Claude 訂閱。請先在主機上安裝 Claude Code 並登入。在 **Settings → LLM & reports** 選擇 **Anthropic**，將 **Authentication** 設為 **Subscription**，選填模型（如 `opus`、`sonnet` 或 `fable`，留空則使用 CLI 預設值），再按 **Check subscription**。
+
+Codex 0.174.0 即使停用清單中的所有功能，指令執行功能 `unified_exec` 仍會啟用。在確認 Codex 可停用所有工具前，無法透過 Codex 訂閱產生報告。即使已登入 ChatGPT 訂閱帳號，狀態檢查仍會回傳 `ready: false`。
 
 pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀態（已匯出的 `CLAUDE_CODE_OAUTH_TOKEN` 會原封不動地傳給 CLI）。以 API 金鑰或 Console／雲端供應商登入的 CLI 會被拒絕，因此訂閱模式絕不會向 API 帳戶計費。在無頭（headless）主機上，請執行 `claude setup-token`，並在啟動輔助程式的 shell 中匯出它所設定的 `CLAUDE_CODE_OAUTH_TOKEN`。
 
@@ -520,7 +522,7 @@ pcap-hunter 不會讀取或儲存訂閱憑證；CLI 使用它自己的登入狀�
 
 安全模型：
 
-- 每次執行都受到嚴格限制。Claude Code 以 `--tools ""` 關閉所有工具；Codex 則關閉 shell、apply-patch 寫入、網路搜尋與應用程式／外掛／MCP 設定，使用唯讀沙箱且不開放網路。
+- 訂閱模式只使用已確認可停用所有工具的 CLI。Claude Code 以 `--tools ""` 清空工具清單，僅採用明確指定的 MCP 設定，並停用帳號連接器。使用 Docker 時，請一併更新並重新啟動主機上的訂閱輔助程式。
 - 每次執行都在空的暫存目錄中進行，並移除 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等 API 金鑰環境變數，確保使用的是訂閱。
 - 輔助程式需要 Bearer token，存放於 `data/.subscription-bridge-token`（自動建立，權限為 `0600`）。任何帶有 `Origin` 標頭的請求都會被拒絕，因此瀏覽器中的網頁無法呼叫它。
 
@@ -592,7 +594,7 @@ CI 會掃描解析後的執行階段，並保留完整掃描結果、SBOM 與原
 | `make run-api` / `make run-api-dev` | 啟動整合 API 於 :8000（dev 模式加上 --reload） |
 | `make run-jobs` | 啟動外部共用工作服務 |
 | `make smoke-api` | 對本地 API 執行端對端冒煙測試 |
-| `make subscription-bridge` | 執行主機端輔助程式，讓 Docker 工作台可使用你已登入的 Claude Code / Codex 訂閱 |
+| `make subscription-bridge` | 執行主機端輔助程式，讓 Docker 工作台可使用你已登入的 Claude Code 訂閱 |
 | `make lock` | 以 `uv` 重新編譯三個含雜湊的鎖定檔 |
 | `make lock-check` | 在暫存副本中重新編譯，只要有差異就失敗 |
 | `make fix-permissions` | 授予 macOS BPF 擷取權限 |

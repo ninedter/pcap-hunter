@@ -1,9 +1,9 @@
 """Run a vendor's own CLI, signed in with the analyst's subscription, as a text-only report writer.
 
 Consumer subscriptions (Claude Pro/Max, ChatGPT Plus/Pro) have no programmatic API.
-The supported path is the vendor's unmodified CLI that the analyst signed in to
-themselves: Claude Code (``claude -p``) and Codex (``codex exec``). This module
-builds the locked-down command line, runs it, and returns the report text.
+Only a CLI with a verified empty tool list may receive capture evidence.
+Claude Code supports this with ``claude -p``. Codex is status-only until a
+release provides a verifiable tool-free execution profile.
 
 pcap-hunter never reads, stores or forwards subscription credentials; the CLI
 uses its own login. The prompt carries attacker-influenced strings from the
@@ -16,7 +16,6 @@ imports this module with a bare system Python that has no project dependencies.
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import json
 import os
@@ -26,7 +25,6 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Mapping
-from pathlib import Path
 
 # CLI provider ids (the bridge protocol uses these, not the app's provider ids).
 CLI_CLAUDE = "claude"
@@ -79,6 +77,9 @@ ERR_NOT_LOGGED_IN = "not_logged_in"
 ERR_TIMEOUT = "timeout"
 ERR_INVALID_REQUEST = "invalid_request"
 ERR_FAILED = "failed"
+ERR_TOOL_LOCKDOWN = "tool_lockdown"
+ERR_RATE_LIMITED = "rate_limited"
+ERR_CODEX_TOOL_LOCKDOWN = "codex_tool_lockdown"
 ERR_BRIDGE_UNAVAILABLE = "bridge_unavailable"
 ERR_BRIDGE_UNAUTHORIZED = "bridge_unauthorized"
 ERROR_KINDS = (
@@ -87,6 +88,9 @@ ERROR_KINDS = (
     ERR_TIMEOUT,
     ERR_INVALID_REQUEST,
     ERR_FAILED,
+    ERR_TOOL_LOCKDOWN,
+    ERR_RATE_LIMITED,
+    ERR_CODEX_TOOL_LOCKDOWN,
     ERR_BRIDGE_UNAVAILABLE,
     ERR_BRIDGE_UNAUTHORIZED,
 )
@@ -95,13 +99,31 @@ ERROR_KINDS = (
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
 
 
+def _checked_codex_version(version: object) -> str | None:
+    """Only display a CLI release identifier, including when it arrives over the bridge."""
+    if isinstance(version, str) and re.fullmatch(
+        r"codex-cli [0-9]{1,5}(?:\.[0-9]{1,5}){2}(?:-(?:alpha|beta|rc)\.[0-9]{1,5})?", version
+    ):
+        return version
+    return None
+
+
+def codex_lockdown_message(version: object) -> str:
+    installed = _checked_codex_version(version)
+    message = f"No tool-free report profile is verified for {installed or 'the installed Codex CLI'}."
+    if installed == "codex-cli 0.174.0":
+        message += " Its unified_exec feature stays enabled even when all features are disabled."
+    return message + " Codex subscription reports are unavailable."
+
+
 class SubscriptionCliError(Exception):
     """A subscription CLI run failed. ``message`` is safe to show the analyst (no secrets, bounded)."""
 
-    def __init__(self, kind: str, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, kind: str, message: str, *, cli_version: object = None) -> None:
+        super().__init__(message[:500])
         self.kind = kind if kind in ERROR_KINDS else ERR_FAILED
         self.message = message[:500]
+        self.cli_version = _checked_codex_version(cli_version) if self.kind == ERR_CODEX_TOOL_LOCKDOWN else None
 
 
 def validate_model(model: str | None) -> str:
@@ -146,21 +168,12 @@ _ENV_ALLOWLIST = [
     "no_proxy",
 ]
 
-_CODEX_DISABLED_FEATURES = (
-    "shell_tool",
-    "unified_exec",
-    "apps",
-    "plugins",
-    "memories",
-    "browser_use",
-    "in_app_browser",
-    "image_generation",
-    "view_image",
-    "multi_agent",
-    "hooks",
-)
+TOOL_LOCKDOWN_MESSAGE = "The subscription CLI is too old for tool lockdown. Update Claude Code and retry."
+_UNVERIFIED_LOCKDOWN_MESSAGE = "Could not verify subscription CLI tool lockdown. Check Claude Code and retry."
+USAGE_LIMIT_MESSAGE = "The subscription CLI reached its usage limit. Retry after the limit resets."
 
-_LOGIN_MARKERS = ("log in", "login", "not logged in", "authenticat")
+_LOGIN_MARKERS = ("not logged in", "not signed in", "please log in", "please run /login", "authentication failed")
+_USAGE_LIMIT_MARKERS = ("usage limit", "rate limit", "rate_limit_error", "rate_limit_exceeded", "quota exceeded")
 _BIN_ENV = {CLI_CLAUDE: CLAUDE_BIN_ENV, CLI_CODEX: CODEX_BIN_ENV}
 
 
@@ -189,6 +202,8 @@ def build_claude_argv(binary: str, *, system_prompt: str, model: str) -> list[st
         "json",
         "--tools",
         "",
+        "--restricted",
+        "--safe-mode",
         "--strict-mcp-config",
         "--setting-sources",
         "",
@@ -202,47 +217,42 @@ def build_claude_argv(binary: str, *, system_prompt: str, model: str) -> list[st
     return argv
 
 
-def build_codex_argv(binary: str, *, model: str, workdir: str, output_file: str) -> list[str]:
-    """``codex exec`` argv: read-only sandbox, no shell/tools/plugins; the prompt is read from stdin (``-``)."""
-    argv = [
-        binary,
-        "exec",
-        "--sandbox",
-        "read-only",
-        "--skip-git-repo-check",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-    ]
-    for feature in _CODEX_DISABLED_FEATURES:
-        argv += ["--disable", feature]
-    argv += [
-        "-c",
-        'web_search="disabled"',
-        "-c",
-        'model_reasoning_effort="high"',
-        "-C",
-        workdir,
-        "--color",
-        "never",
-        "-o",
-        output_file,
-    ]
-    if model:
-        argv += ["-m", model]
-    argv.append("-")
-    return argv
+def _claude_supports_lockdown(binary: str, workdir: str, timeout: float) -> bool | None:
+    help_result = _run_quiet([binary, "--help"], workdir, timeout)
+    if help_result is None or help_result.returncode or not (help_result.stdout or "").strip():
+        return None
+    help_text = help_result.stdout or ""
+    # Match option declarations. Mentions in the description of another
+    # option do not establish support.
+    options = set(re.findall(r"(?m)^[ \t]+(?:-\w, )?(--[a-z-]+)\b", help_text))
+    required = {arg for arg in build_claude_argv(binary, system_prompt="", model="test")[1:] if arg.startswith("--")}
+    required.add("--print")  # the report argv uses its short form, -p
+    return required <= options and re.search(r'--tools <tools\.\.\.>[^\n]*"" for\s+none\b', help_text) is not None
 
 
-def _tail(text: str) -> str:
-    return (text or "").strip()[-300:]
-
-
-def _failure(text: str) -> SubscriptionCliError:
-    """Map CLI failure output to an error kind (login problems vs. everything else)."""
-    message = _tail(text) or "The CLI exited without producing a report."
-    kind = ERR_NOT_LOGGED_IN if any(m in message.lower() for m in _LOGIN_MARKERS) else ERR_FAILED
-    return SubscriptionCliError(kind, message)
+def _failure(stderr: str, envelope: dict) -> SubscriptionCliError:
+    """Classify vendor diagnostics without treating report prose as login state."""
+    diagnostic = (stderr or "")[-2048:].lower()
+    status = envelope.get("api_error_status")
+    if status == 401 or any(marker in diagnostic for marker in _LOGIN_MARKERS):
+        return SubscriptionCliError(ERR_NOT_LOGGED_IN, "Sign in to the subscription CLI and retry.")
+    result = envelope.get("result")
+    # Some CLI versions return only their own usage-limit notice in an error
+    # envelope. Match the vendor prefix without returning its variable suffix.
+    limit_notice = (
+        envelope.get("type") == "result"
+        and envelope.get("is_error") is True
+        and isinstance(result, str)
+        and re.match(r"you['’]ve hit your (?:[a-z]+ ){0,3}limit\b", result[:80], flags=re.IGNORECASE)
+    )
+    if (
+        status == 429
+        or envelope.get("api_error_type") == "rate_limit_error"
+        or limit_notice
+        or any(marker in diagnostic for marker in _USAGE_LIMIT_MARKERS)
+    ):
+        return SubscriptionCliError(ERR_RATE_LIMITED, USAGE_LIMIT_MESSAGE)
+    return SubscriptionCliError(ERR_FAILED, "The subscription CLI could not produce a report.")
 
 
 def run_subscription_cli(
@@ -256,87 +266,62 @@ def run_subscription_cli(
     """Run one locked-down, text-only CLI turn and return the model's final text.
 
     Raises:
-        SubscriptionCliError: ``invalid_request``, ``not_installed``, ``not_logged_in``, ``timeout`` or ``failed``.
+        SubscriptionCliError: The request, subscription login or tool lockdown could not be verified,
+            or the CLI failed to produce a report within the deadline.
     """
     if cli not in CLI_PROVIDERS:
-        raise SubscriptionCliError(ERR_INVALID_REQUEST, f"Unknown CLI: {cli!r}")
+        raise SubscriptionCliError(ERR_INVALID_REQUEST, "Unknown subscription CLI.")
     started = time.monotonic()
     if timeout <= 0:
         raise SubscriptionCliError(ERR_TIMEOUT, "The job deadline was reached.")
     model = validate_model(model)
     label = CLI_LABELS[cli]
     # Subscription billing is enforced: refuse API-key / Console logins so a run never bills an API account.
-    status = cli_status(cli, timeout=min(STATUS_TIMEOUT_SECONDS, timeout / 2))
+    binary = resolve_binary(cli)
+    if not binary:
+        raise SubscriptionCliError(ERR_NOT_INSTALLED, f"{label} CLI was not found on this computer.")
+    status = cli_status(cli, binary=binary, timeout=min(STATUS_TIMEOUT_SECONDS, timeout / 2))
     if timeout - (time.monotonic() - started) <= 0:
         raise SubscriptionCliError(ERR_TIMEOUT, "The job deadline was reached.")
     if not status["installed"]:
         raise SubscriptionCliError(ERR_NOT_INSTALLED, status["detail"])
     if not status["logged_in"] or not status["subscription"]:
         raise SubscriptionCliError(ERR_NOT_LOGGED_IN, status["detail"])
-    binary = resolve_binary(cli)
-    if not binary:
-        raise SubscriptionCliError(ERR_NOT_INSTALLED, f"{label} CLI was not found on this computer.")
+    if cli == CLI_CODEX:
+        raise SubscriptionCliError(
+            ERR_CODEX_TOOL_LOCKDOWN, codex_lockdown_message(status["version"]), cli_version=status["version"]
+        )
+    if status.get("tools_disabled") is None:
+        raise SubscriptionCliError(ERR_FAILED, _UNVERIFIED_LOCKDOWN_MESSAGE)
+    if status["tools_disabled"] is not True:
+        raise SubscriptionCliError(ERR_TOOL_LOCKDOWN, TOOL_LOCKDOWN_MESSAGE)
 
     with tempfile.TemporaryDirectory(prefix="pcap-hunter-cli-") as workdir:
-        output_file = str(Path(workdir) / "report.md")
-        if cli == CLI_CLAUDE:
-            argv = build_claude_argv(binary, system_prompt=system_prompt, model=model)
-            stdin_text = prompt
-        else:
-            argv = build_codex_argv(binary, model=model, workdir=workdir, output_file=output_file)
-            stdin_text = system_prompt + "\n\n" + prompt
+        argv = build_claude_argv(binary, system_prompt=system_prompt, model=model)
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
             raise SubscriptionCliError(ERR_TIMEOUT, "The job deadline was reached.")
         try:
             proc = subprocess.run(
                 argv,
-                input=stdin_text,
+                input=prompt,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=remaining,
                 cwd=workdir,
-                env=scrubbed_env(),
+                env={**scrubbed_env(), "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
                 check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise SubscriptionCliError(ERR_TIMEOUT, f"{label} did not finish within {int(timeout)} seconds.") from exc
-        except (FileNotFoundError, PermissionError) as exc:
-            raise SubscriptionCliError(ERR_NOT_INSTALLED, f"{label} CLI could not be started.") from exc
-        except OSError as exc:
-            raise SubscriptionCliError(
-                ERR_FAILED, f"Could not start {label}: {exc.strerror or exc.__class__.__name__}"
-            ) from exc
+        except subprocess.TimeoutExpired:
+            raise SubscriptionCliError(ERR_TIMEOUT, f"{label} did not finish within {int(timeout)} seconds.") from None
+        except (FileNotFoundError, PermissionError):
+            raise SubscriptionCliError(ERR_NOT_INSTALLED, f"{label} CLI could not be started.") from None
+        except OSError:
+            raise SubscriptionCliError(ERR_FAILED, f"Could not start {label}.") from None
 
-        if cli == CLI_CLAUDE:
-            return _claude_result(proc)
-        text = ""
-        with contextlib.suppress(OSError):
-            text = Path(output_file).read_text(encoding="utf-8", errors="replace").strip()
-        if text:
-            return text
-        raise _codex_failure(proc)
-
-
-def _codex_failure(proc: subprocess.CompletedProcess) -> SubscriptionCliError:
-    """Codex echoes the whole prompt to stderr, so only its own ``ERROR:`` lines may reach the message."""
-    errors: list[str] = []
-    # split("\n") only: str.splitlines() also breaks on U+2028/U+2029, which echoed evidence could use to forge a line
-    for line in (proc.stderr or "").split("\n"):
-        line = line.strip()
-        for prefix in ("ERROR:", "Error:"):
-            if line.startswith(prefix):
-                msg = line[len(prefix) :].strip()
-                if msg and (not errors or errors[-1] != msg):
-                    errors.append(msg)
-                break
-    if not errors:
-        return SubscriptionCliError(ERR_FAILED, f"Codex exited with status {proc.returncode}.")
-    message = errors[-1][-300:]
-    kind = ERR_NOT_LOGGED_IN if any(m in message.lower() for m in _LOGIN_MARKERS) else ERR_FAILED
-    return SubscriptionCliError(kind, message)
+        return _claude_result(proc)
 
 
 def _claude_result(proc: subprocess.CompletedProcess) -> str:
@@ -344,12 +329,15 @@ def _claude_result(proc: subprocess.CompletedProcess) -> str:
         data = json.loads(proc.stdout or "")
     except ValueError:
         data = None
-    if isinstance(data, dict):
+    if not isinstance(data, dict):
+        data = {}
+    else:
         result = data.get("result")
-        if not data.get("is_error") and isinstance(result, str) and result.strip():
+        success = proc.returncode == 0 and data.get("type") == "result" and data.get("is_error") is False
+        turns = data.get("num_turns", 1)
+        if success and type(turns) is int and turns == 1 and isinstance(result, str) and result.strip():
             return result
-        raise _failure(result if isinstance(result, str) and result.strip() else proc.stderr)
-    raise _failure(proc.stderr or proc.stdout)
+    raise _failure(proc.stderr, data)
 
 
 def _run_quiet(argv: list[str], cwd: str, timeout: float) -> subprocess.CompletedProcess | None:
@@ -369,7 +357,7 @@ def _run_quiet(argv: list[str], cwd: str, timeout: float) -> subprocess.Complete
         return None
 
 
-def cli_status(cli: str, *, timeout: float = STATUS_TIMEOUT_SECONDS) -> dict:
+def cli_status(cli: str, *, timeout: float = STATUS_TIMEOUT_SECONDS, binary: str | None = None) -> dict:
     """Report whether ``cli`` is installed and signed in with a subscription.
 
     Never raises and never includes account details (email, org) in the result.
@@ -378,37 +366,47 @@ def cli_status(cli: str, *, timeout: float = STATUS_TIMEOUT_SECONDS) -> dict:
     status = {
         "cli": cli,
         "installed": False,
+        "tools_disabled": False,
         "version": None,
         "logged_in": False,
         "subscription": False,
         "detail": f"{label} CLI was not found on this computer.",
     }
-    binary = resolve_binary(cli)
+    binary = binary or resolve_binary(cli)
     if not binary:
         return status
     status["installed"] = True
+    deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix="pcap-hunter-cli-") as workdir:
         ver = _run_quiet([binary, "--version"], workdir, timeout)
         if ver is not None and ver.returncode == 0 and (ver.stdout or "").strip():
             status["version"] = ver.stdout.strip().splitlines()[0][:100]
         if cli == CLI_CLAUDE:
-            proc = _run_quiet([binary, "auth", "status"], workdir, timeout)
+            proc = _run_quiet([binary, "auth", "status"], workdir, max(0.0, deadline - time.monotonic()))
             try:
                 data = json.loads(proc.stdout) if proc is not None else None
             except ValueError:
                 data = None
-            if isinstance(data, dict):
+            if proc is not None and proc.returncode == 0 and isinstance(data, dict):
                 status["logged_in"] = data.get("loggedIn") is True
                 status["subscription"] = (
                     status["logged_in"] and data.get("authMethod") in _CLAUDE_SUBSCRIPTION_AUTH_METHODS
                 )
+                if status["subscription"]:
+                    status["tools_disabled"] = _claude_supports_lockdown(
+                        binary, workdir, max(0.0, deadline - time.monotonic())
+                    )
         else:
-            proc = _run_quiet([binary, "login", "status"], workdir, timeout)
+            proc = _run_quiet([binary, "login", "status"], workdir, max(0.0, deadline - time.monotonic()))
             if proc is not None and proc.returncode == 0:
                 text = ((proc.stdout or "") + " " + (proc.stderr or "")).lower()
                 status["logged_in"] = "logged in" in text and "not logged in" not in text
                 status["subscription"] = status["logged_in"] and "chatgpt" in text
-    if status["subscription"]:
+    if status["subscription"] and status["tools_disabled"] is None:
+        status["detail"] = _UNVERIFIED_LOCKDOWN_MESSAGE
+    elif status["subscription"] and not status["tools_disabled"]:
+        status["detail"] = codex_lockdown_message(status["version"]) if cli == CLI_CODEX else TOOL_LOCKDOWN_MESSAGE
+    elif status["subscription"]:
         status["detail"] = f"Signed in to {label} with a subscription."
     elif status["logged_in"]:
         status["detail"] = f"{label} is signed in with an API key or cloud-provider login, not a subscription."

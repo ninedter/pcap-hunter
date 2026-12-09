@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import pandas as pd
 
 from app.contracts.findings import Finding
@@ -132,7 +134,53 @@ except ImportError:
     logger.warning("markdown not installed. Using basic markdown conversion.")
 
 
+# Python-Markdown can rescan the rest of an inline text node for each opening
+# delimiter, and repeatedly split a block for each heading or rule.
+_MAX_MARKDOWN_LINES = 1024
+_MAX_TABLE_CELLS = 16_384
+_MAX_INLINE_SCAN_CHARS = 1_500_000
+
+
+class _MarkdownBudgetExceeded(Exception):
+    pass
+
+
+def _check_block_budget(lines: list[str]) -> None:
+    if len(lines) > _MAX_MARKDOWN_LINES:
+        raise _MarkdownBudgetExceeded
+    # Markdown pads sparse table rows to the width of their header. Bound
+    # the potentially expanded cells before the block parser allocates them.
+    rows = 0
+    for line in reversed(lines):
+        if not line.strip():
+            rows = 0
+            continue
+        rows += 1
+        if (line.count("|") + 1) * rows > _MAX_TABLE_CELLS:
+            raise _MarkdownBudgetExceeded
+
+
+def _check_inline_budget(texts: Iterable[str | None]) -> None:
+    remaining = _MAX_INLINE_SCAN_CHARS
+    for text in texts:
+        if text:
+            # An unmatched '[' can scan to the end of this node for a closing
+            # bracket. Keep the full charge for links, escapes and HTML entities.
+            # Code and emphasis parse faster, even on long runs of delimiters.
+            full_cost = text.count("[") + text.count("\\") + text.count("&")
+            code_and_emphasis = text.count("`") + text.count("*") + text.count("_")
+            remaining -= len(text) * full_cost + len(text) * code_and_emphasis // 4
+            if remaining < 0:
+                raise _MarkdownBudgetExceeded
+
+
 if MARKDOWN_AVAILABLE:
+
+    class _ReportInlineBudget(Treeprocessor):
+        def run(self, root):
+            # The inline parser works on individual paragraphs, list entries
+            # and table cells. Charge each node only for scans within that node.
+            _check_inline_budget(part for node in root.iter() for part in (node.text, node.tail))
 
     class _SafeReportLinks(Treeprocessor):
         """Allow navigable links only when Markdown produced a safe target."""
@@ -151,10 +199,11 @@ if MARKDOWN_AVAILABLE:
                 if parsed.scheme and parsed.scheme.lower() not in {"http", "https", "mailto"}:
                     link.set("href", "#")
 
-    class _SafeReportLinksExtension(Extension):
-        """Register link validation after Markdown's inline link parser."""
+    class _ReportMarkdownExtension(Extension):
+        """Bound inline parsing, then validate links produced by the parser."""
 
         def extendMarkdown(self, md):
+            md.treeprocessors.register(_ReportInlineBudget(md), "report_inline_budget", 21)
             md.treeprocessors.register(_SafeReportLinks(md), "safe_report_links", 1)
 
 
@@ -1423,10 +1472,18 @@ class PDFReportGenerator:
     def _markdown_to_html(self, md_text: str) -> str:
         """Render Markdown while treating source HTML as report text."""
         escaped = html.escape(md_text, quote=True)
-        if MARKDOWN_AVAILABLE:
-            return markdown.markdown(escaped, extensions=["tables", "fenced_code", _SafeReportLinksExtension()])
-        else:
+        try:
+            lines = escaped.splitlines()
+            _check_block_budget(lines)
+            if MARKDOWN_AVAILABLE:
+                # Bound long individual lines before block preprocessing. The
+                # treeprocessor also checks paragraphs assembled from many lines.
+                _check_inline_budget(lines)
+                return markdown.markdown(escaped, extensions=["tables", "fenced_code", _ReportMarkdownExtension()])
+            _check_inline_budget((escaped,))
             return self._basic_markdown_convert(escaped)
+        except (_MarkdownBudgetExceeded, RecursionError):
+            return f"<p>Narrative shown as plain text because of formatting complexity.</p><pre>{escaped}</pre>"
 
     def _basic_markdown_convert(self, md_text: str) -> str:
         """Basic markdown to HTML conversion (fallback)."""
@@ -1486,6 +1543,8 @@ body {
     line-height: 1.5;
     color: #333;
 }
+
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 h1 { font-size: 24pt; color: #1a1a2e; margin-bottom: 0.5em; }
 h2 { font-size: 16pt; color: #16213e; margin-top: 1.5em; border-bottom: 2px solid #0f3460; padding-bottom: 0.3em; }

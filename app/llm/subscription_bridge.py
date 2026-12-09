@@ -126,8 +126,8 @@ class _Handler(BaseHTTPRequestHandler):
         started = time.monotonic()
         try:
             handler(started)
-        except Exception:  # never drop the connection; log without payload
-            logger.exception("bridge request failed")
+        except Exception as exc:  # never drop the connection; log without payload
+            logger.error("bridge request failed: %s", type(exc).__name__)
             try:
                 self._error(500, subscription_cli.ERR_FAILED, "Unexpected bridge error.", started=started)
             except Exception:
@@ -155,7 +155,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _post(self, started: float) -> None:
         if not self._check_access():
             return
-        if urlsplit(self.path).path != "/v1/generate":
+        if urlsplit(self.path).path not in {"/v1/generate", "/v2/generate"}:
             self._error(404, "not_found", "Unknown path.", started=started)
             return
         err_kind = subscription_cli.ERR_INVALID_REQUEST
@@ -226,10 +226,13 @@ class _Handler(BaseHTTPRequestHandler):
                 cli, system_prompt=data["system_prompt"], prompt=data["prompt"], model=model, **run_options
             )
         except SubscriptionCliError as exc:
-            self._error(502, exc.kind, exc.message, cli=cli, started=started)
+            body = {"error": exc.kind, "message": exc.message}
+            if exc.cli_version is not None:
+                body["cli_version"] = exc.cli_version
+            self._send(502, body, cli=cli, started=started)
             return
-        except Exception:  # never leak internals or prompt text
-            logger.exception("bridge generate failed")
+        except Exception as exc:  # never leak internals or prompt text
+            logger.error("bridge generate failed: %s", type(exc).__name__)
             self._error(502, subscription_cli.ERR_FAILED, "Unexpected bridge error.", cli=cli, started=started)
             return
         finally:

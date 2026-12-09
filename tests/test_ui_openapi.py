@@ -448,7 +448,9 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
     monkeypatch.setattr(web_app, "_allowed_capture_path", lambda value: tmp_path / "capture.pcap")
     monkeypatch.setattr(web_app, "_discover_llm_models", lambda *args, **kwargs: ["local-model"])
     monkeypatch.setattr(
-        web_app.subscription, "status", lambda cli: {"installed": True, "logged_in": True, "subscription": True}
+        web_app.subscription,
+        "status",
+        lambda cli: {"installed": True, "logged_in": True, "subscription": True, "tools_disabled": True},
     )
     monkeypatch.setattr(web_app, "get_whois_info", lambda target: {"domain_name": target})
     (tmp_path / "capture.pcap").write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 24)
@@ -477,7 +479,7 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
     )
     assert UiModelsResponse.model_validate(client.post("/api/ui/llm/models", json={"provider": "lmstudio"}).json())
     assert UiSubscriptionStatus.model_validate(
-        client.post("/api/ui/llm/subscription-status", json={"provider": "openai"}).json()
+        client.post("/api/ui/llm/subscription-status", json={"provider": "anthropic"}).json()
     ).ready
     assert UiItemsResponse.model_validate(client.get("/api/ui/geo/continents").json()).items
     assert UiItemsResponse.model_validate(

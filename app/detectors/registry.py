@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from app.contracts.findings import EvidenceRef, Finding
+from app.contracts.reputation import provider_number, provider_text
 from app.detectors.profiles import DetectionProfile, load_detection_profile
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
@@ -293,20 +294,28 @@ def _yara(ctx: DetectionContext) -> list[Finding]:
     return result
 
 
+def reputation_signals(providers: dict) -> list[str]:
+    """Malicious reputation evidence shared by the detector and workbench rows."""
+    signals = []
+    if provider_text(providers, "greynoise", "classification") == "malicious":
+        signals.append("GreyNoise malicious")
+    vt = providers.get("vt")
+    reputation = provider_number(vt, "data", "attributes", "reputation")
+    malicious = provider_number(vt, "data", "attributes", "last_analysis_stats", "malicious")
+    if (reputation or 0) < 0 or (malicious or 0) > 0:
+        signals.append("VirusTotal malicious")
+    if (provider_number(providers, "abuseipdb", "data", "abuseConfidenceScore") or 0) > 50:
+        signals.append("AbuseIPDB abuse score")
+    return signals
+
+
 def _osint(ctx: DetectionContext) -> list[Finding]:
     result = []
     for kind in ("ips", "domains"):
         for entity, providers in ((ctx.osint or {}).get(kind) or {}).items():
             if not isinstance(providers, dict):
                 continue
-            signals = []
-            if (providers.get("greynoise") or {}).get("classification") == "malicious":
-                signals.append("GreyNoise malicious")
-            vt = (providers.get("vt") or {}).get("data", {}).get("attributes", {})
-            if vt.get("reputation", 0) < 0 or vt.get("last_analysis_stats", {}).get("malicious", 0) > 0:
-                signals.append("VirusTotal malicious")
-            if (providers.get("abuseipdb") or {}).get("data", {}).get("abuseConfidenceScore", 0) > 50:
-                signals.append("AbuseIPDB abuse score")
+            signals = reputation_signals(providers)
             if signals:
                 result.append(
                     _finding(

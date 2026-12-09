@@ -61,12 +61,20 @@ const LABELS = {
 function createTokenRegistry() {
   const registries = new Map();
   return (kind, rawValue) => {
-    const normalized = String(rawValue).toLowerCase();
+    const normalized = kind === "ID" ? String(rawValue) : String(rawValue).toLowerCase();
     if (!registries.has(kind)) registries.set(kind, new Map());
     const registry = registries.get(kind);
     if (!registry.has(normalized)) registry.set(normalized, registry.size + 1);
     return `[${kind} ${String(registry.get(normalized)).padStart(2, "0")}]`;
   };
+}
+
+export function privateCaptureName(name) {
+  return sharedTokenFor("CAPTURE", name);
+}
+
+export function privateCaseId(id) {
+  return sharedTokenFor("ID", id);
 }
 
 function isSecretKey(key) {
@@ -120,7 +128,8 @@ export function sanitizeWorkbenchPayload(payload) {
       if (/^(?:active_)?(?:case|analysis|job|run)_id$/.test(key) || (inCases && key === "id")) return tokenFor("ID", value);
       if (path.includes("notes") && key === "content") return "[NOTE REDACTED]";
       // Capture filenames are free text ("ACME Corp breach.pcap"): replace the whole name.
-      if ((path.includes("jobs") || path.includes("analyses")) && key === "name") return tokenFor("CAPTURE", value);
+      if (key === "active_capture_name" || (path.includes("evidence") && key === "source") ||
+          ((path.includes("jobs") || path.includes("analyses")) && key === "name")) return privateCaptureName(value);
       if (key === "active_case_title" || (inCases && key === "title")) return "[CASE TITLE REDACTED]";
       if (inCases && key === "description") return value ? "[CASE DESCRIPTION REDACTED]" : value;
       if (inCases && path.at(-2) === "tags") return tokenFor("TAG", value);

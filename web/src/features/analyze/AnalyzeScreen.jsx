@@ -2,8 +2,9 @@
 import { useId, useRef, useState } from "react";
 import { Check, CheckCircle, File, HardDrives, Play, Queue, ShieldCheck, UploadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { PIPELINE_STAGES as pipelineStages } from "../../progress.js";
-import { formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "../../uploads.js";
+import { captureSubmissionError, formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "../../uploads.js";
 import { describeRunSetup } from "../../verdict.js";
+import { isPrivacyMode, privateCaptureName } from "../../privacy.js";
 import { normalizeEgressPolicy } from "../../workbench.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
@@ -25,6 +26,8 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
   const [paths, setPaths] = useState(/** @type {string[]} */ ([]));
   const [dragActive, setDragActive] = useState(false);
   const uploadLimits = resolveCaptureLimits(workbench.upload_limits);
+  const privacyMode = isPrivacyMode(window.location.search);
+  const displayName = name => privacyMode ? privateCaptureName(name) : name;
   const queueCount = files.length + paths.length;
   const runSetup = describeRunSetup(workbench.config, { includeLlm, totalStages: pipelineStages.length, egressPolicy });
 
@@ -37,7 +40,7 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
   };
 
   const addFiles = (selected) => {
-    const { accepted, message } = validateCaptureFiles(selected, files.map((row) => row.file), uploadLimits);
+    const { accepted, message } = validateCaptureFiles(selected, files.map((row) => row.file), uploadLimits, displayName);
     setSubmitError(message);
     const rows = accepted.map((file) => ({ file, name: file.name, size: formatFileSize(file.size), state: "Ready" }));
     if (rows.length) setFiles((current) => [...current, ...rows].slice(0, uploadLimits.maxFiles));
@@ -70,7 +73,7 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
       setPath("");
       changeView("runs");
     } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : String(error));
+      setSubmitError(captureSubmissionError(error, privacyMode));
     } finally {
       setSubmitting(false);
     }
@@ -148,9 +151,9 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
               {files.map((file, index) => (
                 <div className="file-row" key={`${file.name}-${index}`}>
                   <span className="file-kind"><File size={19} /></span>
-                  <div><strong>{file.name}</strong><small>{file.size}</small></div>
+                  <div><strong>{displayName(file.name)}</strong><small>{file.size}</small></div>
                   <span className="ready-state"><CheckCircle size={16} weight="fill" /> {file.state}</span>
-                  <button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(files.filter((_, rowIndex) => rowIndex !== index))}>
+                  <button type="button" aria-label={`Remove ${displayName(file.name)}`} onClick={() => setFiles(files.filter((_, rowIndex) => rowIndex !== index))}>
                     <X size={17} />
                   </button>
                 </div>
@@ -158,9 +161,9 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
               {paths.map((capturePath) => (
                 <div className="file-row" key={capturePath}>
                   <span className="file-kind"><HardDrives size={19} /></span>
-                  <div><strong>{capturePath.split("/").pop()}</strong><small>{capturePath}</small></div>
+                  <div><strong>{privacyMode ? displayName(capturePath) : capturePath.split("/").pop()}</strong>{!privacyMode && <small>{capturePath}</small>}</div>
                   <span className="ready-state"><CheckCircle size={16} weight="fill" /> Allowed path</span>
-                  <button type="button" aria-label={`Remove ${capturePath}`} onClick={() => setPaths(paths.filter((item) => item !== capturePath))}>
+                  <button type="button" aria-label={`Remove ${displayName(capturePath)}`} onClick={() => setPaths(paths.filter((item) => item !== capturePath))}>
                     <X size={17} />
                   </button>
                 </div>

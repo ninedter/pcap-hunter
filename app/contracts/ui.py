@@ -93,7 +93,7 @@ class UiCaseSummary(UiModel):
 
 class UiTool(UiModel):
     name: str
-    ready: bool
+    ready: bool | None
 
 
 class UiSystem(UiModel):
@@ -271,8 +271,10 @@ class UiOsintRow(UiModel):
     hostname: str | None
     kind: str
     verdict: str
-    organization: str | int
-    score: float
+    organization: str
+    score: float | None
+    score_source: str | None
+    providers: dict[str, str]
 
 
 class UiProtocolDistributionRow(UiModel):
@@ -379,6 +381,7 @@ class UiUploadLimits(UiModel):
 
 
 class UiDashboard(UiModel):
+    finding_counts: dict[str, int] | None
     risk: str
     packets: int
     flows: int
@@ -424,6 +427,7 @@ class UiBootstrapResponse(UiModel):
     capture_count: int
     analysis_complete: bool
     active_case_id: str | None
+    active_capture_name: str | None
     active_case_title: str | None
     active_analysis_id: str | None
     dashboard: UiDashboard

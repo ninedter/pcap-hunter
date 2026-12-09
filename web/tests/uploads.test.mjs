@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { formatFileSize, hasCaptureExtension, resolveCaptureLimits, validateCaptureFiles } from "../src/uploads.js";
+import { captureSubmissionError, formatFileSize, hasCaptureExtension, resolveCaptureLimits, validateCaptureFiles } from "../src/uploads.js";
 
 const GB = 1024 ** 3;
 const file = (name, size = 2048) => ({ name, size });
@@ -62,4 +62,11 @@ test("bootstrap limits control acceptance and legacy bootstrap uses fallbacks", 
   assert.equal(validateCaptureFiles([file("overflow.pcap", 2 * GB)], [file("queued.pcap", 2 * GB)], limits).rejected.length, 1);
   assert.deepEqual(resolveCaptureLimits(undefined), { maxFiles: 50, maxFileBytes: GB, maxTotalBytes: 5 * GB });
   assert.deepEqual(resolveCaptureLimits({ maxFiles: 0, maxFileBytes: -1, maxTotalBytes: "unknown" }), resolveCaptureLimits());
+});
+
+test("private submission errors explain safe causes without echoing paths", () => {
+  assert.match(captureSubmissionError(new Error("analysis_queue_full"), true), /queue is full/);
+  const oversized = Object.assign(new Error("/data/private-case.pcap"), { status: 413 });
+  assert.match(captureSubmissionError(oversized, true), /size limit/);
+  assert.doesNotMatch(captureSubmissionError(new Error("Denied: /data/private-case.pcap"), true), /private-case/);
 });

@@ -371,6 +371,7 @@ Schema-declared responses: `204` (Successful Response: —); `422` (Validation E
 | Parameter | In | Type | Required | Default | Notes |
 |-----------|----|------|----------|---------|-------|
 | `case_id` | `path` | string | yes | — | — |
+| `analysis_id` | `query` | string (nullable) | no | — | — |
 | `authorization` | `header` | string (nullable) | no | — | — |
 
 Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
@@ -1440,12 +1441,12 @@ curl http://localhost:8000/api/v1/cases/c4a1b2d9 \
 
 #### `GET /api/v1/cases/{case_id}/report.pdf`
 
-Render the case's PDF report **on demand** from its most recent persisted analysis and return it as `application/pdf` (served as an attachment named `case_<case_id>.pdf`). Requires `full` scope.
+Render the case's PDF report **on demand**. Pass `analysis_id` to select a saved analysis in the case. Omitting it selects the most recent analysis. The default PDF attachment is named `case_<case_id>.pdf`. An explicitly selected PDF includes the analysis ID in its filename (or its digest for non-filename-safe IDs). Requires `full` scope.
 
 Side effects and caching:
 
-- Rendered PDFs are cached under `PCAP_HUNTER_API_REPORTS_DIR` (default `data/reports/`; legacy alias `PCAP_HUNTER_REPORTS_DIR`) and served from cache on subsequent requests, so repeated calls are cheap.
-- The cache is regenerated automatically when a newer analysis lands on the case, **or when the latest analysis's LLM narrative is rewritten** (for example by a report-only regeneration). The file mtime is compared against the later of that analysis's `analyzed_at` and `report_updated_at`; `report_updated_at` moves only when the stored narrative text actually changes.
+- Rendered PDFs are cached under `PCAP_HUNTER_API_REPORTS_DIR` (default `data/reports/`; legacy alias `PCAP_HUNTER_REPORTS_DIR`) and served from cache on subsequent requests, with separate cache entries for explicitly selected analyses.
+- The default report regenerates when a newer analysis arrives. Each analysis's report also regenerates when its narrative changes or a detector finding is marked benign. The server checks the analysis and narrative timestamps and the saved findings, including their current dispositions.
 - Writes are atomic (temp file + rename), so a concurrent reader never sees a torn PDF.
 - The PDF rendering stack (WeasyPrint) is imported lazily on the first cache miss — it is not required for the API to boot.
 
@@ -1456,6 +1457,7 @@ Side effects and caching:
 | Param | In | Type | Required | Description |
 |-------|----|------|----------|-------------|
 | `case_id` | path | string | Yes | Case ID (8 hex chars) |
+| `analysis_id` | query | string | No | Saved analysis belonging to this case. An unknown or foreign ID returns 404. |
 
 **Sample request:**
 
@@ -2500,10 +2502,15 @@ discovery need at least `intel-only`. Cloud model discovery and subscription
 checks require `full`. These routes return HTTP `403` when the operator policy
 denies the request. Local report synthesis is allowed under `offline`.
 
+**`GET /api/ui/bootstrap`** identifies the selected capture in `active_capture_name`. The dashboard's `finding_counts` groups saved, active detector findings by severity. Its alert count counts each high or critical finding once. A null `finding_counts` identifies a historical capture without detector records, whose verdict uses stored indicator severities and raw stage counters. Provider answers remain visible in Threat intel. Intel rows distinguish provider answers, failed or skipped requests, and absent scores. The system's worker readiness is `null` until the jobs service publishes a heartbeat for this database.
+
+At finalization, each typed IOC inherits the highest severity of its matching active findings, with medium as the default for an observation. An IOC supported only by findings marked benign becomes low. Benign rules update the affected stored IOC rows, including across analyses for entity rules. Expiry restores the severity from remaining active findings before the next repository read. Row IDs and the original findings are preserved.
+
 **`GET /api/ui/jobs`** returns only the job list, `{"jobs": [...]}`, in the same shape as the `jobs` array of the bootstrap payload (`id`, `case_id`, `name`, `status`, `stage`, `progress`, `completed_stages`, `total_stages`, `stage_progress`, `stage_message`, `submitted_at`, `started_at`, `finished_at`, `error`). The client polls it for run progress instead of rebuilding the whole workbench state.
 
 **`PUT /api/ui/settings`** validates the submitted settings object before saving anything:
 
+- The workbench submits edited fields only. Omitted fields retain their values. Privacy placeholders in submitted values cause a 422 response.
 - Unknown keys are ignored, `null` leaves a value unchanged, and a blank secret keeps the stored one.
 - Numeric settings must be whole numbers in range (`cfg_pyshark_limit` 0–1,000,000,000, where `0` means unlimited; `cfg_osint_top_ips` 0–1000), coordinates must be valid latitude/longitude, booleans must be `true`/`false`, text is limited to 2,048 characters without control characters, and provider base URLs must be plain `http(s)` API URLs without credentials, query or fragment.
 - If any field is rejected, nothing is saved and the response is `422`:

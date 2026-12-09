@@ -89,7 +89,7 @@ export function DashboardScreen({ workbench, onNavigate }) {
     <div className="screen dashboard-screen">
       <PageHeading
         title="Dashboard"
-        description={[workbench.active_case_title || "Active capture set", captureWindow].filter(Boolean).join(" · ")}
+        description={[workbench.active_case_title !== workbench.active_capture_name && workbench.active_case_title, workbench.active_capture_name, captureWindow].filter(Boolean).join(" · ")}
         actions={(
           <>
             <span className="coverage-badge">
@@ -186,7 +186,9 @@ export function DashboardScreen({ workbench, onNavigate }) {
             <button type="button" className={`button ${topMode === "Domain" ? "primary" : "secondary"}`} onClick={() => setTopMode("Domain")}>Domain view</button>
           </div>
         </div>
-        <div className="top-analysis-grid">
+        {!topData.length ? (
+          <p className="empty-state-note">{topMode === "Domain" ? "No domains were observed in this capture." : "No IP endpoints were observed in this capture."}</p>
+        ) : <div className="top-analysis-grid">
           <div>
             <div className="chart-heading roomy">
               <strong>{topMode === "IP" ? "Top source & destination IPs" : "Top queried & resolved domains"}</strong>
@@ -214,7 +216,7 @@ export function DashboardScreen({ workbench, onNavigate }) {
               </button>
             ))}
           </div>
-        </div>
+        </div>}
       </section>
       <FamiliarVisualizations data={dashboard} focusTarget={focusTarget} privateView={privateView}
         activeCase={workbench.cases?.find(item => item.id === workbench.active_case_id)} />

@@ -208,7 +208,7 @@ it("reorders levels by dragging a chip", () => {
   fireEvent.dragOver(target, { dataTransfer });
   fireEvent.drop(chip("Process"), { dataTransfer });
   fireEvent.dragEnd(chip("Port"), { dataTransfer });
-  expect(JSON.parse(localStorage.getItem(storageKey)).order).toEqual(["port", "process", "ip", "pid"]);
+  expect(JSON.parse(sessionStorage.getItem(storageKey)).order).toEqual(["port", "process", "ip", "pid"]);
   expect(screen.getByText("TCP 64066")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Move Port earlier" })).toBeDisabled();
 });
@@ -288,7 +288,7 @@ it("selects a process link by click and keyboard", async () => {
 it("keeps the saved perspective and resets it", async () => {
   const first = renderMap();
   await first.user.click(screen.getByRole("button", { name: "Move IP earlier" }));
-  expect(JSON.parse(localStorage.getItem(storageKey)).order).toEqual(["ip", "process", "port", "pid"]);
+  expect(JSON.parse(sessionStorage.getItem(storageKey)).order).toEqual(["ip", "process", "port", "pid"]);
   first.unmount();
 
   const { user } = renderMap();
@@ -297,13 +297,13 @@ it("keeps the saved perspective and resets it", async () => {
   await user.click(screen.getByRole("button", { name: "Reset layout" }));
   expect(screen.getByRole("button", { name: "Move Process earlier" })).toBeDisabled();
   expect(within(map()).getByText("ssh")).toBeInTheDocument();
-  expect(localStorage.getItem(storageKey)).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
 });
 
 it("remembers expansion per drill-down order", async () => {
   const { user, unmount } = renderMap();
   await user.click(screen.getByRole("button", { name: "Expand ssh" }));
-  const saved = JSON.parse(localStorage.getItem(storageKey));
+  const saved = JSON.parse(sessionStorage.getItem(storageKey));
   expect(saved.expanded["process>ip>port>pid"]).toContain(sshId);
   await user.click(screen.getByRole("checkbox", { name: "Show Port level" }));
   expect(screen.queryByText("100.76.22.44")).toBeNull();
@@ -329,7 +329,7 @@ it("saves a dragged node position for the current order", async () => {
   expect(layoutGraph.mock.calls.length).toBe(layoutRuns);
   fireEvent.mouseUp(document, { clientX: 220, clientY: 180, view });
   await waitFor(() => {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
+    const saved = JSON.parse(sessionStorage.getItem(storageKey));
     expect(saved.positions["process>ip>port>pid"][sshId]).toEqual({
       x: expect.any(Number),
       y: expect.any(Number),
@@ -381,7 +381,7 @@ const pidRows = (count) =>
     ),
   );
 const savePerspective = (perspective) =>
-  localStorage.setItem(storageKey, JSON.stringify({ order: ["process", "ip", "port", "pid"], hidden: [], ...perspective }));
+  sessionStorage.setItem(storageKey, JSON.stringify({ order: ["process", "ip", "port", "pid"], hidden: [], ...perspective }));
 
 it("fits the height of a capped two-machine layout", async () => {
   // With two roots and one leaf on the other machine, a single column can have 597 rows.
@@ -459,7 +459,7 @@ it("refuses a single expand that would pass the cap", async () => {
   );
   expect(screen.getByRole("button", { name: "Expand henrys-mac-mini.pcapng" })).toHaveAttribute("aria-expanded", "false");
   expect(screen.getByText("Showing 402 nodes and 400 process links")).toBeInTheDocument();
-  expect(JSON.parse(localStorage.getItem(storageKey)).expanded["pid>process>ip>port"]).toEqual([JSON.stringify(["mac"])]);
+  expect(JSON.parse(sessionStorage.getItem(storageKey)).expanded["pid>process>ip>port"]).toEqual([JSON.stringify(["mac"])]);
   // Collapsing makes room again and clears the notice.
   await user.click(screen.getByRole("button", { name: "Collapse macbook.pcapng" }));
   expect(notice).toBeEmptyDOMElement();
@@ -502,7 +502,7 @@ it("keeps a press that moves less than the drag threshold from pinning the node"
   fireEvent.mouseMove(document, { clientX: 161, clientY: 140, view });
   fireEvent.mouseUp(document, { clientX: 161, clientY: 140, view });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  expect(localStorage.getItem(storageKey)).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
 });
 
 it("shows the full value of long labels", () => {

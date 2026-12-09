@@ -38,8 +38,10 @@ def get_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(get_
 
 
 @router.get("/{case_id}/report.pdf")
-def get_case_report(case_id: str, _scope=Depends(require_full_scope), repo=Depends(get_repo)):
-    return build_case_report_response(case_id, repo)
+def get_case_report(
+    case_id: str, _scope=Depends(require_full_scope), repo=Depends(get_repo), analysis_id: str | None = None
+):
+    return build_case_report_response(case_id, repo, analysis_id)
 
 
 def _report_source_timestamp(analysis) -> float:
@@ -72,10 +74,13 @@ def _findings_cache_key(analysis) -> str | None:
     beacons = features.get("beacon_records") or (analysis.session_artifacts or {}).get("beacon_records") or []
     cited_report = (analysis.session_artifacts or {}).get("llm_report")
     public_ips = _public_report_ips(analysis)
-    if not (beacons or analysis.correlations or analysis.attack_timeline or public_ips or cited_report):
+    if not (
+        analysis.findings or beacons or analysis.correlations or analysis.attack_timeline or public_ips or cited_report
+    ):
         return None
     payload = {
-        "version": 3,
+        "version": 4,
+        "findings": [finding.to_dict() for finding in analysis.findings],
         "beacons": beacons,
         "correlations": analysis.correlations,
         "attack_timeline": analysis.attack_timeline,
@@ -122,6 +127,7 @@ def _report_inputs(case_id: str, latest) -> dict:
     return {
         "report_md": latest.report or "",
         "cited_report": (latest.session_artifacts or {}).get("llm_report"),
+        "findings": latest.findings if latest.detector_versions or latest.findings else None,
         "features": latest.features or {},
         "osint": latest.osint or None,
         "yara_results": latest.yara_results,
@@ -134,18 +140,44 @@ def _report_inputs(case_id: str, latest) -> dict:
     }
 
 
-def build_case_report_html(case_id: str, repo) -> HTMLResponse:
-    """Render the latest analysis report as a standalone HTML page with the PDF's sections."""
+def _report_analysis(case, analysis_id: str | None):
+    if analysis_id is None:
+        return max(case.analyses, key=lambda a: a.sort_timestamp, default=None)
+    for analysis in case.analyses:
+        if analysis.id == analysis_id:
+            return analysis
+    raise HTTPException(status_code=404, detail="analysis_not_found")
+
+
+def _selected_report_prefix(case_id: str) -> str:
+    return "selected-" + hashlib.sha256(case_id.encode()).hexdigest() + "-"
+
+
+def remove_selected_report_caches(reports_dir: pathlib.Path, case_id: str) -> None:
+    """Remove only this case's selected-analysis PDFs and their freshness markers."""
+    prefix = _selected_report_prefix(case_id)
+    for path in reports_dir.glob(prefix + "*"):
+        if re.fullmatch(r"[0-9a-f]{64}\.pdf(?:\.findings)?", path.name[len(prefix) :]):
+            path.unlink(missing_ok=True)
+
+
+def _report_title(repo, case, analysis) -> str:
+    capture = repo.capture_display_name(case.id, analysis.pcap_path)
+    return " — ".join(filter(None, ("PCAP Analysis Report", case.title, capture)))
+
+
+def build_case_report_html(case_id: str, repo, analysis_id: str | None = None) -> HTMLResponse:
+    """Render the requested analysis report as a standalone HTML page with the PDF's sections."""
     case = repo.get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail="case_not_found")
-    latest = max(case.analyses, key=lambda a: a.sort_timestamp) if case.analyses else None
+    latest = _report_analysis(case, analysis_id)
     if latest is None:
         raise _no_analysis_error()
 
     from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
 
-    generator = PDFReportGenerator(ReportConfig(title=f"PCAP Analysis Report — {case.title}"))
+    generator = PDFReportGenerator(ReportConfig(title=_report_title(repo, case, latest)))
     try:
         document = generator.render_html_document(**_report_inputs(case_id, latest))
     except Exception:
@@ -161,18 +193,25 @@ def build_case_report_html(case_id: str, repo) -> HTMLResponse:
     return HTMLResponse(document)
 
 
-def build_case_report_response(case_id: str, repo) -> FileResponse:
+def build_case_report_response(case_id: str, repo, analysis_id: str | None = None) -> FileResponse:
     """Build or return the cached PDF for any trusted local/API caller."""
     case = repo.get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail="case_not_found")
 
-    latest = max(case.analyses, key=lambda a: a.sort_timestamp) if case.analyses else None
+    latest = _report_analysis(case, analysis_id)
     reports_dir = _reports_dir()
-    pdf_path = reports_dir / f"{case_id}.pdf"
-    cache_marker = reports_dir / f"{case_id}.pdf.findings"
+    cache_id = case_id
+    if analysis_id is not None:
+        cache_id = _selected_report_prefix(case_id) + hashlib.sha256(analysis_id.encode()).hexdigest()
+    pdf_path = reports_dir / f"{cache_id}.pdf"
+    cache_marker = pdf_path.with_suffix(".pdf.findings")
     cache_fresh = pdf_path.exists() and (latest is None or pdf_path.stat().st_mtime >= _report_source_timestamp(latest))
     findings_key = _findings_cache_key(latest) if latest else None
+    if analysis_id is None and latest and len(case.analyses) > 1:
+        # The default URL retains its case cache file. Track its actual capture even
+        # when an imported analysis predates that file or the newest run is removed.
+        findings_key = hashlib.sha256(f"{latest.id}:{findings_key or ''}".encode()).hexdigest()
     if cache_fresh and (findings_key or cache_marker.exists()):
         try:
             cache_fresh = findings_key is not None and cache_marker.read_text(encoding="ascii") == findings_key
@@ -187,7 +226,7 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
         # Lazy import — keeps the weasyprint stack off the API boot path (cold path only).
         from app.reports.pdf_generator import PDFReportGenerator, ReportConfig
 
-        generator = PDFReportGenerator(ReportConfig(title=f"PCAP Analysis Report — {case.title}"))
+        generator = PDFReportGenerator(ReportConfig(title=_report_title(repo, case, latest)))
         if not generator.is_available:
             raise HTTPException(
                 status_code=503,
@@ -225,10 +264,18 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
             except OSError as exc:
                 logger.warning("Report cache marker for case %s could not be removed: %s", case_id, exc)
 
+    filename = f"case_{case_id}.pdf"
+    if analysis_id is not None:
+        label = (
+            analysis_id
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", analysis_id)
+            else hashlib.sha256(analysis_id.encode()).hexdigest()
+        )
+        filename = f"case_{case_id}_{label}.pdf"
     return FileResponse(
         path=str(pdf_path),
         media_type="application/pdf",
-        filename=f"case_{case_id}.pdf",
+        filename=filename,
     )
 
 

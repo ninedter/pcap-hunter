@@ -1,5 +1,6 @@
 // @ts-check
 import { CheckCircle, HardDrives, WarningCircle } from "@phosphor-icons/react";
+import { systemHealthLabel } from "../../verdict.js";
 import { FieldFeedback, SettingsHeader } from "./SettingsShared.jsx";
 
 export function ToolSettings({ config, onChange, system }) {
@@ -10,7 +11,7 @@ export function ToolSettings({ config, onChange, system }) {
       <SettingsHeader
         title="Tools & YARA"
         description="Review detected analysis tools and configure YARA rules."
-        badge={system?.healthy ? "System healthy" : "Tool check needed"}
+        badge={systemHealthLabel(system)}
       />
       <section className="settings-card">
         <h3>Detected tools</h3>

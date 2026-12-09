@@ -7,6 +7,7 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from app.contracts.blobs import UnsupportedBlobVersion, decode_blob, encode_blob
@@ -52,6 +53,23 @@ def _lease_cutoff() -> str:
 
 class JobStore:
     """Job Store methods mixed into CaseRepository."""
+
+    def capture_display_name(self, case_id: str, pcap_path: str) -> str:
+        """Resolve the uploaded name even after its job leaves the workbench's recent list."""
+        with closing(self._get_conn()) as conn:
+            for (options,) in conn.execute(
+                "SELECT options_json FROM jobs WHERE case_id=? AND pcap_path=? AND options_json IS NOT NULL "
+                "ORDER BY submitted_at DESC",
+                (case_id, pcap_path),
+            ):
+                try:
+                    payload = decode_blob("job_options", options)
+                except (ValueError, TypeError, UnsupportedBlobVersion):
+                    continue
+                name = payload.get("display_name") if isinstance(payload, dict) else None
+                if isinstance(name, str) and name:
+                    return name
+        return Path(pcap_path).name
 
     @staticmethod
     def _version_result(conn, job_id: str, result_json: bytes | None) -> bytes | None:

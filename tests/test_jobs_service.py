@@ -469,3 +469,22 @@ def test_idle_service_retries_orphan_recovery_after_docker_returns(repo, monkeyp
     monkeypatch.setattr("app.services.capture_job.recover_upload_containers", reconcile)
     jobs.JobsService(repo, 1).serve(Stop())
     assert calls == [0, jobs.JOB_SWEEP_INTERVAL_SECONDS, 2 * jobs.JOB_SWEEP_INTERVAL_SECONDS]
+
+
+def test_workbench_requires_recent_dispatcher_poll_even_when_queue_is_idle(repo, monkeypatch):
+    from app.web.state import build_workbench_state
+
+    monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", "external")
+    monkeypatch.setattr("app.web.state.shutil.which", lambda _: "/available")
+
+    def healthy():
+        return build_workbench_state(repo)["system"]["healthy"]
+
+    assert not healthy()
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda _: stop.set())
+    jobs.JobsService(repo, 1).serve(stop)
+    assert healthy()
+    future = time.time() + 3600
+    monkeypatch.setattr(jobs.time, "time", lambda: future)
+    assert not healthy()

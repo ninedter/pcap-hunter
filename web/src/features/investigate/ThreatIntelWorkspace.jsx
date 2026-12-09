@@ -24,15 +24,22 @@ export function ThreatIntelWorkspace({ data, config, lookupWhois }) {
     ["OTX", "cfg_otx_key"],
     ["Shodan", "cfg_shodan_key"],
   ];
-  const domainRows = (data.evidence || []).filter((item) => item.type === "Domain");
-  const ipRows = data.osint_rows?.length
-    ? data.osint_rows
-    : (data.evidence || [])
-      .filter((item) => item.type === "IP")
-      .map((item) => ({ value: item.value, hostname: item.hostname, kind: "IP", verdict: item.status, organization: item.context, score: 0 }));
-  const rows = domainView
-    ? domainRows.map((item) => ({ value: item.value, kind: "Domain", verdict: item.status, organization: item.context, score: 0 }))
-    : ipRows;
+  const kind = domainView ? "Domain" : "IP";
+  const byValue = new Map();
+  for (const item of data.evidence || []) {
+    if (item.type === kind) byValue.set(item.value, {
+      value: item.value, hostname: item.hostname, kind, verdict: "Observed",
+      organization: domainView ? item.context : null, score: null, providers: {},
+    });
+  }
+  for (const row of data.osint_rows || []) {
+    if (row.kind === kind) {
+      const observed = byValue.get(row.value);
+      byValue.set(row.value, { ...row, hostname: row.hostname || observed?.hostname,
+        organization: domainView ? observed?.organization || row.organization : row.organization });
+    }
+  }
+  const rows = [...byValue.values()];
 
   return (
     <div className="workspace-stack">
@@ -77,8 +84,11 @@ export function ThreatIntelWorkspace({ data, config, lookupWhois }) {
               <span>{row.verdict || "Observed"}</span>
               <IndicatorValue row={row} />
               <span>{row.organization || "No enrichment data"}</span>
-              <span>{row.score ? Number(row.score).toFixed(2) : "—"}</span>
-              <span>{data.osint_rows?.length ? "Enriched" : "Observed only"}</span>
+              <span>{row.score == null ? "—" : [row.score, row.score_source].filter(value => value != null).join(" · ")}</span>
+              <span>{Object.entries(row.providers || {}).map(([name, status]) => {
+                const label = ({ ok: "answered", nodata: "no data" })[status] || String(status).replaceAll("_", " ");
+                return `${name} · ${label}`;
+              }).join(", ") || "Observed only"}</span>
             </button>
           )) : (
             <div className="empty-state-note">

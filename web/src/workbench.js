@@ -4,7 +4,7 @@
 /** @typedef {UiOperations["bootstrap_api_ui_bootstrap_get"]["responses"][200]["content"]["application/json"]} UiBootstrap */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { isPrivacyMode, sanitizeWorkbenchPayload } from "./privacy.js";
+import { isPrivacyMode, privateCaseId, sanitizeWorkbenchPayload } from "./privacy.js";
 import { collectEvidencePages } from "./evidenceExport.js";
 import { getLlmAuthMode, getLlmFieldKeys } from "./llmSettings.js";
 import { parseSettingsSaveResult } from "./settingsFeedback.js";
@@ -27,6 +27,7 @@ const emptyDashboard = {
   packets: 0,
   flows: 0,
   alerts: 0,
+  finding_counts: null,
   beacons: 0,
   yara_issues: 0,
   cert_issues: 0,
@@ -92,6 +93,7 @@ const emptyState = {
   analysis_complete: false,
   active_case_id: null,
   active_case_title: null,
+  active_capture_name: null,
   active_analysis_id: null,
   dashboard: emptyDashboard,
   cases: [],
@@ -405,6 +407,9 @@ export function useWorkbench() {
   // Resolves to { notice, clearedKeys }. A 422 rejects with an error carrying
   // `payload.errors`; see mapSettingsErrors in settingsFeedback.js.
   const saveSettings = useCallback(async (settings) => {
+    if (Object.values(settings).some(value => typeof value === "string" && /\[[A-Z][A-Z ]* (?:\d{2,}|REDACTED)\]/.test(value))) {
+      throw new Error("Replace the privacy placeholder in the edited field before saving.");
+    }
     const payload = /** @type {UiComponents["schemas"]["UiSettingsSaved"]} */ (await responseJson(
       await fetch("/api/ui/settings", {
         method: "PUT",
@@ -460,16 +465,18 @@ export function useWorkbench() {
     );
   }, []);
 
-  const addNote = useCallback(async (caseId, content) => {
+  const addNote = useCallback(async (displayId, content) => {
+    const selected = resourceScope.current.cases?.find(item => (privacyMode ? privateCaseId(item.id) : item.id) === displayId);
+    if (!selected) throw new Error("This case is no longer available.");
     await /** @type {Promise<UiComponents["schemas"]["UiNoteCreated"]>} */ (responseJson(
-      await fetch(`/api/ui/cases/${caseId}/notes`, {
+      await fetch(`/api/ui/cases/${encodeURIComponent(selected.id)}/notes`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content }),
       }),
     ));
     await refresh();
-  }, [refresh]);
+  }, [privacyMode, refresh]);
 
   const createCase = useCallback(async (title = "Untitled investigation") => {
     const payload = /** @type {UiComponents["schemas"]["UiIdResponse"]} */ (await responseJson(
@@ -480,8 +487,8 @@ export function useWorkbench() {
       }),
     ));
     await refresh();
-    return payload;
-  }, [refresh]);
+    return privacyMode ? { id: privateCaseId(payload.id) } : payload;
+  }, [privacyMode, refresh]);
 
   const exportEvidence = useCallback(async () => {
     const id = resourceScope.current.active_analysis_id;

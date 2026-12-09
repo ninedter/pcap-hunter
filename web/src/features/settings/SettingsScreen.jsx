@@ -52,7 +52,8 @@ export function SettingsScreen({ workbench }) {
   const [clearedKeys, setClearedKeys] = useState(/** @type {string[]} */ ([]));
   const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState(workbench.config || {});
-  const [draftDirty, setDraftDirty] = useState(false);
+  const [changes, setChanges] = useState({});
+  const draftDirty = Object.keys(changes).length > 0;
   const [llmDiscoveryReset, setLlmDiscoveryReset] = useState(0);
   const savedConnectionSignature = useRef(getLlmConnectionSignature(workbench.config));
 
@@ -70,7 +71,11 @@ export function SettingsScreen({ workbench }) {
 
   const change = (key, value) => {
     setSaved(false);
-    setDraftDirty(true);
+    setChanges(current => {
+      const next = { ...current, [key]: value };
+      if (value === workbench.config?.[key]) delete next[key];
+      return next;
+    });
     setDraft((current) => ({ ...current, [key]: value }));
   };
 
@@ -80,9 +85,9 @@ export function SettingsScreen({ workbench }) {
     setSaveError(null);
     setSaved(false);
     try {
-      const result = await workbench.saveSettings(draft);
+      const result = await workbench.saveSettings(changes);
       setSaved(true);
-      setDraftDirty(false);
+      setChanges({});
       // A cleared stored key is easy to miss: keep the notice and the field marker until the next save.
       setSaveNotice(result?.notice || "");
       setClearedKeys(result?.clearedKeys || []);
@@ -120,7 +125,7 @@ export function SettingsScreen({ workbench }) {
 
   const loadSaved = () => {
     setDraft(workbench.config || {});
-    setDraftDirty(false);
+    setChanges({});
     setSaved(false);
     setSaveError(null);
     resetLlmDiscovery();

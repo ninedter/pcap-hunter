@@ -1186,6 +1186,8 @@ export interface components {
         UiBootstrapResponse: {
             /** Active Analysis Id */
             active_analysis_id: string | null;
+            /** Active Capture Name */
+            active_capture_name: string | null;
             /** Active Case Id */
             active_case_id: string | null;
             /** Active Case Title */
@@ -1330,6 +1332,10 @@ export interface components {
             evidence: components["schemas"]["UiEvidenceSummaryRow"][];
             /** Evidence Total */
             evidence_total: number;
+            /** Finding Counts */
+            finding_counts: {
+                [key: string]: number;
+            } | null;
             /** Flows */
             flows: number;
             /** Heatmap */
@@ -1744,9 +1750,15 @@ export interface components {
             /** Kind */
             kind: string;
             /** Organization */
-            organization: string | number;
+            organization: string;
+            /** Providers */
+            providers: {
+                [key: string]: string;
+            };
             /** Score */
-            score: number;
+            score: number | null;
+            /** Score Source */
+            score_source: string | null;
             /** Value */
             value: string;
             /** Verdict */
@@ -2068,7 +2080,7 @@ export interface components {
             /** Name */
             name: string;
             /** Ready */
-            ready: boolean;
+            ready: boolean | null;
         };
         /** UiTopTalkerRow */
         UiTopTalkerRow: {
@@ -2733,7 +2745,9 @@ export interface operations {
     };
     case_report_html_api_ui_cases__case_id__report_html_get: {
         parameters: {
-            query?: never;
+            query?: {
+                analysis_id?: string | null;
+            };
             header?: never;
             path: {
                 case_id: string;
@@ -2764,7 +2778,9 @@ export interface operations {
     };
     case_report_pdf_api_ui_cases__case_id__report_pdf_get: {
         parameters: {
-            query?: never;
+            query?: {
+                analysis_id?: string | null;
+            };
             header?: never;
             path: {
                 case_id: string;

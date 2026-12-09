@@ -148,3 +148,41 @@ def test_v4_audit_upgrade_preserves_original_and_appends_recorded_rule_snapshot(
     assert snapshot["entity_value"] == "noise.test"
     assert snapshot["expires_at"] == expiry
     assert len(CaseRepository(db_path=path).list_finding_suppression_audit(1)) == 2
+
+
+def test_entity_rule_updates_existing_and_future_iocs_without_losing_other_findings(tmp_path):
+    from app.api.feed import IOCFilter, query_iocs
+
+    repo = CaseRepository(str(tmp_path / "scopes.db"))
+    cid = repo.create_case(Case(title="Shared indicators"))
+    domain = "noise.test"
+
+    def capture(detector):
+        analysis = _analysis(repo, cid, domain, detector)
+        analysis.features = {"artifacts": {"domains": [domain]}}
+        analysis.iocs = repo.extract_iocs(analysis)
+        repo.save_analysis(analysis)
+        return analysis
+
+    first = capture("dns_dga")
+    second = capture("dns_dga")
+    unrelated = capture("dns_tunnel")
+    common = dict(
+        analysis_id=first.id,
+        finding_id=first.findings[0].id,
+        entity_type="domains",
+        entity_value=domain,
+        actor="analyst",
+        reason="Expected service",
+    )
+    repo.mark_finding_benign(scope="detector_entity", **common)
+    third = capture("dns_dga")
+    assert [repo.get_analysis(item.id).iocs[0].severity.value for item in (first, second, third, unrelated)] == [
+        "low",
+        "low",
+        "low",
+        "high",
+    ]
+    assert query_iocs(repo, IOCFilter(case_id=cid))[0]["severity"] == "high"
+    repo.mark_finding_benign(scope="entity", **common)
+    assert query_iocs(repo, IOCFilter(case_id=cid))[0]["severity"] == "low"

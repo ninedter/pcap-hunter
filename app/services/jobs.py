@@ -44,6 +44,22 @@ MAX_POLL_SECONDS = 2.0
 JobExecution = Callable[[str, str, str, dict, str | None, JobLease], None]
 
 
+_DISPATCHER_HEARTBEAT_INTERVAL = 5.0
+
+
+def _dispatcher_heartbeat(repo: CaseRepository) -> Path:
+    return repo._db_path.with_suffix(repo._db_path.suffix + ".dispatcher-heartbeat")
+
+
+def dispatcher_ready(repo: CaseRepository) -> bool | None:
+    """A recent poll proves the dispatcher can service this database, including while idle."""
+    try:
+        age = time.time() - _dispatcher_heartbeat(repo).stat().st_mtime
+    except OSError:
+        return None
+    return 0 <= age <= 3 * _DISPATCHER_HEARTBEAT_INTERVAL
+
+
 def jobs_mode() -> str:
     """Select the embedded service for one server or an external shared service."""
     mode = os.environ.get("PCAP_HUNTER_JOBS_MODE", "in-process")
@@ -181,9 +197,16 @@ class JobsService:
     def serve(self, stop: threading.Event) -> None:
         """Poll with bounded idle backoff, stopping intake before draining the pool."""
         interval = MIN_POLL_SECONDS
+        next_heartbeat = 0.0
         with self:
             while not stop.is_set():
                 worked = self.run_once()
+                if time.monotonic() >= next_heartbeat:
+                    try:
+                        _dispatcher_heartbeat(self._repo).touch()
+                    except OSError:
+                        logger.warning("Could not publish the dispatcher heartbeat", exc_info=True)
+                    next_heartbeat = time.monotonic() + _DISPATCHER_HEARTBEAT_INTERVAL
                 if time.monotonic() >= self._next_sweep:
                     # Legacy in-flight rows already persisted by an older server.
                     recover_stale_running_jobs(self._repo, confirm_stale=True)

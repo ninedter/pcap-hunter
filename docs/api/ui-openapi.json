@@ -2041,6 +2041,17 @@
             ],
             "title": "Active Analysis Id"
           },
+          "active_capture_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Capture Name"
+          },
           "active_case_id": {
             "anyOf": [
               {
@@ -2107,6 +2118,7 @@
           "capture_count",
           "analysis_complete",
           "active_case_id",
+          "active_capture_name",
           "active_case_title",
           "active_analysis_id",
           "dashboard",
@@ -2507,6 +2519,20 @@
             "title": "Evidence Total",
             "type": "integer"
           },
+          "finding_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finding Counts"
+          },
           "flows": {
             "title": "Flows",
             "type": "integer"
@@ -2677,6 +2703,7 @@
           }
         },
         "required": [
+          "finding_counts",
           "risk",
           "packets",
           "flows",
@@ -3859,19 +3886,37 @@
             "type": "string"
           },
           "organization": {
+            "title": "Organization",
+            "type": "string"
+          },
+          "providers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Providers",
+            "type": "object"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "score_source": {
             "anyOf": [
               {
                 "type": "string"
               },
               {
-                "type": "integer"
+                "type": "null"
               }
             ],
-            "title": "Organization"
-          },
-          "score": {
-            "title": "Score",
-            "type": "number"
+            "title": "Score Source"
           },
           "value": {
             "title": "Value",
@@ -3888,7 +3933,9 @@
           "kind",
           "verdict",
           "organization",
-          "score"
+          "score",
+          "score_source",
+          "providers"
         ],
         "title": "UiOsintRow",
         "type": "object"
@@ -4765,8 +4812,15 @@
             "type": "string"
           },
           "ready": {
-            "title": "Ready",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ready"
           }
         },
         "required": [
@@ -5991,6 +6045,22 @@
               "title": "Case Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "analysis_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Analysis Id"
+            }
           }
         ],
         "responses": {
@@ -6029,6 +6099,22 @@
             "schema": {
               "title": "Case Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "analysis_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Analysis Id"
             }
           }
         ],

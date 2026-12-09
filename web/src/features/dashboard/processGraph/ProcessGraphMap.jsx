@@ -90,10 +90,10 @@ const flowId = (id) => encodeURIComponent(id);
 /** @param {string} id */
 const modelId = (id) => decodeURIComponent(id);
 
-/** localStorage, or a no-op store when the browser refuses access. */
+/** Tab-scoped storage, or a no-op store when the browser refuses access. */
 function browserStorage() {
   try {
-    return window.localStorage ?? NO_STORAGE;
+    return window.sessionStorage ?? NO_STORAGE;
   } catch {
     return NO_STORAGE;
   }

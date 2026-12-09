@@ -12,6 +12,7 @@ from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime
+from itertools import chain, islice
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -687,7 +688,9 @@ def _evidence_rows(analysis: Analysis | None) -> list[dict[str, Any]]:
             {
                 "value": ioc.value,
                 "hostname": rdns_map.get(str(ioc.value)),
-                "type": ioc.ioc_type.value.upper() if ioc.ioc_type.value != "domain" else "Domain",
+                "type": ioc.ioc_type.value.title()
+                if ioc.ioc_type.value in {"domain", "hash"}
+                else ioc.ioc_type.value.upper(),
                 "context": ioc.context or "Observed in capture",
                 "status": ioc.severity.value.title(),
                 "source": source,
@@ -745,23 +748,62 @@ def _raw_flow_rows(flows: list[dict[str, Any]], limit: int = 250) -> list[dict[s
     return rows
 
 
-def _osint_rows(analysis: Analysis | None) -> list[dict[str, Any]]:
-    if analysis is None:
+def _osint_rows(analysis: Analysis | None, evidence: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    from app.contracts.reputation import provider_number, provider_text
+    from app.detectors.registry import reputation_signals
+    from app.pipeline.osint import provider_status
+
+    if analysis is None or not analysis.osint:
         return []
-    rows: list[dict[str, Any]] = []
-    for value, details in ((analysis.osint or {}).get("ips") or {}).items():
-        details = details if isinstance(details, dict) else {}
-        rows.append(
-            {
-                "value": str(value),
-                "hostname": str(details.get("ptr") or "").strip().rstrip(".") or None,
-                "kind": "IP",
-                "verdict": details.get("verdict") or details.get("classification") or "Observed",
-                "organization": details.get("organization") or details.get("asn") or "No organization data",
-                "score": _as_number(details.get("score")),
-            }
-        )
-    return rows[:100]
+    osint = analysis.osint
+    names = {"vt": "VirusTotal", "abuseipdb": "AbuseIPDB", "greynoise": "GreyNoise", "shodan": "Shodan", "otx": "OTX"}
+    rows = []
+    for group, kind in (("ips", "IP"), ("domains", "Domain")):
+        saved = osint.get(group) or {}
+        # Reserve preview slots for visible IOCs so a capped provider table never hides their answer.
+        visible = (row["value"] for row in evidence or [] if row["type"] == kind and row["value"] in saved)
+        keys = dict.fromkeys(chain(visible, islice(saved, 100)))
+        for value in islice(keys, 100):
+            details = saved[value] if isinstance(saved[value], dict) else {}
+            providers = {}
+            answers = {}
+            for key, label in names.items():
+                result = details.get(key)
+                if not isinstance(result, dict):
+                    continue
+                status = "skipped" if result.get("_skipped") else provider_status([result])
+                providers[label] = status
+                if status == "ok":
+                    answers[key] = result
+            vt = answers.get("vt")
+            abuse = answers.get("abuseipdb")
+            score = provider_number(abuse, "data", "abuseConfidenceScore")
+            score_source = "AbuseIPDB confidence"
+            if score is None:
+                score = provider_number(vt, "data", "attributes", "last_analysis_stats", "malicious")
+                score_source = "VirusTotal malicious engines"
+            verdict = "Observed"
+            if reputation_signals(answers):
+                verdict = "Malicious"
+            elif answers.get("greynoise", {}).get("classification") == "benign":
+                verdict = "Benign"
+            elif score is not None:
+                verdict = "No malicious verdict"
+            rows.append(
+                {
+                    "value": str(value),
+                    "kind": kind,
+                    "providers": providers,
+                    "verdict": verdict,
+                    "hostname": (provider_text(details, "ptr") or "").rstrip(".") or None,
+                    "organization": provider_text(vt, "data", "attributes", "as_owner")
+                    or provider_text(abuse, "data", "isp")
+                    or "No organization data",
+                    "score": score,
+                    "score_source": score_source if score is not None else None,
+                }
+            )
+    return rows
 
 
 def _attack_timeline_chart_rows(events: list[dict], capture_start: float | None) -> list[dict[str, Any]]:
@@ -818,6 +860,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     if analysis is None:
         return {
             "risk": "N/A",
+            "finding_counts": None,
             "packets": 0,
             "flows": 0,
             "alerts": 0,
@@ -890,8 +933,22 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     tls = analysis.tls_analysis or {}
     cert_issues = int(_as_number(tls.get("self_signed"), 0) + _as_number(tls.get("expired"), 0))
     evidence = _evidence_rows(analysis)
-    alerts = sum(1 for item in analysis.iocs if item.severity.value in {"high", "critical"})
-    risk = "HIGH" if alerts or yara_issues else "MEDIUM" if beacons >= 3 or cert_issues else "LOW"
+    finding_counts = None
+    risk = "LOW"
+    if analysis.detector_versions or analysis.findings:
+        # The raw stage counters and persisted IOC severities can describe the same finding.
+        finding_counts = Counter(f.severity for f in analysis.findings if not f.suppressed)
+        alerts = finding_counts["high"] + finding_counts["critical"]
+        for severity in ("critical", "high", "medium"):
+            if finding_counts[severity]:
+                risk = severity.upper()
+                break
+    else:
+        alerts = sum(1 for item in analysis.iocs if item.severity.value in {"high", "critical"})
+        if alerts or yara_issues:
+            risk = "HIGH"
+        elif beacons >= 3 or cert_issues:
+            risk = "MEDIUM"
 
     charts = read_packet_sample_charts(analysis.bootstrap_charts, flows)
 
@@ -899,6 +956,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     capture_summary = _capture_summary(analysis, flows)
     return {
         "risk": risk,
+        "finding_counts": dict(finding_counts) if finding_counts is not None else None,
         "packets": analysis.packet_count,
         "flows": len(flows),
         "alerts": alerts,
@@ -930,7 +988,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "warnings": artifacts.get("pipeline_warnings") or [],
         "raw_flows": _raw_flow_rows(flows),
         "attack_mapping": analysis.attack_mapping or {},
-        "osint_rows": _osint_rows(analysis),
+        "osint_rows": _osint_rows(analysis, evidence),
         "dns_analysis": analysis.dns_analysis or {},
         "tls_analysis": analysis.tls_analysis or {},
         "yara_results": analysis.yara_results or {},
@@ -1024,6 +1082,8 @@ def build_workbench_state(repo: CaseRepository, analysis_id: str | None = None) 
     analysis evidence blobs compressed; only the one active analysis is loaded
     in full for the dashboard.
     """
+    from app.services.jobs import dispatcher_ready
+
     summaries = repo.list_case_summaries(limit=100)
     latest_case, latest_summary = _latest_case_and_analysis(summaries)
     analyses_by_case = {case.id: analyses for case, analyses in summaries}
@@ -1040,21 +1100,31 @@ def build_workbench_state(repo: CaseRepository, analysis_id: str | None = None) 
         else:
             selected_case = repo.get_case_summary(active_case_id)
         latest_case = selected_case[0] if selected_case else None
-        capture_count = len(selected_case[1]) if selected_case else 0
+        selected_analyses = selected_case[1] if selected_case else []
+        capture_count = len(selected_analyses)
+        latest_summary = next((item for item in selected_analyses if item.id == selected_id), None)
     upload_names: dict = {}
     jobs = _serialize_jobs(repo, {case.id: case.title for case, _ in summaries}, upload_names=upload_names)
+    capture_name = None
+    if latest_summary and active_case_id:
+        key = (active_case_id, latest_summary.pcap_path)
+        capture_name = upload_names.get(key) or repo.capture_display_name(*key)
+        upload_names[key] = capture_name
+        for row in dashboard["evidence"]:
+            row["source"] = capture_name
     cases = _serialize_cases(summaries, upload_names)
     dashboard["home"] = _dashboard_home()
     tools = [
         {"name": "tshark", "ready": bool(shutil.which("tshark"))},
         {"name": "Zeek", "ready": bool(shutil.which("zeek"))},
-        {"name": "worker", "ready": True},
+        {"name": "worker", "ready": dispatcher_ready(repo)},
     ]
     return {
         "version": __version__,
         "capture_count": capture_count,
         "analysis_complete": active_case_id is not None,
         "active_case_id": latest_case.id if latest_case else None,
+        "active_capture_name": capture_name,
         "active_case_title": latest_case.title if latest_case else None,
         "active_analysis_id": selected_id if active_case_id is not None else None,
         "dashboard": dashboard,

@@ -5,7 +5,7 @@ import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
 import { renderWorkbench } from "./render.jsx";
 
-const SAVED_ENDPOINT = "http://localhost:1234/v1";
+
 const NEW_ENDPOINT = "http://lm.example:1234/v1";
 const INVALID_TOP_IPS = 5000;
 const CORRECTED_TOP_IPS = 40;
@@ -91,7 +91,7 @@ describe("settings save", () => {
 
     expect(bodies).toHaveLength(2);
     expect(bodies[0].cfg_osint_top_ips).toBe(INVALID_TOP_IPS);
-    expect(bodies[0].cfg_llm_endpoint).toBe(SAVED_ENDPOINT);
+    expect(bodies[0]).toEqual({ cfg_osint_top_ips: INVALID_TOP_IPS });
     expect(bodies[1].cfg_osint_top_ips).toBe(CORRECTED_TOP_IPS);
     expect(bodies[1].cfg_llm_endpoint).toBe(NEW_ENDPOINT);
     expect(bodies[0]).not.toHaveProperty("cfg_zeek_bin");

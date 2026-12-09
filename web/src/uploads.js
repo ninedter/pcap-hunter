@@ -29,6 +29,14 @@ export function formatFileSize(value) {
   return `${size >= 100 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
 }
 
+export function captureSubmissionError(error, privacyMode) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!privacyMode) return message;
+  if (message === "analysis_queue_full") return "The analysis queue is full. Try again after a run finishes.";
+  if (error?.status === 413) return "The capture upload exceeds the size limit.";
+  return "The captures could not be submitted. Check the source and try again.";
+}
+
 export function hasCaptureExtension(name) {
   const lower = String(name || "").toLowerCase();
   return CAPTURE_EXTENSIONS.some((extension) => lower.endsWith(extension) && lower.length > extension.length);
@@ -41,7 +49,7 @@ export function hasCaptureExtension(name) {
  * @param {Array<{size: number}>} existing - files already queued.
  * @returns {{ accepted: Array, rejected: Array<{name: string, reason: string}>, message: string }}
  */
-export function validateCaptureFiles(incoming, existing = [], limits = {}) {
+export function validateCaptureFiles(incoming, existing = [], limits = {}, displayName = (name) => name) {
   const maxFiles = limits.maxFiles ?? MAX_CAPTURE_FILES;
   const maxFileBytes = limits.maxFileBytes ?? MAX_CAPTURE_FILE_BYTES;
   const maxTotalBytes = limits.maxTotalBytes ?? MAX_CAPTURE_TOTAL_BYTES;
@@ -70,7 +78,7 @@ export function validateCaptureFiles(incoming, existing = [], limits = {}) {
   }
 
   const message = rejected.length
-    ? `${rejected.length === 1 ? "1 file was" : `${rejected.length} files were`} not added: ${rejected.map((item) => `${item.name} (${item.reason})`).join("; ")}.`
+    ? `${rejected.length === 1 ? "1 file was" : `${rejected.length} files were`} not added: ${rejected.map((item) => `${displayName(item.name)} (${item.reason})`).join("; ")}.`
     : "";
   return { accepted, rejected, message };
 }

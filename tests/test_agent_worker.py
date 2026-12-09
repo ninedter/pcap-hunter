@@ -24,7 +24,7 @@ def setup_job(tmp_path, monkeypatch):
         kind=JobKind.AGENT_ANALYSIS,
     )
     repo.create_job(job)
-    dispatch(job)
+    dispatch(job, repo)
     (root / "results").mkdir()
     atomic_json(
         root / "results" / (job.id + ".isolation"),
@@ -129,7 +129,7 @@ def test_spool_dispatch_is_retryable_without_rewriting_the_capture(tmp_path, mon
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     path = root / "inbox" / job.id / "capture.pcap"
     before = path.stat().st_mtime_ns
-    dispatch(job)
+    dispatch(job, repo)
     assert path.stat().st_mtime_ns == before
     assert path.read_bytes() == source.read_bytes()
 

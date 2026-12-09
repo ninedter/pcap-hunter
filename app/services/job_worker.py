@@ -1539,7 +1539,7 @@ class InProcessJobQueue(JobQueue):
                     return
                 from app.agents.spool import dispatch
 
-                dispatch(job)
+                dispatch(job, self._repo)
                 return
             if options.get("_agent_id") or (options.get("_job_type") and options.get("_job_type") != job.kind.value):
                 self._repo.fail_job_if_active(job.id, "job_kind_mismatch", "Job kind conflicts with its options.")

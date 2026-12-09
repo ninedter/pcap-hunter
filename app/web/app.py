@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import secrets
+import sqlite3
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -526,8 +527,36 @@ def _allowed_capture_path(value: str) -> pathlib.Path:
     raise HTTPException(status_code=403, detail=f"Capture path is outside the allowed data directories: {value}")
 
 
+def _new_workbench_case_id() -> str:
+    repo = get_repo()
+    for _ in range(4):
+        candidate = uuid.uuid4().hex
+        if repo.get_case(candidate) is None:
+            return candidate
+    raise HTTPException(409, "case_id_conflict")
+
+
+def _submit_batch(
+    case: Case, paths: list[pathlib.Path], names: list[str], include_llm: bool, policy: EgressPolicy | None
+) -> dict[str, Any]:
+    options = _pipeline_options(include_llm, policy)
+    submissions = [
+        JobSubmission(case_id=case.id, pcap_path=str(path), options=options | {"display_name": name})
+        for path, name in zip(paths, names, strict=True)
+    ]
+    try:
+        ids = get_queue().enqueue_case(case, submissions)
+    except QueueFullError as exc:
+        raise HTTPException(503, "analysis_queue_full") from exc
+    except sqlite3.IntegrityError as exc:
+        if exc.sqlite_errorname == "SQLITE_CONSTRAINT_PRIMARYKEY":
+            raise HTTPException(409, "submission_id_conflict") from exc
+        raise
+    return {"case_id": case.id, "jobs": [{"job_id": jid, "name": name} for jid, name in zip(ids, names, strict=True)]}
+
+
 def _create_batch_case(names: list[str], *, path_submission: bool = False, case_id: str | None = None) -> Case:
-    case_id = case_id or uuid.uuid4().hex[:8]
+    case_id = case_id or _new_workbench_case_id()
     title = names[0] if len(names) == 1 else f"Batch analysis · {len(names)} captures"
     return Case(
         id=case_id,
@@ -663,7 +692,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=422, detail=f"{field}_must_be_a_string")
         title = (payload.get("title") or "").strip()[:300] or "Untitled investigation"
         case = Case(
-            id=uuid.uuid4().hex[:8],
+            id=_new_workbench_case_id(),
             title=title,
             description=payload.get("description") or "",
             status=CaseStatus.OPEN,
@@ -698,7 +727,7 @@ def create_app() -> FastAPI:
         include_llm: bool = True,
         egress_policy: EgressPolicy | None = None,
     ) -> dict[str, Any]:
-        case_id = uuid.uuid4().hex[:8]
+        case_id = _new_workbench_case_id()
         settings = get_settings()
 
         def destination(index: int, filename: str) -> pathlib.Path:
@@ -706,42 +735,25 @@ def create_app() -> FastAPI:
             suffix = suffix if suffix in {".pcap", ".pcapng"} else ".pcap"
             return _uploads_dir() / f"{case_id}_{index + 1}{suffix}"
 
-        files, _ = await stream_capture_multipart(
-            request,
-            field_name="files",
-            destination=destination,
-            max_files=MAX_CAPTURE_FILES,
-            max_file_bytes=settings.max_pcap_bytes,
-            max_total_bytes=min(MAX_CAPTURE_TOTAL_BYTES, MAX_CAPTURE_FILES * settings.max_pcap_bytes),
-        )
-        capture_names = [file.filename or f"capture-{index + 1}.pcap" for index, file in enumerate(files)]
-        case = _create_batch_case(capture_names, case_id=case_id)
-        repo = get_repo()
-        jobs: list[dict[str, str]] = []
-        saved_paths = [file.path for file in files]
         try:
-            repo.create_case(case)
-            queue = get_queue()
-            for index, upload in enumerate(files):
-                job_id = queue.enqueue(
-                    JobSubmission(
-                        case_id=case_id,
-                        pcap_path=str(upload.path),
-                        options={**_pipeline_options(include_llm, egress_policy), "display_name": capture_names[index]},
-                    )
-                )
-                jobs.append({"job_id": job_id, "name": capture_names[index]})
-        except QueueFullError as exc:
-            for path in saved_paths:
-                path.unlink(missing_ok=True)
-            repo.delete_case(case_id)
-            raise HTTPException(status_code=503, detail="analysis_queue_full") from exc
+            files, _ = await stream_capture_multipart(
+                request,
+                field_name="files",
+                destination=destination,
+                max_files=MAX_CAPTURE_FILES,
+                max_file_bytes=settings.max_pcap_bytes,
+                max_total_bytes=min(MAX_CAPTURE_TOTAL_BYTES, MAX_CAPTURE_FILES * settings.max_pcap_bytes),
+            )
+        except FileExistsError as exc:
+            raise HTTPException(409, "submission_id_conflict") from exc
+        paths = [upload.path for upload in files]
+        try:
+            names = [upload.filename for upload in files]
+            return _submit_batch(_create_batch_case(names, case_id=case_id), paths, names, include_llm, egress_policy)
         except BaseException:
-            for path in saved_paths:
+            for path in paths:
                 path.unlink(missing_ok=True)
-            repo.delete_case(case_id)
             raise
-        return {"case_id": case_id, "jobs": jobs}
 
     @app.post("/api/ui/paths", status_code=202, response_model=UiSubmitResponse)
     async def submit_capture_paths(request: Request) -> dict[str, Any]:
@@ -754,33 +766,17 @@ def create_app() -> FastAPI:
         if not all(isinstance(value, str) for value in raw_paths):
             raise HTTPException(status_code=422, detail="capture_paths_must_be_strings")
         paths = [_allowed_capture_path(value.strip()) for value in raw_paths]
-        include_llm = bool(payload.get("include_llm", True))
+        include_llm = payload.get("include_llm", True)
+        if not isinstance(include_llm, bool):
+            raise HTTPException(422, "include_llm_must_be_a_boolean")
         try:
             policy_override = EgressPolicy(payload["egress_policy"]) if "egress_policy" in payload else None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="invalid_egress_policy") from exc
-        case = _create_batch_case([path.name for path in paths], path_submission=True)
-        repo = get_repo()
-        repo.create_case(case)
-        jobs: list[dict[str, str]] = []
-        try:
-            queue = get_queue()
-            for path in paths:
-                job_id = queue.enqueue(
-                    JobSubmission(
-                        case_id=case.id,
-                        pcap_path=str(path),
-                        options={**_pipeline_options(include_llm, policy_override), "display_name": path.name},
-                    )
-                )
-                jobs.append({"job_id": job_id, "name": path.name})
-        except QueueFullError as exc:
-            repo.delete_case(case.id)
-            raise HTTPException(status_code=503, detail="analysis_queue_full") from exc
-        except BaseException:
-            repo.delete_case(case.id)
-            raise
-        return {"case_id": case.id, "jobs": jobs}
+        names = [path.name for path in paths]
+        return _submit_batch(
+            _create_batch_case(names, path_submission=True), paths, names, include_llm, policy_override
+        )
 
     @app.get("/api/ui/jobs", response_model=UiJobsResponse)
     def list_ui_jobs() -> dict[str, Any]:

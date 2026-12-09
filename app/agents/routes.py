@@ -94,9 +94,8 @@ def scoped_case(request, principal, case_id, permission, repo):
 def scoped_analysis(request, principal, analysis_id, permission, repo):
     AgentRegistry.require(principal, permission)
     analysis = analysis_ref(repo, analysis_id)
-    if analysis is None:
+    if analysis is None or analysis.case_id not in principal["cases"]:
         raise HTTPException(404, "analysis_not_found")
-    AgentRegistry.require(principal, permission, analysis.case_id)
     request.state.agent_case = analysis.case_id
     return analysis
 
@@ -276,10 +275,10 @@ def indicator(
 
 @router.get("/agent/jobs/{job_id}")
 def job_status(job_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
+    AgentRegistry.require(principal, "jobs:read")
     job = repo.get_job(job_id)
-    if job is None:
+    if job is None or job.case_id not in principal["cases"]:
         raise HTTPException(404, "job_not_found")
-    AgentRegistry.require(principal, "jobs:read", job.case_id)
     request.state.agent_case = job.case_id
     analysis_id = None
     if job.status.value == "done" and job.result_json:
@@ -355,15 +354,18 @@ def append_draft(case_id: str, body: Draft, request: Request, principal=Depends(
 def cancel(job_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     from app.agents.spool import request_stop
 
+    AgentRegistry.require(principal, "captures:submit")
     job = repo.get_job(job_id)
-    if job is None:
+    if job is None or job.case_id not in principal["cases"]:
         raise HTTPException(404, "job_not_found")
-    AgentRegistry.require(principal, "captures:submit", job.case_id)
     if json.loads(job.options_json or "{}").get("_agent_id") != principal["id"]:
         raise HTTPException(403, "only_own_agent_jobs_can_be_cancelled")
     registry = AgentRegistry(repo)
     with registry.connection(write=True) as conn:
-        status = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+        row = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "job_not_found")
+        status = row["status"]
         if status not in {"queued", "running", "cancelled"}:
             raise HTTPException(409, "job_is_finished")
         # finished_at (naive local time, like every other job timestamp) is what

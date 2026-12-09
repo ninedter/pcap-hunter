@@ -34,10 +34,15 @@ def write_audit(actor_id, action, case_id, status, request_id):
 class AgentBoundaryMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.method in {"POST", "PUT", "PATCH"}:
-            content_type = request.headers.get("content-type", "").lower()
-            if not content_type.startswith("multipart/form-data"):
+            upload = request.method == "POST" and request.url.path in {"/api/v1/agent/captures", "/api/v1/pcaps"}
+            if not upload:
+                media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if media_type and media_type != "application/json":
+                    return JSONResponse({"detail": "json_content_type_required"}, status_code=415)
                 body, length = [], 0
                 async for chunk in request.stream():
+                    if chunk and not media_type:
+                        return JSONResponse({"detail": "json_content_type_required"}, status_code=415)
                     length += len(chunk)
                     if length > 65536:
                         return JSONResponse({"detail": "json_request_too_large"}, status_code=413)

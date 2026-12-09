@@ -656,3 +656,18 @@ def test_negative_legacy_capture_ttl_preserves_files(tmp_path, monkeypatch):
 
     assert stats["pcaps_deleted"] == 0
     assert capture.exists()
+
+
+def test_negative_retention_preserves_fresh_jobs_and_files(tmp_path, monkeypatch):
+    for category in ("JOB", "ARTIFACT", "PCAP"):
+        monkeypatch.setenv(f"PCAP_HUNTER_API_{category}_TTL_DAYS", "-1")
+    settings = APISettings.from_env()
+    assert (settings.job_ttl_days, settings.artifact_ttl_days, settings.pcap_ttl_days) == (0, 0, 0)
+    repo = CaseRepository(str(tmp_path / "db"))
+    file = tmp_path / "reports" / "case.pdf"
+    file.parent.mkdir()
+    file.write_bytes(b"%PDF")
+    job = repo.create_job(Job(case_id=repo.create_case(Case(title="Saved")), pcap_path="case.pcap"))
+    repo.update_job_status(job, JobStatus.DONE)
+    assert gc._gc_files(file.parent, -1) == gc._gc_old_jobs(repo, -1) == 0
+    assert file.is_file() and repo.get_job(job) is not None

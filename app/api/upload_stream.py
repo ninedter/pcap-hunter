@@ -36,6 +36,7 @@ async def stream_capture_multipart(
     max_files: int,
     max_file_bytes: int,
     max_total_bytes: int,
+    allow_fields: bool = True,
 ) -> tuple[list[UploadedCapture], dict[str, str]]:
     """Parse a multipart request directly into capture files with bounded accounting.
 
@@ -125,6 +126,8 @@ async def stream_capture_multipart(
             raise HTTPException(status_code=422, detail="invalid_multipart_part")
         current_name = params[b"name"].decode("utf-8", "replace")
         if b"filename" not in params:
+            if not allow_fields:
+                raise HTTPException(422, "agent_submissions_accept_capture_only")
             return
         if current_name != field_name:
             raise HTTPException(status_code=422, detail="unexpected_upload_field")

@@ -85,7 +85,7 @@ _CASE_EXPIRY_PREDICATE = """ph_gc_epoch(c.updated_at) < ?
 
 def _gc_old_cases(repo: CaseRepository, ttl_days: int) -> int:
     """Delete expired saved cases after excluding recently active work."""
-    if ttl_days == 0:
+    if ttl_days <= 0:
         return 0
     cutoff = (datetime.now(UTC) - timedelta(days=ttl_days)).timestamp()
     conn = repo._get_conn()
@@ -160,7 +160,7 @@ def _gc_files(dir_path: pathlib.Path, ttl_days: int, *, protected: set[pathlib.P
     directories (carve output now lives in ``data/carved/<run_id>/``).
     Symlinks are skipped so GC never follows a link out of the data dir.
     """
-    if ttl_days == 0 or not dir_path.exists():
+    if ttl_days <= 0 or not dir_path.exists():
         return 0
     cutoff = time.time() - (ttl_days * 86400)
     count = 0
@@ -180,7 +180,7 @@ def _gc_files(dir_path: pathlib.Path, ttl_days: int, *, protected: set[pathlib.P
 
 
 def _gc_old_jobs(repo: CaseRepository, ttl_days: int) -> int:
-    if ttl_days == 0:
+    if ttl_days <= 0:
         return 0
     cutoff = (datetime.now() - timedelta(days=ttl_days)).isoformat()
     conn = repo._get_conn()

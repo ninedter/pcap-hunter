@@ -208,7 +208,10 @@ class AgentRegistry:
         if row:
             if row["digest"] != fingerprint or row["operation"] != operation:
                 raise HTTPException(409, "idempotency_key_conflict")
-            return decode_blob("agent_retry", row["response"])
+            result = decode_blob("agent_retry", row["response"])
+            if result.get("deleted"):
+                raise HTTPException(410, "submitted_case_deleted")
+            return result
         return None
 
     def remember(self, conn, actor, key, operation, fingerprint, response):

@@ -22,6 +22,7 @@ from app.database.connection import connect_sqlite
 from app.database.finding_store import FindingStore
 from app.database.job_store import JobLease, JobStore
 from app.database.migrations import migrate_cases_db, migrate_combined_db
+from app.database.models import Case, Job
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,20 @@ class CaseRepository(CaseStore, AnalysisStore, JobStore, FindingStore):
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
         self._job_lease = job_lease
+
+    def create_case_with_jobs(self, case: Case, jobs: list[Job], queue_depth: int) -> list[str]:
+        """Publish a workbench case and every job together after reserving capacity."""
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_capacity(conn, len(jobs), queue_depth)
+            self._insert_case(conn, case)
+            for job in jobs:
+                self._insert_job(conn, job)
+            conn.commit()
+            return [job.id for job in jobs]
+        finally:
+            conn.close()
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get database connection."""

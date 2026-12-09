@@ -16,7 +16,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("app.agents.submission", "app.agents.routes"): "Agent submission reuses route authorization helpers.",
     ("app.agents.submission", "app.api.deps"): "Agent submission still resolves API repository and queue dependencies.",
     ("app.agents.submission", "app.api.routers.pcaps"): "Agent submission reuses the API upload path helper.",
-    ("app.agents.submission", "app.api.validation"): "Agent submission reuses the API capture validator.",
+    ("app.agents.submission", "app.api.upload_stream"): "Agent submission uses the bounded multipart parser.",
 }
 
 

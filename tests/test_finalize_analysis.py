@@ -458,7 +458,9 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
     repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
     queue = queue_mod.InProcessJobQueue(repo, max_workers=1)
     monkeypatch.setattr(web_app, "get_repo", lambda: repo)
-    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+    from app.services.jobs import DurableJobQueue
+
+    monkeypatch.setattr(web_app, "get_queue", lambda: DurableJobQueue(repo, 100))
     try:
         # The actual workbench route creates the job; the fake executor holds it
         # until this test runs the production API worker with the saved options.
@@ -515,7 +517,7 @@ def test_shared_capture_has_equivalent_saved_evidence_and_pdf_sections_across_ad
             options_json=json.dumps({"_agent_id": "a_parity", "osint_enabled": False, "llm_enabled": False}),
         )
         repo.create_job(agent_job)
-        spool.dispatch(agent_job)
+        spool.dispatch(agent_job, repo)
         (spool_root / "results").mkdir(parents=True, exist_ok=True)
         spool.atomic_json(
             spool_root / "results" / (agent_job.id + ".isolation"),

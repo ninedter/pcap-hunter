@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 
 from app.database.job_store import LEASE_PREFIX, JobCapacityError, JobLease
-from app.database.models import JobKind, JobStatus
+from app.database.models import Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 from app.security.capture_guard import guard_worker_parser_commands
 from app.services.job_capacity import configured_worker_count
@@ -59,12 +59,23 @@ class DurableJobQueue:
         self._repo = repo
         self._queue_depth = queue_depth
 
-    def enqueue(self, submission: JobSubmission) -> str:
+    @staticmethod
+    def _queued_job(submission: JobSubmission) -> Job:
         message = "Waiting for the jobs service to claim this job"
         job = build_queued_job(submission, progress_message=message)
         job.progress_stage = "Waiting for jobs service"
+        return job
+
+    def enqueue_case(self, case: Case, submissions: list[JobSubmission]) -> list[str]:
+        jobs = [self._queued_job(submission) for submission in submissions]
         try:
-            return self._repo.create_job(job, queue_depth=self._queue_depth)
+            return self._repo.create_case_with_jobs(case, jobs, self._queue_depth)
+        except JobCapacityError as exc:
+            raise QueueFullError(str(exc)) from exc
+
+    def enqueue(self, submission: JobSubmission) -> str:
+        try:
+            return self._repo.create_job(self._queued_job(submission), queue_depth=self._queue_depth)
         except JobCapacityError as exc:
             raise QueueFullError(str(exc)) from exc
 
@@ -77,7 +88,7 @@ class DurableJobQueue:
                 return
             from app.agents.spool import dispatch
 
-            dispatch(job)
+            dispatch(job, self._repo)
 
 
 def claim_job(repo: CaseRepository, job_id: str, *, expected_owner: str | None) -> JobLease | None:

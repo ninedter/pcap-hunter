@@ -307,3 +307,113 @@ def test_agents_can_cancel_only_their_own_capture_job(environment):
     assert client.post(path, headers=headers(key)).status_code == 200
     assert repo.get_job(result["job_id"]).status.value == "cancelled"
     assert repo.get_case(result["case_id"]) is not None
+
+
+def test_capture_authorizes_before_form_parsing(environment):
+    from unittest.mock import patch
+
+    from starlette.requests import Request
+
+    client, _, _, reader = environment
+    with patch.object(Request, "_get_form", autospec=True) as parser:
+        response = client.post(
+            "/api/v1/agent/captures",
+            headers=headers(reader),
+            files={"pcap": ("read-only.pcap", bytes.fromhex("d4c3b2a1") + bytes(20))},
+        )
+        parser.assert_not_called()
+    assert response.status_code == 403
+
+
+def test_json_route_rejects_form_media_type(environment):
+    client, _, _, key = environment
+    response = client.post("/api/v1/agent/cases/case-a/drafts", headers=headers(key), files={"note": (None, "review")})
+    assert response.status_code == 415
+
+
+@pytest.mark.parametrize("suffix", ["/manifest", "/evidence"])
+def test_analysis_scope_has_same_missing_resource_code(environment, suffix):
+    client, _, _, key = environment
+    for analysis in ("analysis-b", "missing"):
+        response = client.get("/api/v1/analyses/" + analysis + suffix, headers=headers(key))
+        assert response.status_code == 404
+        assert response.json()["code"] == "analysis_not_found"
+
+
+@pytest.mark.parametrize("check", ["spool", "quota", "grant", "replay", "expired_job", "late_completion"])
+def test_deleted_agent_capture_lifecycle(environment, check, tmp_path, monkeypatch):
+    from app.utils.config_manager import ConfigManager
+
+    monkeypatch.setattr("app.agents.submission.get_config_manager", lambda: ConfigManager(tmp_path / "cfg"))
+    from pathlib import Path
+
+    from app.agents.spool import input_root
+
+    client, repo, registry, _ = environment
+    credential = registry.create("Submitter", READ + ["captures:submit"], ["case-a"], rpm=600, daily_submissions=1)
+    auth = headers(credential) | {"Idempotency-Key": "case-lifecycle-0001"}
+    files = {"pcap": ("test.pcap", bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000"))}
+    url = "/api/v1/agent/captures"
+    accepted = client.post(url, headers=auth, files=files).json()
+    job = repo.get_job(accepted["job_id"])
+    inbox = input_root() / job.id
+    original = Path(job.pcap_path)
+    assert original.is_file() and (inbox / "request.json").is_file()
+    if check == "expired_job":
+        with registry.connection(write=True) as conn:
+            conn.execute("DELETE FROM jobs WHERE id=?", (job.id,))
+    assert (
+        client.delete("/api/v1/cases/" + job.case_id, headers={"Authorization": "Bearer test-admin"}).status_code == 204
+    )
+    if check in {"spool", "expired_job"}:
+        assert not original.exists() and not (inbox / "request.json").exists()
+    elif check == "late_completion":
+        repo.create_case(Case(id=job.case_id, title="New case with reused ID"))
+        with pytest.raises(sqlite3.IntegrityError, match="agent_job_cancelled"):
+            repo.save_analysis(Analysis(id=job.id + "_analysis", case_id=job.case_id, pcap_path=str(original)))
+    elif check == "grant":
+        assert next(row for row in registry.list() if row["id"] == credential["id"])["case_ids"] == ["case-a"]
+    elif check == "quota":
+        response = client.post(url, headers=auth | {"Idempotency-Key": "case-lifecycle-0002"}, files=files)
+        assert response.status_code == 429
+    else:
+        assert client.post(url, headers=auth, files=files).status_code == 410
+
+
+def test_workbench_evidence_accepts_only_public_filters(environment):
+    from app.api.deps import get_repo
+    from app.web.app import create_app
+
+    _, repo, _, _ = environment
+    app = create_app()
+    app.dependency_overrides[get_repo] = lambda: repo
+    client = TestClient(app, base_url="http://localhost")
+    url = "/api/ui/analyses/analysis-a/evidence"
+    assert client.get(url, params={"actor": "x"}).status_code == 422
+    assert client.get(url, params={"order_by_severity": "false"}).status_code == 422
+    assert (
+        client.get(url, params={"kind": "flows", "limit": "1", "endpoint": "192.0.2.1"}).json()["returned_count"] == 1
+    )
+
+    repo.save_analysis(
+        Analysis(
+            id="layered",
+            case_id="case-a",
+            pcap_path="/capture.pcap",
+            features={"flows": [{"src": "192.0.2.1", "dst": "198.51.100.2", "proto": "TLS/HTTP2", "count": 5}]},
+        )
+    )
+    layered = client.get("/api/ui/analyses/layered/evidence", params={"kind": "flows", "protocol": "TLS/HTTP2"})
+    assert layered.status_code == 200 and layered.json()["returned_count"] == 1
+
+
+def test_job_read_and_cancel_use_same_error_for_missing_and_ungranted(environment):
+    from app.database.models import Job
+
+    client, repo, registry, _ = environment
+    key = registry.create("Submitter", READ + ["captures:submit"], ["case-a"])
+    hidden = repo.create_job(Job(case_id="case-b", pcap_path="sample.pcap"))
+    for job_id in (hidden, "absent"):
+        path = "/api/v1/agent/jobs/" + job_id
+        for response in (client.get(path, headers=headers(key)), client.post(path + "/cancel", headers=headers(key))):
+            assert (response.status_code, response.json()["code"]) == (404, "job_not_found")

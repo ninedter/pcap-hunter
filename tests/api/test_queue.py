@@ -1882,7 +1882,9 @@ def test_workbench_and_legacy_enqueues_persist_effective_llm_snapshots(tmp_path,
     repo = CaseRepository(db_path=str(tmp_path / "jobs.db"))
     queue = InProcessJobQueue(repo, max_workers=1)
     monkeypatch.setattr(web_app, "get_repo", lambda: repo)
-    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+    from app.services.jobs import DurableJobQueue
+
+    monkeypatch.setattr(web_app, "get_queue", lambda: DurableJobQueue(repo, 100))
     monkeypatch.setattr(bg, "get_background_repo", lambda: repo)
     monkeypatch.setattr(bg, "get_background_queue", lambda: queue)
     capture = b"\xd4\xc3\xb2\xa1" + b"\x00" * 20

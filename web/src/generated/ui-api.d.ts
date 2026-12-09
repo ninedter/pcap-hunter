@@ -2306,7 +2306,22 @@ export interface operations {
     };
     evidence_api_ui_analyses__analysis_id__evidence_get: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+                snapshot_id?: string | null;
+                type?: string | null;
+                value?: string | null;
+                source?: string | null;
+                destination?: string | null;
+                protocol?: string | null;
+                start?: string | null;
+                end?: string | null;
+                kind?: "evidence" | "flows";
+                endpoint?: string | null;
+                process_key?: string | null;
+                instance_key?: string | null;
+            };
             header?: never;
             path: {
                 analysis_id: string;

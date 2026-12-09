@@ -12,7 +12,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from app.security.egress import EgressPolicy, new_egress_receipt
 from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
+_retirement_warnings: set[Path] = set()
 
 JOB_ID = re.compile(r"j_[a-f0-9]{16}")
 ACTIVE = frozenset({JobStatus.QUEUED, JobStatus.RUNNING})
@@ -133,26 +134,132 @@ def atomic_json(path, payload):
         temporary.unlink(missing_ok=True)
 
 
-def dispatch(job):
-    inbox = input_root() / job.id
-    inbox.mkdir(parents=True, exist_ok=True)
-    if not (inbox / "request.json").exists():
-        source = Path(job.pcap_path)
-        destination = inbox / "capture.pcap"
-        temporary = inbox / (".capture-" + uuid.uuid4().hex)
-        shutil.copyfile(source, temporary)
-        os.replace(temporary, destination)
-        atomic_json(
-            inbox / "request.json",
-            {
-                "job_id": job.id,
-                "case_id": job.case_id,
-                "detection_profile": job_options(job).get("detection_profile") or "default",
-            },
+@contextmanager
+def _dispatchable(repo, job):
+    """Fence short filesystem changes against case deletion and job cancellation."""
+    with closing(repo._get_conn()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield (
+            conn.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND case_id=? AND kind='agent_analysis' "
+                "AND status IN ('queued','running')",
+                (job.id, job.case_id),
+            ).fetchone()
+            is not None
         )
 
 
-def discard_input(job_id):
+def dispatch(job, repo):
+    inbox = input_root() / job.id
+    if not JOB_ID.fullmatch(job.id) or inbox.is_symlink():
+        raise OSError("Invalid agent inbox")
+    request = inbox / "request.json"
+    if request.exists():
+        return
+    with _dispatchable(repo, job) as active:
+        if not active:
+            return
+        inbox.mkdir(parents=True, exist_ok=True)
+    # The expensive capture copy runs outside the database lock. Recheck before
+    # publication so a stale dispatcher cannot recreate a retired request.
+    temporary = inbox / (".capture-" + uuid.uuid4().hex)
+    try:
+        shutil.copyfile(job.pcap_path, temporary)
+        with _dispatchable(repo, job) as active:
+            if active and not request.exists():
+                os.replace(temporary, inbox / "capture.pcap")
+                atomic_json(
+                    request,
+                    {
+                        "job_id": job.id,
+                        "case_id": job.case_id,
+                        "detection_profile": job_options(job).get("detection_profile") or "default",
+                    },
+                )
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def quarantine_inputs(job_ids):
+    """Hide inboxes before case deletion commits. Preserve originals until commit."""
+    root = input_root()
+    moved = []
+    try:
+        for job_id in job_ids:
+            if not JOB_ID.fullmatch(job_id):
+                continue
+            original = root / job_id
+            hidden = root / (".retire-" + job_id + "-" + uuid.uuid4().hex)
+            try:
+                original.rename(hidden)
+            except FileNotFoundError:
+                continue
+            moved.append((original, hidden))
+        yield
+    except BaseException:
+        for original, hidden in reversed(moved):
+            hidden.rename(original)
+        raise
+    else:
+        for _, hidden in moved:
+            shutil.rmtree(hidden, ignore_errors=True)
+
+
+def _recover_quarantine(repo, folder, job_id):
+    # A live deletion owns the write lock. Once it releases it, the committed job
+    # state tells us whether an interrupted rename should be restored or reaped.
+    with closing(repo._get_conn()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute("SELECT 1 FROM jobs WHERE id=? AND status IN ('queued','running')", (job_id,)).fetchone()
+        inbox = folder.parent / job_id
+        if active and not os.path.lexists(inbox):
+            with suppress(FileNotFoundError):
+                folder.rename(inbox)
+            return
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _warn_retirement_once(folder, exc):
+    if folder not in _retirement_warnings:
+        _retirement_warnings.add(folder)
+        logger.warning("Agent input cleanup pending for %s: %s", folder.name, exc)
+
+
+def retire_case_inputs(repo, case_id=None):
+    """Drain committed deletion receipts and return the count and any still-pending job IDs."""
+    where = "retired=1" if case_id is None else "retired=1 AND case_id=?"
+    retired, pending = 0, set()
+    with closing(repo._get_conn()) as conn:
+        rows = conn.execute(
+            f"SELECT job_id,pcap_path FROM agent_capture_inputs WHERE {where}", () if case_id is None else (case_id,)
+        ).fetchall()
+        uploads = DataPaths.resolve().uploads
+        for row in rows:
+            job_id = row["job_id"]
+            folder = input_root() / job_id
+            try:
+                if JOB_ID.fullmatch(job_id):
+                    _discard_input(job_id, stop=True)
+                path = Path(row["pcap_path"]) if row["pcap_path"] else None
+                if (
+                    path
+                    and path.parent.resolve() == uploads.resolve()
+                    and re.fullmatch(r"agent_[0-9a-f]{32}\.pcap", path.name)
+                ):
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                _warn_retirement_once(folder, exc)
+                pending.add(job_id)
+                continue
+            conn.execute("DELETE FROM agent_capture_inputs WHERE job_id=? AND retired=1", (job_id,))
+            conn.commit()
+            _retirement_warnings.discard(folder)
+            retired += 1
+    return retired, pending
+
+
+def discard_input(job_id, *, stop=False):
     """Retire one job's disposable input directory, then delete it.
 
     The rename is atomic, so the launcher sees either the complete directory
@@ -165,16 +272,31 @@ def discard_input(job_id):
     """
     if not JOB_ID.fullmatch(job_id):
         return
+    try:
+        _discard_input(job_id, stop=stop)
+    except OSError as exc:
+        _warn_retirement_once(input_root() / job_id, exc)
+    else:
+        _retirement_warnings.discard(input_root() / job_id)
+
+
+def _discard_input(job_id, *, stop):
     root = input_root()
+    if stop:
+        # Even a busy inbox can sometimes accept a stop signal.
+        with suppress(OSError):
+            _write_stop(root / job_id)
     retired = root / (".discard-" + job_id + "-" + uuid.uuid4().hex)
     try:
         os.rename(root / job_id, retired)
     except FileNotFoundError:
         return
-    except OSError:
-        logger.warning("Unable to retire agent job input %s", job_id, exc_info=True)
-        return
     shutil.rmtree(retired, ignore_errors=True)
+
+
+def _write_stop(folder):
+    if folder.is_dir() and not folder.is_symlink():
+        atomic_json(folder / "cancel.json", {"cancelled": True})
 
 
 def request_stop(job_id, create=False):
@@ -191,8 +313,7 @@ def request_stop(job_id, create=False):
     try:
         if create:
             folder.mkdir(parents=True, exist_ok=True)
-        if folder.is_dir() and not folder.is_symlink():
-            atomic_json(folder / "cancel.json", {"cancelled": True})
+        _write_stop(folder)
     except OSError:
         if create:
             raise
@@ -288,6 +409,7 @@ def reap_inputs(repo, now):
     dispatch), and otherwise only after the job's full deadline has passed in
     silence, because a parser container may still be attached to it.
     """
+    _, pending = retire_case_inputs(repo)
     root, results = input_root(), output_root()
     try:
         folders = sorted(root.iterdir())
@@ -295,13 +417,25 @@ def reap_inputs(repo, now):
         return
     for folder in folders:
         name = folder.name
+        if match := re.fullmatch(r"\.retire-(j_[a-f0-9]{16})-[a-f0-9]{32}", name):
+            try:
+                _recover_quarantine(repo, folder, match[1])
+            except OSError as exc:
+                _warn_retirement_once(folder, exc)
+            else:
+                _retirement_warnings.discard(folder)
+            continue
         if name.startswith(".discard-"):
             shutil.rmtree(folder, ignore_errors=True)  # Interrupted removal; refuses links.
             continue
-        if not JOB_ID.fullmatch(name):
+        if name in pending or not JOB_ID.fullmatch(name):
             continue
         job = repo.get_job(name)
-        if job is None or job.status in ACTIVE:
+        if job is None:
+            # A legacy deletion/expired job may predate durable input ownership.
+            discard_input(name, stop=True)
+            continue
+        if job.status in ACTIVE:
             continue
         options = job_options(job)
         if job.kind != JobKind.AGENT_ANALYSIS:
@@ -470,7 +604,7 @@ def collect(repo, now=None):
         else:
             _overdue.pop(observed, None)
         try:
-            dispatch(job)
+            dispatch(job, repo)
         except OSError:
             fail_active(repo, job.id, "worker_input_unavailable")
             continue

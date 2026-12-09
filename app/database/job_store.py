@@ -87,6 +87,25 @@ class JobStore:
             raise JobLeaseLostError(lease.job_id)
 
     def create_job(self, job: Job, *, queue_depth: int | None = None) -> str:
+        conn = self._get_conn()
+        try:
+            if queue_depth is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_capacity(conn, 1, queue_depth)
+            self._insert_job(conn, job)
+            conn.commit()
+            return job.id
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _check_capacity(conn, count: int, depth: int) -> None:
+        active = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+        if active + count > depth:
+            raise JobCapacityError(f"queue full ({active}/{depth})")
+
+    @staticmethod
+    def _insert_job(conn, job: Job) -> None:
         if not job.id:
             job.id = f"j_{uuid.uuid4().hex[:8]}"
         options_json = job.options_json
@@ -99,42 +118,31 @@ class JobStore:
                 # Keep malformed receipts visible so recovery can classify
                 # them, without treating them as runnable analyses.
                 job.kind = JobKind.UNKNOWN
-        conn = self._get_conn()
-        try:
-            if queue_depth is not None:
-                conn.execute("BEGIN IMMEDIATE")
-                active = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
-                if active >= queue_depth:
-                    raise JobCapacityError(f"queue full ({active}/{queue_depth})")
-            conn.execute(
-                """
-                INSERT INTO jobs (id, case_id, pcap_path, options_json, status,
-                                  progress_stage, progress_done, progress_total,
-                                  progress_percent, progress_message,
-                                  submitted_at, heartbeat_at, owner_token, kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job.id,
-                    job.case_id,
-                    job.pcap_path,
-                    options_json,
-                    job.status.value,
-                    job.progress_stage,
-                    job.progress_done,
-                    job.progress_total,
-                    job.progress_percent,
-                    job.progress_message,
-                    job.submitted_at.isoformat(),
-                    datetime.now().isoformat(),
-                    job.owner_token,
-                    job.kind.value,
-                ),
-            )
-            conn.commit()
-            return job.id
-        finally:
-            conn.close()
+        conn.execute(
+            """
+            INSERT INTO jobs (id, case_id, pcap_path, options_json, status,
+                              progress_stage, progress_done, progress_total,
+                              progress_percent, progress_message,
+                              submitted_at, heartbeat_at, owner_token, kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job.id,
+                job.case_id,
+                job.pcap_path,
+                options_json,
+                job.status.value,
+                job.progress_stage,
+                job.progress_done,
+                job.progress_total,
+                job.progress_percent,
+                job.progress_message,
+                job.submitted_at.isoformat(),
+                datetime.now().isoformat(),
+                job.owner_token,
+                job.kind.value,
+            ),
+        )
 
     def get_job(self, job_id: str) -> Job | None:
         conn = self._get_conn()

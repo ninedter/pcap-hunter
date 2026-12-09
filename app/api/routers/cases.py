@@ -10,14 +10,16 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import tempfile
 from itertools import islice
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
+from app.agents.spool import quarantine_inputs, retire_case_inputs
 from app.api.deps import get_repo, require_full_scope
-from app.api.queue import cancel_queued_job
+from app.database.case_store import CaseHasRunningJob
 from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
@@ -234,42 +236,19 @@ def build_case_report_response(case_id: str, repo) -> FileResponse:
 
 @router.delete("/{case_id}", status_code=204)
 def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(get_repo)):
-    case = repo.get_case(case_id)
-    if not case:
-        raise HTTPException(status_code=404, detail="case_not_found")
-
-    # Find any associated jobs
-    conn = repo._get_conn()
     try:
-        rows = conn.execute("SELECT id, status FROM jobs WHERE case_id=?", (case_id,)).fetchall()
-    finally:
-        conn.close()
-
-    for row in rows:
-        if row[1] == "running":
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "case_has_running_job", "job_id": row[0]},
-            )
-        if row[1] == "queued" and not cancel_queued_job(repo, row[0]):
-            # Lost the race: the job started between our SELECT and the CAS.
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "case_has_running_job", "job_id": row[0]},
-            )
-
-    if not repo.delete_case(case_id):
-        if repo.get_case(case_id) is None:
-            # Concurrent delete won the race between our existence check and the delete.
-            raise HTTPException(status_code=404, detail="case_not_found")
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "code": "case_delete_failed",
-                "title": "Internal Server Error",
-                "detail": "Case deletion failed; no files were removed.",
-            },
-        )
+        deleted = repo.delete_idle_case(case_id, retire_inputs=quarantine_inputs)
+    except OSError as exc:
+        logger.exception("Unable to retire agent inputs before case deletion")
+        raise HTTPException(503, "case_cleanup_pending", headers={"Retry-After": "5"}) from exc
+    except CaseHasRunningJob as exc:
+        raise HTTPException(409, {"code": "case_has_running_job", "job_id": exc.args[0]}) from exc
+    except sqlite3.Error as exc:
+        logger.exception("Case deletion failed")
+        raise HTTPException(500, {"code": "case_delete_failed", "detail": "Case deletion failed."}) from exc
+    retired, pending = retire_case_inputs(repo, case_id)
+    if not deleted and not retired and not pending:
+        raise HTTPException(404, "case_not_found")
 
     # Best-effort artifact cleanup: uploaded pcap, cached pdf, per-run output
     # dirs. The DB delete above is the source of truth — file errors must
@@ -300,4 +279,6 @@ def delete_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(g
     except Exception as exc:
         logger.warning("Artifact cleanup after deleting case %s failed: %s", case_id, exc)
 
+    if pending:
+        raise HTTPException(503, "case_cleanup_pending", headers={"Retry-After": "5"})
     return Response(status_code=204)

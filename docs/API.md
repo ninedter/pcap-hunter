@@ -11,7 +11,7 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
 | **Base URL** | `http://<host>:8000` — all business endpoints live under `/api/v1`; health probes (`/healthz`, `/readyz`) are at the root |
 | **Interactive docs** | Swagger UI at `/docs`, ReDoc at `/redoc`, OpenAPI 3.1 JSON at `/api/v1/openapi.json` (all unauthenticated) |
 | **Auth scheme** | `Authorization: Bearer <key>` |
-| **Errors** | RFC 7807 `application/problem+json` for all route/validation errors; `AgentBoundaryMiddleware` returns bare JSON `{"detail": ...}` for `413 json_request_too_large` and `503 agent_audit_unavailable` |
+| **Errors** | RFC 7807 `application/problem+json` for all route/validation errors; `AgentBoundaryMiddleware` returns bare JSON `{"detail": ...}` for `413 json_request_too_large`, `415 json_content_type_required` and `503 agent_audit_unavailable` |
 
 > **Timestamp format:** unless noted otherwise, all timestamps in request and response bodies are **ISO 8601 in server-local time without a timezone suffix** (e.g. `2026-06-12T09:14:02.731842`). The `Last-Modified` response header is the only RFC 7231 GMT date.
 
@@ -255,12 +255,12 @@ The generated OpenAPI tables below list **schema-declared** FastAPI responses on
   - **`full`-scope API key:** Ingress (`POST /api/v1/pcaps`, `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs/{job_id}/result`, `GET`/`DELETE /api/v1/cases/{case_id}`, `GET /api/v1/cases/{case_id}/report.pdf`, `POST /api/v1/analyses/{analysis_id}/lineage-filters`, `POST /api/v1/analyses/{analysis_id}/supporting.zip`), Findings (`GET /api/v1/analyses/{analysis_id}/findings`, `POST /api/v1/analyses/{analysis_id}/findings/{finding_id}/suppress`), Admin (`/api/v1/admin/keys*`, `/api/v1/admin/usage/summary`), and Agent Administration (`/api/v1/admin/agents*`).
   - **`feed` or `full` API key:** Egress IOC feeds (`GET /api/v1/iocs.json`, `GET /api/v1/iocs.csv`, `GET /api/v1/iocs.stix`, `GET /api/v1/iocs/stix`).
   - **Case-scoped agent credential (`pha_`):** All `/api/v1/agent/*` routes **plus** the six evidence-retrieval routes (`GET /api/v1/cases/{case_id}/analyses`, `GET /api/v1/analyses/{analysis_id}/manifest`, `GET /api/v1/analyses/{analysis_id}/evidence`, `GET /api/v1/analyses/{analysis_id}/flows`, `GET /api/v1/analyses/{analysis_id}/evidence/{evidence_id}`, `GET /api/v1/analyses/{analysis_id}/indicator`). Passing a `full` or `phk_` key to any of these returns `401 invalid_agent_key`.
-- **Runtime status codes outside the OpenAPI schema:** callers must handle `401` (missing, invalid, expired, or revoked credential), `403` (insufficient integration-key scope or missing agent permission `agent_permission_denied`), `404` (unknown case, job, analysis, or key — **including** agent requests for a case outside the grant's `case_ids`, which return `404 case_not_found` rather than `403`), `409` (for example `DELETE /api/v1/cases/{case_id}` returning `case_has_running_job` while a job is running, or `idempotency_key_conflict`), `413`/`415` (upload limits, 64 KiB non-multipart body limit, or non-PCAP magic bytes), `429` (rate limit or agent budget exceeded with `Retry-After`), and `503` (queue full or fail-closed `agent_audit_unavailable`).
-- **Error media types:** route exceptions (`HTTPException`), routing errors (`404`/`405`), and validation errors (`422`) are formatted as RFC 7807 `application/problem+json`. Two `AgentBoundaryMiddleware` responses return bare `application/json` `{"detail": ...}` instead: `413 {"detail": "json_request_too_large"}` (triggered on **any** API route for a non-multipart `POST`/`PUT`/`PATCH` body over 64 KiB) and `503 {"detail": "agent_audit_unavailable"}` (fail-closed agent audit write failure, with `Retry-After: 5`) — see [Error Handling](#error-handling).
+- **Runtime status codes outside the OpenAPI schema:** callers must handle `401` (missing, invalid, expired, or revoked credential), `403` (insufficient integration-key scope or missing agent permission `agent_permission_denied`), `404` (unknown case, job, analysis, or key — **including** agent requests for a case outside the grant's `case_ids`, which return `404 case_not_found` rather than `403`), `409` (for example `DELETE /api/v1/cases/{case_id}` returning `case_has_running_job` while a job is running, or `idempotency_key_conflict`), `413`/`415` (upload limits, 64 KiB JSON body limit, or non-PCAP magic bytes), `429` (rate limit or agent budget exceeded with `Retry-After`), and `503` (queue full or fail-closed `agent_audit_unavailable`).
+- **Error media types:** route exceptions (`HTTPException`), routing errors (`404`/`405`), and validation errors (`422`) are formatted as RFC 7807 `application/problem+json`. Three `AgentBoundaryMiddleware` responses return bare `application/json` `{"detail": ...}` instead: `413 {"detail": "json_request_too_large"}` (JSON body over 64 KiB), `415 json_content_type_required` (unsupported request media type), and `503 {"detail": "agent_audit_unavailable"}` (fail-closed agent audit write failure, with `Retry-After: 5`) — see [Error Handling](#error-handling).
 
 <!-- BEGIN GENERATED OPENAPI REFERENCE -->
 
-> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json` — except `AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large` and `503 agent_audit_unavailable`.
+> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json` — except `AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large`, `415 json_content_type_required` and `503 agent_audit_unavailable`.
 
 ### OpenAPI Route Index
 
@@ -644,7 +644,11 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 |-----------|----|------|----------|---------|-------|
 | `authorization` | `header` | string (nullable) | no | — | — |
 
-Request body (required): `multipart/form-data` — schema `Body_submit_api_v1_agent_captures_post`.
+Request body (required): `multipart/form-data`
+
+| Field | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `pcap` | binary file | yes | — | — |
 
 Schema-declared responses: `202` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
@@ -783,12 +787,6 @@ Schema-declared responses: `200` (Successful Response: `application/json`); `422
 Schema-declared responses: `200` (Successful Response: `application/json`); `422` (Validation Error: `application/json` (`HTTPValidationError`)).
 
 ### OpenAPI Component Schemas
-
-**`Body_submit_api_v1_agent_captures_post`**
-
-| Field | Type | Required | Default | Notes |
-|-------|------|----------|---------|-------|
-| `pcap` | binary file | yes | — | — |
 
 **`CreateAgent`**
 
@@ -1033,7 +1031,7 @@ curl http://localhost:8000/readyz
 
 | Status | Code | When |
 |--------|------|------|
-| 503 | `http_error` | One or more checks failed; the problem body carries an additive `checks_failed` array naming each failing check |
+| 503 | `http_error` | One or more checks failed; the problem body carries an additive `checks_failed` array containing `db_unavailable`, `disk_unavailable` or `disk_low` |
 
 ```json
 {
@@ -1044,7 +1042,7 @@ curl http://localhost:8000/readyz
   "instance": "/readyz",
   "code": "http_error",
   "request_id": "9f2c1ab4e8d34c61a2f0b7c5d9e81234",
-  "checks_failed": ["disk: 524288000 bytes free"]
+  "checks_failed": ["disk_low"]
 }
 ```
 
@@ -1379,7 +1377,7 @@ Fetch the full case record — title, status, severity, tags, plus every persist
 
 | Param | In | Type | Required | Description |
 |-------|----|------|----------|-------------|
-| `case_id` | path | string | Yes | Case ID (8 hex chars, no prefix) |
+| `case_id` | path | string | Yes | Opaque case ID |
 
 **Sample request:**
 
@@ -1455,7 +1453,7 @@ Side effects and caching:
 
 | Param | In | Type | Required | Description |
 |-------|----|------|----------|-------------|
-| `case_id` | path | string | Yes | Case ID (8 hex chars) |
+| `case_id` | path | string | Yes | Opaque case ID |
 
 **Sample request:**
 
@@ -1500,7 +1498,7 @@ What gets removed:
 - Database rows: analyses, IOCs, notes, tag links, and jobs belonging to the case (IOCs from this case disappear from the feed)
 - Files: the uploaded PCAP, the cached PDF report, and the case's per-run Zeek/carve output directories
 
-Queued jobs are **cancelled** as part of the delete (race-free compare-and-set); a running job **blocks** it with `409`. The database delete is the source of truth — file cleanup is best-effort and any leftover files age out via the GC TTLs. **Not idempotent:** a second DELETE for the same ID returns `404`.
+A running job blocks deletion with `409 case_has_running_job`. The server checks the entire case before removing any queued jobs, grants or evidence. Successful agent-case deletion retires the broker inbox and removes the owned capture. A failed filesystem cleanup returns `503 case_cleanup_pending` and can be retried. After cleanup, a repeated DELETE returns `404`. Cached reports and per-run directories receive best-effort cleanup.
 
 **Auth:** `full` scope required
 
@@ -1508,7 +1506,7 @@ Queued jobs are **cancelled** as part of the delete (race-free compare-and-set);
 
 | Param | In | Type | Required | Description |
 |-------|----|------|----------|-------------|
-| `case_id` | path | string | Yes | Case ID (8 hex chars) |
+| `case_id` | path | string | Yes | Opaque case ID |
 
 **Sample request:**
 
@@ -2152,9 +2150,10 @@ Revoking a key clears its rate-limit window immediately.
 
 ## Error Handling
 
-All route exceptions (`HTTPException`), request validation failures (`422`), method-not-allowed (`405`), and unknown-route (`404`) errors use RFC 7807 `application/problem+json` format. Two middleware-level errors returned directly by `AgentBoundaryMiddleware` use bare `application/json` `{"detail": ...}` instead:
+All route exceptions (`HTTPException`), request validation failures (`422`), method-not-allowed (`405`), and unknown-route (`404`) errors use RFC 7807 `application/problem+json` format. Three middleware-level errors returned directly by `AgentBoundaryMiddleware` use bare `application/json` `{"detail": ...}` instead:
 
-- `413 {"detail": "json_request_too_large"}` — returned on **any** API route when a non-multipart `POST`, `PUT`, or `PATCH` body exceeds 64 KiB (`65536` bytes).
+- `413 {"detail": "json_request_too_large"}` — returned when a JSON write body exceeds 64 KiB (`65536` bytes).
+- `415 {"detail": "json_content_type_required"}` — nonempty POST, PUT and PATCH bodies require `application/json` outside the two multipart capture upload endpoints.
 - `503 {"detail": "agent_audit_unavailable"}` (with `Cache-Control: no-store` and `Retry-After: 5`) — returned when an authenticated agent request's audit log write fails closed.
 
 RFC 7807 problem document format:
@@ -2229,7 +2228,7 @@ Every response includes an `X-Request-ID` header (a generated UUID hex when you 
 curl -H "X-Request-ID: my-trace-001" ...
 ```
 
-The server-side audit log also records the ID. RFC 7807 errors use `application/problem+json`. Problem documents include the same ID in their `request_id` field. The two bare JSON middleware errors carry it only in the response header.
+The server-side audit log also records the ID. RFC 7807 errors use `application/problem+json`. Problem documents include the same ID in their `request_id` field. Bare JSON middleware errors carry it only in the response header.
 
 ---
 
@@ -2484,7 +2483,9 @@ Request counts are accumulated in memory and flushed to the SQLite database ever
 
 ## Workbench UI API
 
-The v3 workbench (port 8501) serves its own same-origin API under `/api/ui/*` for the bundled React client. It is **not** an integration surface: it has no API keys, accepts only loopback `Host` values and same-origin requests, and can require a launch-token session cookie. Its shape may change with the bundled client. Use `/api/v1/*` for integrations. Errors here are plain `{"detail": "..."}` JSON, not problem documents. The behaviors below matter to anyone scripting against a local workbench or reading its responses in browser tools.
+The v3 workbench (port 8501) serves its own same-origin API under `/api/ui/*` for the bundled React client. It is **not** an integration surface: it has no API keys, accepts only loopback `Host` values and same-origin requests, and can require an `HttpOnly`, `SameSite=Strict` session cookie. Its shape may change with the bundled client. Use `/api/v1/*` for integrations. Errors here are plain `{"detail": "..."}` JSON, not problem documents. The behaviors below matter to anyone scripting against a local workbench or reading its responses in browser tools.
+
+The token-mode session cookie is shared across ports on the same hostname. Reserve the workbench hostname for trusted services. If you also run untrusted web services, give the workbench a dedicated hostname.
 
 **Response headers.** Every workbench response — pages, static files, `/api/ui/*` answers and the middleware's own rejections — carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` and this Content-Security-Policy (`/api/ui/*` responses also carry `Cache-Control: no-store`):
 
@@ -2493,6 +2494,8 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 ```
 
 The AI report is rendered as Markdown in this origin, so the policy blocks inline and remote script, any request or image load to another origin, and framing. Images referenced by report Markdown are not fetched; the client shows an `[image omitted]` placeholder instead.
+
+**Capture batches.** The uploads and paths endpoints admit all captures and their case in one transaction. A full queue returns HTTP 503. Path submissions accept a JSON boolean for `include_llm`. Text values return HTTP 422 before admission.
 
 **Operator egress.** The workbench reads the saved policy, then
 `PCAP_HUNTER_EGRESS_POLICY`, then `offline`. WHOIS/RDAP and local model

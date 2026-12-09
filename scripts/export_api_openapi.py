@@ -262,7 +262,8 @@ def render_markdown_reference(schema: dict[str, Any] | None = None) -> str:
         "Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, "
         "rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, "
         "`409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json` — except "
-        "`AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large` and `503 agent_audit_unavailable`.",
+        "`AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large`, `415 json_content_type_required` "
+        "and `503 agent_audit_unavailable`.",
         "",
         "### OpenAPI Route Index",
         "",

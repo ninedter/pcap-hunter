@@ -6,7 +6,6 @@ import asyncio
 import logging
 import os
 import re
-import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -26,6 +25,7 @@ from app.agents import submission as agent_submission  # noqa: F401
 from app.agents.middleware import AgentBoundaryMiddleware
 from app.api.auth import Scope
 from app.api.deps import get_key_repo, get_settings, get_usage_tracker
+from app.api.key_auth import _const_eq
 from app.api.routers import admin, cases, findings, health, iocs, jobs, lineage, pcaps
 from app.api.settings import FULL_SCOPE_RECOVERY_HINT, NoKeysConfiguredError
 from app.services.jobs import jobs_lifespan
@@ -117,9 +117,9 @@ def _identify_env_key(request: Request, settings) -> str:
     if not auth.startswith("Bearer "):
         return "-"
     presented = auth.removeprefix("Bearer ").strip()
-    if settings.main_key and secrets.compare_digest(presented, settings.main_key):
+    if settings.main_key and _const_eq(presented, settings.main_key):
         return "env:main"
-    if settings.feed_key and secrets.compare_digest(presented, settings.feed_key):
+    if settings.feed_key and _const_eq(presented, settings.feed_key):
         return "env:feed"
     return "-"
 

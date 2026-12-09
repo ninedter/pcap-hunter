@@ -310,7 +310,9 @@ def test_request_tracing_distinguishes_problem_documents_from_middleware_json(mo
     client = TestClient(api_app.create_app())
     headers = {"X-Request-ID": "recheck"}
     problem = client.get("/unknown-route", headers=headers)
-    oversized = client.post("/api/v1/pcaps", content=b"x" * 65_537, headers={**headers, "Content-Type": "text/plain"})
+    oversized = client.post(
+        "/api/v1/admin/keys", content=b"x" * 65_537, headers={**headers, "Content-Type": "application/json"}
+    )
 
     assert problem.status_code == 404
     assert problem.headers["Content-Type"] == "application/problem+json"
@@ -322,7 +324,7 @@ def test_request_tracing_distinguishes_problem_documents_from_middleware_json(mo
     tracing = exporter.API_DOC.read_text(encoding="utf-8").split("### Request Tracing\n", 1)[1].split("\n---", 1)[0]
     assert "Every response includes an `X-Request-ID` header" in tracing
     assert "Problem documents include the same ID in their `request_id` field." in tracing
-    assert "The two bare JSON middleware errors carry it only in the response header." in tracing
+    assert "Bare JSON middleware errors carry it only in the response header." in tracing
 
 
 def test_startup_requirement_documents_agent_mode_exception(monkeypatch, tmp_path):

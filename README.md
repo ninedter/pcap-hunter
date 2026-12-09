@@ -599,6 +599,8 @@ change the env var and recreate the container with
 every UI restart either way). The default is off for the loopback Docker quick
 start.
 
+The token-mode session cookie is shared across ports on the same hostname. Reserve the workbench hostname for trusted services. If you also run untrusted web services, give the workbench a dedicated hostname.
+
 For host development or the optional legacy UI:
 
 ```bash

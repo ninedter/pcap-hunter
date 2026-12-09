@@ -184,16 +184,9 @@ def test_normal_multifile_workbench_upload_enqueues_each_capture(monkeypatch, tm
     monkeypatch.setattr(web_app, "get_repo", lambda: repo)
     monkeypatch.setattr(web_app, "_pipeline_options", lambda include_llm, egress_policy=None: {})
 
-    class Queue:
-        def __init__(self):
-            self.paths = []
+    from app.services.jobs import DurableJobQueue
 
-        def enqueue(self, submission):
-            self.paths.append(submission.pcap_path)
-            return f"j_{len(self.paths)}"
-
-    queue = Queue()
-    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+    monkeypatch.setattr(web_app, "get_queue", lambda: DurableJobQueue(repo, 10))
     payload = b"\xd4\xc3\xb2\xa1" + b"\x00" * 20
     response = TestClient(web_app.create_app(), base_url="http://localhost").post(
         "/api/ui/uploads",
@@ -201,7 +194,10 @@ def test_normal_multifile_workbench_upload_enqueues_each_capture(monkeypatch, tm
     )
     assert response.status_code == 202, response.text
     assert len(response.json()["jobs"]) == 2
-    assert [Path(path).read_bytes() for path in queue.paths] == [payload, b"\x0a\x0d\x0d\x0a" + payload]
+    assert [Path(repo.get_job(row["job_id"]).pcap_path).read_bytes() for row in response.json()["jobs"]] == [
+        payload,
+        b"\x0a\x0d\x0d\x0a" + payload,
+    ]
 
 
 @pytest.mark.parametrize(

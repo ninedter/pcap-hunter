@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import pathlib
+import sqlite3
 import time
 from datetime import UTC
 from types import SimpleNamespace
@@ -500,51 +502,12 @@ def test_delete_case_succeeds_when_no_artifacts_exist(client, tmp_path, monkeypa
     assert get_repo().get_case(case_id) is None
 
 
-def test_delete_case_409_when_queued_job_starts_mid_delete(client, monkeypatch):
-    """When cancel_queued_job returns False (job flipped queued→running between SELECT
-    and CAS), DELETE must return 409 case_has_running_job and leave the case intact."""
-    from app.api.deps import get_repo
-    from app.database.models import Case, Job
-
-    repo = get_repo()
-    case_id = repo.create_case(Case(title="race-case"))
-    job_id = repo.create_job(Job(case_id=case_id, pcap_path="/tmp/x.pcap"))
-
-    # Simulate the job flipping queued→running between our SELECT and the CAS cancel.
-    monkeypatch.setattr("app.api.routers.cases.cancel_queued_job", lambda repo, jid: False)
-
-    r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
-    assert r.status_code == 409
-    body = r.json()
-    assert body["code"] == "case_has_running_job"
-    assert body["job_id"] == job_id
-
-    # Case must still exist — the analyst's data is preserved.
-    r2 = client.get(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
-    assert r2.status_code == 200
-
-
-def test_delete_case_404_when_concurrent_delete_wins(client, tmp_path, monkeypatch):
-    """When a concurrent DELETE removes the row between our existence check and our delete,
-    repo.delete_case returns False but the case no longer exists — must return 404, not 500."""
-    from app.database.repository import CaseRepository
-
+def test_delete_case_404_when_concurrent_delete_wins(client):
     case_id = _seed_case_with_analysis("delrace1")
-
-    # Patch delete_case to actually perform the deletion (simulating the concurrent winner)
-    # but return False (as if it detected a race).
-    real_delete = CaseRepository.delete_case
-
-    def race_delete(self, cid):
-        real_delete(self, cid)  # concurrent winner already removed it
-        return False
-
-    monkeypatch.setattr(CaseRepository, "delete_case", race_delete)
-
-    r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
-    assert r.status_code == 404
-    body = r.json()
-    assert body["code"] == "case_not_found"
+    url = f"/api/v1/cases/{case_id}"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.delete(url, headers={"Authorization": "Bearer MAIN"}), range(2)))
+    assert sorted(r.status_code for r in responses) == [204, 404]
 
 
 def test_delete_case_500_and_no_file_removal_when_db_delete_fails(client, tmp_path, monkeypatch):
@@ -562,7 +525,10 @@ def test_delete_case_500_and_no_file_removal_when_db_delete_fails(client, tmp_pa
     pcap_file.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
 
     # Make the DB delete silently fail (e.g. locked DB → repository returns False).
-    monkeypatch.setattr(CaseRepository, "delete_case", lambda self, cid: False)
+    def fail_delete(self, cid, *, retire_inputs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(CaseRepository, "delete_idle_case", fail_delete)
 
     r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
     assert r.status_code == 500
@@ -600,3 +566,31 @@ def test_api_reports_dir_env_takes_precedence(client, tmp_path, monkeypatch):
     assert not (legacy_reports / f"{case_id}.pdf").exists(), (
         "PCAP_HUNTER_REPORTS_DIR must be ignored when PCAP_HUNTER_API_REPORTS_DIR is set"
     )
+
+
+def test_running_sibling_preserves_queued_job(client):
+    from app.api.deps import get_repo
+    from app.database.models import Case, Job, JobStatus
+
+    repo = get_repo()
+    case = repo.create_case(Case(title="Two captures"))
+    queued = repo.create_job(Job(case_id=case, pcap_path="first.pcap"))
+    running = repo.create_job(Job(case_id=case, pcap_path="second.pcap"))
+    repo.update_job_status(running, JobStatus.RUNNING)
+    assert client.delete(f"/api/v1/cases/{case}", headers={"Authorization": "Bearer MAIN"}).status_code == 409
+    assert repo.get_job(queued).status == JobStatus.QUEUED
+
+
+def test_committed_delete_cleans_standard_artifacts_while_agent_input_is_pending(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+
+    case_id = _seed_case_with_analysis("pending-input")
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    report = reports / (case_id + ".pdf")
+    report.write_bytes(b"%PDF-test")
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports))
+    monkeypatch.setattr("app.api.routers.cases.retire_case_inputs", lambda repo, cid: (0, {"j_000000000000000a"}))
+    response = client.delete("/api/v1/cases/" + case_id, headers={"Authorization": "Bearer MAIN"})
+    assert response.status_code == 503 and response.headers["Retry-After"] == "5"
+    assert get_repo().get_case(case_id) is None and not report.exists()

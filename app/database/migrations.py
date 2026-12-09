@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 from collections.abc import Callable
 
-LATEST_CASES_VERSION = 5
+LATEST_CASES_VERSION = 6
 LATEST_KEYS_VERSION = 1
 
 
@@ -89,6 +89,7 @@ def _profile(conn: sqlite3.Connection, component: str) -> str:
             "agent_state",
             "agent_keys",
             "agent_usage",
+            "agent_capture_inputs",
             "agent_audit",
             "agent_retries",
             "evidence_snapshots",
@@ -222,6 +223,7 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
             "evidence_snapshots",
             "evidence_records",
             "agent_cancelled_job_no_analysis",
+            "agent_capture_inputs",
             "finding_suppressions",
             "finding_suppression_audit",
             "finding_suppressions_no_update",
@@ -252,6 +254,7 @@ def prepare_cases_db(conn: sqlite3.Connection) -> int:
         _core_cases(conn)
         if _version(conn) == LATEST_CASES_VERSION:
             _evidence_schema(conn)
+            _capture_accounting(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -398,6 +401,46 @@ def _immutable_suppression_schema(conn: sqlite3.Connection) -> None:
         )
 
 
+def _capture_accounting(conn: sqlite3.Connection) -> None:
+    # Job history can expire before its case. Keep the broker-owned input identity
+    # until deletion succeeds, and count admissions independently of retry data.
+    if "kind" not in _table_columns(conn, "jobs"):
+        _phase2_cases(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS agent_capture_inputs (job_id TEXT PRIMARY KEY, case_id TEXT NOT NULL, "
+        "pcap_path TEXT, retired INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_capture_case ON agent_capture_inputs(case_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_deleted_agent_job ON agent_retries(json_extract(response,'$.deleted_job')) "
+        "WHERE operation='capture' AND json_valid(response)"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS deleted_agent_job_no_analysis BEFORE INSERT ON analyses "
+        "WHEN NEW.id LIKE 'j!_%!_analysis' ESCAPE '!' AND "
+        "(NOT EXISTS(SELECT 1 FROM cases WHERE id=NEW.case_id) OR EXISTS(SELECT 1 FROM agent_retries "
+        "WHERE operation='capture' AND json_valid(response) "
+        "AND json_extract(response,'$.deleted_job')=substr(NEW.id,1,length(NEW.id)-9))) "
+        "BEGIN SELECT RAISE(ABORT,'agent_job_cancelled'); END"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_capture_inputs(job_id,case_id,pcap_path) "
+        "SELECT id,case_id,pcap_path FROM jobs WHERE kind='agent_analysis' AND case_id IS NOT NULL"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_capture_inputs(job_id,case_id,pcap_path) "
+        "SELECT json_extract(r.response,'$.job_id'), c.id, "
+        "(SELECT pcap_path FROM analyses WHERE case_id=c.id AND id=json_extract(r.response,'$.job_id') || '_analysis') "
+        "FROM agent_retries r JOIN cases c ON c.id=json_extract(r.response,'$.case_id') "
+        "WHERE r.operation='capture' AND json_valid(r.response) AND json_type(r.response,'$.job_id')='text'"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_usage(actor,bucket,count) "
+        "SELECT actor,'captures:' || substr(at,1,10),count(*) FROM agent_retries "
+        "WHERE operation='capture' GROUP BY actor,substr(at,1,10)"
+    )
+
+
 def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], None] | None = None) -> int:
     """Upgrade case storage after preserving the legacy redaction migration."""
     if _cases_current(conn):
@@ -421,6 +464,7 @@ def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], No
         (3, _evidence_schema),
         (4, _finding_schema),
         (5, _immutable_suppression_schema),
+        (6, _capture_accounting),
     ):
         if _version(conn) >= target:
             continue
@@ -514,6 +558,8 @@ def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[],
             _finding_schema(conn)
         if _version(conn) < 5:
             _immutable_suppression_schema(conn)
+        if _version(conn) < 6:
+            _capture_accounting(conn)
         conn.execute(f"PRAGMA user_version={LATEST_CASES_VERSION}")
         conn.commit()
     except Exception:

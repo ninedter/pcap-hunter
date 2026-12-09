@@ -29,6 +29,8 @@ By default, the loopback-bound workbench does not require login. On a shared hos
 3. Open that URL through your local port forward. The server exchanges the token for an `HttpOnly`, `SameSite=Strict` browser cookie and strips the token from the address bar; `/api/ui/*` routes then require that cookie.
 4. **Reuse and rotation:** Exchanging the token does **not** consume it — the launch URL stays **reusable** for as long as its secret remains valid, so keep it private. With `PCAP_HUNTER_UI_AUTH=token`, a fresh launch token is generated on every `pcap-hunter-ui` process start/recreation; with `PCAP_HUNTER_UI_TOKEN`, the launch secret stays fixed until you change the environment variable and recreate the container with `docker compose up -d pcap-hunter-ui` (the internal session cookie secret rotates on every UI restart either way).
 
+The token-mode session cookie is shared across ports on the same hostname. Reserve the workbench hostname for trusted services. If you also run untrusted web services, give the workbench a dedicated hostname.
+
 For host development with Python 3.13, the application dependencies, Node.js/npm, and native tools installed, use `make run-web`. It builds and serves the same React workbench at `127.0.0.1:8501` and explicitly enables capture parsing in the worker process. `make run` starts the legacy Streamlit UI on a socket-free host (an optional `legacy` extra outside `requirements-runtime.txt` and the runtime image; install with `pip install -e '.[legacy]'`). See the [README installation guide](../../README.md#installation) for setup details.
 
 ## First run with the bundled capture

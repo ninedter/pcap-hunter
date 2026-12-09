@@ -257,7 +257,7 @@ def broker(tmp_path, monkeypatch):
         kind=JobKind.AGENT_ANALYSIS,
     )
     repo.create_job(job)
-    dispatch(job)
+    dispatch(job, repo)
     (root / "results").mkdir()
     return repo, root, source, job
 
@@ -411,7 +411,7 @@ def test_agent_submission_then_collection_persists_broker_trusted_offline_run_pr
         job = repo.get_job(response.json()["job_id"])
         assert job.kind == JobKind.AGENT_ANALYSIS
         assert json.loads(job.options_json)["detection_profile"] == "triage"
-        dispatch(job)
+        dispatch(job, repo)
         request = json.loads((root / "inbox" / job.id / "request.json").read_text())
         assert request["detection_profile"] == "triage"
         source = Path(job.pcap_path)
@@ -887,3 +887,56 @@ def test_cleanup_failure_after_a_started_job_still_publishes_nothing(launcher):
     with pytest.raises(CleanupError):
         supervisor.serve()
     assert not (results / (JOB_A + ".json")).exists()  # a parser that may be alive is never acknowledged
+
+
+def test_case_inbox_quarantine_rolls_back_and_recovers_after_interruption(broker):
+    repo, root, _, job = broker
+    inbox = root / "inbox" / job.id
+    with pytest.raises(RuntimeError, match="commit failed"), spool.quarantine_inputs([job.id]):
+        assert not inbox.exists()
+        raise RuntimeError("commit failed")
+    assert (inbox / "request.json").is_file()
+    hidden = inbox.with_name(".retire-" + job.id + "-" + "1" * 32)
+    inbox.rename(hidden)
+    spool.reap_inputs(repo, time.time())
+    assert (inbox / "request.json").is_file() and not hidden.exists()
+
+
+@pytest.mark.parametrize("legacy_orphan", [False, True])
+def test_stuck_retired_inbox_does_not_block_other_cleanup_or_repeat_warnings(
+    broker, monkeypatch, caplog, legacy_orphan
+):
+    repo, root, _, job = broker
+    repo.delete_case(job.case_id)
+    other = root / "inbox" / JOB_B
+    other.mkdir()
+    atomic_json(other / "request.json", {"job_id": JOB_B, "case_id": "retired-case"})
+    with repo._get_conn() as conn:
+        if legacy_orphan:
+            conn.execute("DELETE FROM agent_capture_inputs WHERE job_id=?", (job.id,))
+        conn.execute("INSERT INTO agent_capture_inputs(job_id,case_id,retired) VALUES (?, 'retired-case', 1)", (JOB_B,))
+    orphan = root / "inbox" / "j_000000000000000c"
+    orphan.mkdir()
+    stuck = root / "inbox" / job.id
+    rename = os.rename
+
+    def busy(source, destination, **kwargs):
+        if source == stuck:
+            raise PermissionError("inbox is busy")
+        return rename(source, destination, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", busy)
+        for _ in range(3):
+            spool.reap_inputs(repo, time.time())
+        assert stuck.exists() and (stuck / "cancel.json").is_file()
+        assert not other.exists() and not orphan.exists()
+        with repo._get_conn() as conn:
+            expected = [] if legacy_orphan else [job.id]
+            assert [r[0] for r in conn.execute("SELECT job_id FROM agent_capture_inputs")] == expected
+        warnings = [r for r in caplog.records if r.levelname == "WARNING" and job.id in r.getMessage()]
+        assert len(warnings) == 1
+    spool.reap_inputs(repo, time.time())
+    assert not stuck.exists()
+    with repo._get_conn() as conn:
+        assert not conn.execute("SELECT job_id FROM agent_capture_inputs").fetchall()

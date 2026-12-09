@@ -19,6 +19,10 @@ from app.database.models import (
 logger = logging.getLogger(__name__)
 
 
+class CaseHasRunningJob(Exception):
+    """An active worker owns this case."""
+
+
 class CaseStore:
     """Case Store methods mixed into CaseRepository."""
 
@@ -32,37 +36,38 @@ class CaseStore:
         Returns:
             Generated case ID.
         """
-        if not case.id:
-            case.id = str(uuid.uuid4())[:8]
-
         conn = self._get_conn()
         try:
-            conn.execute(
-                """
-                INSERT INTO cases (id, title, description, status, severity, created_at, updated_at, closed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    case.id,
-                    case.title,
-                    case.description,
-                    case.status.value,
-                    case.severity.value,
-                    case.created_at.isoformat(),
-                    case.updated_at.isoformat(),
-                    case.closed_at.isoformat() if case.closed_at else None,
-                ),
-            )
-
-            # Add tags
-            for tag in case.tags:
-                self._add_tag_internal(conn, case.id, tag)
-
+            self._insert_case(conn, case)
             conn.commit()
             logger.info("Created case: %s", case.id)
             return case.id
         finally:
             conn.close()
+
+    def _insert_case(self, conn: sqlite3.Connection, case: Case) -> None:
+        if not case.id:
+            case.id = str(uuid.uuid4())[:8]
+        conn.execute(
+            """
+            INSERT INTO cases (id, title, description, status, severity, created_at, updated_at, closed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                case.id,
+                case.title,
+                case.description,
+                case.status.value,
+                case.severity.value,
+                case.created_at.isoformat(),
+                case.updated_at.isoformat(),
+                case.closed_at.isoformat() if case.closed_at else None,
+            ),
+        )
+
+        # Add tags
+        for tag in case.tags:
+            self._add_tag_internal(conn, case.id, tag)
 
     def get_case(self, case_id: str) -> Case | None:
         """
@@ -286,6 +291,30 @@ class CaseStore:
         finally:
             conn.close()
 
+    def delete_idle_case(self, case_id: str, *, retire_inputs) -> bool:
+        """Serialize the running-job check with worker claims and all case deletions."""
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM cases WHERE id=?", (case_id,)).fetchone():
+                return False
+            running = conn.execute(
+                "SELECT id FROM jobs WHERE case_id=? AND status='running' LIMIT 1", (case_id,)
+            ).fetchone()
+            if running:
+                raise CaseHasRunningJob(running[0])
+            self._delete_case_rows(conn, case_id)
+            jobs = conn.execute(
+                "SELECT job_id FROM agent_capture_inputs WHERE case_id=? AND retired=1", (case_id,)
+            ).fetchall()
+            # Keep worker claims fenced while the launcher-visible inboxes are renamed.
+            # The context restores their original names if the database commit fails.
+            with retire_inputs([row[0] for row in jobs]):
+                conn.commit()
+            return True
+        finally:
+            conn.close()
+
     def delete_case(self, case_id: str) -> bool:
         """
         Delete case and all related data.
@@ -325,6 +354,11 @@ class CaseStore:
         )
         conn.execute("DELETE FROM analyses WHERE case_id = ?", (case_id,))
         conn.execute("DELETE FROM case_tags WHERE case_id = ?", (case_id,))
+        conn.execute(
+            "INSERT OR IGNORE INTO agent_capture_inputs(job_id,case_id,pcap_path) "
+            "SELECT id,case_id,pcap_path FROM jobs WHERE kind='agent_analysis' AND case_id=?",
+            (case_id,),
+        )
         conn.execute("DELETE FROM jobs WHERE case_id = ?", (case_id,))
         cur = conn.execute("DELETE FROM cases WHERE id = ?", (case_id,))
         conn.execute(
@@ -333,7 +367,21 @@ class CaseStore:
             (case_id,),
         )
         conn.execute("DELETE FROM evidence_snapshots WHERE case_id=?", (case_id,))
-        conn.execute("DELETE FROM agent_retries WHERE json_extract(response,'$.case_id')=?", (case_id,))
+        conn.execute(
+            "UPDATE agent_keys SET cases=(SELECT json_group_array(value) FROM json_each(agent_keys.cases) "
+            "WHERE value!=?) WHERE EXISTS (SELECT 1 FROM json_each(agent_keys.cases) WHERE value=?)",
+            (case_id, case_id),
+        )
+        conn.execute("UPDATE agent_capture_inputs SET retired=1 WHERE case_id=?", (case_id,))
+        conn.execute(
+            "UPDATE agent_retries SET response=json_object('schema_version',1,'deleted',json('true'), "
+            "'deleted_job',json_extract(response,'$.job_id')) "
+            "WHERE operation='capture' AND json_valid(response) AND json_extract(response,'$.case_id')=?",
+            (case_id,),
+        )
+        conn.execute(
+            "DELETE FROM agent_retries WHERE json_valid(response) AND json_extract(response,'$.case_id')=?", (case_id,)
+        )
         return cur.rowcount > 0
 
     def clear_all(self) -> bool:
@@ -354,7 +402,13 @@ class CaseStore:
             conn.execute("DELETE FROM cases")
             conn.execute("DELETE FROM evidence_records")
             conn.execute("DELETE FROM evidence_snapshots")
-            conn.execute("DELETE FROM agent_retries")
+            conn.execute("UPDATE agent_capture_inputs SET retired=1")
+            conn.execute(
+                "UPDATE agent_retries SET response=json_object('schema_version',1,'deleted',json('true'), "
+                "'deleted_job',json_extract(response,'$.job_id')) "
+                "WHERE operation='capture' AND json_extract(response,'$.job_id') IS NOT NULL"
+            )
+            conn.execute("DELETE FROM agent_retries WHERE operation!='capture'")
             conn.execute("UPDATE agent_keys SET cases='[]'")
             conn.commit()
             logger.info("Cleared all case data from database")

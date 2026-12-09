@@ -1,20 +1,6 @@
 {
   "components": {
     "schemas": {
-      "Body_submit_api_v1_agent_captures_post": {
-        "properties": {
-          "pcap": {
-            "contentMediaType": "application/octet-stream",
-            "title": "Pcap",
-            "type": "string"
-          }
-        },
-        "required": [
-          "pcap"
-        ],
-        "title": "Body_submit_api_v1_agent_captures_post",
-        "type": "object"
-      },
       "CreateAgent": {
         "additionalProperties": false,
         "properties": {
@@ -1752,7 +1738,17 @@
           "content": {
             "multipart/form-data": {
               "schema": {
-                "$ref": "#/components/schemas/Body_submit_api_v1_agent_captures_post"
+                "additionalProperties": false,
+                "properties": {
+                  "pcap": {
+                    "format": "binary",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pcap"
+                ],
+                "type": "object"
               }
             }
           },

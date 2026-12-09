@@ -55,9 +55,9 @@ class APISettings:
             queue_depth=int(os.environ.get("PCAP_HUNTER_API_QUEUE_DEPTH", "100")),
             max_pcap_bytes=int(os.environ.get("PCAP_HUNTER_API_MAX_PCAP_BYTES", str(2 * 1024**3))),
             upload_timeout_seconds=int(os.environ.get("PCAP_HUNTER_API_UPLOAD_TIMEOUT_SEC", "600")),
-            pcap_ttl_days=int(os.environ.get("PCAP_HUNTER_API_PCAP_TTL_DAYS", "7")),
-            artifact_ttl_days=int(os.environ.get("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "30")),
-            job_ttl_days=int(os.environ.get("PCAP_HUNTER_API_JOB_TTL_DAYS", "30")),
+            pcap_ttl_days=max(0, int(os.environ.get("PCAP_HUNTER_API_PCAP_TTL_DAYS", "7"))),
+            artifact_ttl_days=max(0, int(os.environ.get("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "30"))),
+            job_ttl_days=max(0, int(os.environ.get("PCAP_HUNTER_API_JOB_TTL_DAYS", "30"))),
             require_https=os.environ.get("PCAP_HUNTER_API_REQUIRE_HTTPS", "false").lower() == "true",
             cors_origins=[
                 o.strip() for o in os.environ.get("PCAP_HUNTER_API_CORS_ORIGINS", "").split(",") if o.strip()

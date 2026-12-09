@@ -443,6 +443,8 @@ make docker-up   # 以 Docker 執行 v3 工作台（支援的方式）→ http:/
 
 在共用主機或跳板主機上，可在 `pcap-hunter-ui` 服務啟用選用的 UI 啟動 token：取消 `docker-compose.yml` 中的 `PCAP_HUNTER_UI_AUTH: token` 註解（或將 `PCAP_HUNTER_UI_TOKEN` 設為自選金鑰），再執行 `docker compose up -d pcap-hunter-ui` **重建**容器（請勿使用 `docker compose restart`，它會保留舊的環境變數）。啟動日誌會印出 `http://localhost:8501/?token=...` 啟動網址（使用 `PCAP_HUNTER_UI_TOKEN` 時開啟 `/?token=<自選金鑰>`）；請透過本機連接埠轉送開啟。網址中的 token 會交換成 `HttpOnly`、`SameSite=Strict` 的瀏覽器 Cookie 並從網址列移除，此後 `/api/ui/*` 請求皆須附帶該 Cookie。交換 Cookie 並**不會**消耗該 token——只要該金鑰仍有效，啟動網址皆可**重複使用**，請妥善保管。使用 `PCAP_HUNTER_UI_AUTH=token` 時，每次重啟或重建 `pcap-hunter-ui` 都會輪替新的隨機啟動 token；使用 `PCAP_HUNTER_UI_TOKEN` 時則維持固定，直到修改環境變數並以 `docker compose up -d pcap-hunter-ui` 重建容器（不論何種方式，工作階段 Cookie 金鑰都會在每次 UI 重啟時輪替）。本機回環 Docker 快速開始預設不啟用。
 
+啟用權杖模式後，瀏覽器會將工作階段 Cookie 傳送給同一主機名稱下不同連接埠的服務。請只在工作台的主機名稱上執行受信任的服務。若也需要執行不受信任的網頁服務，請為工作台保留專用的主機名稱。
+
 以下指令適用於本機開發，以及選用的舊版介面。
 
 ```bash

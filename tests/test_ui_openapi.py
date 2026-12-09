@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 from fastapi.routing import APIRoute
@@ -13,6 +12,7 @@ from app.analysis.narrator import TimelineEvent
 from app.api.deps import get_repo
 from app.database.models import IOC, Analysis, Case, IOCType, Job, Severity
 from app.database.repository import CaseRepository
+from app.services.jobs import DurableJobQueue
 from app.utils.config_manager import SENSITIVE_KEYS, ConfigManager
 from app.web import app as web_app
 from scripts.export_ui_openapi import OUTPUT, render_openapi
@@ -442,13 +442,8 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
         UiWhoisResponse,
     )
 
-    client, _, _ = _client(monkeypatch, tmp_path)
-    submissions = []
-    monkeypatch.setattr(
-        web_app,
-        "get_queue",
-        lambda: SimpleNamespace(enqueue=lambda submission: submissions.append(submission) or "queued-job"),
-    )
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr(web_app, "get_queue", lambda: DurableJobQueue(repo, 2))
     monkeypatch.setattr(web_app, "_uploads_dir", lambda: tmp_path)
     monkeypatch.setattr(web_app, "_allowed_capture_path", lambda value: tmp_path / "capture.pcap")
     monkeypatch.setattr(web_app, "_discover_llm_models", lambda *args, **kwargs: ["local-model"])
@@ -467,19 +462,16 @@ def test_success_routes_validate_production_response_shapes(monkeypatch, tmp_pat
         ).content
         == "Evidence reviewed"
     )
-    assert (
-        UiSubmitResponse.model_validate(
-            client.post("/api/ui/paths", json={"paths": ["capture.pcap"], "include_llm": False}).json()
-        )
-        .jobs[0]
-        .job_id
-        == "queued-job"
-    )
+    paths = client.post("/api/ui/paths", json={"paths": ["capture.pcap"], "include_llm": False})
+    assert paths.status_code == 202
+    path_batch = UiSubmitResponse.model_validate(paths.json())
+    assert repo.get_job(path_batch.jobs[0].job_id).case_id == path_batch.case_id
     upload = client.post("/api/ui/uploads", files={"files": ("capture.pcap", b"\xd4\xc3\xb2\xa1" + b"\x00" * 24)})
     assert upload.status_code == 202
     assert UiSubmitResponse.model_validate(upload.json()).jobs[0].name == "capture.pcap"
-    assert len(submissions) == 2
-    assert all("_llm_provider" in submission.options for submission in submissions)
+    jobs = repo.list_jobs()
+    assert len(jobs) == 2
+    assert all("_llm_provider" in json.loads(job.options_json) for job in jobs)
     assert UiSettingsSaved.model_validate(
         client.put("/api/ui/settings", json={"cfg_llm_language": "US English", "cfg_egress_policy": "full"}).json()
     )

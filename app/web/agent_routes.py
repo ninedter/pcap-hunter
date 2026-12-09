@@ -1,13 +1,14 @@
 """Local analyst controls for explicit agent grants and evidence inspection."""
 
 from ipaddress import IPv4Address
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from pydantic import Field
 
 from app.agents.evidence import EvidenceService, analysis_ref
 from app.agents.registry import AgentRegistry
-from app.agents.routes import CreateAgent, create_agent
+from app.agents.routes import CreateAgent, EvidenceQuery, create_agent
 from app.api.deps import get_repo
 from app.contracts.ui import (
     UiAgentCreated,
@@ -93,23 +94,28 @@ def frame_candidate(
     return result
 
 
+class WorkbenchEvidenceQuery(EvidenceQuery):
+    protocol: str | None = Field(default=None, max_length=64)
+    kind: Literal["evidence", "flows"] = "evidence"
+    endpoint: str | None = Field(default=None, max_length=512)
+    process_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    instance_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+
 @router.get("/analyses/{analysis_id}/evidence", response_model=UiEvidencePage, response_model_exclude_unset=True)
-def evidence(analysis_id: str, request: Request, repo=Depends(get_repo)):
+def evidence(
+    analysis_id: str, request: Request, query: Annotated[WorkbenchEvidenceQuery, Query()], repo=Depends(get_repo)
+):
     analysis = analysis_ref(repo, analysis_id)
     if not analysis:
         raise HTTPException(404, "analysis_not_found")
-    params = dict(request.query_params)
-    kind = params.pop("kind", "evidence")
-    limit = params.pop("limit", "100")
-    if "include_processes" in params:
-        raise HTTPException(422, "unknown_evidence_filter")
-    if not limit.isdigit():
-        raise HTTPException(422, "invalid_evidence_limit")
+    if len(request.query_params) != len(request.query_params.multi_items()):
+        raise HTTPException(422, "duplicate_evidence_parameter")
     return UiEvidencePage.validate_kind(
         EvidenceService(repo).query(
-            analysis, "local-analyst", kind=kind, limit=int(limit), include_processes=True, **params
+            analysis, "local-analyst", include_processes=True, **query.model_dump(exclude_none=True)
         ),
-        kind,
+        query.kind,
     )
 
 

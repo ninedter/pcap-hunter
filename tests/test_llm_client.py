@@ -620,5 +620,184 @@ class TestProviderConfigDefaults(unittest.TestCase):
         self.assertIn("cfg_anthropic_key", SENSITIVE_KEYS)
 
 
+# ---------------------------------------------------------------------------
+# Uncited prompt evidence must match what the producing stages write (D-9, D-14, D-15)
+# ---------------------------------------------------------------------------
+
+
+def test_artifact_hashes_are_grouped_by_their_real_algorithm():
+    import hashlib
+
+    from app.llm.client import _extract_artifact_details
+
+    body = b"MZ sample transfer body"
+    md5, sha1, sha256 = (hashlib.new(name, body).hexdigest() for name in ("md5", "sha1", "sha256"))
+    features = {
+        "artifacts": {"hashes": sorted({md5, sha1, sha256})},
+        "zeek_file_hashes": [{"fuid": "FhX0aB1", "md5": md5, "sha1": sha1, "sha256": sha256}],
+    }
+    carved = [{"file_name": "payload.bin", "sha256": sha256, "size": len(body), "src": "203.0.113.9"}]
+
+    details = _extract_artifact_details(features, carved)
+
+    assert "sha256" not in details
+    assert details["file_hashes"] == {"MD5": [md5], "SHA-1": [sha1], "SHA-256": [sha256]}
+    assert details["carved_files"][0]["sha256"] == sha256
+
+
+def test_beacon_prompt_reads_the_fields_rank_beaconing_emits():
+    from app.llm.client import _extract_beacon_details
+    from app.pipeline.beacon import rank_beaconing
+
+    flow = {
+        "src": "10.0.0.5",
+        "dst": "203.0.113.9",
+        "sport": 50_000,
+        "dport": 443,
+        "proto": "TCP",
+        "count": 20,
+        "pkt_times": [1_700_000_000.0 + 30 * index for index in range(20)],
+        "pkt_lens": [120] * 20,
+        "first_ts": 1_700_000_000.0,
+        "last_ts": 1_700_000_570.0,
+    }
+    ranked = rank_beaconing([flow]).to_dict("records")
+    row = next(item for item in ranked if item.get("pkts") == 20)
+    assert row["cv"] == 0.0
+
+    entry = _extract_beacon_details([row])[0]
+
+    assert entry["packets"] == 20
+    assert entry["mean_interval_sec"] == 30.0
+    assert entry["coefficient_of_variation"] == 0.0
+
+
+def test_beacon_prompt_keeps_legacy_aliases_and_marks_missing_values_absent():
+    from app.llm.client import _extract_beacon_details
+
+    legacy = {"src": "10.0.0.5", "dst": "203.0.113.9", "dport": 443, "score": 0.7, "count": 9, "mean_interval": 60.0}
+    entry = _extract_beacon_details([legacy, {"src": "10.0.0.6", "dst": "203.0.113.9", "score": None}])
+
+    assert entry[0]["packets"] == 9
+    assert entry[0]["mean_interval_sec"] == 60.0
+    assert "coefficient_of_variation" not in entry[0]
+    assert "packets" not in entry[1]
+    assert entry[1]["score"] == 0
+
+
+def _dns_stage_output_with_tunneling_and_dga():
+    import random
+
+    import pandas as pd
+
+    from app.pipeline.dns_analysis import analyze_dns
+
+    rnd = random.Random(7)
+    rows = []
+    start = 1_700_000_000.0
+    for index in range(400):
+        label = "".join(rnd.choice("abcdef0123456789") for _ in range(60))
+        rows.append(
+            {
+                "ts": start + index,
+                "uid": f"Dtun{index}",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.53",
+                "query": f"{label}.t.exfil-example.com",
+                "qtype_name": "TXT",
+                "rcode_name": "NOERROR",
+                "answers": "-",
+                "TTLs": "-",
+            }
+        )
+    for index, name in enumerate(["xkqzjvwpthrmbnd.com", "qpzmxnvbclkjhgf.net", "www.example.com"]):
+        rows.append(
+            {
+                "ts": start + 500 + index,
+                "uid": f"Ddga{index}",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.53",
+                "query": name,
+                "qtype_name": "A",
+                "rcode_name": "NXDOMAIN",
+                "answers": "-",
+                "TTLs": "-",
+            }
+        )
+    return analyze_dns({"dns.log": pd.DataFrame(rows)})
+
+
+def test_dns_prompt_reports_entropy_and_tunneling_domains_from_the_dns_stage():
+    from app.llm.client import _extract_dns_summary
+
+    dns = _dns_stage_output_with_tunneling_and_dga()
+    flagged = [row["domain"] for row in dns["tunneling_detections"] if row.get("is_tunneling")]
+    assert dns["alerts"]["tunneling_count"] == len(flagged) >= 1
+    first_dga = dns["dga_detections"][0]
+    assert first_dga["score"] != first_dga["entropy"]
+
+    summary = _extract_dns_summary(dns)
+
+    assert summary["tunneling_domains"] == flagged[:5]
+    assert summary["dga_domains"][0]["entropy"] == round(first_dga["entropy"], 2)
+    assert summary["dga_domains"][0]["score"] == round(first_dga["score"], 2)
+
+
+# ---------------------------------------------------------------------------
+# Provider error text stays out of logs and report text (D-5)
+# ---------------------------------------------------------------------------
+
+_PROVIDER_ECHO = "CASE-TEXT-MARKER echoed sk-FAKE-0123456789"
+
+
+def _provider_rejection():
+    import httpx
+    from openai import BadRequestError
+
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://localhost:1234/v1/chat/completions"),
+        headers={"x-request-id": "req_8f2c1a"},
+    )
+    return BadRequestError(f"Error code: 400 - {_PROVIDER_ECHO}", response=response, body={"error": _PROVIDER_ECHO})
+
+
+def test_failed_report_sections_keep_provider_text_out_of_report_and_logs(caplog):
+    from app.llm import client as llm_client
+    from app.llm.deadline import ReportFailure
+
+    with patch("app.llm.client.OpenAI") as sdk, caplog.at_level("INFO"):
+        sdk.return_value.chat.completions.create.side_effect = _provider_rejection()
+        report = llm_client.generate_report(
+            "http://localhost:1234", "lm-studio", "model-x", {"features": {}, "osint": {}, "packet_count": 1}
+        )
+
+    assert isinstance(report, ReportFailure)
+    assert "The provider rejected the request" in report
+    assert "CASE-TEXT-MARKER" not in report and "sk-FAKE" not in report
+    assert "CASE-TEXT-MARKER" not in caplog.text and "sk-FAKE" not in caplog.text
+    assert "BadRequestError" in caplog.text
+    assert "400" in caplog.text and "req_8f2c1a" in caplog.text
+
+
+def test_one_failed_section_among_successes_shows_a_generic_notice(caplog):
+    from app.llm import client as llm_client
+
+    completion = MagicMock()
+    completion.choices = [MagicMock(message=MagicMock(content="Section body."))]
+    responses = [_provider_rejection()] + [completion] * 20
+
+    with patch("app.llm.client.OpenAI") as sdk:
+        sdk.return_value.chat.completions.create.side_effect = responses
+        report = llm_client.generate_report(
+            "http://localhost:1234", "lm-studio", "model-x", {"features": {}, "osint": {}, "packet_count": 1}
+        )
+
+    assert "Section body." in report
+    assert "_Error generating section: The provider rejected the request." in report
+    assert "CASE-TEXT-MARKER" not in report
+    assert "CASE-TEXT-MARKER" not in caplog.text
+
+
 if __name__ == "__main__":
     unittest.main()

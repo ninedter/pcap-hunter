@@ -1,5 +1,6 @@
 """Tests for PDF report generation module."""
 
+import hashlib
 import re
 from base64 import b64decode
 from datetime import datetime
@@ -519,3 +520,140 @@ class TestConfigSections:
         osint = {"virustotal": {"1.2.3.4": {}}}
         html = gen._build_html("# Test", {}, osint, None, None, None, None)
         assert html
+
+
+class TestReportEvidenceAccuracy:
+    """Report sections must describe saved evidence as it is, not as a guess (D-9, D-10, D-13, D-16)."""
+
+    def test_ioc_table_labels_each_hash_with_its_algorithm(self):
+        # The runner merges every Zeek files.log digest into artifacts["hashes"] (uniq_sorted).
+        body = b"MZ sample transfer body"
+        md5, sha1, sha256 = (hashlib.new(name, body).hexdigest() for name in ("md5", "sha1", "sha256"))
+        features = {
+            "artifacts": {"hashes": sorted({md5, sha1, sha256})},
+            "zeek_file_hashes": [
+                {
+                    "fuid": "FhX0aB1",
+                    "md5": md5,
+                    "sha1": sha1,
+                    "sha256": sha256,
+                    "tx_hosts": ["203.0.113.9"],
+                    "rx_hosts": ["10.0.0.5"],
+                }
+            ],
+        }
+
+        html = PDFReportGenerator()._render_ioc_table(features, None)
+
+        rows = {
+            value: label for label, value in re.findall(r"<tr><td>(Hash[^<]*)</td><td class='hash'>([^<]+)</td>", html)
+        }
+        assert rows == {md5: "Hash (MD5)", sha1: "Hash (SHA-1)", sha256: "Hash (SHA-256)"}
+
+    def test_ioc_table_uses_a_neutral_label_for_unrecognised_digests(self):
+        html = PDFReportGenerator()._render_ioc_table({"artifacts": {"hashes": ["z" * 32, "abc123"]}}, None)
+        assert html.count("<td>Hash</td>") == 2
+        assert "MD5" not in html and "SHA" not in html
+
+    def test_flow_table_ranks_flows_by_packet_count(self):
+        flows = [
+            {
+                "src": f"10.0.0.{index + 1}",
+                "dst": "10.1.0.1",
+                "sport": 40_000 + index,
+                "dport": 80,
+                "proto": "TCP",
+                "count": 1,
+                "bytes": 60,
+                "first_ts": 1_700_000_000.0 + index,
+                "last_ts": 1_700_000_000.0 + index,
+            }
+            for index in range(50)
+        ]
+        flows.append(
+            {
+                "src": "10.99.99.99",
+                "dst": "10.1.0.1",
+                "sport": 4444,
+                "dport": 80,
+                "proto": "TCP",
+                "count": 5_000,
+                "bytes": 3_000_000,
+                "first_ts": 1_700_000_100.0,
+                "last_ts": 1_700_000_400.0,
+            }
+        )
+
+        html = PDFReportGenerator()._render_flow_section({"flows": flows})
+
+        counts = [int(value) for value in re.findall(r"<td>(\d+)</td></tr>", html)]
+        assert len(counts) == 50
+        assert counts[0] == 5_000
+        assert counts == sorted(counts, reverse=True)
+        assert "10.99.99.99" in html
+        assert "Showing the top 50 of 51 flows by packet count." in html
+
+    def test_flow_table_says_when_every_flow_is_shown(self):
+        flows = [
+            {"src": "10.0.0.5", "dst": "8.8.8.8", "sport": 5353, "dport": 53, "proto": "UDP", "count": 4},
+            {"src": "10.0.0.5", "dst": "1.1.1.1", "sport": 5354, "dport": 443, "proto": "TCP", "count": None},
+            {"src": "10.0.0.6", "dst": "1.1.1.1", "sport": 5355, "dport": 443, "proto": "TCP", "count": 40},
+        ]
+        html = PDFReportGenerator()._render_flow_section({"flows": flows})
+        assert "Showing all 3 flows by packet count." in html
+        assert html.index("10.0.0.6") < html.index("8.8.8.8")
+
+    def test_dns_stage_error_renders_an_unavailable_notice_instead_of_zero_counts(self):
+        from app.pipeline.dns_analysis import analyze_dns
+
+        dns = analyze_dns({})  # Zeek disabled or failed: the stage reports why it has no measurements
+        assert dns.get("error")
+
+        html = PDFReportGenerator(ReportConfig(include_charts=False)).render_html_document(
+            report_md="", features={"flows": [], "artifacts": {}}, dns_analysis=dns
+        )
+
+        section = html.split('<section id="dns">', 1)[1].split("</section>", 1)[0]
+        assert "DNS evidence is unavailable" in section
+        assert dns["error"] in section
+        assert "stat-value" not in section
+
+    def test_incomplete_osint_provider_values_do_not_break_either_report_format(self):
+        osint = {
+            "ips": {
+                "203.0.113.9": {
+                    "greynoise": {"classification": "malicious"},
+                    "vt": None,
+                    "ptr": "scanner.example.",
+                },
+                "198.51.100.7": {"greynoise": ["unexpected"], "vt": {"data": {"attributes": None}}},
+            },
+            "domains": {
+                "bad.example": {
+                    "vt": {
+                        "data": {
+                            "attributes": {
+                                "categories": {
+                                    "Forcepoint ThreatSeeker": None,
+                                    "Sophos": "malware",
+                                    "BitDefender": "phishing",
+                                }
+                            }
+                        }
+                    }
+                },
+                "odd.example": {"vt": {"data": {"attributes": {"categories": ["malware", None]}}}},
+                "limited.example": {"vt": {"_error": "rate_limited"}},
+            },
+        }
+        features = {"flows": [], "artifacts": {"ips": ["203.0.113.9", "198.51.100.7"], "domains": ["bad.example"]}}
+        gen = PDFReportGenerator(ReportConfig(include_charts=False))
+
+        html = gen.render_html_document(report_md="", features=features, osint=osint)
+
+        section = html.split('<section id="osint">', 1)[1].split("</section>", 1)[0]
+        assert "<td>bad.example</td><td>malware, phishing</td>" in section
+        assert "<td>odd.example</td><td>malware</td>" in section
+        assert "None" not in section
+        assert "scanner.example." in section
+        assert 'id="iocs"' in html and 'id="appendix"' in html

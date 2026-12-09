@@ -2,6 +2,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -336,24 +337,48 @@ def _extract_osint_domain_details(osint: dict, max_domains: int = 10) -> list[di
     return details
 
 
+def _first_number(row: dict, *keys: str) -> float | None:
+    """Return the first finite numeric value among *keys*; zero is a value, missing is ``None``."""
+    for key in keys:
+        value = row.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            return number
+    return None
+
+
 def _extract_beacon_details(beacon: list, max_beacons: int = 10) -> list[dict]:
-    """Extract structured beacon details with scores and intervals."""
+    """Extract structured beacon details with scores and intervals.
+
+    ``rank_beaconing`` emits ``pkts``, ``mean_gap`` and ``cv``. ``count`` and
+    ``mean_interval`` are older aliases. Missing statistics are left out
+    rather than sent as zero.
+    """
     details = []
     for b in (beacon or [])[:max_beacons]:
         if not isinstance(b, dict):
             continue
-        entry = {
+        score = _first_number(b, "score")
+        entry: dict[str, Any] = {
             "src": b.get("src", ""),
             "dst": b.get("dst", ""),
             "dport": b.get("dport", ""),
-            "score": round(b.get("score", 0), 3),
-            "packets": b.get("count", 0),
+            "score": round(score, 3) if score is not None else 0,
         }
-        # Include interval stats if available
-        if b.get("mean_interval"):
-            entry["mean_interval_sec"] = round(b["mean_interval"], 1)
-        if b.get("cv"):
-            entry["coefficient_of_variation"] = round(b["cv"], 3)
+        packets = _first_number(b, "pkts", "count")
+        if packets is not None:
+            entry["packets"] = int(packets)
+        mean_gap = _first_number(b, "mean_gap", "mean_interval")
+        if mean_gap is not None:
+            entry["mean_interval_sec"] = round(mean_gap, 1)
+        cv = _first_number(b, "cv")
+        if cv is not None:
+            entry["coefficient_of_variation"] = round(cv, 3)
         details.append(entry)
     return details
 
@@ -380,18 +405,30 @@ def _extract_dns_summary(dns_analysis: dict | None, max_items: int = 5) -> dict:
         summary["tunneling_count"] = alerts.get("tunneling_count", 0)
         summary["fast_flux_count"] = alerts.get("fast_flux_count", 0)
 
-    # Include top DGA detections
-    dga = dns_analysis.get("dga_detections", [])
+    # Include top DGA detections. The detector score and the label entropy are different measures.
+    dga = [d for d in dns_analysis.get("dga_detections") or [] if isinstance(d, dict)]
     if dga:
-        summary["dga_domains"] = [
-            {"domain": d.get("domain", ""), "entropy": round(d.get("score", 0), 2), "reason": d.get("reason", "")}
-            for d in dga[:max_items]
-        ]
+        dga_rows = []
+        for d in dga[:max_items]:
+            row: dict[str, Any] = {"domain": d.get("domain", "")}
+            score = _first_number(d, "score")
+            if score is not None:
+                row["score"] = round(score, 2)
+            entropy = _first_number(d, "entropy")
+            if entropy is not None:
+                row["entropy"] = round(entropy, 2)
+            row["reason"] = d.get("reason", "")
+            dga_rows.append(row)
+        summary["dga_domains"] = dga_rows
 
-    # Tunneling suspects
-    tunneling = dns_analysis.get("tunneling_suspects", [])
+    # Domains the DNS stage flagged as tunneling (the rows behind alerts.tunneling_count)
+    tunneling = [
+        row
+        for row in dns_analysis.get("tunneling_detections") or []
+        if isinstance(row, dict) and row.get("is_tunneling", True)
+    ]
     if tunneling:
-        summary["tunneling_domains"] = [t if isinstance(t, str) else t.get("domain", "") for t in tunneling[:max_items]]
+        summary["tunneling_domains"] = [row.get("domain", "") for row in tunneling[:max_items]]
 
     return summary
 
@@ -810,8 +847,21 @@ def _extract_attack_mapping(attack_mapping: Any, max_techniques: int = 12) -> di
 
 
 def _extract_artifact_details(features: dict, carved: list | None, max_items: int = 10) -> dict[str, Any]:
-    """Expose file hashes and carved-file lineage instead of only a file count."""
+    """Expose file hashes and carved-file lineage instead of only a file count.
+
+    ``artifacts["hashes"]`` mixes carved SHA-256 with every Zeek files.log digest
+    (MD5, SHA-1, SHA-256), so each value is grouped under the algorithm its
+    length identifies.
+    """
+    from app.utils.stix_export import STIXExporter
+
     artifacts = features.get("artifacts") or {}
+    exporter = STIXExporter()
+    file_hashes: dict[str, list[str]] = {}
+    for digest in list(artifacts.get("hashes") or [])[: max_items * 2]:
+        text = str(digest)
+        algorithm = exporter._determine_hash_type(text) if re.fullmatch(r"[0-9a-fA-F]+", text) else "UNKNOWN"
+        file_hashes.setdefault(algorithm, []).append(text)
     carved_rows = []
     for item in (carved or [])[:max_items]:
         if not isinstance(item, dict):
@@ -825,7 +875,7 @@ def _extract_artifact_details(features: dict, carved: list | None, max_items: in
         )
     return _deep_sanitize(
         {
-            "sha256": list(artifacts.get("hashes") or [])[: max_items * 2],
+            "file_hashes": file_hashes,
             "carved_files": carved_rows,
             "carved_rows_omitted": max(0, len(carved or []) - max_items),
         }
@@ -979,7 +1029,7 @@ def _build_section_prompts(
         "Organize into sub-sections:\n"
         "- **IP Addresses**: List notable IPs with context (rDNS, geo, OSINT flags)\n"
         "- **Domains**: List notable domains with categorization\n"
-        "- **File Hashes**: List any SHA256 hashes from carved files\n"
+        "- **File Hashes**: List notable file hashes under the algorithm given in `artifacts.file_hashes`\n"
         "- **JA3 Fingerprints**: List notable TLS fingerprints if present\n"
         "- **Network Indicators**: Unusual ports, protocols, or flow patterns\n\n"
         "Use `code formatting` for IOC values. Include only indicators with actual significance — "
@@ -1528,8 +1578,8 @@ def generate_report(
                 raise denied from e
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
-            logger.error("LLM section '%s' failed: %s", display_title, e)
-            full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
+            logger.error("LLM section '%s' failed: %s", display_title, _provider_error_summary(e))
+            full_report_parts.append(f"## {display_title}\n\n_Error generating section: {_probe_error_message(e)}_")
 
     http_client.close()
     if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic and not generated_sections:
@@ -1886,6 +1936,25 @@ def _probe_error_message(error: Exception) -> str:
     if isinstance(status, int) and 300 <= status < 400:
         return "The provider redirected the request. Check the configured endpoint."
     return "Could not complete the provider request. Check the connection and try again."
+
+
+_SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def _provider_error_summary(error: BaseException) -> str:
+    """Name a provider failure for logs by class, HTTP status and request ID, never its message.
+
+    SDK error messages can echo request text or response bodies from the provider.
+    """
+    details = []
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        details.append(f"status {status}")
+    request_id = getattr(error, "request_id", None)
+    if isinstance(request_id, str) and _SAFE_REQUEST_ID.fullmatch(request_id):
+        details.append(f"request {request_id}")
+    name = type(error).__name__
+    return f"{name} ({', '.join(details)})" if details else name
 
 
 def test_connection(

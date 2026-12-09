@@ -22,6 +22,7 @@ import json
 import logging
 import time
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
@@ -93,6 +94,57 @@ _CITED_SYSTEM = (
 )
 CITED_MAX_RECORDS = 40
 
+# Evidence fields holding an HTTP request target or URL.
+_REQUEST_TARGET_KEYS = frozenset({"uri", "url", "referrer"})
+
+
+def _minimize_request_target(target: str) -> str:
+    """Keep a request target's host, path and parameter names; drop userinfo, query values and fragment.
+
+    A report needs to know which endpoint and parameters were used, not a usable
+    token or credential from the request.
+    """
+    if not any(marker in target for marker in "?#@"):
+        return target
+    try:
+        parts = urlsplit(target)
+    except ValueError:
+        # A malformed authority, such as an unclosed IPv6 bracket, defeats urlsplit. Split by
+        # hand so the path and parameter names stay while userinfo, values and fragment still go.
+        head, _, _fragment = target.partition("#")
+        head, separator, query = head.partition("?")
+        scheme, delimiter, rest = head.partition("://")
+        if delimiter:
+            authority, slash, path = rest.partition("/")
+            head = f"{scheme}{delimiter}{authority.rpartition('@')[2]}{slash}{path}"
+        return f"{head}?{_minimize_query(query)}" if separator else head
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, _minimize_query(parts.query), ""))
+
+
+def _minimize_query(query: str) -> str:
+    """Keep every parameter name, flag-only names included, and replace each value with ``[removed]``."""
+    return "&".join(
+        f"{name}=[removed]" if separator else name
+        for name, separator, _value in (pair.partition("=") for pair in query.split("&") if pair)
+    )
+
+
+def _minimize_request_targets(value: Any, *, is_target: bool = False) -> Any:
+    """Apply :func:`_minimize_request_target` to every URI-bearing field of a saved evidence record.
+
+    This runs when the prompt is built, so snapshots saved before the rule are covered too.
+    """
+    if isinstance(value, dict):
+        return {
+            key: _minimize_request_targets(child, is_target=str(key).lower() in _REQUEST_TARGET_KEYS)
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [_minimize_request_targets(child, is_target=is_target) for child in value]
+    if is_target and isinstance(value, str):
+        return _minimize_request_target(value)
+    return value
+
 
 def _cited_prompt(context: dict[str, Any], records: list[dict], language: str, *, correction: bool = False) -> str:
     """Build bounded, injection-sanitized evidence with stable snapshot IDs."""
@@ -108,9 +160,13 @@ def _cited_prompt(context: dict[str, Any], records: list[dict], language: str, *
             {
                 "id": row["id"],
                 "type": row.get("type", "evidence"),
-                "value": _client._sanitize_for_llm(row.get("value", ""), max_str=200),
+                "value": _client._sanitize_for_llm(
+                    _minimize_request_targets(row.get("value", ""), is_target=row.get("type") == "url"), max_str=200
+                ),
                 "severity": row.get("severity", "observed"),
-                "context": _client._sanitize_for_llm(row.get("context"), max_list=8, max_str=200),
+                "context": _client._sanitize_for_llm(
+                    _minimize_request_targets(row.get("context")), max_list=8, max_str=200
+                ),
             }
             for row in records
         ],
@@ -287,8 +343,8 @@ def synthesize_cited_report(
         except (ValidationError, ValueError):
             logger.warning("Invalid cited report JSON from %s (attempt %s)", provider, attempt + 1)
             continue
-        except Exception:
-            logger.exception("Cited report request failed for %s", provider)
+        except Exception as exc:
+            logger.error("Cited report request failed for %s: %s", provider, _client._provider_error_summary(exc))
             break
         return resolve_claims(parsed, rows, snapshot_id, allowed_techniques=allowed_techniques)
     packets = context.get("packet_count")
@@ -799,24 +855,26 @@ def _synthesize_anthropic(
         return _postprocess_single_shot(text)
     except TimeoutError:
         return ""
+    # SDK error messages can echo request or response text, so neither the log nor the
+    # returned report text includes them.
     except anthropic.AuthenticationError as e:
-        logger.error("Anthropic authentication failed: %s", e)
-        return ReportFailure(f"_Anthropic authentication failed — check the API key. ({e})_")
+        logger.error("Anthropic authentication failed: %s", _client._provider_error_summary(e))
+        return ReportFailure("_Anthropic authentication failed — check the API key._")
     except anthropic.RateLimitError as e:
-        logger.error("Anthropic rate limited: %s", e)
-        return ReportFailure(f"_Anthropic rate limit hit — retry shortly. ({e})_")
+        logger.error("Anthropic rate limited: %s", _client._provider_error_summary(e))
+        return ReportFailure("_Anthropic rate limit hit — retry shortly._")
     except (anthropic.APIStatusError, anthropic.APIError) as e:
         denied = egress_denial(e)
         if denied is not None:
             raise denied from e
-        logger.error("Anthropic API error: %s", e)
-        return ReportFailure(f"_Anthropic API error: {e}_")
+        logger.error("Anthropic API error: %s", _client._provider_error_summary(e))
+        return ReportFailure(f"_Anthropic API error. {_client._probe_error_message(e)}_")
     except Exception as e:  # never crash the pipeline on an unexpected SDK error
         denied = egress_denial(e)
         if denied is not None:
             raise denied from e
-        logger.error("Anthropic call failed: %s", e)
-        return ReportFailure(f"_Anthropic report generation failed: {e}_")
+        logger.error("Anthropic call failed: %s", _client._provider_error_summary(e))
+        return ReportFailure("_Anthropic report generation failed._")
 
 
 # ---------------------------------------------------------------------------
@@ -869,8 +927,8 @@ def _synthesize_subscription(
     except SubscriptionCliError as exc:
         logger.error("%s subscription report failed: %s", label, exc.kind)
         return ReportFailure(f"_{label} subscription report failed: {exc.message}_")
-    except Exception:  # never crash the pipeline on an unexpected failure
-        logger.exception("%s subscription report failed", label)
+    except Exception as exc:  # never crash the pipeline on an unexpected failure
+        logger.error("%s subscription report failed: %s", label, _client._provider_error_summary(exc))
         return ReportFailure(f"_{label} subscription report failed._")
 
 

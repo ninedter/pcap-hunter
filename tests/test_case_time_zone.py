@@ -35,7 +35,14 @@ FIXTURE = Path(__file__).parent / "fixtures" / "case_time_zone.json"
 UPDATED = datetime(2026, 12, 10, 19, 21, 52, 123456, tzinfo=UTC)
 NOTED = datetime(2026, 12, 10, 19, 22, 30, tzinfo=UTC)
 ANALYZED = datetime(2026, 12, 10, 19, 21, 54, 456789, tzinfo=UTC)
-ZONES = ("UTC", "Asia/Taipei", "America/New_York")
+# POSIX TZ rule strings, which libc reads without a time-zone database: the Linux test image has no
+# /usr/share/zoneinfo, so a name like "Asia/Taipei" would silently leave the process on UTC there.
+UTC_ZONE = "UTC0"
+TAIPEI = "CST-8"  # Asia/Taipei: UTC+8 all year
+NEW_YORK = "EST5EDT,M3.2.0,M11.1.0"  # America/New_York: DST from the 2nd Sunday of March to the 1st of November
+ZONES = (UTC_ZONE, TAIPEI, NEW_YORK)
+# ``time.timezone`` (seconds west of UTC, outside DST) each zone must give once applied.
+STANDARD_OFFSET = {UTC_ZONE: 0, TAIPEI: -8 * 3600, NEW_YORK: 5 * 3600}
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +65,7 @@ def set_zone():
     def apply(name: str) -> None:
         os.environ["TZ"] = name
         time.tzset()
+        assert time.timezone == STANDARD_OFFSET[name], f"TZ={name!r} did not take effect: {time.tzname}"
 
     yield apply
     if original is None:
@@ -103,7 +111,7 @@ def _local(moment: datetime) -> str:
 
 def _case_row(tmp_path: Path, zone: str, monkeypatch) -> tuple[dict, dict, dict]:
     """One case written and read by a server in ``zone``: bootstrap row, UI detail and v1 detail payload."""
-    repo = CaseRepository(str(tmp_path / f"cases-{zone.replace('/', '-')}.db"))
+    repo = CaseRepository(str(tmp_path / f"cases-{ZONES.index(zone)}.db"))
     repo.create_case(Case(id="case-tz", title="Sample case", tags=["dns"]))
     repo.save_analysis(
         Analysis(id="analysis-tz", case_id="case-tz", pcap_path="/data/sample.pcap", analyzed_at=ANALYZED)
@@ -130,7 +138,7 @@ def test_case_note_and_analysis_times_are_utc_with_offset_in_every_server_zone(t
         # The Integrations API v1 case detail keeps the stored text (documented contract).
         assert v1["updated_at"] == _local(UPDATED) and v1["notes"][0]["created_at"] == _local(NOTED), zone
 
-    row = rows["UTC"]
+    row = rows[UTC_ZONE]
     assert row["created_at"] == row["updated_at"] == "2026-12-10T19:21:52.123456+00:00"
     assert row["notes"][0]["created_at"] == "2026-12-10T19:22:30+00:00"
     assert row["analyses"][0]["analyzed_at"] == "2026-12-10T19:21:54.456789+00:00"
@@ -147,7 +155,7 @@ def test_case_note_and_analysis_times_are_utc_with_offset_in_every_server_zone(t
 
 
 def test_legacy_naive_analysis_time_reads_as_the_server_local_time_it_was_written_in(tmp_path, set_zone, monkeypatch):
-    set_zone("Asia/Taipei")
+    set_zone(TAIPEI)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="legacy", title="Legacy analysis"))
     repo.save_analysis(Analysis(id="old", case_id="legacy", analyzed_at=datetime(2026, 10, 1, 9, 30)))
@@ -166,7 +174,7 @@ def test_legacy_naive_analysis_time_reads_as_the_server_local_time_it_was_writte
 def test_a_time_that_cannot_be_converted_is_sent_unchanged_and_never_fails_the_request(
     tmp_path, set_zone, monkeypatch, stored
 ):
-    set_zone("America/New_York")
+    set_zone(NEW_YORK)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="edge", title="Boundary row"))
     repo.add_note("edge", "boundary note")
@@ -188,7 +196,7 @@ def test_an_offset_is_never_rewritten_and_unreadable_text_is_kept():
 
 def test_the_repeated_dst_hour_reads_as_its_first_occurrence(set_zone):
     """Documented limit: both 05:30Z and 06:30Z were stored as 01:30 on New York's 2026 fall-back night."""
-    set_zone("America/New_York")
+    set_zone(NEW_YORK)
     first, second = datetime(2026, 11, 1, 5, 30, tzinfo=UTC), datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
     assert _local(first) == _local(second) == "2026-11-01T01:30:00"
     assert ui_time(_local(second)) == "2026-11-01T05:30:00+00:00"
@@ -198,7 +206,7 @@ def test_the_repeated_dst_hour_reads_as_its_first_occurrence(set_zone):
 
 
 def test_job_submission_time_reaches_the_ui_in_utc(tmp_path, set_zone, monkeypatch):
-    set_zone("Asia/Taipei")
+    set_zone(TAIPEI)
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="case-job", title="capture.pcap"))
     repo.create_job(Job(id="job-1", case_id="case-job", pcap_path="/data/capture.pcap"))

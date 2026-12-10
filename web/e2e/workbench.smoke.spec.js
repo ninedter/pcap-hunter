@@ -9,7 +9,8 @@ import { SECTIONS } from "../src/routes.js";
 import { trafficViewTools } from "../src/trafficViews.js";
 import {
   CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, RULE_DESCRIPTION,
-  isPart, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence, savedRepros, savedYaraIds, total,
+  identifiersOf, identifiersShown, isPart, joined, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence,
+  savedIdentifiers, savedRepros, savedYaraIds, total,
 } from "../tests/helpers/saved-evidence.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -657,6 +658,125 @@ test.describe("workbench smokes", () => {
       expect(stored.file_hash).toBe(row.file_hash);
       expect(namesOf(stored.matches)).toEqual(expected);
       for (const text of [qualifiedName(caseToken), qualifiedTag(row.file_hash), "LocalRule"]) expect(csv).toContain(text);
+    }
+  });
+
+  test("privacy view masks a case ID or file hash joined to other text on the Findings and Evidence pages and in every download", async ({ page }) => {
+    // Records and findings written by the real EvidenceStore.prepare and detector adapters
+    // (tests/test_privacy_evidence_fixture.py): one rule over two files, a notice message, an IOC context,
+    // a queried domain and count names that join the case ID or a file hash to other text. `reversed`
+    // lists the scan's second file first.
+    const saved = savedIdentifiers();
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      const { case_id, yara_results, dns_analysis } = saved[form];
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_case_id: case_id,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, yara_results, dns_analysis },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/findings*", async (route) => {
+      const analysisId = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-2));
+      await route.fulfill({ json: { analysis_id: analysisId, findings: saved[form].findings, detector_versions: {}, detection_profile_hash: null } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const dashboardDownload = async (search) => {
+      await page.goto(`/dashboard${search}`);
+      return downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    };
+    const findingsText = async (search) => {
+      await page.goto(`/findings${search}`);
+      await expect(page.getByRole("heading", { level: 3, name: /^YARA match/ }).first()).toBeVisible();
+      return page.locator("body").innerText();
+    };
+    const evidenceText = async (search) => {
+      await page.goto(`/investigate/evidence${search}`);
+      await expect(page.getByText(/^seen_in_/).first()).toBeVisible();
+      return page.locator("body").innerText();
+    };
+    const tagsOf = (rows) => rows.map((row) => [row.file_hash, row.matches[0].rule_name, row.matches[0].rule_tags]);
+
+    for (form of ["whole", "split", "reversed"]) {
+      const current = saved[form];
+      const { case_id: caseId, sample_sha256: sha256 } = current;
+      // Ordinary view: everything exactly as saved.
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(current.evidence);
+      for (const text of [ordinary.json, ordinary.csv]) expect(identifiersShown(text, current)).toEqual(identifiersOf(current));
+      const ordinaryDashboard = JSON.parse(await dashboardDownload(""));
+      expect(ordinaryDashboard.case_id).toBe(caseId);
+      expect(ordinaryDashboard.dashboard.yara_results).toEqual(current.yara_results);
+      expect(ordinaryDashboard.dashboard.dns_analysis).toEqual(current.dns_analysis);
+      const ordinaryFindings = await findingsText("");
+      expect(ordinaryFindings).toContain(`YARA match: ${joined.ruleName(caseId)}`);
+      expect(ordinaryFindings).toContain(joined.noticeMsg(caseId, sha256));
+      expect(await evidenceText("")).toContain(joined.iocContext(caseId, sha256));
+
+      // Privacy view: the dashboard's own case-ID and file-hash fields give the tokens.
+      const privateText = await dashboardDownload("?privacy=1");
+      const { case_id: caseToken, dashboard } = JSON.parse(privateText);
+      const rows = dashboard.yara_results.results;
+      const fileToken = (digest) => rows[current.yara_results.results.findIndex((row) => row.file_hash === digest)].file_hash;
+      const [first, second] = [fileToken(sha256), fileToken(current.second_sha256)];
+      expect(caseToken).toMatch(/^\[ID \d{2}\]$/);
+      for (const token of [first, second]) expect(token).toMatch(/^\[HASH \d{2}\]$/);
+      expect(first).not.toBe(second);
+      for (const row of rows) {
+        const [match] = row.matches;
+        expect(match.rule_name).toBe(joined.ruleName(caseToken));
+        // An MD5 no field holds stays one token; `sha256` + digest gets the second file's token.
+        expect(match.rule_tags[0]).toMatch(/^\[HASH \d{2}\]$/);
+        expect(match.rule_tags[1]).toBe(`sha256${second}`);
+        expect(match.rule_tags[3]).toBe(`ref_${current.meta_case_id}`);
+      }
+      expect(dashboard.dns_analysis.top_queried[0].domain.startsWith(`x_${caseToken}_[HOST `)).toBe(true);
+      expect(Object.values(dashboard.dns_analysis.query_types)).toEqual(Object.values(current.dns_analysis.query_types));
+      expect(Object.keys(dashboard.dns_analysis.query_types).filter((name) => /^\[KEY \d{2}\]$/.test(name))).toHaveLength(2);
+      expect(numberDifferences({ yara_results: current.yara_results, dns_analysis: current.dns_analysis }, { yara_results: dashboard.yara_results, dns_analysis: dashboard.dns_analysis })).toEqual([]);
+
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      const privateFindings = await findingsText("?privacy=1");
+      const privateEvidence = await evidenceText("?privacy=1");
+      for (const [label, text] of [["Dashboard JSON", privateText], ["Evidence JSON", json], ["IOC CSV", csv], ["Findings page", privateFindings], ["Evidence page", privateEvidence]]) {
+        expect(identifiersShown(text, current), `${label} (${form})`).toEqual([]);
+      }
+      const { items } = JSON.parse(json);
+      const records = reassemble(items);
+      expect(tagsOf(records["yara/results"])).toEqual(tagsOf(rows));
+      const [file] = records["files/records"];
+      expect([file.sha256, file.hash]).toEqual([first, first]);
+      expect(records["yara/results"][0].matches[0].rule_tags[2]).toBe(`t_${file.sha1}_u`);
+      expect(records["notice/notices"][0].msg).toBe(joined.noticeMsg(caseToken, first));
+      expect(items.find((item) => item.type === "domain").context).toBe(joined.iocContext(caseToken, first));
+      expect(records["dns/query_types"]).toEqual(dashboard.dns_analysis.query_types);
+      for (const text of [joined.ruleName(caseToken), `sha256${second}`, joined.noticeMsg(caseToken, first), joined.iocContext(caseToken, first)]) expect(csv).toContain(text);
+      expect(privateFindings).toContain(`YARA match: ${joined.ruleName(caseToken)}`);
+      expect(privateFindings).toContain(joined.noticeMsg(caseToken, first));
+      expect(privateEvidence).toContain(joined.iocContext(caseToken, first));
     }
   });
 

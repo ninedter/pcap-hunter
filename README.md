@@ -555,10 +555,15 @@ schema does not list is withheld, an ATT&CK disposition other than `unreviewed`,
 rule file name or a free-form key becomes one whole label. This applies equally
 to a large record that was saved in parts. Privacy view never changes a number,
 a total or how many entries a list or a count map has: names the pipeline itself
-writes (alert and severity names) stay as saved, two different names never share
-a label, and a case ID or a file hash inside a rule name or tag, even between
-underscores or other name characters, is replaced by the same label as that ID
-or hash while the rest of the name stays.
+writes (alert and severity names) stay as saved, and two different names never
+share a label. A case ID or a file hash (MD5, SHA-1 or SHA-256) that the
+analysis holds in a field of its own gets the same label wherever else it
+appears: in a rule name or tag, a finding's title, a notice message, an
+indicator's context or a DNS name, in any letter case and whatever characters
+stand around it, underscores and letters included. Only the ID or hash is
+replaced and the rest of the text stays; a count name that holds one becomes
+one whole label. Identifiers are taken only from the application's own ID and
+hash fields, never from free text or rule metadata.
 Privacy view is a display mode for screenshots and design handoffs;
 it does not change saved data, and edits made in it never save placeholders as
 settings.

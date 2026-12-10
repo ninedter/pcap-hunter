@@ -5,7 +5,7 @@ import { ReportsScreen } from "../src/features/reports/ReportsScreen.jsx";
 import { privateCaseId, resetPrivacyRegistry } from "../src/privacy.js";
 import {
   HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, isPart, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble,
-  savedEvidence, savedRepros, savedYaraIds, total,
+  savedEvidence, savedIdentifiers, savedRepros, savedYaraIds, total,
 } from "../tests/helpers/saved-evidence.mjs";
 import { completedAnalysis } from "./fixtures/bootstrap.js";
 import { evidencePage } from "./fixtures/evidence.js";
@@ -18,7 +18,7 @@ const REPROS = savedRepros();
 // The follow-up repro: the case ID and the sample hash inside a longer rule name, tag and string identifier.
 const YARA_IDS = savedYaraIds();
 const labelled = (label, forms) => Object.fromEntries(Object.entries(forms).map(([form, saved]) => [`${label} ${form}`, saved]));
-const SAVED = { ...labelled("text", savedEvidence()), ...REPROS, ...labelled("yara ids", YARA_IDS) };
+const SAVED = { ...labelled("text", savedEvidence()), ...REPROS, ...labelled("yara ids", YARA_IDS), ...labelled("identifiers", savedIdentifiers()) };
 const FORMS = /** @type {const} */ (["whole", "split"]);
 const SECTIONS = ["attack_mapping", "yara_results", "dns_analysis"];
 

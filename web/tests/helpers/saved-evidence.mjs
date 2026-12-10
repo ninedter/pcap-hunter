@@ -44,6 +44,42 @@ export const qualifiedName = (caseId) => `Review_${caseId}_Beacon`;
 export const qualifiedTag = (hash) => `sample_${hash}`;
 export const qualifiedString = (caseId) => `$cfg_${caseId}`;
 
+const IDENTIFIERS_FIXTURE = join(dirname(FIXTURE), "saved-evidence-identifiers.json.gz");
+
+/**
+ * The identifier-boundary repros, written by the same pytest: one rule over two files whose tags hold
+ * an MD5 no field holds, `sha256` followed by the second file's digest and a SHA-1 between underscores,
+ * beside rule metadata with a `case_id` of its own; a notice message, an IOC context, a queried domain
+ * and two count names that join the case ID or a file hash to other text; and the detector findings
+ * that repeat the rule name and the notice message. `reversed` lists the second file first.
+ * @returns {{ whole: SavedIdentifiers, split: SavedIdentifiers, reversed: SavedIdentifiers }}
+ */
+export function savedIdentifiers() {
+  return JSON.parse(gunzipSync(readFileSync(IDENTIFIERS_FIXTURE)).toString("utf8"));
+}
+
+/**
+ * @typedef {SavedRepro & { sample_sha1: string, sample_md5: string, second_sha256: string, unlisted_md5: string,
+ *   meta_case_id: string, findings: any[] }} SavedIdentifiers
+ */
+
+/** Every identifier of that fixture which privacy view must not show, in any letter case. */
+export const identifiersOf = (saved) => [saved.case_id, saved.sample_sha256, saved.sample_sha1, saved.sample_md5, saved.second_sha256, saved.unlisted_md5];
+
+/** The identifiers of `saved` that `text` still holds whole, in any letter case. */
+export function identifiersShown(text, saved) {
+  const lower = text.toLowerCase();
+  return identifiersOf(saved).filter((identifier) => lower.includes(identifier.toLowerCase()));
+}
+
+/** The joined strings of that fixture, built from the case ID and hashes or from the tokens that replace them. */
+export const joined = {
+  ruleName: (caseId) => `Review_${caseId}_Beacon`,
+  tags: (unlistedMd5, secondSha256, sha1, metaCaseId) => [unlistedMd5, `sha256${secondSha256}`, `t_${sha1}_u`, `ref_${metaCaseId}`],
+  noticeMsg: (caseId, sha256) => `upload_${caseId}_${sha256}_done`,
+  iocContext: (caseId, sha256) => `seen_in_${caseId}_sample_${sha256}`,
+};
+
 export const REPRO_META_NUMBERS = ["314159", "628318"];
 export const REPRO_META_TEXT = "Rule author text";
 export const HTTP_ALERT_NAMES = ["ip_literal_host_count", "suspicious_ua_count", "periodic_post_count", "basic_auth_count"];

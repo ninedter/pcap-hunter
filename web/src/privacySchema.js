@@ -14,6 +14,9 @@
 /** A structured value: a number, a flag, or text that gets the ordinary pattern redaction. */
 const SCALAR = { kind: "scalar" };
 
+/** A file's MD5, SHA-1 or SHA-256 in a field of its own. Privacy view finds the same hash in any other text. */
+const FILE_HASH = { kind: "scalar", hash: true };
+
 const scalars = (names) => Object.fromEntries(names.split(/\s+/).filter(Boolean).map((name) => [name, SCALAR]));
 /** An object with a fixed set of fields. A field that is not listed is withheld, key included. */
 const row = (names, extra = {}) => ({ kind: "row", fields: { ...scalars(names), ...extra } });
@@ -104,7 +107,8 @@ const TLS_CERTIFICATE = row(
 const HTTP_ROW = "src dst host uid uri";
 const NOTICE = list(row("src dst note severity role subject uid proto msg ts count", EVIDENCE));
 
-const YARA_MATCH = row("file_hash", {
+const YARA_MATCH = row("", {
+  file_hash: FILE_HASH,
   file_path: LOCAL_PATH,
   rule_name: RULE_IDENTIFIER,
   rule_tags: list(RULE_IDENTIFIER),
@@ -161,7 +165,8 @@ export const SECTIONS = {
     by_severity: counts(SEVERITY_COUNTS),
     warnings: list(WARNING_CODE),
     rule_errors: list(RULE_ERROR),
-    results: list(row("severity src_ip dst_ip content_type file_size tcp_stream file_hash scan_time observed_time has_matches", {
+    results: list(row("severity src_ip dst_ip content_type file_size tcp_stream scan_time observed_time has_matches", {
+      file_hash: FILE_HASH,
       file_path: LOCAL_PATH,
       error: ERROR,
       matches: list(YARA_MATCH),
@@ -191,7 +196,8 @@ export const SECTIONS = {
   },
   notice: { notices: NOTICE, findings: NOTICE, alerts: counts(SEVERITY_COUNTS) },
   files: {
-    records: list(row("fuid mime_type source filename md5 sha1 sha256 hash", {
+    records: list(row("fuid mime_type source filename", {
+      md5: FILE_HASH, sha1: FILE_HASH, sha256: FILE_HASH, hash: FILE_HASH,
       fuids: list(SCALAR), conn_uids: list(SCALAR), tx_hosts: list(SCALAR), rx_hosts: list(SCALAR), ...EVIDENCE,
     })),
   },

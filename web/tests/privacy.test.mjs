@@ -3,8 +3,9 @@ import test, { beforeEach } from "node:test";
 
 import { NARRATIVE_REDACTED, isPrivacyMode, resetPrivacyRegistry, sanitizeWorkbenchPayload } from "../src/privacy.js";
 import {
-  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, isPart,
-  numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence, savedRepros, savedYaraIds, total,
+  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, identifiersShown,
+  isPart, joined, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence, savedIdentifiers, savedRepros,
+  savedYaraIds, total,
 } from "./helpers/saved-evidence.mjs";
 
 beforeEach(() => resetPrivacyRegistry());
@@ -692,4 +693,175 @@ test("privacy sanitizer finds a protected identifier anywhere inside a YARA name
   assert.equal(unknown.rule_tags[1], `run_${caseToken}`);
   // Words that only contain "case", "run" or "job" are not identifiers.
   assert.deepEqual([ordinary.rule_name, ordinary.rule_tags, ordinary.strings[0].identifier], ["Showcase_Rerun_Jobs", ["Local_Beacon_Config", "suspicious"], "$cfg"]);
+});
+
+// Follow-up: identifier boundaries. A known case ID or file hash is masked wherever it stands in any
+// string, and the patterns for unknown identifiers no longer need a word boundary.
+
+const HASH_TOKEN = /^\[HASH \d{2}\]$/;
+const ID_TOKEN = /^\[ID \d{2}\]$/;
+
+test("privacy sanitizer masks the case ID and every file hash joined to other text, in every string of real saved records", () => {
+  for (const [label, form] of Object.entries(savedIdentifiers())) {
+    resetPrivacyRegistry();
+    const result = sanitizeWorkbenchPayload({
+      active_case_id: form.case_id, dashboard: { yara_results: form.yara_results, dns_analysis: form.dns_analysis },
+      items: form.evidence, findings: form.findings,
+    });
+    assert.deepEqual(identifiersShown(JSON.stringify(result), form), [], `${label} shows an identifier`);
+    const caseToken = result.active_case_id;
+    assert.match(caseToken, ID_TOKEN);
+    const rows = result.dashboard.yara_results.results;
+    const fileToken = (digest) => rows[form.yara_results.results.findIndex((row) => row.file_hash === digest)].file_hash;
+    const [first, second] = [fileToken(form.sample_sha256), fileToken(form.second_sha256)];
+    const records = reassemble(result.items);
+    const [file] = records["files/records"];
+    // One token per digest, the same in every field that holds it.
+    for (const token of [first, second, file.md5, file.sha1]) assert.match(token, HASH_TOKEN);
+    assert.equal(new Set([first, second, file.md5, file.sha1]).size, 4);
+    assert.deepEqual([file.sha256, file.hash], [first, first]);
+    assert.equal(result.items.find((item) => item.type === "files").source_artifact_sha256, first);
+    assert.deepEqual(result.items.filter((item) => item.type === "hash").map((item) => item.value).sort(), [first, file.md5, file.sha1].sort());
+
+    // The one rule that matched both files, whichever file the scan lists first.
+    for (const row of rows) {
+      const [match] = row.matches;
+      assert.equal(match.rule_name, joined.ruleName(caseToken), label);
+      const [unlisted, ...rest] = match.rule_tags;
+      // An MD5 no field holds is one whole token, though the rule's own metadata names part of it a case ID.
+      assert.match(unlisted, HASH_TOKEN, label);
+      // `sha256` + digest keeps its label and gets the token of the second file's hash field.
+      assert.deepEqual(rest, joined.tags(unlisted, second, file.sha1, form.meta_case_id).slice(1), label);
+      assert.equal(match.meta, "[RULE METADATA REDACTED]");
+    }
+    const names = (list) => list.map((row) => [row.file_hash, row.matches[0].rule_name, row.matches[0].rule_tags]);
+    assert.deepEqual(names(records["yara/results"]), names(rows), `${label} evidence and dashboard differ`);
+
+    // A notice message, an IOC context, a queried domain and the detector findings that repeat them.
+    assert.equal(records["notice/notices"][0].msg, joined.noticeMsg(caseToken, first));
+    assert.equal(result.items.find((item) => item.type === "domain").context, joined.iocContext(caseToken, first));
+    const [queried] = records["dns/top_queried"];
+    assert.ok(queried.domain.startsWith(`x_${caseToken}_[HOST `), queried.domain);
+    assert.equal(queried.count, 9);
+    assert.deepEqual(result.dashboard.dns_analysis.top_queried, records["dns/top_queried"]);
+    const finding = (detector) => result.findings.find((row) => row.detector === detector);
+    assert.equal(finding("yara").title, `YARA match: ${joined.ruleName(caseToken)}`);
+    assert.ok(finding("yara").summary.startsWith(`Rule ${joined.ruleName(caseToken)} matched`));
+    assert.equal(finding("notice").summary, joined.noticeMsg(caseToken, first));
+
+    // A count name that glues a letter or an underscore to the MD5 is one key token; every count stays.
+    const types = records["dns/query_types"];
+    assert.deepEqual(Object.values(types), Object.values(form.dns_analysis.query_types));
+    assert.deepEqual([types.A, total(types)], [5, 14]);
+    for (const key of Object.keys(types).filter((name) => name !== "A")) assert.match(key, /^\[KEY \d{2}\]$/);
+    assert.deepEqual(result.dashboard.dns_analysis.query_types, types);
+    assert.deepEqual(numberDifferences({ yara_results: form.yara_results, dns_analysis: form.dns_analysis }, result.dashboard), [], label);
+  }
+});
+
+test("privacy sanitizer masks a known ID or hash as a substring in any letter case, the longest first and nothing inside it", () => {
+  // The form the case store gives a case ID, here also eight characters of each digest.
+  const caseId = "3f2a9c1b";
+  const sha256 = `ab54d286${caseId}${"0123456789abcdef".repeat(3)}`;
+  const sha1 = `5baa61e4${caseId}0682250b6cf8331b7ee68fd8`;
+  const md5 = `e7d705a3${caseId}42f587b344ee6865`;
+  // A digest no field holds, which also contains the case ID.
+  const unlisted = `0cc175b9${caseId}31c399e269772661`;
+  const file = { fuid: "F1", md5, sha1, sha256, hash: sha256 };
+  const result = sanitizeWorkbenchPayload({
+    notes_for_test: [
+      `x${sha256.toUpperCase()}y`, `sha256${sha256}`, `t_${sha1}_u ${md5}`, `Q${unlisted}`, `${unlisted.toUpperCase()}`,
+      `id ${caseId.toUpperCase()}, x_${caseId}_y and x${caseId}y`, `${sha256}${md5}`,
+    ],
+    items: [record("files", "records", [file]), record("yara", "results", { locator: "/0/file_hash", data: sha256 })],
+    cases: [{ id: caseId, title: "Case" }],
+  });
+  const serialized = JSON.stringify(result).toLowerCase();
+  for (const secret of [caseId, sha256, sha1, md5, unlisted]) assert.equal(serialized.includes(secret), false, secret);
+  const caseToken = result.cases[0].id;
+  const [saved] = result.items[0].context;
+  assert.match(caseToken, ID_TOKEN);
+  for (const token of [saved.md5, saved.sha1, saved.sha256]) assert.match(token, HASH_TOKEN);
+  assert.equal(result.items[1].context.data, saved.sha256);
+  const [upper, labelled, two, glued, unlistedUpper, ids, adjacent] = result.notes_for_test;
+  assert.equal(upper, `x${saved.sha256}y`);
+  assert.equal(labelled, `sha256${saved.sha256}`);
+  assert.equal(two, `t_${saved.sha1}_u ${saved.md5}`);
+  // No ID token inside a digest, known or not; one token per digest in either letter case.
+  assert.match(glued, /^Q\[HASH \d{2}\]$/);
+  assert.equal(glued, `Q${unlistedUpper}`);
+  assert.equal(ids, `id ${caseToken}, x_${caseToken}_y and x${caseToken}y`);
+  assert.equal(adjacent, `${saved.sha256}${saved.md5}`);
+});
+
+test("privacy sanitizer gives a value one token whatever is redacted first", () => {
+  const sha256 = "ab54d286f1c6e2a1b0c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829";
+  const second = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  const results = [{ file_hash: sha256, matches: [] }, { file_hash: second, matches: [{ rule_name: "R", rule_tags: [`sha256${second}`, `SHA256_${sha256.toUpperCase()}`] }] }];
+  const read = (list) => {
+    const rows = sanitizeWorkbenchPayload({ dashboard: { yara_results: { results: list } } }).dashboard.yara_results.results;
+    return Object.fromEntries(rows.map((row, index) => [list[index].file_hash, row]));
+  };
+  for (const list of [results, [...results].reverse()]) {
+    resetPrivacyRegistry();
+    // Text seen before any field of this session held the digest.
+    const early = sanitizeWorkbenchPayload({ summary: `late_${second}` }).summary;
+    const rows = read(list);
+    assert.match(rows[second].file_hash, HASH_TOKEN);
+    assert.notEqual(rows[second].file_hash, rows[sha256].file_hash);
+    assert.deepEqual(rows[second].matches[0].rule_tags, [`sha256${rows[second].file_hash}`, `SHA256_${rows[sha256].file_hash}`]);
+    assert.equal(early, `late_${rows[second].file_hash}`);
+    // A later payload with no hash field of its own: a finding rendered alone.
+    assert.equal(sanitizeWorkbenchPayload({ title: `YARA match: x${sha256}y` }).title, `YARA match: x${rows[sha256].file_hash}y`);
+  }
+});
+
+test("privacy sanitizer learns identifiers only from the application's own ID and hash fields", () => {
+  const authored = "beefbeef";
+  const digest = "c4ca4238a0b923820dcc509a6f75849b";
+  const match = { rule_name: `Rule_${authored}`, rule_tags: [`t_${authored}`, digest.replace("23820dcc", authored)], strings: [], meta: { case_id: authored, analysis_id: authored } };
+  const result = sanitizeWorkbenchPayload({
+    summary: `the note says id=${authored} and x_${authored}_y`,
+    notes_for_test: [`see ${authored}`],
+    dashboard: { yara_results: { results: [{ file_hash: "", matches: [match], case_id: authored }] }, dns_analysis: { query_types: { case_id: 3 }, top_queried: [{ domain: authored, case_id: authored, count: 1 }] } },
+    items: [record("yara", "results", [{ file_hash: "", matches: [match] }]), record("yara", "results", { locator: "/0/matches/0/meta/case_id", data: authored })],
+  });
+  const [shown] = result.dashboard.yara_results.results[0].matches;
+  // The author's own "case_id" is not an ID of ours: text that repeats it stays, and a digest stays one token.
+  assert.deepEqual([shown.rule_name, shown.rule_tags[0]], [`Rule_${authored}`, `t_${authored}`]);
+  assert.match(shown.rule_tags[1], HASH_TOKEN);
+  assert.deepEqual(result.items[0].context[0].matches[0].rule_tags, shown.rule_tags);
+  assert.equal(result.summary, `the note says id=${authored} and x_${authored}_y`);
+  assert.deepEqual(result.notes_for_test, [`see ${authored}`]);
+  assert.equal(result.dashboard.dns_analysis.top_queried[0].domain, authored);
+  // An ID too short to tell from ordinary text is replaced in its own field only.
+  const short = sanitizeWorkbenchPayload({ cases: [{ id: "c1", title: "Case" }], notes_for_test: ["arc1 c1 abc123"] });
+  assert.match(short.cases[0].id, ID_TOKEN);
+  assert.deepEqual(short.notes_for_test, ["arc1 c1 abc123"]);
+});
+
+test("privacy sanitizer finds an unknown identifier next to an underscore and leaves ordinary text as it is", () => {
+  const md5 = "e7d705a3286e19ea42f587b344ee6865";
+  const shown = (text) => sanitizeWorkbenchPayload({ notes_for_test: [text] }).notes_for_test[0];
+  assert.match(shown("x_10.0.0.5_y"), /^x_\[IP \d{2}\]_y$/);
+  assert.match(shown("host_evil.example.test_1"), /^host_\[HOST \d{2}\]_1$/);
+  assert.match(shown("to_user@example.test_x"), /^\[EMAIL \d{2}\]_x$/);
+  assert.match(shown("mac_00:11:22:33:44:55_x"), /^mac_\[MAC \d{2}\]_x$/);
+  assert.match(shown("id_123e4567-e89b-42d3-a456-426614174000_x"), /^id_\[ID \d{2}\]_x$/);
+  assert.match(shown("file_trace.pcap_copy"), /^file_\[HOST \d{2}\]_copy$/);
+  assert.match(shown("see_https://files.example.test/a_b"), /^see_\[URL \d{2}\]$/);
+  assert.match(shown(`t_${md5}_u`), /^t_\[HASH \d{2}\]_u$/);
+  assert.match(shown(`Q${md5}`), /^Q\[HASH \d{2}\]$/);
+  // A case-style ID is taken through its underscores to its last letter or digit.
+  assert.match(shown("x_case_2026_12_site_ (open)"), /^x_\[ID \d{2}\]_ \(open\)$/);
+  assert.equal(shown("upload_case_review44_done"), shown("x_case_review44_done").replace(/^x/, "upload"));
+  // The same value at a word boundary and next to an underscore is one token.
+  assert.equal(shown(`t_${md5}_u`), `t_${shown(md5)}_u`);
+  assert.equal(shown("x_10.0.0.5_y"), `x_${shown("10.0.0.5")}_y`);
+  for (const text of [
+    "Showcase_Rerun_Jobs", "Local_Beacon_Config", "version 1.2.3 of 4", "total 12345", "sha256", "deadbeef", "a_b_c", "T1071.001",
+    "command-and-control", "2026-12-10T08:15:00Z", "ip_literal_host_count", `${"0".repeat(200)}`, "analysis", "job", "run_", "",
+  ]) assert.equal(shown(text), text, text);
+  // Numbers, flags and counts are never touched.
+  assert.deepEqual(sanitizeWorkbenchPayload({ count: 44, ratio: 0.5, ok: true, none: null }), { count: 44, ratio: 0.5, ok: true, none: null });
 });

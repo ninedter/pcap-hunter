@@ -16,8 +16,9 @@ from pathlib import Path
 
 from app.contracts.ui import EvidenceRecord
 from app.database import evidence_store
-from app.database.models import Analysis, Case
+from app.database.models import IOC, Analysis, Case, IOCType, Severity
 from app.database.repository import CaseRepository
+from app.detectors.registry import DetectionContext, run_detectors
 from app.services import capture_schema
 
 FIXTURE = Path(__file__).parents[1] / "web" / "tests-unit" / "fixtures" / "saved-evidence-parts.json.gz"
@@ -390,6 +391,188 @@ def test_yara_ids_fixture_is_what_the_evidence_store_writes(tmp_path):
     assert parts["/0/matches/0/rule_name"] == QUALIFIED_RULE_NAME
     assert parts["/0/matches/0/rule_tags"] == [QUALIFIED_TAG, "local"]
     _check_fixture(YARA_IDS_FIXTURE, built)
+
+
+# Identifier-boundary repros: the case ID and file hashes joined to other text by underscores or
+# letters, in every kind of string privacy view shows (the scoped review's two findings and its table).
+IDENTIFIERS_FIXTURE = FIXTURE.with_name("saved-evidence-identifiers.json.gz")
+SAMPLE_MD5 = "e7d705a3286e19ea42f587b344ee6865"
+SAMPLE_SHA1 = "5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8"
+SECOND_SHA256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+# The MD5 of the second file, which no saved field holds: only a rule tag repeats it.
+UNLISTED_MD5 = "c4ca4238a0b923820dcc509a6f75849b"
+# A rule author's own `case_id` metadata. It is not the application's case ID, and it sits inside that MD5.
+META_CASE_ID = UNLISTED_MD5[12:20]
+JOINED_RULE_NAME = f"Review_{REPRO_CASE_ID}_Beacon"
+JOINED_TAGS = [UNLISTED_MD5, f"sha256{SECOND_SHA256}", f"t_{SAMPLE_SHA1}_u", f"ref_{META_CASE_ID}"]
+NOTICE_MSG = f"upload_{REPRO_CASE_ID}_{REPRO_SAMPLE_SHA256}_done"
+IOC_CONTEXT = f"seen_in_{REPRO_CASE_ID}_sample_{REPRO_SAMPLE_SHA256}"
+QUERIED_DOMAIN = f"x_{REPRO_CASE_ID}_y.example.test"
+GLUED_QUERY_TYPES = {"A": 5, f"x{SAMPLE_MD5}": 7, f"_{SAMPLE_MD5}": 2}
+
+
+def _identifier_data(*, oversized: bool, reverse: bool) -> dict:
+    strings = [{"offset": 12, "identifier": "$cfg", "data": "6265616b6f6e"}]
+    if oversized:
+        # Matched bytes push each match past the part size, so its name and tags are saved as parts.
+        strings += [{"offset": 100 + index, "identifier": f"$pad{index}", "data": "00" * 30_000} for index in range(3)]
+    # One rule that matched both files. Its second tag names the second file's digest after a label.
+    match = {
+        "rule_name": JOINED_RULE_NAME,
+        "rule_tags": JOINED_TAGS,
+        "strings": strings,
+        "meta": {"case_id": META_CASE_ID, "description": "Benign local rule"},
+    }
+    results = [
+        {"severity": "high", "has_matches": True, "file_hash": digest, "src_ip": "203.0.113.7", "matches": [match]}
+        for digest in (REPRO_SAMPLE_SHA256, SECOND_SHA256)
+    ]
+    yara_results = {
+        "scanned": 2,
+        "matched": 2,
+        "errors": 0,
+        "rule_count": 1,
+        "yara_available": True,
+        "by_severity": {"high": 2},
+        "results": results[::-1] if reverse else results,
+    }
+    notice = {
+        "src": "10.0.0.5",
+        "dst": "203.0.113.7",
+        "note": "Custom::Sample_Transfer",
+        "severity": "high",
+        "role": "",
+        "subject": "",
+        "uid": "CAbc123def456",
+        "proto": "tcp",
+        "msg": NOTICE_MSG,
+        "ts": 1_700_000_000.0,
+        "count": 1,
+        "evidence": [],
+        "evidence_sampled": False,
+    }
+    padding = [notice | {"note": "Custom::Padding", "msg": "é" * 30_000}] if oversized else []
+    features = {
+        "notice_analysis": {"notices": [notice, *padding], "findings": [notice], "alerts": {"high": 1}},
+        "zeek_file_hashes": [
+            {
+                "fuid": "FqT1example",
+                "mime_type": "application/octet-stream",
+                "source": "HTTP",
+                "filename": "payload.bin",
+                "md5": SAMPLE_MD5,
+                "sha1": SAMPLE_SHA1,
+                "sha256": REPRO_SAMPLE_SHA256,
+                "hash": REPRO_SAMPLE_SHA256,
+                "fuids": ["FqT1example"],
+                "conn_uids": ["CAbc123def456"],
+                "tx_hosts": ["203.0.113.7"],
+                "rx_hosts": ["10.0.0.5"],
+                "evidence": [],
+                "evidence_sampled": False,
+            }
+        ],
+    }
+    dns_analysis = {
+        "total_records": 14,
+        "records": 14,
+        "unique_domains": 1,
+        "top_queried": [{"domain": QUERIED_DOMAIN, "count": 9}],
+        "query_types": GLUED_QUERY_TYPES,
+        "alerts": {"dga_count": 0, "tunneling_count": 0, "fast_flux_count": 0},
+    }
+    assert all(capture_schema._YARA_MATCH(row) for result in results for row in result["matches"])
+    assert all(capture_schema._notice_finding(row) for row in features["notice_analysis"]["notices"])
+    assert capture_schema._COUNT_MAP(GLUED_QUERY_TYPES)
+    return {"yara_results": yara_results, "dns_analysis": dns_analysis, "features": features}
+
+
+def _saved_identifiers(tmp_path, name: str, *, oversized: bool = False, reverse: bool = False) -> dict:
+    data = _identifier_data(oversized=oversized, reverse=reverse)
+    # The findings the repository's own detector adapters write for these sections.
+    findings, _ = run_detectors(
+        DetectionContext(features=data["features"], dns=data["dns_analysis"], yara=data["yara_results"])
+    )
+    repo = CaseRepository(str(tmp_path / f"identifiers-{name}.db"))
+    repo.create_case(Case(id=REPRO_CASE_ID, title="Case"))
+    repo.save_analysis(
+        Analysis(
+            id=f"analysis-identifiers-{name}",
+            case_id=REPRO_CASE_ID,
+            pcap_path="sample.pcap",
+            pcap_hash=REPRO_SAMPLE_SHA256,
+            analyzed_at=datetime(2026, 12, 10, tzinfo=UTC),
+            findings=findings,
+            iocs=[
+                IOC(ioc_type=IOCType.DOMAIN, value="files.example.test", context=IOC_CONTEXT, severity=Severity.HIGH)
+            ],
+            **data,
+        )
+    )
+    saved = repo.get_analysis(f"analysis-identifiers-{name}")
+    for key, value in data.items():
+        assert getattr(saved, key) == value, key
+    manifest, _, records = evidence_store.EvidenceStore(repo).prepare(saved)
+    evidence = [
+        EvidenceRecord.model_validate(json.loads(row[-1])).model_dump(mode="json")
+        for row in records
+        if row[2] == "evidence"
+    ]
+    return {
+        "case_id": REPRO_CASE_ID,
+        "sample_sha256": REPRO_SAMPLE_SHA256,
+        "sample_sha1": SAMPLE_SHA1,
+        "sample_md5": SAMPLE_MD5,
+        "second_sha256": SECOND_SHA256,
+        "unlisted_md5": UNLISTED_MD5,
+        "meta_case_id": META_CASE_ID,
+        "yara_results": saved.yara_results,
+        "dns_analysis": saved.dns_analysis,
+        "findings": [finding.to_dict() for finding in saved.findings],
+        "evidence": evidence,
+        "warnings": manifest["warnings"],
+    }
+
+
+def test_identifiers_fixture_is_what_the_evidence_store_writes(tmp_path):
+    built = {
+        "whole": _saved_identifiers(tmp_path, "whole"),
+        "split": _saved_identifiers(tmp_path, "split", oversized=True),
+        # The same scan with the second file listed first.
+        "reversed": _saved_identifiers(tmp_path, "reversed", reverse=True),
+    }
+    for name in ("whole", "reversed"):
+        assert built[name]["warnings"] == []
+    whole = {(row["type"], row["value"]): row["context"] for row in built["whole"]["evidence"]}
+    assert [row["file_hash"] for row in whole[("yara", "results")]] == [REPRO_SAMPLE_SHA256, SECOND_SHA256]
+    assert whole[("yara", "results")][0]["matches"][0]["rule_tags"] == JOINED_TAGS
+    assert whole[("yara", "results")][0]["matches"][0]["meta"]["case_id"] == META_CASE_ID
+    assert whole[("notice", "notices")][0]["msg"] == NOTICE_MSG
+    assert whole[("dns", "top_queried")] == [{"domain": QUERIED_DOMAIN, "count": 9}]
+    assert whole[("dns", "query_types")] == GLUED_QUERY_TYPES
+    assert whole[("files", "records")][0]["md5"] == SAMPLE_MD5
+    assert whole[("domain", "files.example.test")] == IOC_CONTEXT
+    # A file hash is an indicator row of its own, as for a carved file.
+    assert ("hash", SAMPLE_SHA1) in whole
+    reversed_rows = {(row["type"], row["value"]): row["context"] for row in built["reversed"]["evidence"]}
+    assert [row["file_hash"] for row in reversed_rows[("yara", "results")]] == [SECOND_SHA256, REPRO_SAMPLE_SHA256]
+
+    # The detector adapters copied the rule name and the notice message into finding text.
+    by_detector = {row["detector"]: row for row in built["whole"]["findings"]}
+    assert JOINED_RULE_NAME in by_detector["yara"]["title"] and JOINED_RULE_NAME in by_detector["yara"]["summary"]
+    assert by_detector["notice"]["summary"] == NOTICE_MSG
+
+    assert "detector_evidence_chunked_with_locators" in built["split"]["warnings"]
+    parts = {
+        (row["type"], row["value"], row["context"]["locator"]): row["context"]["data"]
+        for row in built["split"]["evidence"]
+        if isinstance(row["context"], dict) and isinstance(row["context"].get("locator"), str)
+    }
+    assert parts[("yara", "results", "/0/matches/0/rule_name")] == JOINED_RULE_NAME
+    assert parts[("yara", "results", "/0/matches/0/rule_tags")] == JOINED_TAGS
+    assert parts[("yara", "results", "/1/file_hash")] == SECOND_SHA256
+    assert parts[("notice", "notices", "/0")]["msg"] == NOTICE_MSG
+    _check_fixture(IDENTIFIERS_FIXTURE, built)
 
 
 def build(tmp_path) -> dict:

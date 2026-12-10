@@ -3,18 +3,39 @@ import {
   TEXT_PART_REDACTED, UNSTRUCTURED, UNSTRUCTURED_REDACTED, pointerFrom, pointerSegments, sectionNode, sectionRow,
 } from "./privacySchema.js";
 
+/*
+ * Where an identifier may begin and end. A word boundary alone is not enough: an underscore is a word
+ * character, so `x_10.0.0.5_y` or `x_case_review44_y` would keep an address or a case ID whole. An
+ * underscore therefore counts as a boundary too, like every other character that is not a letter or digit.
+ */
+const START = "(?:\\b|(?<=_))";
+const END = "(?:\\b|(?=_))";
+const bounded = (source, flags) => new RegExp(`${START}${source}${END}`, flags);
+
+/** Identifiers with a structure of their own, which can hold other identifiers (a hash in a URL). */
 const PATTERNS = {
-  url: /\b(?:https?|wss?):\/\/[^\s<>'"`]+/gi,
-  email: /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}\b/gi,
-  mac: /\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/gi,
-  hostname: /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b/gi,
-  ipv4: /\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
-  capture: /\b[^\s/\\]+\.(?:pcap|pcapng)\b/gi,
-  path: /(?:\/[A-Za-z0-9._-]+){2,}|\b[A-Z]:\\(?:[^\\\s]+\\)+[^\\\s]*/g,
-  uuid: /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi,
-  hash: /\b[0-9a-f]{32,128}\b/gi,
-  caseId: /\b(?:case|analysis|job|run)[-_][A-Za-z0-9._:-]+\b/gi,
+  url: new RegExp(`${START}(?:https?|wss?):\\/\\/[^\\s<>'"\`]+`, "gi"),
+  email: bounded("[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,63}", "gi"),
+  mac: bounded("(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", "gi"),
+  hostname: bounded("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}", "gi"),
+  ipv4: bounded("(?:\\d{1,3}\\.){3}\\d{1,3}", "g"),
+  capture: bounded("[^\\s/\\\\]+\\.(?:pcap|pcapng)", "gi"),
+  path: new RegExp(`(?:\\/[A-Za-z0-9._-]+){2,}|${START}[A-Z]:\\\\(?:[^\\\\\\s]+\\\\)+[^\\\\\\s]*`, "g"),
+  uuid: bounded("[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", "gi"),
 };
+
+/*
+ * A hash or a case-style ID the analysis has no field for. A hash is a whole run of 32 to 128 hex
+ * digits, whatever stands on either side of the run (`Q<md5>`, `t_<md5>_u`). A case-style ID starts
+ * after any character that is not a letter or digit and runs on through underscores to its last
+ * letter or digit, so no tail of an ID such as `case_2026_12_site` is left showing.
+ */
+const HASH = /(?<![0-9a-f])[0-9a-f]{32,128}(?![0-9a-f])/gi;
+const CASE_ID = /(?<![A-Za-z0-9])(?:case|analysis|job|run)[-_][\w.:-]*[A-Za-z0-9]/gi;
+const HEX_RUN = /[0-9a-f]{32,}/gi;
+/** The lengths of an MD5, a SHA-1 and a SHA-256 in hex, longest first. */
+const DIGEST_LENGTHS = [64, 40, 32];
+const DIGEST = /^(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 const IPV6_CANDIDATE = /(?<![A-Za-z0-9:])[A-Za-z0-9:.]+(?![A-Za-z0-9:])/g;
 
@@ -59,8 +80,6 @@ const LABELS = {
   capture: "CAPTURE",
   path: "PATH",
   uuid: "ID",
-  hash: "HASH",
-  caseId: "ID",
 };
 
 function createTokenRegistry() {
@@ -74,50 +93,154 @@ function createTokenRegistry() {
     if (!registry.has(normalized)) registry.set(normalized, registry.size + 1);
     return `[${kind} ${String(registry.get(normalized)).padStart(2, "0")}]`;
   };
-  /** Every value given a token of `kind` so far, as the registry keys it (a hash in lower case). */
-  tokenFor.issued = (/** @type {string} */ kind) => [...(registries.get(kind)?.keys() ?? [])];
   return tokenFor;
 }
 
 /** A field that holds a case, analysis, job or run ID, which is replaced whole by one `[ID nn]`. */
 const ID_FIELD = /^(?:active_)?(?:case|analysis|job|run)_id$/;
 
-/**
- * Every ID that a field of its own holds anywhere in `payload`, in any form: the values `leaf` replaces
- * whole by an `[ID nn]` token (an ID field, a case's `id`, a flow ID).
- */
-function idFieldValues(payload) {
-  const found = new Set();
-  const walk = (value, key, inCases) => {
-    if (Array.isArray(value)) for (const item of value) walk(item, "", inCases);
-    else if (value && typeof value === "object") {
-      for (const [childKey, child] of Object.entries(value)) walk(child, childKey, inCases || childKey === "cases");
-    } else if (typeof value === "string" && value && (ID_FIELD.test(key) || key === "flow_id" || (inCases && key === "id"))) found.add(value);
-  };
-  walk(payload, "", false);
-  return found;
-}
-
-/*
- * The ordinary patterns find an identifier only at a word boundary, and an underscore is a word
- * character, so `x_case_review44_y` or `t_<sha256>` would keep a case ID or a hash whole inside a YARA
- * name. A YARA name holds only letters, digits and underscores (and a string identifier's `$`): of the
- * identifier classes the sanitizer tokenises, only a hash and a case-style ID can sit in one, since
- * every other class needs a `.`, `:`, `-`, `/` or `@`. Inside a name these two are found between any
- * other name characters.
- */
-const NAME_HASH = /(?<![0-9a-f])[0-9a-f]{32,128}(?![0-9a-f])/gi;
-const NAME_CASE_ID = /(?<![A-Za-z0-9])(?:case|analysis|job|run)_[A-Za-z0-9_]+/gi;
+/** A field outside the saved detector sections that holds the hash of the capture file itself. */
+const HASH_FIELD = /^(?:pcap_hash|input_sha256|source_artifact_sha256)$/;
+/** A shorter ID is replaced in its own field only: as a substring it would match ordinary text. */
+const MIN_KNOWN_ID = 4;
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** A hash as registered (lower case) that matches in any letter case. */
-const anyCaseHex = (hash) => hash.replace(/[a-f]/g, (letter) => `[${letter}${letter.toUpperCase()}]`);
+
+/**
+ * The identifiers this session's analyses hold in fields of their own: case, analysis, job and run
+ * IDs, and the MD5, SHA-1 and SHA-256 of every saved file, carved file and scanned sample. They are
+ * learned only from positions the application itself defines (`learnIdentifiers`), never from free
+ * text, from a rule author's metadata or from a key someone else named. Text is searched for them as
+ * plain substrings in any letter case, so the characters around one do not matter.
+ */
+function createKnownIdentifiers() {
+  /** @type {Set<string>} */
+  const hashes = new Set();
+  /** @type {Map<string, string>} lower case to the ID as its field holds it */
+  const ids = new Map();
+  let idPattern = null;
+  return {
+    hashes,
+    addHash(value) {
+      if (typeof value === "string" && DIGEST.test(value)) hashes.add(value.toLowerCase());
+    },
+    addId(value) {
+      if (typeof value !== "string" || value.length < MIN_KNOWN_ID || ids.has(value.toLowerCase())) return;
+      ids.set(value.toLowerCase(), value);
+      idPattern = null;
+    },
+    idOf: (match) => ids.get(match.toLowerCase()) ?? match,
+    /** Every known ID, longest first, in any letter case. */
+    idPattern() {
+      if (!ids.size) return null;
+      idPattern ??= new RegExp([...ids.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp).join("|"), "gi");
+      return idPattern;
+    },
+  };
+}
+
+/** The schema position under a JSON Pointer's segments, or null where the saved schema has none. */
+function nodeAt(node, segments) {
+  if (!segments) return null;
+  for (const segment of segments) {
+    if (node.kind === "list" && /^\d+$/.test(segment)) node = node.item;
+    else if (node.kind === "row" && Object.hasOwn(node.fields, segment)) node = node.fields[segment];
+    else return null;
+  }
+  return node;
+}
+
+/** The file hashes at the positions of a saved detector section that the schema marks as one. */
+function learnSchemaHashes(node, value) {
+  if (!node) return;
+  if (node.kind === "list" && Array.isArray(value)) for (const item of value) learnSchemaHashes(node.item, item);
+  else if (node.kind === "row" && isPlainObject(value)) {
+    for (const [key, child] of Object.entries(value)) if (Object.hasOwn(node.fields, key)) learnSchemaHashes(node.fields[key], child);
+  } else if (node.hash) known.addHash(value);
+}
+
+/**
+ * Read the identifiers `payload` holds in fields of their own into the session's known set, before any
+ * text of it is redacted, so that the order of its records and keys plays no part. Read: an ID field
+ * and a case's `id`; the capture's own hash; an indicator record of type `hash`; and the hash fields
+ * of the saved file and YARA records, whole or split into parts. A `meta` block is never entered, and
+ * inside saved detector data nothing but those hash fields is read.
+ */
+function learnIdentifiers(payload) {
+  const walk = (value, key, inCases) => {
+    if (key === "meta") return;
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, key, inCases);
+    } else if (isPlainObject(value) && Object.hasOwn(PAYLOAD_SECTIONS, key)) {
+      learnSchemaHashes(sectionRow(PAYLOAD_SECTIONS[key]), value);
+    } else if (isPlainObject(value)) {
+      const record = typeof value.type === "string" && "value" in value && "context" in value;
+      if (record) {
+        const node = sectionNode(value.type, String(value.value));
+        if (node && isPartWrapper(value.context)) learnSchemaHashes(nodeAt(node, pointerSegments(value.context.locator)), value.context.data);
+        else if (node) learnSchemaHashes(node, value.context);
+        else if (value.type === "hash") known.addHash(value.value);
+      }
+      for (const [childKey, child] of Object.entries(value)) {
+        if (!(record && childKey === "context")) walk(child, childKey, inCases || childKey === "cases");
+      }
+    } else if (ID_FIELD.test(key) || (inCases && key === "id")) known.addId(value);
+    else if (HASH_FIELD.test(key)) known.addHash(value);
+  };
+  walk(payload, "", false);
+}
+
+/** The stretches of a text of `length` that the sorted `spans` leave uncovered, as `[from, to]`. */
+function uncovered(length, spans) {
+  const gaps = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) gaps.push([cursor, span.start]);
+    cursor = Math.max(cursor, span.end);
+  }
+  if (cursor < length) gaps.push([cursor, length]);
+  return gaps;
+}
+
+const byPosition = (a, b) => a.start - b.start || b.end - a.end || a.rank - b.rank;
+
+/**
+ * Add a span for each match of `pattern` in the stretches of `text` no span covers yet. `read` turns a
+ * match into the raw value its token stands for (and may shorten or refuse the match).
+ */
+function addMatches(spans, text, pattern, rank, kind, read = (match) => match) {
+  const found = [];
+  for (const [from, to] of uncovered(text.length, spans)) {
+    for (const match of (from === 0 && to === text.length ? text : text.slice(from, to)).matchAll(pattern)) {
+      const raw = read(match[0]);
+      if (raw == null) continue;
+      const start = from + match.index;
+      found.push({ start, end: start + raw.length, rank, kind, raw });
+    }
+  }
+  if (!found.length) return;
+  spans.push(...found);
+  spans.sort(byPosition);
+}
+
+/** Spans that add something: one lying wholly inside what earlier spans cover is dropped. */
+function outermost(spans) {
+  const kept = [];
+  let cursor = 0;
+  for (const span of [...spans].sort(byPosition)) {
+    if (span.end <= cursor) continue;
+    kept.push(span);
+    cursor = span.end;
+  }
+  return kept;
+}
 
 export function privateCaptureName(name) {
   return sharedTokenFor("CAPTURE", name);
 }
 
 export function privateCaseId(id) {
+  known.addId(id);
   return sharedTokenFor("ID", id);
 }
 
@@ -128,10 +251,13 @@ function isSecretKey(key) {
 // One registry for the whole page so "[IP 01]" names the same host on every
 // screen (Dashboard, Evidence Explorer, exports) for the life of the session.
 let sharedTokenFor = createTokenRegistry();
+// The same for the identifiers learned from ID and hash fields: one known set for the session.
+let known = createKnownIdentifiers();
 
-/** Forget every issued replacement label. Intended for tests. */
+/** Forget every issued replacement label and every learned identifier. Intended for tests. */
 export function resetPrivacyRegistry() {
   sharedTokenFor = createTokenRegistry();
+  known = createKnownIdentifiers();
 }
 
 const ORGANIZATION_PLACEHOLDERS = new Set(["no organization data", "no enrichment data"]);
@@ -196,18 +322,83 @@ function savesText(node) {
 export function sanitizeWorkbenchPayload(payload) {
   const tokenFor = sharedTokenFor;
 
+  learnIdentifiers(payload);
+  const redacted = new Map();
+
+  /**
+   * The one redaction of identifiers in a text, for every string privacy view shows or downloads.
+   *
+   * 1. The structured classes (URL, address, email, host, capture file, path, UUID), each replaced
+   *    whole, as before. One of them may hold a hash or an ID, which then goes with it.
+   * 2. The known hashes, wherever they stand, longest first: SHA-256, SHA-1, MD5.
+   * 3. Any other whole run of hex digits that has the length of a hash.
+   * 4. The known IDs, wherever they stand in any letter case, longest first, but never inside a hash.
+   * 5. Any other case-style ID.
+   *
+   * Every step looks only at what the steps before it left, so nothing is ever put inside a replaced
+   * stretch. A known value gets the token of its normalised form: the one its own field gets.
+   */
   const redactString = (value) => {
-    let redacted = value.replace(PATTERNS.url, (match) => tokenFor("URL", match));
-    redacted = redacted.replace(IPV6_CANDIDATE, (match) => {
+    if (redacted.has(value)) return redacted.get(value);
+    const structured = [];
+    addMatches(structured, value, PATTERNS.url, 0, "URL");
+    addMatches(structured, value, IPV6_CANDIDATE, 1, "IP", (match) => {
       const candidate = match.replace(/[.,;!?]+$/, "");
-      const suffix = match.slice(candidate.length);
-      return containsIpv6Suffix(candidate) ? `${tokenFor("IP", candidate)}${suffix}` : match;
+      return containsIpv6Suffix(candidate) ? candidate : null;
     });
-    for (const [patternName, pattern] of Object.entries(PATTERNS)) {
-      if (patternName === "url") continue;
-      redacted = redacted.replace(pattern, (match) => tokenFor(LABELS[patternName], match));
+    Object.entries(PATTERNS).forEach(([name, pattern], index) => {
+      if (name !== "url") addMatches(structured, value, pattern, 1 + index, LABELS[name]);
+    });
+
+    const identifiers = [];
+    if (known.hashes.size) {
+      for (const run of value.matchAll(HEX_RUN)) {
+        const hex = run[0].toLowerCase();
+        // Within one run of hex digits: every known SHA-256 first, then SHA-1, then MD5, in what is left.
+        const taken = [];
+        for (const size of DIGEST_LENGTHS) {
+          for (const [from, to] of uncovered(hex.length, taken)) {
+            for (let at = from; at + size <= to; at += 1) {
+              const digest = hex.slice(at, at + size);
+              if (!known.hashes.has(digest)) continue;
+              taken.push({ start: at, end: at + size, rank: 20, kind: "HASH", raw: digest });
+              at += size - 1;
+            }
+          }
+          taken.sort(byPosition);
+        }
+        for (const span of taken) identifiers.push({ ...span, start: run.index + span.start, end: run.index + span.end });
+      }
     }
-    return redacted;
+    // An unknown hash is looked for outside the structured classes too, as it always was.
+    let spans = outermost([...structured, ...identifiers]);
+    addMatches(spans, value, HASH, 21, "HASH");
+    const hashes = spans.filter((span) => span.kind === "HASH");
+    const idPattern = known.idPattern();
+    if (idPattern) {
+      const ids = [...hashes];
+      addMatches(ids, value, idPattern, 30, "ID");
+      spans = outermost([...spans, ...ids.filter((span) => span.kind === "ID")]);
+    }
+    addMatches(spans, value, CASE_ID, 31, "ID");
+    spans = outermost(spans);
+
+    let result = value;
+    if (spans.length) {
+      // Labels are numbered class by class in the order the classes are looked for, then by position.
+      const tokens = new Map([...spans].sort((a, b) => a.rank - b.rank || a.start - b.start)
+        .map((span) => [span, tokenFor(span.kind, span.kind === "ID" && span.rank === 30 ? known.idOf(span.raw) : span.raw)]));
+      result = "";
+      let cursor = 0;
+      for (const span of spans) {
+        // Where two replaced stretches overlap, the overlap is shown in neither.
+        result += value.slice(cursor, Math.max(cursor, span.start)) + tokens.get(span);
+        cursor = span.end;
+      }
+      result += value.slice(cursor);
+    }
+    redacted.set(value, result);
+    return result;
   };
 
   /** A text, number or flag, by the key and path that hold it. */
@@ -247,42 +438,6 @@ export function sanitizeWorkbenchPayload(payload) {
    */
   const countKey = (node, key) => (node.labels.has(key) || (COUNT_KEY.test(key) && redactString(key) === key) ? key : tokenFor("KEY", key));
 
-  let payloadIds = null;
-  const maskedNames = new Map();
-  /**
-   * A YARA name with every protected identifier in it replaced by the token that identifier gets in a
-   * field of its own, wherever it sits between other name characters; the rest of the name stays.
-   * Known values come first, longest first: the IDs this payload's ID fields hold, whatever their form,
-   * and every ID and hash this session has already replaced. So a case ID keeps its own token though
-   * more name characters follow it. Then the two patterns find any other hash or case-style ID.
-   */
-  const maskName = (value) => {
-    if (maskedNames.has(value)) return maskedNames.get(value);
-    payloadIds ??= idFieldValues(payload);
-    const lower = value.toLowerCase();
-    const ids = new Set([...payloadIds, ...tokenFor.issued("ID")].filter((id) => id && value.includes(id)));
-    const hashes = tokenFor.issued("HASH").filter((hash) => hash && lower.includes(hash));
-    const known = [...ids, ...hashes].sort((a, b) => b.length - a.length)
-      .map((text) => (ids.has(text) ? escapeRegExp(text) : anyCaseHex(text)));
-    let masked = known.length
-      ? value.replace(new RegExp(known.join("|"), "g"), (match) => (ids.has(match) ? tokenFor("ID", match) : tokenFor("HASH", match)))
-      : value;
-    masked = masked.replace(NAME_HASH, (match) => tokenFor("HASH", match)).replace(NAME_CASE_ID, (match) => tokenFor("ID", match));
-    maskedNames.set(value, masked);
-    return masked;
-  };
-
-  /**
-   * Text that passed a grammar check (a rule name, a tag, a string identifier, a warning code) is still
-   * text someone else chose: each protected identifier in it is replaced in place by its own token. If
-   * the ordinary redaction would still change what is left (no class it knows fits in a name today),
-   * the whole text becomes one token.
-   */
-  const shapedText = (node, value) => {
-    const masked = maskName(value);
-    return redactString(masked) === masked ? masked : tokenFor(node.label, value);
-  };
-
   /**
    * The one decision for saved detector data. `node` is the value's position in the saved schema
    * (`privacySchema.js`); the value's own content and the fields beside it play no part. Whole records
@@ -298,7 +453,9 @@ export function sanitizeWorkbenchPayload(payload) {
       case "shaped":
         if (isEmpty(value) || (typeof value === "string" && node.fixed.has(value))) return value;
         if (typeof value !== "string") return UNSTRUCTURED_REDACTED;
-        return node.pattern.test(value) ? shapedText(node, value) : tokenFor(node.label, value);
+        // Text that passed its grammar check (a rule name, a tag, a warning code) is still text someone
+        // else chose: an identifier in it is replaced in place, like in any string, and the rest stays.
+        return node.pattern.test(value) ? redactString(value) : tokenFor(node.label, value);
       case "token":
         if (isEmpty(value)) return value;
         return typeof value === "string" ? tokenFor(node.label, value) : UNSTRUCTURED_REDACTED;

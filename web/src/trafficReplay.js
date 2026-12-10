@@ -179,7 +179,7 @@ export function getTrafficReplayCoverage(replay = {}, eventCount = null) {
 
 export function formatReplayTime(event) {
   if (event.timestampMs !== null) return new Date(event.timestampMs).toLocaleString();
-  if (event.offsetSeconds !== null) return `Capture +${event.offsetSeconds.toFixed(3)} s`;
+  if (event.offsetSeconds !== null) return `Capture +${event.offsetSeconds.toFixed(3)}\u00a0s`;
   return "Time unavailable";
 }
 
@@ -189,13 +189,14 @@ export function formatExactReplayTimestamp(event) {
       ? `${new Date(event.timestampMs).toISOString()} (capture timestamp: ${event.timestamp})`
       : String(event.timestamp);
   }
-  if (event.offsetSeconds !== null) return `Capture +${event.offsetSeconds.toFixed(3)} s (timestamp unavailable)`;
+  if (event.offsetSeconds !== null) return `Capture +${event.offsetSeconds.toFixed(3)}\u00a0s (timestamp unavailable)`;
   return "Timestamp unavailable";
 }
 
+/** Sampled length with a binary unit; a non-breaking space keeps the unit on the number's line. */
 export function formatReplayBytes(bytes = 0) {
   if (bytes === null || bytes === undefined) return "Length unavailable";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes < 1024) return `${bytes}\u00a0B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)}\u00a0KiB`;
+  return `${(bytes / 1024 ** 2).toFixed(1)}\u00a0MiB`;
 }

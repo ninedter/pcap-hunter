@@ -4,6 +4,18 @@ import { describe, expect, it } from "vitest";
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { fileOf, renderWorkbench } from "./render.jsx";
 
+describe("container path field", () => {
+  it("keeps the placeholder short enough for 390 px and gives the example as help text", async () => {
+    await renderWorkbench(buildBootstrap());
+    const input = screen.getByRole("textbox", { name: "Allowed container capture path" });
+
+    // The old placeholder ran past the field at 390 px ("…container path, e").
+    expect(input).toHaveAttribute("placeholder", "Or enter a container path");
+    expect(input).toHaveAccessibleDescription("A .pcap or .pcapng file in an allowed data folder, e.g. /data/capture.pcap");
+    expect(screen.getByText("A .pcap or .pcapng file in an allowed data folder, e.g. /data/capture.pcap")).toBeVisible();
+  });
+});
+
 describe("upload validation and limits", () => {
   it("rejects files that break the advertised batch limits and keeps a valid capture ready", async () => {
     const bootstrap = buildBootstrap({

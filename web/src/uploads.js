@@ -16,9 +16,10 @@ export function resolveCaptureLimits(advertised) {
   };
 }
 
+/** File size in the unit that fits; a non-breaking space keeps the unit on the number's line. */
 export function formatFileSize(value) {
   const bytes = Math.max(0, Number(value) || 0);
-  if (bytes < 1024) return `${Math.floor(bytes)} B`;
+  if (bytes < 1024) return `${Math.floor(bytes)}\u00a0B`;
   const units = ["KB", "MB", "GB", "TB"];
   let size = bytes / 1024;
   let unit = 0;
@@ -26,7 +27,7 @@ export function formatFileSize(value) {
     size /= 1024;
     unit += 1;
   }
-  return `${size >= 100 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
+  return `${size >= 100 ? Math.round(size) : size.toFixed(1)}\u00a0${units[unit]}`;
 }
 
 export function captureSubmissionError(error, privacyMode) {

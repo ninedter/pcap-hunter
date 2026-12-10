@@ -1277,6 +1277,7 @@ summary:focus-visible,
 
 .path-input input { min-width: 0; flex: 1; border: 0; outline: 0; color: var(--navy); }
 .path-input .button { min-width: 88px; min-height: 34px; }
+.path-input-help { display: block; margin: 6px 2px 0; color: var(--subtle); font-size: 11px; overflow-wrap: anywhere; }
 
 .file-queue { margin-top: 14px; border: 1px solid var(--soft-line); border-radius: 10px; overflow: hidden; }
 .file-row { min-height: 61px; display: grid; grid-template-columns: 36px 1fr auto 28px; align-items: center; gap: 10px; padding: 9px 12px; }

@@ -32,6 +32,9 @@ test("missing sampled lengths stay unavailable and do not inflate scoped byte to
   assert.equal(events[2].bytes, 0);
   assert.equal(events[2].packets, 0);
   assert.equal(formatReplayBytes(events[0].bytes), "Length unavailable");
+  assert.equal(formatReplayBytes(events[1].bytes), "0\u00a0B");
+  assert.equal(formatReplayBytes(1536), "1.5\u00a0KiB");
+  assert.equal(formatReplayBytes(2_621_440), "2.5\u00a0MiB");
   assert.equal(summarizeTrafficReplayEvents(events).totalBytes, 0);
   assert.equal(summarizeTrafficReplayEvents(events).packetCount, 2);
 });
@@ -92,8 +95,9 @@ test("scoped summaries aggregate endpoint send and receive bytes from filtered r
 
 test("coverage wording communicates truncation and time formatting degrades safely", () => {
   assert.match(getTrafficReplayCoverage({ returned_event_count: 20, sampled_event_count: 60, truncated: true }, 20), /truncated/);
-  assert.equal(formatReplayTime(normalizeTrafficReplayEvents(raw)[1]), "Capture +1.200 s");
-  assert.equal(formatExactReplayTimestamp(normalizeTrafficReplayEvents(raw)[1]), "Capture +1.200 s (timestamp unavailable)");
+  // A non-breaking space keeps the unit on the number's line at 390 px.
+  assert.equal(formatReplayTime(normalizeTrafficReplayEvents(raw)[1]), "Capture +1.200\u00a0s");
+  assert.equal(formatExactReplayTimestamp(normalizeTrafficReplayEvents(raw)[1]), "Capture +1.200\u00a0s (timestamp unavailable)");
 });
 
 test("coverage labels retain sampled, complete, and unavailable evidence", () => {

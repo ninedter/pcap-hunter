@@ -85,14 +85,17 @@ export function summarizeHosts(endpoints = [], limit = 5) {
   });
 }
 
-/** Human duration for a capture window, in the largest sensible unit. */
+/**
+ * Human duration for a capture window, in the largest sensible unit. A non-breaking
+ * space joins number and unit so a narrow heading never wraps the unit on its own.
+ */
 export function formatCaptureDuration(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value < 0) return "";
-  if (value < 120) return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} s`;
-  if (value < 7200) return `${(value / 60).toLocaleString(undefined, { maximumFractionDigits: 1 })} min`;
-  if (value < 172800) return `${(value / 3600).toLocaleString(undefined, { maximumFractionDigits: 1 })} h`;
-  return `${(value / 86400).toLocaleString(undefined, { maximumFractionDigits: 1 })} days`;
+  if (value < 120) return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })}\u00a0s`;
+  if (value < 7200) return `${(value / 60).toLocaleString(undefined, { maximumFractionDigits: 1 })}\u00a0min`;
+  if (value < 172800) return `${(value / 3600).toLocaleString(undefined, { maximumFractionDigits: 1 })}\u00a0h`;
+  return `${(value / 86400).toLocaleString(undefined, { maximumFractionDigits: 1 })}\u00a0days`;
 }
 
 /** "first – last · duration" for the Dashboard heading, or "" when the window is unknown. */

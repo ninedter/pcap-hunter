@@ -575,6 +575,141 @@ def test_identifiers_fixture_is_what_the_evidence_store_writes(tmp_path):
     _check_fixture(IDENTIFIERS_FIXTURE, built)
 
 
+# Round-2 identifier repros: a two-character case ID, two cases whose IDs differ only in letter case, a
+# software version that looks like an address, and a hash the Dashboard holds only in its own IOC row.
+IDENTIFIERS_R2_FIXTURE = FIXTURE.with_name("saved-evidence-identifiers-r2.json.gz")
+SHORT_CASE_ID = "c7"
+LOWER_CASE_ID, UPPER_CASE_ID = "abcd12ef", "ABCD12EF"
+SDK_USER_AGENT = "SDK_8.0.405.17_x64"
+# The carved file the rule matched and the capture have hashes of their own; the sample's SHA-256 is an
+# indicator, and the carved file's bytes hold it between other bytes.
+CARVED_SHA256 = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+CAPTURE_SHA256 = "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"
+MATCHED_BYTES = "00" * 40 + REPRO_SAMPLE_SHA256 + "ff" * 40
+HASH_IOC_CONTEXT = f"sha256{REPRO_SAMPLE_SHA256}"
+# A tag that holds the two-character ID's letters inside an ordinary word.
+ORDINARY_TAG = "doc7x"
+
+
+def _saved_identifiers_r2(repo: CaseRepository, case_id: str, *, oversized: bool = False) -> dict:
+    from app.web.state import _evidence_rows
+
+    strings = [{"offset": 12, "identifier": "$cfg", "data": MATCHED_BYTES}]
+    if oversized:
+        strings += [{"offset": 100 + index, "identifier": f"$pad{index}", "data": "00" * 30_000} for index in range(3)]
+    match = {"rule_name": f"Beacon_{case_id}_Sample", "rule_tags": [ORDINARY_TAG], "strings": strings, "meta": {}}
+    yara_results = {
+        "scanned": 1,
+        "matched": 1,
+        "errors": 0,
+        "rule_count": 1,
+        "yara_available": True,
+        "by_severity": {"high": 1},
+        "results": [{"severity": "high", "has_matches": True, "file_hash": CARVED_SHA256, "matches": [match]}],
+    }
+    user_agent = {
+        "src": "10.0.0.5",
+        "dst": "203.0.113.7",
+        "host": "files.example.test",
+        "uid": "CAbc123def456",
+        "uri": "/update",
+        "user_agent": SDK_USER_AGENT,
+        "reason": "rare",
+        "count": 3,
+        "evidence": [],
+        "evidence_sampled": False,
+    }
+    features = {
+        "http_analysis": {
+            "ip_literal_hosts": [],
+            "basic_auth": [],
+            "suspicious_user_agents": [user_agent],
+            "periodic_posts": [],
+            "alerts": HTTP_ALERTS,
+            "truncated": False,
+        }
+    }
+    assert capture_schema._YARA_MATCH(match)
+    assert capture_schema._HTTP_FINDINGS["suspicious_user_agents"](user_agent)
+    if repo.get_case(case_id) is None:
+        repo.create_case(Case(id=case_id, title="Case"))
+    analysis_id = f"analysis-r2-{case_id}-{'split' if oversized else 'whole'}"
+    repo.save_analysis(
+        Analysis(
+            id=analysis_id,
+            case_id=case_id,
+            pcap_path="sample.pcap",
+            pcap_hash=CAPTURE_SHA256,
+            analyzed_at=datetime(2026, 12, 10, tzinfo=UTC),
+            iocs=[
+                IOC(ioc_type=IOCType.HASH, value=REPRO_SAMPLE_SHA256, context=HASH_IOC_CONTEXT, severity=Severity.HIGH)
+            ],
+            yara_results=yara_results,
+            features=features,
+        )
+    )
+    saved = repo.get_analysis(analysis_id)
+    assert saved.case_id == case_id
+    assert saved.yara_results == yara_results
+    assert saved.features == features
+    manifest, _, records = evidence_store.EvidenceStore(repo).prepare(saved)
+    evidence = [
+        EvidenceRecord.model_validate(json.loads(row[-1])).model_dump(mode="json")
+        for row in records
+        if row[2] == "evidence"
+    ]
+    return {
+        "case_id": saved.case_id,
+        "sample_sha256": REPRO_SAMPLE_SHA256,
+        "carved_sha256": CARVED_SHA256,
+        "user_agent": SDK_USER_AGENT,
+        "yara_results": saved.yara_results,
+        # The rows the production Dashboard builder writes for this analysis.
+        "dashboard_evidence": _evidence_rows(saved),
+        "evidence": evidence,
+        "warnings": manifest["warnings"],
+    }
+
+
+def test_identifiers_r2_fixture_is_what_the_evidence_store_writes(tmp_path):
+    # One database: the case store keeps a two-character ID and two IDs that differ only in letter case.
+    repo = CaseRepository(str(tmp_path / "identifiers-r2.db"))
+    built = {
+        "short": _saved_identifiers_r2(repo, SHORT_CASE_ID),
+        "short_split": _saved_identifiers_r2(repo, SHORT_CASE_ID, oversized=True),
+        "lower": _saved_identifiers_r2(repo, LOWER_CASE_ID),
+        "upper": _saved_identifiers_r2(repo, UPPER_CASE_ID),
+    }
+    assert [built[name]["case_id"] for name in built] == [SHORT_CASE_ID, SHORT_CASE_ID, LOWER_CASE_ID, UPPER_CASE_ID]
+    assert {case.id for case in repo.list_cases()} == {SHORT_CASE_ID, LOWER_CASE_ID, UPPER_CASE_ID}
+    for name in ("short", "lower", "upper"):
+        assert built[name]["warnings"] == []
+    whole = {(row["type"], row["value"]): row["context"] for row in built["short"]["evidence"]}
+    [match] = whole[("yara", "results")][0]["matches"]
+    assert (match["rule_name"], match["rule_tags"], match["strings"][0]["data"]) == (
+        "Beacon_c7_Sample",
+        [ORDINARY_TAG],
+        MATCHED_BYTES,
+    )
+    assert whole[("http", "suspicious_user_agents")][0]["user_agent"] == SDK_USER_AGENT
+    # The evidence API names the indicator type "hash"; the Dashboard builder labels the same row "Hash".
+    assert whole[("hash", REPRO_SAMPLE_SHA256)] == HASH_IOC_CONTEXT
+    [hash_row] = [row for row in built["short"]["dashboard_evidence"] if row["value"] == REPRO_SAMPLE_SHA256]
+    assert (hash_row["type"], hash_row["context"]) == ("Hash", HASH_IOC_CONTEXT)
+    # No file-hash field of the scan holds the sample's digest: only the matched bytes do.
+    assert built["short"]["yara_results"]["results"][0]["file_hash"] == CARVED_SHA256
+
+    assert "detector_evidence_chunked_with_locators" in built["short_split"]["warnings"]
+    parts = {
+        row["context"]["locator"]: row["context"]["data"]
+        for row in built["short_split"]["evidence"]
+        if row["type"] == "yara" and isinstance(row["context"], dict) and isinstance(row["context"].get("locator"), str)
+    }
+    assert parts["/0/matches/0/rule_name"] == "Beacon_c7_Sample"
+    assert built["upper"]["yara_results"]["results"][0]["matches"][0]["rule_name"] == "Beacon_ABCD12EF_Sample"
+    _check_fixture(IDENTIFIERS_R2_FIXTURE, built)
+
+
 def build(tmp_path) -> dict:
     return {
         "whole": _saved(tmp_path, "whole", oversized=False),

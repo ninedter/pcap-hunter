@@ -80,7 +80,30 @@ export const joined = {
   iocContext: (caseId, sha256) => `seen_in_${caseId}_sample_${sha256}`,
 };
 
-export const REPRO_META_NUMBERS = ["314159", "628318"];
+const IDENTIFIERS_R2_FIXTURE = join(dirname(FIXTURE), "saved-evidence-identifiers-r2.json.gz");
+
+/**
+ * The round-2 identifier repros, written by the same pytest, each form one analysis of its own case:
+ * a rule named `Beacon_<case ID>_Sample` and tagged `doc7x`, whose matched bytes hold the sample's
+ * SHA-256 between other bytes; an HTTP user agent that is a software version; and the sample's SHA-256
+ * as an indicator with the context `sha256<digest>`, both as the evidence API writes it (type `hash`)
+ * and as the Dashboard builder writes it (`dashboard_evidence`, type `Hash`). `short` and `short_split`
+ * belong to case `c7`; `lower` and `upper` to two cases whose IDs differ only in letter case.
+ * @returns {Record<"short" | "short_split" | "lower" | "upper", SavedIdentifiersR2>}
+ */
+export function savedIdentifiersR2() {
+  return JSON.parse(gunzipSync(readFileSync(IDENTIFIERS_R2_FIXTURE)).toString("utf8"));
+}
+
+/**
+ * @typedef {{ case_id: string, sample_sha256: string, carved_sha256: string, user_agent: string, yara_results: any,
+ *   dashboard_evidence: any[], evidence: any[], warnings: string[] }} SavedIdentifiersR2
+ */
+
+/** The rule name of that fixture, built from the case ID or from the token that replaces it. */
+export const beaconRule = (caseId) => `Beacon_${caseId}_Sample`;
+
+export const REPRO_META_NUMBERS =["314159", "628318"];
 export const REPRO_META_TEXT = "Rule author text";
 export const HTTP_ALERT_NAMES = ["ip_literal_host_count", "suspicious_ua_count", "periodic_post_count", "basic_auth_count"];
 /** Replacements that stand for a whole withheld value, which may have been a block with numbers in it. */

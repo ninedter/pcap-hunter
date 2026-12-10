@@ -10,7 +10,7 @@ import { trafficViewTools } from "../src/trafficViews.js";
 import {
   CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, RULE_DESCRIPTION,
   identifiersOf, identifiersShown, isPart, joined, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence,
-  savedIdentifiers, savedRepros, savedYaraIds, total,
+  beaconRule, savedIdentifiers, savedIdentifiersR2, savedRepros, savedYaraIds, total,
 } from "../tests/helpers/saved-evidence.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -777,6 +777,96 @@ test.describe("workbench smokes", () => {
       expect(privateFindings).toContain(`YARA match: ${joined.ruleName(caseToken)}`);
       expect(privateFindings).toContain(joined.noticeMsg(caseToken, first));
       expect(privateEvidence).toContain(joined.iocContext(caseToken, first));
+    }
+  });
+
+  test("privacy view masks short and case-distinct case IDs and a Dashboard hash row, and keeps a software version, in every download", async ({ page }) => {
+    // Round-2 records of tests/test_privacy_evidence_fixture.py: a case `c7`, two cases whose IDs differ
+    // only in letter case, a user agent that is a software version, and the sample's SHA-256 as the
+    // Dashboard builder's own `Hash` row and inside a rule's matched bytes.
+    const saved = savedIdentifiersR2();
+    const summary = (id) => ({
+      id, title: "Case", description: "", status: "open", severity: "medium", tags: [], notes: [], analyses: [],
+      analysis_count: 1, ioc_count: 1, note_count: 0, created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z",
+    });
+    let form = "short";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      const { case_id, yara_results, dashboard_evidence } = saved[form];
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_case_id: case_id,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        // Every saved case, the earlier one first.
+        cases: [saved.short, saved.lower, saved.upper].map((item) => summary(item.case_id)),
+        dashboard: { ...bootstrap.dashboard, yara_results, evidence: dashboard_evidence, evidence_total: dashboard_evidence.length },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const downloads = async (search) => {
+      // A fresh page opens the Dashboard first, then the two evidence exports.
+      await page.goto(`/dashboard${search}`);
+      const dashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { dashboard, json, csv };
+    };
+    const ruleOf = (rows) => rows[0].matches[0];
+
+    for (form of ["short", "short_split", "lower", "upper"]) {
+      const current = saved[form];
+      const ordinary = await downloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(current.evidence);
+      const ordinaryDashboard = JSON.parse(ordinary.dashboard);
+      expect(ordinaryDashboard.case_id).toBe(current.case_id);
+      expect(ordinaryDashboard.dashboard.yara_results).toEqual(current.yara_results);
+      expect(ordinaryDashboard.dashboard.evidence).toEqual(current.dashboard_evidence);
+      for (const text of Object.values(ordinary)) expect(text).toContain(beaconRule(current.case_id));
+
+      const shown = await downloads("?privacy=1");
+      const { case_id: caseToken, dashboard } = JSON.parse(shown.dashboard);
+      const { items } = JSON.parse(shown.json);
+      const records = reassemble(items);
+      expect(caseToken, form).toMatch(/^\[ID \d{2}\]$/);
+      // The rule carries the active case's own token, whatever its length or letter case.
+      expect(ruleOf(dashboard.yara_results.results), form).toMatchObject({ rule_name: beaconRule(caseToken), rule_tags: ["doc7x"] });
+      expect(ruleOf(records["yara/results"]), form).toMatchObject({ rule_name: beaconRule(caseToken), rule_tags: ["doc7x"] });
+      // The Dashboard's `Hash` row gives the token of the digest in its context and in the matched bytes.
+      const [row] = dashboard.evidence;
+      expect(row.type).toBe("Hash");
+      expect(row.value).toMatch(/^\[HASH \d{2}\]$/);
+      expect(row.context).toBe(`sha256${row.value}`);
+      const matched = ruleOf(dashboard.yara_results.results).strings[0].data;
+      expect(matched).toContain(row.value);
+      const indicator = items.find((item) => item.type === "hash");
+      expect([indicator.value, indicator.context]).toEqual([row.value, row.context]);
+      expect(ruleOf(records["yara/results"]).strings[0].data).toBe(matched);
+      // A software version is not an address.
+      expect(records["http/suspicious_user_agents"][0].user_agent).toBe(current.user_agent);
+      expect(records["http/suspicious_user_agents"][0].src).toMatch(/^\[IP \d{2}\]$/);
+      expect(shown.csv).toContain(current.user_agent);
+      for (const [label, text] of [["Dashboard JSON", shown.dashboard], ["Evidence JSON", shown.json], ["IOC CSV", shown.csv]]) {
+        expect(text.includes(beaconRule(current.case_id)), `${label} (${form})`).toBe(false);
+        expect(text.toLowerCase().includes(current.sample_sha256), `${label} (${form})`).toBe(false);
+        expect(text, `${label} (${form})`).toContain(beaconRule(caseToken));
+        expect(text, `${label} (${form})`).toContain(`sha256${row.value}`);
+      }
     }
   });
 

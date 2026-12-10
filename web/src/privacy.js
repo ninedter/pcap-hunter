@@ -12,13 +12,16 @@ const START = "(?:\\b|(?<=_))";
 const END = "(?:\\b|(?=_))";
 const bounded = (source, flags) => new RegExp(`${START}${source}${END}`, flags);
 
+/** One part of an IPv4 address, 0 to 255: `SDK_8.0.405.17_x64` is a software version, not an address. */
+const OCTET = "(?:25[0-5]|2[0-4]\\d|[01]?\\d?\\d)";
+
 /** Identifiers with a structure of their own, which can hold other identifiers (a hash in a URL). */
 const PATTERNS = {
   url: new RegExp(`${START}(?:https?|wss?):\\/\\/[^\\s<>'"\`]+`, "gi"),
   email: bounded("[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,63}", "gi"),
   mac: bounded("(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", "gi"),
   hostname: bounded("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}", "gi"),
-  ipv4: bounded("(?:\\d{1,3}\\.){3}\\d{1,3}", "g"),
+  ipv4: bounded(`(?:${OCTET}\\.){3}${OCTET}`, "g"),
   capture: bounded("[^\\s/\\\\]+\\.(?:pcap|pcapng)", "gi"),
   path: new RegExp(`(?:\\/[A-Za-z0-9._-]+){2,}|${START}[A-Z]:\\\\(?:[^\\\\\\s]+\\\\)+[^\\\\\\s]*`, "g"),
   uuid: bounded("[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", "gi"),
@@ -101,7 +104,11 @@ const ID_FIELD = /^(?:active_)?(?:case|analysis|job|run)_id$/;
 
 /** A field outside the saved detector sections that holds the hash of the capture file itself. */
 const HASH_FIELD = /^(?:pcap_hash|input_sha256|source_artifact_sha256)$/;
-/** A shorter ID is replaced in its own field only: as a substring it would match ordinary text. */
+/**
+ * A known ID this long is found anywhere, even inside a run of letters and digits. A shorter one
+ * (`c7`) would match parts of ordinary words there, so it is found only where no letter or digit
+ * stands on either side of it (`Beacon_c7_Sample`).
+ */
 const MIN_KNOWN_ID = 4;
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -116,8 +123,10 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function createKnownIdentifiers() {
   /** @type {Set<string>} */
   const hashes = new Set();
-  /** @type {Map<string, string>} lower case to the ID as its field holds it */
-  const ids = new Map();
+  /** @type {Set<string>} every ID exactly as its field holds it */
+  const ids = new Set();
+  /** @type {Map<string, string>} lower case to the first ID saved with those letters */
+  const folded = new Map();
   let idPattern = null;
   return {
     hashes,
@@ -125,15 +134,23 @@ function createKnownIdentifiers() {
       if (typeof value === "string" && DIGEST.test(value)) hashes.add(value.toLowerCase());
     },
     addId(value) {
-      if (typeof value !== "string" || value.length < MIN_KNOWN_ID || ids.has(value.toLowerCase())) return;
-      ids.set(value.toLowerCase(), value);
+      if (typeof value !== "string" || !value || ids.has(value)) return;
+      ids.add(value);
+      if (folded.has(value.toLowerCase())) return;
+      folded.set(value.toLowerCase(), value);
       idPattern = null;
     },
-    idOf: (match) => ids.get(match.toLowerCase()) ?? match,
-    /** Every known ID, longest first, in any letter case. */
+    /**
+     * The saved ID a match stands for. The ID registry tells exact spellings apart, so a match spelled
+     * exactly like a saved ID is that ID (`ABCD12EF` beside a case `abcd12ef`); only a spelling no
+     * saved ID has falls back to the first one saved with those letters.
+     */
+    idOf: (match) => (ids.has(match) ? match : folded.get(match.toLowerCase()) ?? match),
+    /** Every known ID, longest first, in any letter case; a short one only between separators. */
     idPattern() {
-      if (!ids.size) return null;
-      idPattern ??= new RegExp([...ids.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp).join("|"), "gi");
+      if (!folded.size) return null;
+      idPattern ??= new RegExp([...folded.keys()].sort((a, b) => b.length - a.length)
+        .map((id) => (id.length < MIN_KNOWN_ID ? `(?<![A-Za-z0-9])${escapeRegExp(id)}(?![A-Za-z0-9])` : escapeRegExp(id))).join("|"), "gi");
       return idPattern;
     },
   };
@@ -162,7 +179,8 @@ function learnSchemaHashes(node, value) {
 /**
  * Read the identifiers `payload` holds in fields of their own into the session's known set, before any
  * text of it is redacted, so that the order of its records and keys plays no part. Read: an ID field
- * and a case's `id`; the capture's own hash; an indicator record of type `hash`; and the hash fields
+ * and a case's `id`; the capture's own hash; an indicator record of type `hash` (which the Dashboard
+ * builder labels `Hash`); and the hash fields
  * of the saved file and YARA records, whole or split into parts. A `meta` block is never entered, and
  * inside saved detector data nothing but those hash fields is read.
  */
@@ -179,7 +197,7 @@ function learnIdentifiers(payload) {
         const node = sectionNode(value.type, String(value.value));
         if (node && isPartWrapper(value.context)) learnSchemaHashes(nodeAt(node, pointerSegments(value.context.locator)), value.context.data);
         else if (node) learnSchemaHashes(node, value.context);
-        else if (value.type === "hash") known.addHash(value.value);
+        else if (value.type.toLowerCase() === "hash") known.addHash(value.value);
       }
       for (const [childKey, child] of Object.entries(value)) {
         if (!(record && childKey === "context")) walk(child, childKey, inCases || childKey === "cases");
@@ -332,7 +350,8 @@ export function sanitizeWorkbenchPayload(payload) {
    *    whole, as before. One of them may hold a hash or an ID, which then goes with it.
    * 2. The known hashes, wherever they stand, longest first: SHA-256, SHA-1, MD5.
    * 3. Any other whole run of hex digits that has the length of a hash.
-   * 4. The known IDs, wherever they stand in any letter case, longest first, but never inside a hash.
+   * 4. The known IDs, wherever they stand in any letter case, longest first, but never inside a hash;
+   *    one shorter than four characters only where no letter or digit stands beside it.
    * 5. Any other case-style ID.
    *
    * Every step looks only at what the steps before it left, so nothing is ever put inside a replaced

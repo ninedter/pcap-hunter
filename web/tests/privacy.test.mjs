@@ -5,7 +5,7 @@ import { NARRATIVE_REDACTED, isPrivacyMode, resetPrivacyRegistry, sanitizeWorkbe
 import {
   CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, identifiersShown,
   isPart, joined, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence, savedIdentifiers, savedRepros,
-  savedYaraIds, total,
+  beaconRule, savedIdentifiersR2, savedYaraIds, total,
 } from "./helpers/saved-evidence.mjs";
 
 beforeEach(() => resetPrivacyRegistry());
@@ -834,10 +834,10 @@ test("privacy sanitizer learns identifiers only from the application's own ID an
   assert.equal(result.summary, `the note says id=${authored} and x_${authored}_y`);
   assert.deepEqual(result.notes_for_test, [`see ${authored}`]);
   assert.equal(result.dashboard.dns_analysis.top_queried[0].domain, authored);
-  // An ID too short to tell from ordinary text is replaced in its own field only.
+  // A short ID is replaced where it stands alone, and never inside an ordinary word or number.
   const short = sanitizeWorkbenchPayload({ cases: [{ id: "c1", title: "Case" }], notes_for_test: ["arc1 c1 abc123"] });
   assert.match(short.cases[0].id, ID_TOKEN);
-  assert.deepEqual(short.notes_for_test, ["arc1 c1 abc123"]);
+  assert.deepEqual(short.notes_for_test, [`arc1 ${short.cases[0].id} abc123`]);
 });
 
 test("privacy sanitizer finds an unknown identifier next to an underscore and leaves ordinary text as it is", () => {
@@ -864,4 +864,85 @@ test("privacy sanitizer finds an unknown identifier next to an underscore and le
   ]) assert.equal(shown(text), text, text);
   // Numbers, flags and counts are never touched.
   assert.deepEqual(sanitizeWorkbenchPayload({ count: 44, ratio: 0.5, ok: true, none: null }), { count: 44, ratio: 0.5, ok: true, none: null });
+});
+
+// Follow-up: identifier boundaries, round 2.
+
+test("privacy sanitizer masks a saved case ID of any length between separators, and a short one never inside a word", () => {
+  const saved = savedIdentifiersR2();
+  for (const form of [saved.short, saved.short_split]) {
+    resetPrivacyRegistry();
+    const result = sanitizeWorkbenchPayload({ active_case_id: form.case_id, dashboard: { yara_results: form.yara_results }, items: form.evidence });
+    const caseToken = result.active_case_id;
+    assert.match(caseToken, ID_TOKEN);
+    const [shown] = result.dashboard.yara_results.results[0].matches;
+    assert.equal(shown.rule_name, beaconRule(caseToken));
+    assert.deepEqual(shown.rule_tags, ["doc7x"]);
+    const [saw] = reassemble(result.items)["yara/results"][0].matches;
+    assert.deepEqual([saw.rule_name, saw.rule_tags], [beaconRule(caseToken), ["doc7x"]]);
+    assert.equal(JSON.stringify(result).includes(beaconRule(form.case_id)), false);
+  }
+  resetPrivacyRegistry();
+  const result = sanitizeWorkbenchPayload({
+    cases: [{ id: "c7", title: "Case" }, { id: "q", title: "Case" }],
+    notes_for_test: ["Beacon_c7_Sample", "c7", "x-c7.y (C7) c7", "arc7 c7x 0c7 doc7x abc7123 Zc7", "q_q quota q1 Q"],
+  });
+  const [{ id: c7 }, { id: q }] = result.cases;
+  assert.deepEqual(result.notes_for_test, [
+    `Beacon_${c7}_Sample`, c7, `x-${c7}.y (${c7}) ${c7}`, "arc7 c7x 0c7 doc7x abc7123 Zc7", `${q}_${q} quota q1 ${q}`,
+  ]);
+});
+
+test("privacy sanitizer gives an exact match to a saved case ID that case's own token", () => {
+  const { lower, upper } = savedIdentifiersR2();
+  const cases = [{ id: lower.case_id, title: "Case" }, { id: upper.case_id, title: "Case" }];
+  const sanitize = (form) => sanitizeWorkbenchPayload({ cases, active_case_id: form.case_id, dashboard: { yara_results: form.yara_results }, items: form.evidence });
+  // The first case is shown, then the second, in one session.
+  const first = sanitize(lower);
+  const second = sanitize(upper);
+  assert.match(first.active_case_id, ID_TOKEN);
+  assert.match(second.active_case_id, ID_TOKEN);
+  assert.notEqual(first.active_case_id, second.active_case_id);
+  assert.deepEqual(second.cases.map((item) => item.id), [first.active_case_id, second.active_case_id]);
+  for (const [form, result] of [[lower, first], [upper, second]]) {
+    assert.equal(result.dashboard.yara_results.results[0].matches[0].rule_name, beaconRule(result.active_case_id), form.case_id);
+    assert.equal(reassemble(result.items)["yara/results"][0].matches[0].rule_name, beaconRule(result.active_case_id), form.case_id);
+  }
+  // A spelling no case has falls back to the first saved case with those letters.
+  const mixed = sanitizeWorkbenchPayload({ notes_for_test: ["x_AbCd12Ef_y", `x${upper.case_id}y ${lower.case_id}`] }).notes_for_test;
+  assert.deepEqual(mixed, [`x_${first.active_case_id}_y`, `x${second.active_case_id}y ${first.active_case_id}`]);
+});
+
+test("privacy sanitizer replaces only four octets of 0 to 255 with an IP token", () => {
+  const { short } = savedIdentifiersR2();
+  const [row] = reassemble(sanitizeWorkbenchPayload({ items: short.evidence }).items)["http/suspicious_user_agents"];
+  assert.equal(row.user_agent, "SDK_8.0.405.17_x64");
+  for (const address of [row.src, row.dst]) assert.match(address, /^\[IP \d{2}\]$/);
+  const shown = (text) => sanitizeWorkbenchPayload({ notes_for_test: [text] }).notes_for_test[0];
+  for (const text of ["SDK_8.0.405.17_x64", "build 8.0.405.17", "256.1.1.1", "10.0.0.256", "1.2.3.999 and 999.999.999.999", "TLS 1.3"]) assert.equal(shown(text), text, text);
+  assert.match(shown("SDK_8.0.40.17_x64"), /^SDK_\[IP \d{2}\]_x64$/);
+  assert.match(shown("0.0.0.0 255.255.255.255 192.168.001.010"), /^\[IP \d{2}\] \[IP \d{2}\] \[IP \d{2}\]$/);
+  // A valid address that follows an impossible octet is still found.
+  assert.equal(shown("300.10.0.0.5"), `300.${shown("10.0.0.5")}`);
+});
+
+test("privacy sanitizer knows the hash of a Dashboard indicator row labelled Hash, like the evidence API's hash", () => {
+  const saved = savedIdentifiersR2();
+  for (const form of [saved.short, saved.short_split]) {
+    resetPrivacyRegistry();
+    // A fresh session that has seen the Dashboard only.
+    const { dashboard } = sanitizeWorkbenchPayload({ dashboard: { evidence: form.dashboard_evidence, yara_results: form.yara_results } });
+    assert.equal(JSON.stringify(dashboard).toLowerCase().includes(form.sample_sha256), false);
+    const [row] = dashboard.evidence;
+    assert.equal(row.type, "Hash");
+    assert.match(row.value, HASH_TOKEN);
+    assert.equal(row.context, `sha256${row.value}`);
+    const matched = dashboard.yara_results.results[0].matches[0].strings[0].data;
+    assert.ok(matched.includes(row.value), matched);
+    // The evidence API's records of the same analysis give the same token in the same places.
+    const { items } = sanitizeWorkbenchPayload({ items: form.evidence });
+    const indicator = items.find((item) => item.type === "hash");
+    assert.deepEqual([indicator.value, indicator.context], [row.value, row.context]);
+    assert.equal(reassemble(items)["yara/results"][0].matches[0].strings[0].data, matched);
+  }
 });

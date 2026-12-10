@@ -545,6 +545,17 @@ def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(
         # An unclosed IPv6 bracket defeats urlsplit: the path and parameter names stay, values and userinfo go.
         ("http://[::1/admin/export?token=FAKE-TOKEN&debug", "http://[::1/admin/export?token=[removed]&debug"),
         ("http://svc:FAKE-USERINFO@[bad/stage2?id=FAKE-ID#FAKE-FRAGMENT", "http://[bad/stage2?id=[removed]"),
+        ("/?AKIAIOSFODNN7EXAMPLE", "/"),
+        ("/?xkqj9vbn2wpl4z8m1r5t", "/"),
+        ("/?dG9rZW4tc2VjcmV0LXZhbHVl", "/"),
+        ("/?eyJhbGciOiJSUzI1NiJ9", "/"),
+        ("/?ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ", "/"),
+        ("/?AbCdEfGhIjKlMnOpQrSt", "/"),
+        ("/?qwertzuiopasdfghjklm", "/"),
+        ("/?token_9f8e7d6c5b4a3210", "/"),
+        ("/?debug&v2&json", "/?debug&v2&json"),
+        ("/?debug&AKIAIOSFODNN7EXAMPLE&v2&xkqj9vbn2wpl4z8m1r5t&json&token=secret", "/?debug&v2&json&token=[removed]"),
+        ("/?long_identifier_parameter=secret&dG9rZW4tc2VjcmV0LXZhbHVl", "/?long_identifier_parameter=[removed]"),
     ],
 )
 def test_request_target_keeps_flag_names_and_paths(target, expected):

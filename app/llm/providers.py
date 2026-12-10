@@ -21,8 +21,10 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import re
 import time
+from collections import Counter
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -124,6 +126,30 @@ def _minimize_request_target(target: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, _minimize_query(parts.query), ""))
 
 
+def _shannon_entropy(text: str) -> float:
+    """Return Shannon entropy in bits per character."""
+    if not text:
+        return 0.0
+    length = len(text)
+    counts = Counter(text)
+    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+
+
+def _is_high_entropy_flag(name: str) -> bool:
+    """Return True when a flag-only query parameter looks like an opaque token or secret."""
+    for segment in (part for part in re.split(r"[._-]+", name) if part):
+        if len(segment) >= 8 and re.fullmatch(r"[A-Fa-f0-9]+", segment):
+            return True
+        entropy = _shannon_entropy(segment)
+        if len(segment) >= 8 and re.search(r"[a-z]", segment) and re.search(r"[A-Z]", segment) and entropy >= 3.2:
+            return True
+        if len(segment) >= 8 and re.search(r"[A-Za-z]", segment) and re.search(r"[0-9]", segment) and entropy >= 3.0:
+            return True
+        if len(segment) >= 14 and entropy >= 3.4:
+            return True
+    return len(name) >= 14 and _shannon_entropy(name) >= 3.85
+
+
 def _minimize_query(query: str) -> str:
     """Keep readable flag and parameter names. Drop opaque tokens and redact values."""
     kept = []
@@ -142,6 +168,8 @@ def _minimize_query(query: str) -> str:
         # canonical padded base64url, while preserving ordinary names like sort=.
         padded = separator and not value and "." not in name and len(pair) % 4 == 0
         if padded and base64.urlsafe_b64encode(base64.urlsafe_b64decode(pair)).decode("ascii") == pair:
+            continue
+        if not separator and _is_high_entropy_flag(name):
             continue
         kept.append(f"{name}=[removed]" if separator else name)
     return "&".join(kept)

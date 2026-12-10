@@ -209,14 +209,14 @@ selections do not filter these pages.
   and the drill-down order is adjustable. Each capture is limited to 64 MiB and
   100,000 packets. Privacy view hides this page's process identities.
 - **Packet sizes** and **Inter-arrival times** are distributions of bytes per packet and seconds between packets.
-- **Traffic heatmap** shows sampled packet activity from the start to the end of the capture.
+- **Traffic heatmap** shows sampled packet activity, with rows and cells labelled with the time span the sampled packets cover; a note under the chart states when that span is shorter than the capture, and older analyses without a saved span show neutral bucket labels.
 - **Attack timeline** orders analytical observations by capture minute and severity. An empty timeline is not evidence that nothing happened.
 
 ![Visualizations, Sankey flow: masked client nodes flowing through DNS and TCP services to masked destinations](docs/images/workbench-v3/04-visualizations-sankey-flow.png)
 
 ![Visualizations, Network graph: twelve masked hosts plotted as nodes sized by their connection count, with local hosts in red](docs/images/workbench-v3/05-visualizations-network-graph.png)
 
-![Visualizations, Traffic heatmap: a grid of sampled packet activity from the start to the end of the capture](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png)
+![Visualizations, Traffic heatmap: a grid of sampled packet activity with each row and cell labelled by the time span the sampled packets cover](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
 ![Visualizations, Attack timeline: one medium-severity observation matching its finding, plotted on a time axis sized to the capture](docs/images/workbench-v3/07-visualizations-attack-timeline.png)
 

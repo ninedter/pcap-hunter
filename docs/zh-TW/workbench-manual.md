@@ -17,7 +17,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 - **資料目錄：** 主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。在 Linux 主機上，請確認實際綁定掛載目錄對容器內的 `uid 1000` 具備寫入權限（若您的主機 UID 不是 1000，請以提權方式變更擁有者，例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`，或授予 `uid 1000` 等效寫入權限）。
 - **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
-- **資料庫結構升級：** 案件資料庫會自動升級至結構版本 9（在先前遷移之上新增記錄每次嘗試各階段結果的 `jobs.stage_outcomes` 欄位，以及暫存隔離匯出結果的資料表）。較舊版本的程式（包含結構版本 8）無法開啟 v9 資料庫（`UnsupportedSchemaVersion`），因此僅退回舊映像檔時需要還原升級前的備份。資料庫與預寫日誌（WAL）可能寫入最多四個暫存的佐證封包 ZIP，每個上限為 33 MiB。即使下載已到期，備份仍可能保留這些封包內容，請比照擷取檔保護備份。
+- **資料庫結構升級：** 案件資料庫會自動升級至結構版本 9，在先前遷移（包括結構版本 8 新增的暫存隔離匯出結果資料表）之上，新增記錄每次嘗試各階段結果的 `jobs.stage_outcomes` 欄位。較舊版本的程式（包含結構版本 8）無法開啟 v9 資料庫（`UnsupportedSchemaVersion`），因此僅退回舊映像檔時需要還原升級前的備份。資料庫與預寫日誌（WAL）可能寫入最多四個暫存的佐證封包 ZIP，每個上限為 33 MiB。即使下載已到期，備份仍可能保留這些封包內容，請比照擷取檔保護備份。
 - **Docker 存取權限：** Compose 需要 `DOCKER_GID`（Docker socket 的群組 ID）。`make docker-up` 會自動設定；直接執行 `docker compose` 前請自行設定。工作服務使用 socket 建立暫用的解析容器，並為每個執行中的擷取分析暫存一份快照。[工作服務設定](README.md#執行工作服務)
 - **停止服務：** `make docker-down`。
 

@@ -188,14 +188,14 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
   逐層展開，展開順序可調整。每個擷取檔上限為 64 MiB 與 100,000 個封包。隱私檢視會
   隱藏此頁面的行程身分。
 - **Packet sizes** 與 **Inter-arrival times** 是每個封包位元組數與封包間隔秒數的分布。
-- **Traffic heatmap** 顯示從擷取開始到結束的取樣封包活動。
+- **Traffic heatmap** 顯示取樣封包的活動分布，每列與每格皆標示取樣封包涵蓋的時間範圍；若該範圍短於整份擷取檔，圖表下方會加上說明，而未保存時間範圍的舊版分析則顯示中性的區間標籤。
 - **Attack timeline** 依擷取分鐘與嚴重程度排列分析觀察結果。時間軸為空，不代表什麼事都沒發生。
 
 ![Visualizations 的 Sankey flow 子頁面：已遮蔽的用戶端節點經由 DNS 與 TCP 服務流向已遮蔽的目的地](../images/workbench-v3/04-visualizations-sankey-flow.png)
 
 ![Visualizations 的 Network graph 子頁面：12 台已遮蔽的主機以節點呈現，節點大小代表連線數，本機主機為紅色](../images/workbench-v3/05-visualizations-network-graph.png)
 
-![Visualizations 的 Traffic heatmap 子頁面：從擷取開始到結束的取樣封包活動方格圖](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
+![Visualizations 的 Traffic heatmap 子頁面：取樣封包活動方格圖，每列與每格標示取樣封包涵蓋的時間範圍](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
 ![Visualizations 的 Attack timeline 子頁面：依對應發現判定的一筆中嚴重程度觀察結果，繪製在配合擷取時長縮放的時間軸上](../images/workbench-v3/07-visualizations-attack-timeline.png)
 
@@ -950,7 +950,7 @@ SBOM 與元件清單。Wolfi 是滾動更新的發行版，每次發佈前都要
 導覽圖片取自 Docker 中執行的工作台（使用隱私檢視），分析的是合成擷取檔
 [`tests/fixtures/docs_tour.pcap`](../../tests/fixtures/docs_tour.pcap)
 （由 [`tests/fixtures/_make_docs_tour.py`](../../tests/fixtures/_make_docs_tour.py)
-產生）。由於 `docs_tour.pcap` 使用真實的公開解析器位址，讓世界地圖有目的地可繪製，
+產生）。由於 `docs_tour.pcap` 使用真實的公開 DNS 解析器位址，讓世界地圖有目的地可繪製，
 因此只能在預設的 **Offline** 對外連線政策下分析。獨立的資料目錄與 Compose 專案可
 避免本機案件、已儲存設定、金鑰與快取出現在畫面中。文件用的服務同樣使用 8501 連接埠，
 請先停止正在執行的服務。

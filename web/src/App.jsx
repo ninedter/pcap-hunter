@@ -44,7 +44,21 @@ function readRoute() {
   const state = window.history.state;
   const { section, subPage, redirect } = parseRoute(pathname, search, hash, state);
   if (redirect) window.history.replaceState(state, "", redirect);
-  return { section, subPage, flowScope: JSON.stringify(state?.mapFlows || null) };
+  return { section, subPage, flowScope: state?.mapFlows ? JSON.stringify(state.mapFlows) : "" };
+}
+
+/**
+ * The history.state for a new entry in `section`. Moving within the section on screen keeps the
+ * current entry's pivots (`mapFlows`, `trafficProtocol`, …), as the old in-page tabs did, and
+ * `state` overrides them. `frameReturn` stays behind: it marks the current entry as the place
+ * Back returns to. Another section starts from `state` alone, so no pivot leaks across sections.
+ * @param {string} section
+ * @param {Record<string, unknown>} state
+ */
+function entryState(section, state) {
+  if (section !== parseRoute(window.location.pathname).section) return { ...state };
+  const { frameReturn: _frameReturn, ...carried } = window.history.state || {};
+  return { ...carried, ...state };
 }
 
 /**
@@ -113,7 +127,14 @@ export function App() {
     const next = readRoute();
     // The Dashboard moves focus to its own anchored view.
     const anchored = next.section === "dashboard" && Boolean(window.location.hash);
-    setRoute({ ...next, focusRequest: anchored ? 0 : ++focusRequests.current });
+    const focusRequest = anchored ? 0 : ++focusRequests.current;
+    // Raw data's "clear" drops `mapFlows` from its entry; that is not a new scope, so within a
+    // section only another scope changes Investigate's key.
+    setRoute((current) => ({
+      ...next,
+      flowScope: next.section === current.section && !next.flowScope ? current.flowScope : next.flowScope,
+      focusRequest,
+    }));
   };
 
   useEffect(() => {
@@ -142,7 +163,7 @@ export function App() {
     const path = `${buildRoutePath(next.section, next.subPage, window.location.search)}${hash ? `#${hash}` : ""}`;
     const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (path === current && !Object.keys(state).length) return;
-    window.history.pushState({ ...state }, "", path);
+    window.history.pushState(entryState(next.section, state), "", path);
     showRoute();
   };
 

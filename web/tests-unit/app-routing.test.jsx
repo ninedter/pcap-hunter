@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -134,6 +134,84 @@ describe("app shell routing", () => {
     await screenProps("investigate", "traffic");
 
     expect(probe.mounts.investigate).toBe(1);
+  });
+
+  it("switching sub-pages keeps a map-flow pivot and the mounted screen", async () => {
+    const mapFlows = { analysisId: "analysis-1", snapshotId: "s-1", endpoint: "9.9.9.9" };
+    renderAt("/investigate/raw-data", { mapFlows, evidenceQuery: "9.9.9.9" });
+    const investigate = await screenProps("investigate", "raw-data");
+
+    act(() => investigate.onNavigate("investigate/traffic"));
+    await screenProps("investigate", "traffic");
+    expect(window.location.pathname).toBe("/investigate/traffic");
+    expect(window.history.state).toEqual({ mapFlows, evidenceQuery: "9.9.9.9" });
+    expect(probe.mounts.investigate).toBe(1);
+
+    // Back to Raw data through the picker: the flow list is still scoped to the pivot.
+    const picker = screen.getByRole("navigation", { name: "Investigate pages" });
+    fireEvent.click(within(picker).getByRole("link", { name: "Raw data" }));
+    await screenProps("investigate", "raw-data");
+    expect(window.history.state.mapFlows).toEqual(mapFlows);
+    expect(probe.mounts.investigate).toBe(1);
+
+    act(() => window.history.back());
+    await screenProps("investigate", "traffic");
+    expect(window.history.state.mapFlows).toEqual(mapFlows);
+    expect(probe.mounts.investigate).toBe(1);
+  });
+
+  it("a sub-page switch after the flow scope was cleared keeps the screen mounted", async () => {
+    renderAt("/investigate/raw-data", { mapFlows: { analysisId: "analysis-1", endpoint: "9.9.9.9" } });
+    const investigate = await screenProps("investigate", "raw-data");
+    // Raw data's "clear" drops the scope from the current entry, as EvidenceExplorer does.
+    const { mapFlows: _cleared, ...rest } = window.history.state;
+    window.history.replaceState(rest, "");
+
+    act(() => investigate.onNavigate("investigate/traffic"));
+    await screenProps("investigate", "traffic");
+    expect(window.history.state?.mapFlows).toBeUndefined();
+    expect(probe.mounts.investigate).toBe(1);
+
+    act(() => window.history.back());
+    await screenProps("investigate", "raw-data");
+    expect(probe.mounts.investigate).toBe(1);
+  });
+
+  it("a new flow scope within the section remounts and leaves the frame return behind", async () => {
+    const first = { analysisId: "analysis-1", snapshotId: "s-1", instanceKey: "worker", endpoint: "9.9.9.9" };
+    const second = { analysisId: "analysis-1", snapshotId: "s-1", instanceKey: "broker", endpoint: "9.9.9.9" };
+    const frameReturn = { analysisId: "analysis-1", snapshotId: "s-1", flowId: "flow-1", frame: 2, index: 1 };
+    renderAt("/investigate/raw-data", { mapFlows: first, frameReturn });
+    const investigate = await screenProps("investigate", "raw-data");
+
+    act(() => investigate.onNavigate("investigate/raw-data", { mapFlows: second }));
+    await waitFor(() => expect(probe.mounts.investigate).toBe(2));
+    expect(window.history.state).toEqual({ mapFlows: second });
+
+    act(() => window.history.back());
+    await waitFor(() => expect(probe.mounts.investigate).toBe(3));
+    expect(window.history.state).toEqual({ mapFlows: first, frameReturn });
+  });
+
+  it("another section never inherits the previous section's pivots", async () => {
+    const mapFlows = { analysisId: "analysis-1", endpoint: "9.9.9.9" };
+    renderAt("/investigate/raw-data", { mapFlows, trafficProtocol: "UDP" });
+    const investigate = await screenProps("investigate", "raw-data");
+
+    act(() => investigate.onNavigate("findings"));
+    const findings = await screenProps("findings");
+    expect(window.history.state).toEqual({});
+
+    act(() => findings.onNavigate("dashboard", { mapProcess: { pid: 42 } }));
+    const dashboard = await screenProps("dashboard");
+    expect(window.history.state).toEqual({ mapProcess: { pid: 42 } });
+
+    // A later visit from the menu opens the last sub-page without the old scope.
+    act(() => dashboard.onNavigate("investigate"));
+    await screenProps("investigate", "raw-data");
+    expect(window.location.pathname).toBe("/investigate/raw-data");
+    expect(window.history.state).toEqual({});
+    expect(probe.mounts.investigate).toBe(2);
   });
 
   it("focus moves to the page heading after navigation", async () => {

@@ -81,18 +81,66 @@ _LLM_OUTCOME_WARNINGS = frozenset(
 )
 
 
+# How one report-only retry from before retries kept their own LLM outcome could end, by the warning the
+# LLM stage left. Each outcome needs these egress-receipt LLM flags, ``(attempted, blocked)``, where None
+# means either. A failed call or exception never sets ``blocked``, and only a provider call sets
+# ``attempted``, so a missing configuration or a queued-settings mismatch leaves it false.
+_LEGACY_RETRY_OUTCOME_FLAGS: dict[str, tuple[bool | None, bool]] = {
+    WARNING_CLOUD_LLM_BLOCKED: (None, True),
+    WARNING_LLM_SNAPSHOT_MISMATCH: (False, True),
+    WARNING_LLM_NOT_CONFIGURED: (False, False),
+    WARNING_LLM_FAILED: (None, False),
+    WARNING_JOB_DEADLINE: (None, False),
+}
+
+
+def _legacy_retry_outcomes(
+    receipt: Counter[str], copied: Counter[str] | None, attempted: bool | None, blocked: bool | None
+) -> set[str]:
+    """The outcome warnings one old retry can have ended with, given the analysis warnings it copied.
+
+    ``copied`` is None when they are unknown: then any warning in the receipt
+    may be the analysis's, and an outcome is possible wherever its warning is.
+    Otherwise the retry's own warnings are the receipt's beyond the copied ones.
+    The stage leaves one outcome warning, so another own outcome warning rules
+    an outcome out, unless the receipt's flags rule that warning out: the
+    receipt's flags win over a warning they contradict. A failed provider call
+    (``attempted`` true) and the deadline do not add a warning the copied list
+    already holds, so a copied one still allows them.
+    """
+    allowed = {
+        outcome
+        for outcome, (want_attempted, want_blocked) in _LEGACY_RETRY_OUTCOME_FLAGS.items()
+        if (want_attempted is None or attempted is None or attempted is want_attempted)
+        and (blocked is None or blocked is want_blocked)
+    }
+    if copied is None:
+        return {outcome for outcome in allowed if receipt[outcome]}
+    own = receipt - copied
+    unexplained = {outcome for outcome in allowed if own[outcome]}
+    possible: set[str] = set()
+    for outcome in allowed:
+        if unexplained - {outcome}:
+            continue
+        unrepeated = outcome == WARNING_JOB_DEADLINE or (outcome == WARNING_LLM_FAILED and attempted is not False)
+        if own[outcome] or (unrepeated and copied[outcome]):
+            possible.add(outcome)
+    return possible
+
+
 def legacy_report_retry_record(record: dict[str, Any]) -> dict[str, Any]:
     """Judge a report-only retry receipt written before retries kept their own LLM outcome.
 
     Such a receipt (no ``analysis_stages_run``) copied the analysis's stage list
     and warnings, so its ``llm`` stage and LLM warnings can be the saved report's.
     Only the retry sets the receipt's narrative, so a narrative proves that the
-    retry generated the report. Otherwise the retry's own warnings are the
-    receipt's beyond the analysis's. An attempt that reached the provider, was
-    not blocked, hit no deadline and left no LLM warning of its own failed: its
-    ``llm_failed`` matched one the analysis already had. Without the analysis's
-    warnings the retry claims no LLM outcome, and the deadline is left out
-    because it may be the analysis's.
+    retry generated the report. Otherwise each analysis snapshot the retry may
+    have copied gives the outcomes its own warnings and LLM flags allow (see
+    ``_legacy_retry_outcomes``). Only when they all agree on one outcome does the
+    retry record it. Otherwise it records no LLM outcome, and a deadline in the
+    receipt is left out because it may be the analysis's: the Run queue then
+    shows the AI report as not recorded rather than with a reason that may be
+    wrong.
 
     Args:
         record: A ``CaseRepository.job_stage_records`` entry with ``report_attempt``.
@@ -100,7 +148,7 @@ def legacy_report_retry_record(record: dict[str, Any]) -> dict[str, Any]:
     Returns:
         The entry in the current receipt's terms: the analysis's coverage plus
         ``llm`` only when this retry generated the report, and only this
-        retry's LLM warnings.
+        retry's LLM outcome warning.
     """
     attempt = record["report_attempt"]
     coverage = [stage for stage in record["stages"] if stage not in _LLM_STAGE_KEYS]
@@ -108,18 +156,15 @@ def legacy_report_retry_record(record: dict[str, Any]) -> dict[str, Any]:
     entry = {"egress_policy": record["egress_policy"]}
     if attempt["narrative"]:
         return entry | {"stages": [*coverage, "llm"], "warnings": kept}
-    if attempt["analysis_warnings"] is None:
+    receipt = Counter(record["warnings"])
+    possible: set[str] = set()
+    for copied in attempt["copied_warnings"] or [None]:
+        inherited = None if copied is None else Counter(copied)
+        possible |= _legacy_retry_outcomes(receipt, inherited, attempt["attempted"], attempt["blocked"])
+    if len(possible) != 1:
         return entry | {"stages": coverage, "warnings": [item for item in kept if item != WARNING_JOB_DEADLINE]}
-    inherited = Counter(attempt["analysis_warnings"])
-    own: list[str] = []
-    for item in record["warnings"]:
-        if inherited[item] > 0:
-            inherited[item] -= 1
-        elif item in _LLM_OUTCOME_WARNINGS:
-            own.append(item)
-    if not own and attempt["attempted"] and not attempt["blocked"] and WARNING_JOB_DEADLINE not in record["warnings"]:
-        own.append(WARNING_LLM_FAILED)
-    return entry | {"stages": coverage, "warnings": [*kept, *own]}
+    (outcome,) = possible
+    return entry | {"stages": coverage, "warnings": kept if outcome in kept else [*kept, outcome]}
 
 
 # A timed-out libc PTR lookup cannot be cancelled. Keep one bounded pool for

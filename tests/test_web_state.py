@@ -365,6 +365,75 @@ def test_finished_jobs_read_legacy_gzip_results_and_leave_only_unreadable_ones_u
     assert jobs["job-current"]["stages"] == _DETECTOR_STAGES
 
 
+def test_a_malformed_analysis_reference_leaves_only_that_job_without_its_analysis(tmp_path):
+    import gzip
+
+    import app.web.state as state
+    from app.web.state import serialize_jobs
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Malformed references"))
+    coverage = [*_DETECTOR_STAGES, "yara_scan", "osint"]
+    # The analysis a well-formed old retry names: it had no warnings when the retry copied them.
+    repo.save_analysis(
+        Analysis(
+            id="analysis-ok",
+            case_id="case-001",
+            pcap_path="/data/capture.pcap",
+            session_artifacts={"pipeline_stages": [*coverage, "llm"], "pipeline_warnings": []},
+        )
+    )
+    job_ids = ("job-array-id", "job-object-id", "job-gzip-array-id", "job-agent-array-id", "job-valid-report")
+    for job_id in (*job_ids, "job-current"):
+        _finished_job(repo, job_id, {"llm_enabled": True}, stages=_DETECTOR_STAGES)
+    # Old report-only retries copied the analysis's stage list; this one reached the provider and failed.
+    old_report = {
+        "kind": "llm_report",
+        "stages_run": [*coverage, "llm"],
+        "warnings": ["llm_failed"],
+        "capture_metrics": {"egress": {"policy": "full", "llm": {"attempted": True, "blocked": False}}},
+    }
+    missing_key = old_report | {
+        "analysis_id": "analysis-ok",
+        "warnings": ["llm_not_configured"],
+        "capture_metrics": {"egress": {"policy": "full", "llm": {"attempted": False, "blocked": False}}},
+    }
+    results = {
+        "job-array-id": json.dumps(old_report | {"analysis_id": ["analysis-ok", "analysis-other"]}).encode("utf-8"),
+        "job-object-id": json.dumps(
+            old_report | {"analysis_id": {"id": "analysis-ok"}, "summary_narrative": "# Regenerated report"}
+        ).encode("utf-8"),
+        "job-gzip-array-id": gzip.compress(json.dumps(old_report | {"analysis_id": [7]}).encode("utf-8")),
+        "job-agent-array-id": json.dumps({"schema_version": 1, "analysis_id": ["analysis-ok"]}).encode("utf-8"),
+        "job-valid-report": json.dumps(missing_key).encode("utf-8"),
+    }
+    conn = repo._get_conn()
+    try:
+        conn.executemany("UPDATE jobs SET result_json=? WHERE id=?", [(raw, job_id) for job_id, raw in results.items()])
+        conn.commit()
+    finally:
+        conn.close()
+
+    polled = {job["id"]: job for job in serialize_jobs(repo)}
+    # Read again, not from the cache of terminal outcomes: bootstrap uses the same serializer.
+    with state._JOB_STAGE_CACHE_LOCK:
+        state._JOB_STAGE_CACHE.clear()
+    bootstrapped = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    for jobs in (polled, bootstrapped):
+        # An array or object ID names no analysis. The receipt's own evidence still counts: attempted=true and no
+        # narrative is a failed call, and a narrative of its own is a generated report.
+        for job_id in ("job-array-id", "job-gzip-array-id"):
+            assert (jobs[job_id]["stages"], jobs[job_id]["skip_reasons"]) == (coverage, {"llm": "failed"})
+        assert (jobs["job-object-id"]["stages"], jobs["job-object-id"]["skip_reasons"]) == ([*coverage, "llm"], {})
+        # An agent receipt with no stage list of its own and an unusable analysis ID has no record.
+        assert jobs["job-agent-array-id"]["stages"] is None
+        # Every other job in the batch is still read.
+        assert jobs["job-valid-report"]["stages"] == coverage
+        assert jobs["job-valid-report"]["skip_reasons"] == {"llm": "not_configured"}
+        assert jobs["job-current"]["stages"] == _DETECTOR_STAGES
+
+
 def test_a_poll_holds_one_compressed_legacy_result_at_a_time(tmp_path, monkeypatch):
     import gzip
     import itertools

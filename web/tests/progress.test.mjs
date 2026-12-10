@@ -240,3 +240,37 @@ test("every skip reason the jobs contract can send has a fixed label", () => {
   assert.equal(STAGE_SKIP_REASON_LABELS.not_configured, "not configured");
   assert.equal(STAGE_SKIP_REASON_LABELS.settings_unavailable, "queued settings unavailable");
 });
+
+// The review's reclaimed job: its first attempt saved "OSINT not configured", then its lease expired. This is what
+// the jobs endpoint of 74028a3 sent while the second attempt was inside its OSINT provider call.
+const RECLAIMED = {
+  status: "running",
+  stage: "OSINT enrichment",
+  completed_stages: 0,
+  total_stages: 10,
+  stage_progress: 5,
+  stages: FULL_RUN.slice(0, 7),
+  skip_reasons: { yara_scan: "disabled", llm: "disabled", osint: "not_configured" },
+};
+
+test("the stage a running job reports is in progress, never skipped by a record or setting", () => {
+  const byLabel = stateByLabel(RECLAIMED);
+  assert.equal(byLabel["OSINT enrichment"].state, "active");
+  assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, in progress");
+  assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped: off for this run");
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  assert.equal(byLabel["HTTP carving"].state, "done");
+  // A stopped job has no active stage, so the same reason shows.
+  assert.equal(stateByLabel({ ...RECLAIMED, status: "failed" })["OSINT enrichment"].state, "skipped");
+});
+
+test("a finished job whose record cannot prove how the AI report went says not recorded, not skipped", () => {
+  // An old report retry whose copied warnings leave its own outcome open: the backend sends no reason for it.
+  const unknown = stateByLabel({ status: "done", stages: FULL_RUN.slice(0, 9), skip_reasons: {} });
+  assert.equal(unknown["LLM report"].state, "unrecorded");
+  assert.equal(unknown["LLM report"].name, "LLM report, not recorded");
+  assert.equal(unknown["OSINT enrichment"].name, "OSINT enrichment, done");
+  // A proven reason still makes it skipped.
+  const failed = stateByLabel({ status: "done", stages: FULL_RUN.slice(0, 9), skip_reasons: { llm: "failed" } });
+  assert.equal(failed["LLM report"].name, "LLM report, skipped: stage failed");
+});

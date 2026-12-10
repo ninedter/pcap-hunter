@@ -478,10 +478,10 @@ def _job_stage_outcomes(repo: CaseRepository, jobs: list, options: dict[str, dic
     """``(stages, skip_reasons)`` for each job.
 
     A finished job's stages come from its result. A running, failed or
-    cancelled job has the stages its run recorded so far once the worker has
-    saved the analysis, which it does before the AI report stage; until then,
-    and for a queued job, it has none and only skips its run settings prove
-    are given. A terminal job's outcome never changes, so it is read once: the
+    cancelled job has the stages its current attempt recorded so far once
+    that attempt has saved the analysis, which it does before the AI report
+    stage; until then, and for a queued job, it has none and only skips its run
+    settings prove are given. A terminal job's outcome never changes, so it is read once: the
     cache spares the job poll from reading every terminal record again.
     """
     db_path = str(repo._db_path)

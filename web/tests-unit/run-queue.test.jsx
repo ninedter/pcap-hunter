@@ -110,6 +110,53 @@ describe("run queue stage checklist", () => {
     expect(within(stopped).getByRole("listitem", { name: "LLM report, not started" })).not.toHaveClass("done");
   });
 
+  it("shows the stage a reclaimed job is running as in progress, not an expired attempt's skip", async () => {
+    // /api/ui/jobs of 74028a3 for the review's reclaimed job, polled inside the second attempt's OSINT provider
+    // call: the first attempt's record and its "not configured" came with it.
+    const before = {
+      id: "job-reclaimed",
+      case_id: "case-ui",
+      name: "capture.pcap",
+      status: "running",
+      stage: "OSINT enrichment",
+      progress: 0,
+      completed_stages: 0,
+      total_stages: 10,
+      stage_progress: 5,
+      stage_message: "Querying configured reputation providers",
+      submitted_at: "2026-12-10T22:30:47.630429",
+      started_at: "2026-12-10T22:30:47.869417",
+      finished_at: null,
+      error: null,
+      stages: ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve"],
+      skip_reasons: { yara_scan: "disabled", llm: "disabled", osint: "not_configured" },
+    };
+    // What it sends now: nothing the current attempt saved yet, only the skips its settings prove.
+    const now = { ...before, id: "job-now", name: "now.pcap", stages: null, skip_reasons: { yara_scan: "disabled", llm: "disabled" } };
+    await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [before, now] }));
+
+    for (const name of ["capture.pcap", "now.pcap"]) {
+      const list = screen.getByRole("list", { name: `Pipeline stages for ${name}` });
+      const osint = within(list).getByRole("listitem", { name: "OSINT enrichment, in progress" });
+      expect(osint).toHaveClass("active");
+      expect(osint).not.toHaveClass("skipped");
+      expect(osint).not.toHaveTextContent("Skipped");
+      expect(within(list).getByRole("listitem", { name: "YARA scanning, skipped: off for this run" })).toHaveClass("skipped");
+    }
+  });
+
+  it("shows an AI report whose outcome the finished job cannot prove as not recorded", async () => {
+    // An old report retry whose copied warnings leave its own outcome open: no reason for the AI report.
+    const job = doneJob({ stages: [...RECORDED, "osint"], skip_reasons: {} });
+    await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [job] }));
+
+    const llm = within(stageList()).getByRole("listitem", { name: "LLM report, not recorded" });
+    expect(llm).not.toHaveClass("done");
+    expect(llm).not.toHaveClass("skipped");
+    expect(llm).not.toHaveTextContent("Skipped");
+    expect(within(stageList()).getByRole("listitem", { name: "OSINT enrichment, done" })).toHaveClass("done");
+  });
+
   it("does not tick any stage of a finished job whose result recorded none", async () => {
     await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [doneJob({ stages: null, skip_reasons: {} })] }));
 

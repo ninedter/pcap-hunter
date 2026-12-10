@@ -65,6 +65,20 @@ def _stage_record(stages: Any, warnings: Any, policy: Any) -> dict[str, Any]:
     }
 
 
+def _instant(value: Any) -> datetime | None:
+    """A stored time as an aware instant, or None when unreadable.
+
+    Job times are naive local time; evidence snapshot times carry their UTC offset.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+        return moment if moment.tzinfo is not None else moment.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _flag(value: Any) -> bool | None:
     """A JSON boolean, as SQLite's ``json_type`` or Python's decoder gives it; None for anything else."""
     if value is True or value == "true":
@@ -300,16 +314,21 @@ class JobStore:
         coverage apart (no ``analysis_stages_run``) copied the analysis's stage
         list and warnings. Its entry also has ``report_attempt``: whether the
         receipt holds a narrative, the egress receipt's LLM ``attempted`` and
-        ``blocked`` flags, and the analysis's own warnings from its evidence
-        snapshot (None when unreadable), so the caller can judge the retry by
-        its own attempt.
+        ``blocked`` flags, and ``copied_warnings``, the warning list of each
+        analysis snapshot the retry may have copied (see
+        ``_retry_snapshot_warnings``), so the caller can judge the retry by its
+        own attempt.
+
+        Only a non-empty string names an analysis. An array or object ID, which
+        both decoders keep as a list or dict, names none: that job reads as
+        having no analysis, and every other job is read as usual.
 
         Returns:
             ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``.
         """
         records: dict[str, dict[str, Any]] = {}
         linked: dict[str, tuple[str, str]] = {}  # job id -> (analysis id, case id)
-        old_reports: dict[str, tuple[str, str, list[Any]]] = {}  # job id -> (analysis id, case id, fields)
+        old_reports: dict[str, tuple[str | None, list[Any]]] = {}  # job id -> (analysis id, fields)
         ids = list(dict.fromkeys(job_ids))
         conn = self._get_conn()
         try:
@@ -332,32 +351,31 @@ class JobStore:
                     if fields is None:
                         continue
                     stages, warnings, policy, analysis_id, kind, analysis_stages_type = fields[:6]
+                    analysis_id = analysis_id if isinstance(analysis_id, str) and analysis_id else None
                     if (kind or row["kind"]) == JobKind.LLM_REPORT.value and analysis_stages_type != "array":
                         if isinstance(stages, list):
-                            old_reports[row["id"]] = (analysis_id, row["case_id"], fields)
+                            old_reports[row["id"]] = (analysis_id, fields)
                     elif isinstance(stages, list):
                         records[row["id"]] = _stage_record(stages, warnings, policy)
-                    elif isinstance(analysis_id, str) and analysis_id:
+                    elif analysis_id is not None:
                         linked[row["id"]] = (analysis_id, row["case_id"])
-            analysis_ids = {analysis_id for analysis_id, _ in linked.values()}
-            analysis_ids.update(
-                analysis_id for analysis_id, _, _ in old_reports.values() if isinstance(analysis_id, str)
+            snapshots = self._analysis_stage_fields(conn, sorted({analysis_id for analysis_id, _ in linked.values()}))
+            copied = self._retry_snapshot_warnings(
+                conn, {job_id: analysis_id for job_id, (analysis_id, _) in old_reports.items() if analysis_id}
             )
-            snapshots = self._analysis_stage_fields(conn, sorted(analysis_ids))
         finally:
             conn.close()
         for job_id, key in linked.items():
             if key in snapshots:
                 records[job_id] = _stage_record(*snapshots[key])
-        for job_id, (analysis_id, case_id, fields) in old_reports.items():
+        for job_id, (_, fields) in old_reports.items():
             stages, warnings, policy, _, _, _, narrative, attempted, blocked = fields
-            saved = snapshots.get((analysis_id, case_id))
             records[job_id] = _stage_record(stages, warnings, policy) | {
                 "report_attempt": {
                     "narrative": bool(narrative),
                     "attempted": _flag(attempted),
                     "blocked": _flag(blocked),
-                    "analysis_warnings": _stage_record([], saved[1], None)["warnings"] if saved else None,
+                    "copied_warnings": copied.get(job_id, []),
                 }
             }
         return records
@@ -368,22 +386,77 @@ class JobStore:
         row = conn.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()
         return _legacy_result_fields(row[0]) if row is not None else None
 
+    @staticmethod
+    def _retry_snapshot_warnings(conn, retries: dict[str, str]) -> dict[str, list[list[str] | None]]:
+        """The warning lists an old report-only retry may have copied from its analysis.
+
+        The retry copied the analysis's warnings as they stood when it ran, and
+        every save of the analysis adds an evidence snapshot with them. So it
+        copied the latest snapshot saved before it started, or one saved while
+        it ran. A snapshot saved after it finished is not a candidate, and a
+        missing job time leaves that side open. A candidate without a warning
+        list gives None: its warnings are unknown. An agent receipt's lookup,
+        which reads the first snapshot, is separate.
+
+        Args:
+            retries: ``{job_id: analysis_id}``.
+
+        Returns:
+            ``{job_id: [warnings or None, ...]}``, oldest first, for jobs with a candidate.
+        """
+        candidates: dict[str, list[list[str] | None]] = {}
+        pairs = sorted(retries.items())
+        for start in range(0, len(pairs), 400):
+            chunk = pairs[start : start + 400]
+            rows = conn.execute(
+                f"WITH retry(job_id, analysis_id) AS (VALUES {', '.join('(?, ?)' for _ in chunk)}) "  # noqa: S608 - placeholders only
+                "SELECT r.job_id, s.created_at, j.started_at, j.finished_at, "
+                "CASE WHEN json_type(s.manifest, '$.warnings')='array' "
+                "THEN json_extract(s.manifest, '$.warnings') END AS warnings "
+                "FROM retry r JOIN jobs j ON j.id=r.job_id "
+                "JOIN evidence_snapshots s ON s.analysis_id=r.analysis_id AND s.case_id=j.case_id "
+                "WHERE json_valid(s.manifest) ORDER BY r.job_id, s.created_at, s.rowid",
+                [value for pair in chunk for value in pair],
+            ).fetchall()
+            before: dict[str, list[str] | None] = {}
+            during: dict[str, list[list[str] | None]] = {}
+            for row in rows:
+                saved = _instant(row["created_at"])
+                started, finished = _instant(row["started_at"]), _instant(row["finished_at"])
+                warnings = (
+                    _stage_record([], json.loads(row["warnings"]), None)["warnings"]
+                    if row["warnings"] is not None
+                    else None
+                )
+                if saved is not None and finished is not None and saved > finished:
+                    continue
+                if saved is not None and started is not None and saved <= started:
+                    before[row["job_id"]] = warnings  # In save order, so the latest one stays.
+                else:
+                    during.setdefault(row["job_id"], []).append(warnings)
+            for job_id in sorted({*before, *during}):
+                candidates[job_id] = [before[job_id]] if job_id in before else []
+                candidates[job_id].extend(during.get(job_id, []))
+        return candidates
+
     def run_stage_records(self, runs: dict[str, str]) -> dict[str, dict[str, Any]]:
-        """Stage keys, warnings and egress policy that unfinished or stopped jobs have saved so far.
+        """Stage keys, warnings and egress policy that the current attempt of unfinished or stopped jobs saved so far.
 
         A worker saves its analysis, with the stages run so far, before the AI
         report stage, so a running job, or one that failed or was cancelled
         later, already has a record. Each evidence snapshot keeps the run's
-        ingest receipt, whose ``run_id`` is the job ID. The latest matching
-        snapshot is the one the job's last attempt saved. Its manifest is plain
-        JSON, so SQLite extracts the fields.
+        ingest receipt, whose ``run_id`` is the job ID. Only a snapshot saved
+        since the job's current attempt started counts: claiming or reclaiming a
+        lease sets ``started_at``, so an expired attempt's save does not stand
+        for the attempt that replaced it. The latest such snapshot wins. Its
+        manifest is plain JSON, so SQLite extracts the fields.
 
         Args:
             runs: ``{job_id: case_id}`` of the jobs to look up.
 
         Returns:
             ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``,
-            only for jobs with a saved record.
+            only for jobs whose current attempt saved a record.
         """
         records: dict[str, dict[str, Any]] = {}
         job_ids = sorted(runs)
@@ -391,20 +464,22 @@ class JobStore:
         try:
             for start in range(0, len(job_ids), 400):
                 chunk = job_ids[start : start + 400]
-                cases = sorted({runs[job_id] for job_id in chunk})
                 rows = conn.execute(
-                    "SELECT json_extract(s.manifest, '$.provenance.run_id') AS run_id, s.case_id, "
+                    "SELECT j.id AS run_id, s.case_id, j.started_at, s.created_at, "
                     "json_array(json_extract(s.manifest, '$.coverage.pipeline_stages'), "
                     "json_extract(s.manifest, '$.warnings'), json_extract(s.manifest, '$.provenance.egress.policy')) "
-                    "AS fields FROM analyses a JOIN evidence_snapshots s ON s.analysis_id=a.id "
-                    f"WHERE a.case_id IN ({', '.join('?' for _ in cases)}) AND json_valid(s.manifest) "  # noqa: S608 - placeholders only
+                    "AS fields FROM jobs j JOIN analyses a ON a.case_id=j.case_id "
+                    "JOIN evidence_snapshots s ON s.analysis_id=a.id AND s.case_id=j.case_id "
+                    f"WHERE j.id IN ({', '.join('?' for _ in chunk)}) AND json_valid(s.manifest) "  # noqa: S608 - placeholders only
                     "AND json_type(s.manifest, '$.coverage.pipeline_stages')='array' "
-                    f"AND json_extract(s.manifest, '$.provenance.run_id') IN ({', '.join('?' for _ in chunk)}) "
+                    "AND json_extract(s.manifest, '$.provenance.run_id')=j.id "
                     "ORDER BY s.created_at, s.rowid",
-                    [*cases, *chunk],
+                    chunk,
                 ).fetchall()
                 for row in rows:
-                    if runs.get(row["run_id"]) == row["case_id"]:
+                    started, saved = _instant(row["started_at"]), _instant(row["created_at"])
+                    current = started is not None and saved is not None and saved >= started
+                    if current and runs.get(row["run_id"]) == row["case_id"]:
                         records[row["run_id"]] = _stage_record(*json.loads(row["fields"]))
         finally:
             conn.close()

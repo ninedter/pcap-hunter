@@ -292,6 +292,85 @@ def test_running_and_failed_jobs_use_the_outcomes_their_saved_analysis_records(m
     assert failed.skip_reasons == running.skip_reasons
 
 
+def test_a_reclaimed_job_is_judged_by_its_current_attempt_not_the_one_whose_lease_expired(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+
+    from app.contracts.ui import UiJobsResponse
+    from app.pipeline.runner import PipelineResult
+    from app.security.egress import EgressPolicy
+    from app.services import job_worker as worker
+    from app.services import jobs as jobs_service
+
+    client, repo, manager = _client(monkeypatch, tmp_path)
+    # The worker's own settings reads stay in this test's settings file.
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: manager)
+    # No PTR lookups and no rDNS cache file: the policy allows rDNS, but this test stays off the network.
+    monkeypatch.setattr(
+        worker, "_bounded_rdns", lambda ips: ({}, {"lookups": 0, "skipped": 0, "cache_hits": 0, "timeouts": 0})
+    )
+    pcap = tmp_path / "capture.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    repo.create_case(Case(id="case-ui", title="capture.pcap"))
+    options = {"egress_policy": "intel-only", "osint_enabled": True, "do_yara": False, "llm_enabled": False}
+    repo.create_job(Job(id="job-reclaimed", case_id="case-ui", pcap_path=str(pcap), options_json=json.dumps(options)))
+
+    def poll():
+        response = client.get("/api/ui/jobs")
+        assert response.status_code == 200
+        return UiJobsResponse.model_validate(response.json()).jobs[0]
+
+    def attempt(lease):
+        """The worker's OSINT stage and save, as _worker_run calls them for an in-process run under ``lease``."""
+        leased = CaseRepository(str(repo._db_path), job_lease=lease)
+        result = PipelineResult(
+            case_id="case-ui",
+            packet_count=1,
+            stages_run=list(_DETECTOR_STAGES),
+            features={"flows": [], "artifacts": {"ips": [], "domains": []}},
+        )
+        worker._egress_metrics(result, EgressPolicy.INTEL_ONLY)["capture_execution"] = "in-process"
+        osint_data = worker._run_osint_stage(result, options, "job-reclaimed", leased)
+        worker._persist_analysis(result, leased.get_job("job-reclaimed"), str(pcap), osint_data, None, leased)
+        assert result.analysis_id is not None
+        return result
+
+    # The first attempt has no OSINT keys, saves its analysis and then stops heartbeating.
+    monkeypatch.setattr(worker, "_load_osint_keys", dict)
+    first = jobs_service.claim_job(repo, "job-reclaimed", expected_owner=None)
+    assert first is not None
+    assert "osint_not_configured" in attempt(first).warnings
+    assert poll().skip_reasons == {"yara_scan": "disabled", "osint": "not_configured", "llm": "disabled"}
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE jobs SET heartbeat_at=? WHERE id=?",
+            ((datetime.now() - timedelta(hours=1)).isoformat(), "job-reclaimed"),
+        )
+    second = jobs_service.claim_job(repo, "job-reclaimed", expected_owner=first.token)
+    assert second is not None and second.token != first.token
+
+    # The second attempt has a configured provider; the jobs endpoint is polled from inside its call.
+    inside: list = []
+
+    def provider_call(artifacts, keys, **kwargs):
+        inside.append(poll())
+        return {"ips": {}, "domains": {}, "ja3": {}}
+
+    monkeypatch.setattr(worker, "_load_osint_keys", lambda: {"VT": "synthetic-key"})
+    monkeypatch.setattr(worker, "osint_enrich", provider_call)
+    assert "osint" in attempt(second).stages_run
+
+    during = inside[0]
+    assert (during.status, during.stage) == ("running", "OSINT enrichment")
+    # Nothing this attempt saved yet: the expired attempt's record and its "not configured" do not carry over.
+    assert during.stages is None
+    assert during.skip_reasons == {"yara_scan": "disabled", "llm": "disabled"}
+    # Once the second attempt saves its own analysis, the job shows that record.
+    after = poll()
+    assert after.stages == [*_DETECTOR_STAGES, "osint"]
+    assert after.skip_reasons == {"yara_scan": "disabled", "llm": "disabled"}
+
+
 def test_report_retries_saved_before_they_kept_their_own_outcome_are_judged_by_that_attempt(monkeypatch, tmp_path):
     import gzip
     from pathlib import Path
@@ -358,6 +437,110 @@ def test_report_retries_saved_before_they_kept_their_own_outcome_are_judged_by_t
     # The analysis had llm_not_configured; this retry reached the provider and failed.
     assert jobs["job-retry-failed"].stages == coverage
     assert jobs["job-retry-failed"].skip_reasons == {"llm": "failed"}
+
+
+def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_its_own_flags(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from app.contracts.ui import UiJobsResponse
+    from app.database.models import JobKind, JobStatus
+
+    # Receipts the report-only worker of commit a0c9e31 wrote: see tests/fixtures/_make_legacy_report_receipts.py.
+    # That worker copied the analysis's warnings as they stood when the retry ran.
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "legacy_report_receipts.json").read_text())
+    case_id = fixture["case_id"]
+    coverage = [*_DETECTOR_STAGES, "yara_scan", "osint"]
+
+    def judge(name, analysis_id, receipt, *, before=(), during=(), after=()):
+        """Save the analysis with each warning list before, while and after the retry runs; return its job row."""
+        (tmp_path / name).mkdir()
+        client, repo, _ = _client(monkeypatch, tmp_path / name)
+        repo.create_case(Case(id=case_id, title="capture.pcap"))
+        saved = fixture["analyses"][analysis_id]
+
+        def save(warnings):
+            repo.save_analysis(
+                Analysis(
+                    id=analysis_id,
+                    case_id=case_id,
+                    pcap_path="/data/capture.pcap",
+                    report=saved["report"],
+                    session_artifacts={"pipeline_stages": saved["stages"], "pipeline_warnings": list(warnings)},
+                )
+            )
+
+        for warnings in before:
+            save(warnings)
+        options = fixture["jobs"][receipt]["options"]
+        repo.create_job(
+            Job(
+                id=receipt,
+                case_id=case_id,
+                pcap_path="/data/capture.pcap",
+                options_json=json.dumps(options),
+                kind=JobKind.LLM_REPORT,
+            )
+        )
+        repo.update_job_status(receipt, JobStatus.RUNNING)
+        for warnings in during:
+            save(warnings)
+        assert repo.complete_job(receipt, b"{}")
+        for warnings in after:
+            save(warnings)
+        conn = repo._get_conn()
+        try:
+            stored = fixture["jobs"][receipt]["stored_result"].encode("utf-8")
+            conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (stored, receipt))
+            assert conn.execute("SELECT count(*) FROM evidence_snapshots").fetchone()[0] == (
+                len(before) + len(during) + len(after)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        response = client.get("/api/ui/jobs")
+        assert response.status_code == 200
+        (job,) = UiJobsResponse.model_validate(response.json()).jobs
+        assert job.stages == coverage
+        return job.skip_reasons
+
+    failed = json.loads(fixture["jobs"]["job-retry-failed"]["stored_result"])
+    assert failed["warnings"] == ["llm_not_configured", "llm_legacy_live_settings", "llm_failed"]
+    assert failed["capture_metrics"]["egress"]["llm"] | {"provider": None, "endpoint_class": None} == {
+        "provider": None,
+        "endpoint_class": None,
+        "attempted": True,
+        "blocked": False,
+    }
+    # The review's case: the analysis was saved without warnings, then again with llm_not_configured, and only
+    # then retried. The retry copied the second save's warnings, reached the provider and failed.
+    assert judge("second-save", "analysis-unconfigured", "job-retry-failed", before=([], ["llm_not_configured"])) == {
+        "llm": "failed"
+    }
+    # A save while the retry ran leaves it unclear which warnings it copied. Either way the receipt says it reached
+    # the provider, which a missing configuration never does: the retry failed.
+    assert judge(
+        "save-during", "analysis-unconfigured", "job-retry-failed", before=([],), during=(["llm_not_configured"],)
+    ) == {"llm": "failed"}
+    # A missing-key retry (attempted=false) whose analysis may have had llm_not_configured or llm_failed: either
+    # warning could be its own, so it says neither and the Run queue shows the AI report as not recorded.
+    assert (
+        judge(
+            "undecided",
+            "analysis-reported",
+            "job-retry-missing-key",
+            before=(["llm_not_configured"],),
+            during=(["llm_failed"],),
+        )
+        == {}
+    )
+    # A save after the retry finished cannot be what it copied.
+    assert judge(
+        "save-after",
+        "analysis-reported",
+        "job-retry-missing-key",
+        before=(["llm_failed"],),
+        after=(["llm_not_configured"],),
+    ) == {"llm": "not_configured"}
 
 
 def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tmp_path):

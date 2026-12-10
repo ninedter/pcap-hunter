@@ -128,8 +128,9 @@ export function AnalyzeScreen({ onNavigate, workbench, subPage = null }) {
               <input
                 value={path}
                 onChange={(event) => setPath(event.target.value)}
-                placeholder="Or enter an allowed container path, e.g. /data/capture.pcap"
+                placeholder="Or enter a container path"
                 aria-label="Allowed container capture path"
+                aria-describedby="capture-path-help"
               />
               <button
                 type="button"
@@ -144,6 +145,7 @@ export function AnalyzeScreen({ onNavigate, workbench, subPage = null }) {
                 Add path
               </button>
             </div>
+            <small id="capture-path-help" className="path-input-help">A .pcap or .pcapng file in an allowed data folder, e.g. /data/capture.pcap</small>
             {submitError && <div className="error-notice" role="alert"><WarningCircle size={19} /><span>{submitError}</span></div>}
             <div className="file-queue">
               {files.map((file, index) => (

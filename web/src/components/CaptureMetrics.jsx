@@ -26,7 +26,7 @@ export function CaptureScope({ summary = {}, replay = {} }) {
   const hasTimeRange = summary.first_seen !== null && summary.first_seen !== undefined && summary.last_seen !== null && summary.last_seen !== undefined;
   const durationSeconds = Number(summary.duration_seconds);
   const timeRange = hasTimeRange ? `${asDate(summary.first_seen).toLocaleString()} – ${asDate(summary.last_seen).toLocaleString()}` : "Time range unavailable";
-  const duration = Number.isFinite(durationSeconds) ? `${durationSeconds.toLocaleString(undefined, { maximumFractionDigits: 1 })} seconds` : "Duration unavailable";
+  const duration = Number.isFinite(durationSeconds) ? `${durationSeconds.toLocaleString(undefined, { maximumFractionDigits: 1 })}\u00a0seconds` : "Duration unavailable";
 
   return (
     <section className="capture-scope panel" aria-label="Current capture scope">

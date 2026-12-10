@@ -458,6 +458,42 @@ test.describe("workbench smokes", () => {
     }
   });
 
+  test("phone width keeps short labels whole: the path placeholder and the capture duration", async ({ page }) => {
+    await page.setViewportSize(PHONE);
+    try {
+      await page.goto("/analyze/upload");
+      await expect(page.getByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
+      const pathInput = page.getByRole("textbox", { name: "Allowed container capture path" });
+      await expect(pathInput).toBeVisible();
+      // The whole placeholder fits the field's content box; the example lives in the help text.
+      const fit = await pathInput.evaluate((input) => {
+        const placeholder = getComputedStyle(input, "::placeholder");
+        const own = getComputedStyle(input);
+        const context = document.createElement("canvas").getContext("2d");
+        context.font = `${placeholder.fontStyle} ${placeholder.fontWeight} ${placeholder.fontSize} ${placeholder.fontFamily}`;
+        return {
+          text: context.measureText(input.placeholder).width,
+          room: input.clientWidth - parseFloat(own.paddingLeft) - parseFloat(own.paddingRight),
+        };
+      });
+      expect(fit.text, `placeholder ${fit.text}px within ${fit.room}px`).toBeLessThanOrEqual(fit.room);
+      await expect(pathInput).toHaveAccessibleDescription(/e\.g\. \/data\/capture\.pcap$/);
+      const help = page.locator("#capture-path-help");
+      await help.scrollIntoViewIfNeeded();
+      await expect(help).toBeInViewport({ ratio: 1 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
+      // A non-breaking space keeps the duration's unit with its number in the heading.
+      await page.goto("/visualizations/sankey-flow");
+      await expect(page.getByRole("heading", { level: 1, name: "Sankey flow" })).toBeVisible();
+      const description = page.locator(".page-heading h1 + p");
+      await expect(description).toHaveText(/ · [\d.,]+\s(s|min|h|days)$/);
+      expect(await description.textContent()).toMatch(/ · [\d.,]+\u00a0(s|min|h|days)$/);
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
   test("additional traffic views open their pages and move focus there", async ({ page }) => {
     const failures = [];
     for (const tool of trafficViewTools) {

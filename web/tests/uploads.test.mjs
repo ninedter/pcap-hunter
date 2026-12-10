@@ -7,14 +7,15 @@ const GB = 1024 ** 3;
 const file = (name, size = 2048) => ({ name, size });
 
 test("file sizes are labelled in the unit that fits", () => {
-  assert.equal(formatFileSize(0), "0 B");
-  assert.equal(formatFileSize(512), "512 B");
-  assert.equal(formatFileSize(20 * 1024), "20.0 KB");
-  assert.equal(formatFileSize(1.5 * 1024 * 1024), "1.5 MB");
-  assert.equal(formatFileSize(250 * 1024 * 1024), "250 MB");
-  assert.equal(formatFileSize(GB), "1.0 GB");
-  assert.equal(formatFileSize(5 * GB), "5.0 GB");
-  assert.equal(formatFileSize(undefined), "0 B");
+  // A non-breaking space keeps the unit on the number's line at 390 px.
+  assert.equal(formatFileSize(0), "0\u00a0B");
+  assert.equal(formatFileSize(512), "512\u00a0B");
+  assert.equal(formatFileSize(20 * 1024), "20.0\u00a0KB");
+  assert.equal(formatFileSize(1.5 * 1024 * 1024), "1.5\u00a0MB");
+  assert.equal(formatFileSize(250 * 1024 * 1024), "250\u00a0MB");
+  assert.equal(formatFileSize(GB), "1.0\u00a0GB");
+  assert.equal(formatFileSize(5 * GB), "5.0\u00a0GB");
+  assert.equal(formatFileSize(undefined), "0\u00a0B");
 });
 
 test("only capture extensions are accepted", () => {
@@ -37,7 +38,7 @@ test("wrong types, empty files, and oversized files are rejected with reasons", 
   assert.deepEqual(result.rejected.map((item) => item.name), ["readme.txt", "empty.pcap", "huge.pcap"]);
   assert.match(result.message, /^3 files were not added:/);
   assert.match(result.message, /readme\.txt \(not a \.pcap or \.pcapng file\)/);
-  assert.match(result.message, /huge\.pcap \(1\.0 GB exceeds the 1\.0 GB per-file limit\)/);
+  assert.match(result.message, /huge\.pcap \(1\.0\u00a0GB exceeds the 1\.0\u00a0GB per-file limit\)/);
   assert.equal(validateCaptureFiles([file("exact.pcap", GB)]).accepted.length, 1);
 });
 
@@ -50,7 +51,7 @@ test("batch count and total size limits include files already queued", () => {
   const overTotal = validateCaptureFiles([file("c.pcap", GB), file("d.pcap", GB), file("small.pcap", 10)], [file("x", GB), file("y", GB), file("z", GB), file("w", GB - 5)]);
   assert.deepEqual(overTotal.accepted.map((item) => item.name), ["c.pcap"]);
   assert.deepEqual(overTotal.rejected.map((item) => item.name), ["d.pcap", "small.pcap"]);
-  assert.match(overTotal.message, /would exceed the 5\.0 GB batch limit/);
+  assert.match(overTotal.message, /would exceed the 5\.0\u00a0GB batch limit/);
 });
 
 test("bootstrap limits control acceptance and legacy bootstrap uses fallbacks", () => {

@@ -73,10 +73,12 @@ test("hosts report their sent and received share of their own traffic", () => {
 });
 
 test("capture window text adapts its unit and tolerates missing timestamps", () => {
-  assert.equal(formatCaptureDuration(54), "54 s");
-  assert.equal(formatCaptureDuration(600), "10 min");
-  assert.equal(formatCaptureDuration(7200), "2 h");
+  // A non-breaking space keeps the unit on the number's line at 390 px.
+  assert.equal(formatCaptureDuration(54), "54\u00a0s");
+  assert.equal(formatCaptureDuration(600), "10\u00a0min");
+  assert.equal(formatCaptureDuration(7200), "2\u00a0h");
+  assert.equal(formatCaptureDuration(259200), "3\u00a0days");
   assert.equal(formatCaptureDuration(-1), "");
   assert.equal(describeCaptureWindow({}), "");
-  assert.match(describeCaptureWindow({ first_seen: 1_700_000_000, last_seen: 1_700_000_054, duration_seconds: 54 }), / – .* · 54 s$/);
+  assert.match(describeCaptureWindow({ first_seen: 1_700_000_000, last_seen: 1_700_000_094, duration_seconds: 94 }), / – .* · 94\u00a0s$/);
 });

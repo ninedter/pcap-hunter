@@ -38,7 +38,7 @@ test("protocol selections recalculate map traffic instead of only hiding endpoin
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].ip, "8.8.8.8");
   assert.equal(filtered[0].packets, 10);
-  assert.equal(filtered[0].bytes, "2.0 KiB");
+  assert.equal(filtered[0].bytes, "2.0\u00a0KiB");
   assert.deepEqual(filtered[0].protocols, ["DNS"]);
 });
 
@@ -47,7 +47,7 @@ test("timeline and protocol selections share one intersection for the map", () =
 
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].packets, 6);
-  assert.equal(filtered[0].bytes, "1.0 KiB");
+  assert.equal(filtered[0].bytes, "1.0\u00a0KiB");
 });
 
 test("search remains combined with visualization filters", () => {
@@ -56,9 +56,11 @@ test("search remains combined with visualization filters", () => {
 });
 
 test("traffic byte labels remain readable at map scale", () => {
-  assert.equal(formatTrafficBytes(0), "0 B");
-  assert.equal(formatTrafficBytes(512), "512 B");
-  assert.equal(formatTrafficBytes(2_621_440), "2.5 MiB");
+  // A non-breaking space keeps the unit on the number's line at 390 px.
+  assert.equal(formatTrafficBytes(0), "0\u00a0B");
+  assert.equal(formatTrafficBytes(512), "512\u00a0B");
+  assert.equal(formatTrafficBytes(1536), "1.5\u00a0KiB");
+  assert.equal(formatTrafficBytes(2_621_440), "2.5\u00a0MiB");
 });
 
 // Shapes from _traffic_rows/_map_flows in app/web/state.py for a capture that
@@ -86,7 +88,7 @@ test("multi-day timeline labels filter the map by the exact dated bucket", () =>
 
   const dayOne = filterDashboardMapFlows(multiDayFlows, { time: "2026-03-01 23:59", protocol: "DNS" });
   assert.equal(dayOne[0].packets, 4);
-  assert.equal(dayOne[0].bytes, "1.0 KiB");
+  assert.equal(dayOne[0].bytes, "1.0\u00a0KiB");
 
   // A bare clock label no longer matches a dated capture, and a bucket with no traffic hides the endpoint.
   assert.equal(filterDashboardMapFlows(multiDayFlows, { time: "23:59" }).length, 0);

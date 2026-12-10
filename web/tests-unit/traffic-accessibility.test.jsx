@@ -2,6 +2,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { TrafficReplay } from "../src/TrafficReplay.jsx";
+import { CaptureScope } from "../src/components/CaptureMetrics.jsx";
 import { ScrollableDataTable } from "../src/components/ScrollableDataTable.jsx";
 import { CaseDetail } from "../src/features/cases/CaseDetail.jsx";
 import { MitreWorkspace } from "../src/features/investigate/MitreWorkspace.jsx";
@@ -28,6 +29,13 @@ const evidence = {
   type: "IP", value: "192.0.2.5", hostname: null, context: "Observed endpoint",
   status: "Observed", source: "Flow analysis",
 };
+
+it("keeps the capture-scope duration's number and unit on one line", () => {
+  render(<CaptureScope summary={{ first_seen: 1796803200, last_seen: 1796803294, duration_seconds: 94 }} />);
+  const scope = screen.getByRole("region", { name: "Current capture scope" });
+  // A non-breaking space stops "seconds" wrapping away from "94" at 390 px.
+  expect(scope.querySelector(".capture-scope-head small").textContent).toMatch(/ · 94\u00a0seconds$/);
+});
 
 it("exposes the profiling heatmap as a single named image with a caption describing its scale", () => {
   const { dashboard } = completedAnalysis({ dashboard: { heatmap: Array.from({ length: 48 }, (_, i) => i % 6) } });
@@ -62,7 +70,7 @@ it("names endpoint and shortcut buttons from their visible contents and preserve
   const changeTab = vi.fn();
   const { dashboard } = completedAnalysis({ dashboard: { traffic_replay: replay, beacons: 2 } });
   render(<TrafficWorkspace data={dashboard} onOpenTrafficView={vi.fn()} onChangeTab={changeTab} />);
-  const endpoint = screen.getByRole("button", { name: /^10\.0\.0\.2\s*, 1\.5 KiB\s*, 2 packets\s*, 2 flows — filter replay by this IP$/ });
+  const endpoint = screen.getByRole("button", { name: /^10\.0\.0\.2\s*, 1\.5\u00a0KiB\s*, 2 packets\s*, 2 flows — filter replay by this IP$/ });
   await user.click(endpoint);
   expect(screen.getByDisplayValue("10.0.0.2")).toBeVisible();
   for (const [name, tab] of [

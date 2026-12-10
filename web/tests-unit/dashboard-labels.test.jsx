@@ -78,7 +78,7 @@ it("gives Busiest hosts and Destination countries buttons accessible names conta
   }
 
   const hostButton = within(hostsCard).getByRole("button", {
-    name: "192.0.2.10 1.5 KiB 1.0 KiB sent, 512 B received — open drill-down",
+    name: "192.0.2.10 1.5\u00a0KiB 1.0\u00a0KiB sent, 512\u00a0B received — open drill-down",
   });
   await user.click(hostButton);
   expect(onOpenHost).toHaveBeenCalledWith("192.0.2.10");
@@ -92,7 +92,7 @@ it("gives Busiest hosts and Destination countries buttons accessible names conta
   }
 
   const usButton = within(countriesCard).getByRole("button", {
-    name: "United States 1,200 packets 1 endpoint 2.0 KiB — show on the map",
+    name: "United States 1,200 packets 1 endpoint 2.0\u00a0KiB — show on the map",
   });
   await user.click(usButton);
   expect(onCountrySelect).toHaveBeenCalledWith("United States");
@@ -110,7 +110,7 @@ it("gives Busiest hosts and Destination countries buttons accessible names conta
   );
 
   const activeUsButton = within(countriesCard).getByRole("button", {
-    name: "United States 1,200 packets 1 endpoint 2.0 KiB — clear map filter",
+    name: "United States 1,200 packets 1 endpoint 2.0\u00a0KiB — clear map filter",
   });
   expect(activeUsButton).toHaveAttribute("aria-pressed", "true");
   expectAccessibleNameContainsVisibleText(activeUsButton);

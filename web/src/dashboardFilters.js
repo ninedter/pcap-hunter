@@ -1,10 +1,11 @@
 // @ts-check
+/** Byte count with a binary unit; a non-breaking space keeps the unit on the number's line. */
 export function formatTrafficBytes(value) {
   const bytes = Math.max(0, Number(value) || 0);
-  if (bytes === 0) return "0 B";
-  if (bytes < 1024) return `${Math.floor(bytes)} B`;
-  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MiB`;
-  return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes === 0) return "0\u00a0B";
+  if (bytes < 1024) return `${Math.floor(bytes)}\u00a0B`;
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)}\u00a0MiB`;
+  return `${(bytes / 1024).toFixed(1)}\u00a0KiB`;
 }
 
 export function filterDashboardMapFlows(flows, { query = "", protocol = "All", time = "" } = {}) {

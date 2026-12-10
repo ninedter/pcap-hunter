@@ -53,7 +53,7 @@ describe("evidence drill-down", () => {
     expect(flowCalls.map((call) => new URL(call.url, "http://127.0.0.1").searchParams.get("limit"))).toEqual(["25", "25"]);
 
     await user.click(within(panel).getByRole("button", { name: "Open in traffic replay" }));
-    expect(await screen.findByRole("tab", { name: "Traffic", selected: true })).toBeVisible();
+    expect(await screen.findByRole("heading", { level: 1, name: "Traffic" })).toBeVisible();
     expect(await screen.findByLabelText("Filter traffic by IP", {}, { timeout: 5_000 })).toHaveValue(IP);
   });
 

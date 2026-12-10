@@ -1,55 +1,48 @@
 // @ts-check
-import { lazy, Suspense, useId, useState } from "react";
-import { Database, GlobeHemisphereWest, MagnifyingGlass, Target, Waveform } from "@phosphor-icons/react";
+import { lazy, Suspense, useState } from "react";
 import EvidenceExplorer, { AnalysisScope } from "../../EvidenceExplorer.jsx";
 import { ChunkErrorBoundary } from "../../components/ChunkErrorBoundary.jsx";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
+import { getSection } from "../../routes.js";
 import { MitreWorkspace } from "./MitreWorkspace.jsx";
 import { ThreatIntelWorkspace } from "./ThreatIntelWorkspace.jsx";
 
 const loadTrafficWorkspace = () => import("./TrafficWorkspace.jsx");
 
-const investigateTabs = [
-  { id: "evidence", label: "Evidence", icon: MagnifyingGlass },
-  { id: "traffic", label: "Traffic", icon: Waveform },
-  { id: "mitre", label: "MITRE ATT&CK", icon: Target },
-  { id: "intel", label: "Threat intel", icon: GlobeHemisphereWest },
-  { id: "raw", label: "Raw data", icon: Database },
-];
+const investigatePages = getSection("investigate")?.subPages || [];
 
-export function InvestigateScreen({ workbench, onOpenTrafficView, onNavigate = undefined }) {
-  const requestedTab = window.history.state?.investigateTab;
-  const [tab, setTab] = useState(investigateTabs.some((item) => item.id === requestedTab) ? requestedTab : "evidence");
+/**
+ * Investigate section. The route names the sub-page; section-level state (the lazy Traffic
+ * module and the pending traffic IP) survives a sub-page switch because the screen stays mounted.
+ * @param {{ workbench: any, subPage?: string | null, onNavigate?: (target: string, state?: object) => void, onOpenTrafficView: (target: string) => void }} props
+ */
+export function InvestigateScreen({ workbench, subPage = null, onNavigate = undefined, onOpenTrafficView }) {
+  const page = investigatePages.find((item) => item.id === subPage) || investigatePages[0];
   const [TrafficWorkspaceComponent, setTrafficWorkspaceComponent] = useState(() => lazy(loadTrafficWorkspace));
   const [trafficIp, setTrafficIp] = useState("");
-  const tabsId = useId();
-  const changeTab = (next) => { setTrafficIp(""); setTab(next); };
-  const openTraffic = (ip) => { setTrafficIp(ip); setTab("traffic"); };
+  const changeTab = (next) => { setTrafficIp(""); onNavigate?.(`investigate/${next}`); };
+  const openTraffic = (ip) => { setTrafficIp(ip); onNavigate?.("investigate/traffic"); };
 
   return (
     <div className="screen">
-      <PageHeading title="Investigate" description="Move from the verdict into traffic, behaviors, enrichment, and underlying evidence." />
+      <PageHeading section="Investigate" title={page.label} description="Move from the verdict into traffic, behaviors, enrichment, and underlying evidence." />
       <AnalysisScope workbench={workbench} />
-      <SegmentedTabs items={investigateTabs} active={tab} onChange={changeTab} label="Investigation workspace" idPrefix={tabsId} />
-      <TabPanel idPrefix={tabsId} id={tab}>
-        {tab === "evidence" && <EvidenceExplorer workbench={workbench} onOpenTraffic={openTraffic} />}
-        {tab === "traffic" && (
-          <ChunkErrorBoundary
-            resetKey={tab}
-            title="Traffic workspace could not be loaded"
-            description="The traffic replay module failed to load, which can happen after a deployment update. Other investigation tabs remain usable."
-            onRetry={() => setTrafficWorkspaceComponent(() => lazy(loadTrafficWorkspace))}
-          >
-            <Suspense fallback={<div className="panel" role="status">Loading traffic workspace…</div>}>
-              <TrafficWorkspaceComponent key={trafficIp} data={workbench.dashboard} onOpenTrafficView={onOpenTrafficView} onChangeTab={changeTab} initialIp={trafficIp} />
-            </Suspense>
-          </ChunkErrorBoundary>
-        )}
-        {tab === "mitre" && <MitreWorkspace data={workbench.dashboard} initialView={window.history.state?.mitreView || "findings"} />}
-        {tab === "intel" && <ThreatIntelWorkspace data={workbench.dashboard} config={workbench.config} lookupWhois={workbench.lookupWhois} />}
-        {tab === "raw" && <EvidenceExplorer workbench={workbench} onNavigate={onNavigate} kind="flows" onOpenTraffic={openTraffic} />}
-      </TabPanel>
+      {page.id === "evidence" && <EvidenceExplorer workbench={workbench} onOpenTraffic={openTraffic} />}
+      {page.id === "traffic" && (
+        <ChunkErrorBoundary
+          resetKey={page.id}
+          title="Traffic workspace could not be loaded"
+          description="The traffic replay module failed to load, which can happen after a deployment update. Other investigation pages remain usable."
+          onRetry={() => setTrafficWorkspaceComponent(() => lazy(loadTrafficWorkspace))}
+        >
+          <Suspense fallback={<div className="panel" role="status">Loading traffic workspace…</div>}>
+            <TrafficWorkspaceComponent key={trafficIp} data={workbench.dashboard} onOpenTrafficView={onOpenTrafficView} onChangeTab={changeTab} initialIp={trafficIp} />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+      {page.id === "mitre-attack" && <MitreWorkspace data={workbench.dashboard} initialView={window.history.state?.mitreView || "findings"} />}
+      {page.id === "threat-intel" && <ThreatIntelWorkspace data={workbench.dashboard} config={workbench.config} lookupWhois={workbench.lookupWhois} />}
+      {page.id === "raw-data" && <EvidenceExplorer workbench={workbench} onNavigate={onNavigate} kind="flows" onOpenTraffic={openTraffic} />}
     </div>
   );
 }

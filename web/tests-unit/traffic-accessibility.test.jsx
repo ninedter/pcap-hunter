@@ -67,8 +67,8 @@ it("names endpoint and shortcut buttons from their visible contents and preserve
   expect(screen.getByDisplayValue("10.0.0.2")).toBeVisible();
   for (const [name, tab] of [
     [/^Cross-file correlation\s*\. Review shared indicators across captures — open Evidence$/, "evidence"],
-    [/^Beacon candidates\s*\. 2 candidates detected — open MITRE ATT&CK$/, "mitre"],
-    [/^Flow anomalies\s*\. Inspect exact packets, ports, and timestamps — open Raw data$/, "raw"],
+    [/^Beacon candidates\s*\. 2 candidates detected — open MITRE ATT&CK$/, "mitre-attack"],
+    [/^Flow anomalies\s*\. Inspect exact packets, ports, and timestamps — open Raw data$/, "raw-data"],
   ]) {
     const button = screen.getByRole("button", { name });
     expect(button).not.toHaveAttribute("aria-label");

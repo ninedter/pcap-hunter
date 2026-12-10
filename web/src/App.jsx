@@ -10,7 +10,6 @@ import { lastSubPage, rememberSubPage } from "./lib/lastSubPage.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
 import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary.jsx";
 import { Notice } from "./components/Notice.jsx";
-import { PageHeading } from "./components/PageHeading.jsx";
 import { SubPageNav } from "./components/SubPageNav.jsx";
 import { clearLegacyPerspectives } from "./features/dashboard/processGraph/perspective.js";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
@@ -18,6 +17,7 @@ import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 const SCREEN_LOADERS = {
   findings: () => import("./features/findings/FindingsScreen.jsx"),
   dashboard: () => import("./features/dashboard/DashboardScreen.jsx"),
+  visualizations: () => import("./features/visualizations/VisualizationsScreen.jsx"),
   investigate: () => import("./features/investigate/InvestigateScreen.jsx"),
   reports: () => import("./features/reports/ReportsScreen.jsx"),
   cases: () => import("./features/cases/CasesScreen.jsx"),
@@ -28,6 +28,7 @@ function createLazyScreens() {
   return {
     findings: lazy(SCREEN_LOADERS.findings),
     dashboard: lazy(SCREEN_LOADERS.dashboard),
+    visualizations: lazy(SCREEN_LOADERS.visualizations),
     investigate: lazy(SCREEN_LOADERS.investigate),
     reports: lazy(SCREEN_LOADERS.reports),
     cases: lazy(SCREEN_LOADERS.cases),
@@ -87,23 +88,6 @@ function HeadingFocus({ request }) {
     if (heading instanceof HTMLElement) heading.focus();
   }, [request]);
   return null;
-}
-
-/**
- * Temporary stand-in until the Visualizations screen exists.
- * @param {{ subPage: string | null }} props
- */
-function VisualizationsPlaceholder({ subPage }) {
-  const page = getSection("visualizations")?.subPages.find((item) => item.id === subPage);
-  return (
-    <div className="screen">
-      <PageHeading
-        section="Visualizations"
-        title={page?.label || "Visualizations"}
-        description="This chart is still in the deep-dive panel at the bottom of the Dashboard."
-      />
-    </div>
-  );
 }
 
 export function App() {
@@ -179,10 +163,13 @@ export function App() {
   const renderScreen = () => {
     const screenProps = { onNavigate: navigate, subPage, workbench };
     if (section === "analyze") return <AnalyzeScreen {...screenProps} />;
-    if (section === "visualizations") return <VisualizationsPlaceholder subPage={subPage} />;
     if (section === "dashboard") {
       const DashboardScreen = lazyScreens.dashboard;
       return <DashboardScreen {...screenProps} />;
+    }
+    if (section === "visualizations") {
+      const VisualizationsScreen = lazyScreens.visualizations;
+      return <VisualizationsScreen {...screenProps} />;
     }
     if (section === "investigate") {
       const InvestigateScreen = lazyScreens.investigate;

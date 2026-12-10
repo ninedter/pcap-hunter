@@ -33,6 +33,7 @@ function probeModule(name, exportName) {
 }
 
 vi.mock("../src/features/dashboard/DashboardScreen.jsx", () => probeModule("dashboard", "DashboardScreen"));
+vi.mock("../src/features/visualizations/VisualizationsScreen.jsx", () => probeModule("visualizations", "VisualizationsScreen"));
 vi.mock("../src/features/findings/FindingsScreen.jsx", () => probeModule("findings", "FindingsScreen"));
 vi.mock("../src/features/investigate/InvestigateScreen.jsx", () => probeModule("investigate", "InvestigateScreen"));
 vi.mock("../src/features/reports/ReportsScreen.jsx", () => probeModule("reports", "ReportsScreen"));
@@ -262,6 +263,8 @@ describe("app shell routing", () => {
 
     act(() => investigate.onOpenTrafficView("packet-size-histogram"));
     expect(fullPath()).toBe("/visualizations/packet-sizes?privacy=1");
+    const visualizations = await screenProps("visualizations", "packet-sizes");
+    expect(visualizations.onNavigate).toBeTypeOf("function");
     const chart = await screen.findByRole("heading", { level: 1, name: "Packet sizes" });
     await waitFor(() => expect(chart).toHaveFocus());
 

@@ -108,6 +108,10 @@ test("fresh Vite build keeps chart, map, and dashboard modules out of the entry 
     "DashboardScreen must be emitted in a lazy chunk",
   );
   assert.ok(
+    normalizedLazy.some((id) => /src\/features\/visualizations\/VisualizationsScreen\.jsx$/.test(id)),
+    "VisualizationsScreen must be emitted in a lazy chunk",
+  );
+  assert.ok(
     normalizedLazy.some((id) => /src\/features\/dashboard\/WorldFlowMap\.jsx$/.test(id)),
     "WorldFlowMap must be emitted in a lazy chunk",
   );

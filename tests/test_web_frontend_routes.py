@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -245,21 +247,65 @@ def test_token_mode_redirect_keeps_privacy_without_a_token_in_the_query(token_cl
     assert response.headers["location"] == "/cases?privacy=1&analysis_id=a1"
 
 
-def test_token_mode_still_hides_the_token_from_the_access_log(token_app):
-    # Uvicorn's access logger reads scope["query_string"] when the response
-    # starts; the redirect must not undo the middleware's removal.
-    seen = {}
+def _recording_client(app) -> tuple[TestClient, dict]:
+    """A client whose ``seen["query_string"]`` is what uvicorn's access log reads.
+
+    Uvicorn's access logger reads scope["query_string"] when the response
+    starts, after the middleware has had its say.
+    """
+    seen: dict = {}
 
     async def recording(scope, receive, send):
-        await token_app(scope, receive, send)
+        await app(scope, receive, send)
         if scope["type"] == "http":
             seen["query_string"] = scope["query_string"]
 
-    client = TestClient(recording, base_url=BASE, follow_redirects=False)
+    return TestClient(recording, base_url=BASE, follow_redirects=False), seen
+
+
+def test_token_mode_still_hides_the_token_from_the_access_log(token_app):
+    # The redirect must not undo the middleware's removal.
+    client, seen = _recording_client(token_app)
     response = client.get(BASE + f"//cases?privacy=1&token={SYNTHETIC_TOKEN}")
 
     assert response.headers["location"] == "/cases?privacy=1"
     assert seen["query_string"] == b""
+
+
+# Every ASCII capitalisation of the parameter name, "token" first.
+TOKEN_CAPITALISATIONS = ["".join(chars) for chars in itertools.product(*((c, c.upper()) for c in "token"))]
+NAME_SPELLINGS = {
+    "as-typed": lambda name: name,
+    "capitals-encoded": lambda name: "".join(f"%{ord(c):02X}" if c.isupper() else c for c in name),
+    "every-byte-encoded": lambda name: "".join(f"%{ord(c):02x}" for c in name),
+}
+
+
+@pytest.mark.parametrize("spell", NAME_SPELLINGS.values(), ids=NAME_SPELLINGS.keys())
+@pytest.mark.parametrize("beside_lowercase", [False, True], ids=["alone", "beside-lowercase"])
+def test_token_mode_redirect_drops_the_token_in_every_capitalisation(token_app, caplog, spell, beside_lowercase):
+    client, seen = _recording_client(token_app)
+    assert len(TOKEN_CAPITALISATIONS) == 32
+
+    for name in TOKEN_CAPITALISATIONS:
+        field = f"{spell(name)}={SYNTHETIC_TOKEN}"
+        query = f"privacy=1&{field}&q=Token&tokens=2"
+        if beside_lowercase:
+            query = f"token={LAUNCH_TOKEN}&{query}"
+        seen.clear()
+
+        response = client.get(BASE + "//cases?" + query)
+
+        # privacy, a value that reads "Token" and a longer name all survive.
+        assert response.status_code == 307, field
+        assert response.headers["location"] == "/cases?privacy=1&q=Token&tokens=2", field
+        assert seen["query_string"] == b"", field
+        sent = str(response.headers) + response.text
+        assert SYNTHETIC_TOKEN not in sent, field
+        assert LAUNCH_TOKEN not in sent, field
+        assert "set-cookie" not in response.headers, field
+    assert SYNTHETIC_TOKEN not in caplog.text
+    assert LAUNCH_TOKEN not in caplog.text
 
 
 def test_signed_in_analyst_lands_on_cases_with_privacy_view_still_authenticated(token_client):

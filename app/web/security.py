@@ -94,27 +94,38 @@ def _harden(response: Response, *, api: bool, report_document: bool = False) -> 
     return response
 
 
-def _without_token_parameter(query_string: bytes) -> bytes:
-    """Return the query as sent, minus every launch-token parameter.
+def _names_token(part: bytes) -> bool:
+    """Whether one raw ``name=value`` query piece carries a token, however spelled.
 
-    Names are decoded the way Starlette's ``QueryParams`` decodes them, so an
-    encoded ``tok%65n`` goes too. Every other parameter keeps its bytes and its
-    place, including repeats and percent-encoded values.
+    The name is decoded the way Starlette's ``QueryParams`` decodes it, so an
+    encoded ``tok%65n`` counts, and it is compared without regard to case, so
+    ``Token``, ``TOKEN`` and ``%54oken`` count too. Only the exact lowercase
+    name signs in; any capitalisation is still treated as a credential and kept
+    out of logs and redirects.
     """
-    return b"&".join(
-        part
-        for part in query_string.split(b"&")
-        if unquote_plus(part.partition(b"=")[0].decode("latin-1")) != _TOKEN_PARAMETER
-    )
+    return unquote_plus(part.partition(b"=")[0].decode("latin-1")).casefold() == _TOKEN_PARAMETER
+
+
+def _has_token_parameter(query_string: bytes) -> bool:
+    return any(_names_token(part) for part in query_string.split(b"&"))
+
+
+def _without_token_parameter(query_string: bytes) -> bytes:
+    """Return the query as sent, minus every token parameter in any spelling.
+
+    Every other parameter keeps its bytes and its place, including repeats and
+    percent-encoded values.
+    """
+    return b"&".join(part for part in query_string.split(b"&") if not _names_token(part))
 
 
 def query_without_token(request: Request) -> bytes:
     """Return the request's query string as sent, without the launch token.
 
     In token mode the middleware empties ``scope["query_string"]`` whenever a
-    token parameter is present, so the credential never reaches a handler or
-    the access log. A handler that passes the query on, such as a redirect,
-    reads the rest of it here.
+    token parameter is present in any capitalisation, so the credential never
+    reaches a handler or the access log. A handler that passes the query on,
+    such as a redirect, reads the rest of it here.
     """
     stripped = getattr(request.state, "query_without_token", None)
     return request.scope.get("query_string", b"") if stripped is None else stripped
@@ -158,8 +169,10 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.scope["path"]
         api = path == "/api/ui" or path.startswith("/api/ui/")
+        # Only the exact lowercase name signs in (below). Redaction is broader:
+        # a token parameter in any capitalisation is removed.
         token_values = request.query_params.getlist(_TOKEN_PARAMETER) if self._launch_token else []
-        if token_values:
+        if self._launch_token and _has_token_parameter(request.scope["query_string"]):
             # Uvicorn's access logger reads scope.query_string when it starts
             # the response. Remove the credential before any response or log,
             # and keep the other parameters for query_without_token().

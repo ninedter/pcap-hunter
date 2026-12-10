@@ -20,10 +20,10 @@ test("pluralNoun picks the singular for exactly one and nothing else", () => {
 });
 
 test("groupedPlural groups the digits in the active locale and adds the noun", () => {
-  assert.equal(groupedPlural(0, "packet"), "0 packets");
-  assert.equal(groupedPlural(1, "packet"), "1 packet");
-  assert.equal(groupedPlural(1, "YARA match", "YARA matches"), "1 YARA match");
-  assert.equal(groupedPlural(2, "flow"), "2 flows");
+  assert.equal(groupedPlural(0, "packet"), `${grouped(0)} packets`);
+  assert.equal(groupedPlural(1, "packet"), `${grouped(1)} packet`);
+  assert.equal(groupedPlural(1, "YARA match", "YARA matches"), `${grouped(1)} YARA match`);
+  assert.equal(groupedPlural(2, "flow"), `${grouped(2)} flows`);
   assert.equal(groupedPlural(1234, "matching record"), `${grouped(1234)} matching records`);
   assert.equal(groupedPlural(1234, "YARA match", "YARA matches"), `${grouped(1234)} YARA matches`);
 });

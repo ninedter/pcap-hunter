@@ -43,7 +43,8 @@ const g = (n) => n.toLocaleString();
 const UPDATED = "2026-12-09T00:00:00Z";
 const ANALYZED = new Date(UPDATED).toLocaleString();
 
-const text = (el) => (el ? el.textContent.replace(/\s+/g, " ").trim() : null);
+// Collapse layout whitespace only; U+202F / U+00A0 are numeric separators in some locales.
+const text = (el) => (el ? el.textContent.replace(/[ \t\r\n\f\v]+/g, " ").replace(/^ | $/g, "") : null);
 const all = (selector) => [...document.querySelectorAll(selector)];
 const firstStartingWith = (selector, prefix) => text(all(selector).find((el) => text(el).startsWith(prefix)));
 const range = (n, make) => Array.from({ length: n }, (_, i) => make(i));

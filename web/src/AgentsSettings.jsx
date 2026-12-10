@@ -5,6 +5,7 @@
 /** @typedef {UiOperations["new_agent_api_ui_agents_post"]["responses"][201]["content"]["application/json"]} UiAgentCreated */
 import { useEffect, useState } from "react";
 import { isPrivacyMode } from "./privacy.js";
+import { SettingsHeader } from "./features/settings/SettingsShared.jsx";
 
 const readPermissions = ["cases:read", "evidence:read", "jobs:read"];
 const permissionLabels = {
@@ -47,17 +48,17 @@ export default function AgentsSettings({ cases }) {
     catch (e) { setError(e.message); } finally { setBusy(false); }
   };
   return <div className="settings-stack agent-settings">
-    <header><h2>Agent access</h2><p>Grant an agent access to selected cases. Reading is enabled by default. Capture submissions run offline in a separate worker.</p></header>
+    <SettingsHeader description="Grant an agent access to selected cases. Reading is enabled by default. Capture submissions run offline in a separate worker." />
     {error && <div className="error-notice" role="alert">{error}</div>}
     {privateView ? <section className="settings-card"><p>Credential creation and values are hidden in privacy view.</p></section> : <form className="settings-card" onSubmit={create}>
-      <h3>Create a scoped credential</h3><label>Agent name<input maxLength={100} value={name} onChange={(e) => setName(e.target.value)} required /></label>
+      <h2>Create a scoped credential</h2><label>Agent name<input maxLength={100} value={name} onChange={(e) => setName(e.target.value)} required /></label>
       <fieldset><legend>Cases this agent may access</legend>{cases.map((item) => <label className="agent-choice" key={item.id}><input type="checkbox" checked={grants.includes(item.id)} onChange={() => toggle(item.id, grants, setGrants)} />{item.title}</label>)}{!cases.length && <p>No saved cases yet. A submission permission can create a case for its own captures.</p>}</fieldset>
       <fieldset><legend>Allowed actions</legend>{Object.entries(permissionLabels).map(([permission, label]) => <label className="agent-choice" key={permission}><input type="checkbox" checked={permissions.includes(permission)} onChange={() => toggle(permission, permissions, setPermissions)} />{label}</label>)}</fieldset>
       <p>Credentials expire after 7 days. Default limits: 60 requests/minute, 2,000 requests/day and 5 capture submissions/day. Agents cannot change settings, delete cases, manage keys, or select external model endpoints.</p>
       <button className="button primary" disabled={busy || !name.trim() || !permissions.length || (!grants.length && !permissions.includes("captures:submit"))}>{busy ? "Working…" : "Create agent credential"}</button>
     </form>}
-    {key && !privateView && <section className="settings-card" aria-live="polite"><h3>Copy this credential now</h3><p>It is shown once. Store it in your agent host’s secret settings.</p><code className="agent-key">{key}</code><div className="field-actions"><button type="button" className="button secondary" onClick={async () => { try { await navigator.clipboard.writeText(key); setCopied(true); } catch { setError("Select and copy the credential directly."); } }}>{copied ? "Copied" : "Copy credential"}</button><button type="button" className="button secondary" onClick={() => setKey("")}>Hide credential</button></div></section>}
-    <section className="settings-card"><h3>Existing agents</h3>{items.map((item, i) => <article className="agent-entry" key={item.id}><div><strong>{privateView ? `Agent ${i + 1}` : item.name}</strong><p>{item.case_ids.length} case grants · {item.permissions.join(", ")}</p><small>Expires {new Date(item.expires_at).toLocaleString()} · {item.revoked ? "Revoked" : "Active"}</small></div><button type="button" className="button secondary" disabled={busy || Boolean(item.revoked)} onClick={() => revoke(item.id)}>Revoke access</button></article>)}{!items.length && <p>No agent credentials have been created.</p>}</section>
-    <section className="settings-card"><h3>Connect your agent</h3><p>Use the authenticated API on port 8000, or the local stdio MCP adapter in the API container. Supply the credential as <code>PCAP_HUNTER_AGENT_KEY</code>. Full setup and tool examples are in <code>docs/AGENT_USAGE.md</code>.</p></section>
+    {key && !privateView && <section className="settings-card" aria-live="polite"><h2>Copy this credential now</h2><p>It is shown once. Store it in your agent host’s secret settings.</p><code className="agent-key">{key}</code><div className="field-actions"><button type="button" className="button secondary" onClick={async () => { try { await navigator.clipboard.writeText(key); setCopied(true); } catch { setError("Select and copy the credential directly."); } }}>{copied ? "Copied" : "Copy credential"}</button><button type="button" className="button secondary" onClick={() => setKey("")}>Hide credential</button></div></section>}
+    <section className="settings-card"><h2>Existing agents</h2>{items.map((item, i) => <article className="agent-entry" key={item.id}><div><strong>{privateView ? `Agent ${i + 1}` : item.name}</strong><p>{item.case_ids.length} case grants · {item.permissions.join(", ")}</p><small>Expires {new Date(item.expires_at).toLocaleString()} · {item.revoked ? "Revoked" : "Active"}</small></div><button type="button" className="button secondary" disabled={busy || Boolean(item.revoked)} onClick={() => revoke(item.id)}>Revoke access</button></article>)}{!items.length && <p>No agent credentials have been created.</p>}</section>
+    <section className="settings-card"><h2>Connect your agent</h2><p>Use the authenticated API on port 8000, or the local stdio MCP adapter in the API container. Supply the credential as <code>PCAP_HUNTER_AGENT_KEY</code>. Full setup and tool examples are in <code>docs/AGENT_USAGE.md</code>.</p></section>
   </div>;
 }

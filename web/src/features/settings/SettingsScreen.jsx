@@ -1,17 +1,7 @@
 // @ts-check
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowRight,
-  Brain,
-  Code,
-  Database,
-  GlobeHemisphereWest,
-  HardDrives,
-  Key,
-  MapPin,
-  SlidersHorizontal,
-  WarningCircle,
-} from "@phosphor-icons/react";
+import { WarningCircle } from "@phosphor-icons/react";
+import { getSection } from "../../routes.js";
 import { mapSettingsErrors } from "../../settingsFeedback.js";
 import {
   getLlmConnectionSignature,
@@ -32,20 +22,44 @@ import { LogsSettings } from "./LogsSettings.jsx";
 
 const AgentsSettings = lazy(() => import("../../AgentsSettings.jsx"));
 
-const settingsNavigation = [
-  { id: "llm", label: "LLM & reports", icon: Brain },
-  { id: "intel", label: "Threat intelligence", icon: GlobeHemisphereWest },
-  { id: "pipeline", label: "Analysis pipeline", icon: SlidersHorizontal },
-  { id: "tools", label: "Tools & YARA", icon: HardDrives },
-  { id: "map", label: "Map & location", icon: MapPin },
-  { id: "api", label: "API access", icon: Key },
-  { id: "agents", label: "Agent access", icon: Brain },
-  { id: "data", label: "Data & retention", icon: Database },
-  { id: "logs", label: "Runtime logs", icon: Code },
-];
+/** Settings sub-pages from the route table; their ids are the URL slugs. */
+const SETTINGS_PAGES = getSection("settings")?.subPages || [];
+const LLM_PAGE = "llm";
 
-export function SettingsScreen({ workbench }) {
-  const [section, setSection] = useState("llm");
+/**
+ * Settings section screen. The router keeps one instance while only the
+ * sub-page changes, so the draft, pending changes and save feedback survive a
+ * sub-page switch; each sub-page's own content mounts on demand.
+ *
+ * @param {{
+ *   workbench: any,
+ *   subPage?: string | null,
+ *   onNavigate?: (target: string, state?: object) => void,
+ *   onFlagsChange?: (flags: Set<string>) => void,
+ * }} props
+ */
+export function SettingsScreen({ workbench, subPage = null, onNavigate = undefined, onFlagsChange = undefined }) {
+  const page = SETTINGS_PAGES.find(({ id }) => id === subPage) || SETTINGS_PAGES[0];
+  const section = page?.id || LLM_PAGE;
+  // A save settles after an await: read the sub-page and callbacks current at that moment,
+  // and never navigate once the screen has gone (the analyst left Settings meanwhile).
+  const latest = useRef({ section, onNavigate, onFlagsChange, mounted: false });
+  useEffect(() => {
+    latest.current.section = section;
+    latest.current.onNavigate = onNavigate;
+    latest.current.onFlagsChange = onFlagsChange;
+  });
+  useEffect(() => {
+    const current = latest.current;
+    current.mounted = true;
+    return () => {
+      current.mounted = false;
+    };
+  }, []);
+  const openSubPage = (/** @type {string} */ id) => {
+    const current = latest.current;
+    if (current.mounted && current.section !== id) current.onNavigate?.(`settings/${id}`);
+  };
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState(/** @type {ReturnType<typeof mapSettingsErrors> | null} */ (null));
   const [saveNotice, setSaveNotice] = useState("");
@@ -91,21 +105,32 @@ export function SettingsScreen({ workbench }) {
       // A cleared stored key is easy to miss: keep the notice and the field marker until the next save.
       setSaveNotice(result?.notice || "");
       setClearedKeys(result?.clearedKeys || []);
-      if (result?.clearedKeys?.length) setSection("llm");
+      if (result?.clearedKeys?.length) openSubPage(LLM_PAGE);
     } catch (error) {
       const mapped = mapSettingsErrors(error);
       setSaveError(mapped);
-      if (mapped.sections.length && !mapped.sections.includes(section)) setSection(mapped.sections[0]);
+      if (mapped.sections.length && !mapped.sections.includes(latest.current.section)) openSubPage(mapped.sections[0]);
     } finally {
       setSaving(false);
     }
   };
 
   const feedback = useMemo(() => ({ errors: saveError?.fields || {}, clearedKeys, draft }), [saveError, clearedKeys, draft]);
-  const flaggedSections = new Set([
+  // Sub-pages needing attention, shown on their menu rows while Settings is open.
+  const flagKey = [...new Set([
     ...(saveError?.sections || []),
-    ...(clearedKeys.some((key) => !String(draft[key] || "").trim()) ? ["llm"] : []),
-  ]);
+    ...(clearedKeys.some((key) => !String(draft[key] || "").trim()) ? [LLM_PAGE] : []),
+  ])].sort().join(" ");
+  const reportedFlags = useRef("");
+  useEffect(() => {
+    if (reportedFlags.current === flagKey) return;
+    reportedFlags.current = flagKey;
+    latest.current.onFlagsChange?.(new Set(flagKey ? flagKey.split(" ") : []));
+  }, [flagKey]);
+  useEffect(() => () => {
+    reportedFlags.current = "";
+    latest.current.onFlagsChange?.(new Set());
+  }, []);
 
   const changeLlmSetting = (key, value) => {
     change(key, value);
@@ -134,7 +159,8 @@ export function SettingsScreen({ workbench }) {
   return (
     <div className="screen settings-screen">
       <PageHeading
-        title="Settings"
+        section="Settings"
+        title={page?.label || "Settings"}
         description="Configure analysis, enrichment, reports, integrations, and stored data in one place."
         actions={(
           <>
@@ -167,55 +193,34 @@ export function SettingsScreen({ workbench }) {
         </div>
       )}
       <SettingsFeedbackContext.Provider value={feedback}>
-        <div className="settings-layout">
-          <aside className="settings-nav" aria-label="Settings sections">
-            {settingsNavigation.map(({ id, label, icon: Icon }) => (
-              <button
-                type="button"
-                className={section === id ? "active" : ""}
-                aria-current={section === id ? "true" : undefined}
-                onClick={() => setSection(id)}
-                key={id}
-              >
-                <Icon size={19} />
-                {label}
-                {flaggedSections.has(id)
-                  ? <WarningCircle className="settings-nav-flag" size={16} weight="fill" aria-label="Needs attention" />
-                  : <ArrowRight size={15} />}
-              </button>
-            ))}
-          </aside>
-          <div className="settings-content">
-            {section === "llm" && (
-              <LlmSettings
-                config={draft}
-                onChange={changeLlmSetting}
-                discoverModels={workbench.discoverLlmModels}
-                checkSubscription={workbench.checkLlmSubscription}
-                discoveryReset={llmDiscoveryReset}
-              />
-            )}
-            {section === "intel" && <IntelSettings config={draft} onChange={change} />}
-            {section === "pipeline" && <PipelineSettings config={draft} onChange={change} />}
-            {section === "tools" && <ToolSettings config={draft} onChange={change} system={workbench.system} />}
-            {section === "map" && (
-              <MapSettings
-                config={draft}
-                onChange={change}
-                getGeoItems={workbench.getGeoItems}
-                resolveGeoLocation={workbench.resolveGeoLocation}
-              />
-            )}
-            {section === "api" && <ApiSettings />}
-            {section === "agents" && (
-              <Suspense fallback={<div className="panel" role="status">Loading agent access…</div>}>
-                <AgentsSettings cases={workbench.cases} />
-              </Suspense>
-            )}
-            {section === "data" && <DataSettings cases={workbench.cases} preserveSavedData={workbench.system?.preserve_saved_data} />}
-            {section === "logs" && <LogsSettings jobs={workbench.jobs} />}
-          </div>
-        </div>
+        {section === "llm" && (
+          <LlmSettings
+            config={draft}
+            onChange={changeLlmSetting}
+            discoverModels={workbench.discoverLlmModels}
+            checkSubscription={workbench.checkLlmSubscription}
+            discoveryReset={llmDiscoveryReset}
+          />
+        )}
+        {section === "threat-intelligence" && <IntelSettings config={draft} onChange={change} />}
+        {section === "analysis-pipeline" && <PipelineSettings config={draft} onChange={change} />}
+        {section === "tools-yara" && <ToolSettings config={draft} onChange={change} system={workbench.system} />}
+        {section === "map-location" && (
+          <MapSettings
+            config={draft}
+            onChange={change}
+            getGeoItems={workbench.getGeoItems}
+            resolveGeoLocation={workbench.resolveGeoLocation}
+          />
+        )}
+        {section === "api-access" && <ApiSettings />}
+        {section === "agent-access" && (
+          <Suspense fallback={<div className="panel" role="status">Loading agent access…</div>}>
+            <AgentsSettings cases={workbench.cases} />
+          </Suspense>
+        )}
+        {section === "data-retention" && <DataSettings cases={workbench.cases} preserveSavedData={workbench.system?.preserve_saved_data} />}
+        {section === "runtime-logs" && <LogsSettings jobs={workbench.jobs} />}
       </SettingsFeedbackContext.Provider>
     </div>
   );

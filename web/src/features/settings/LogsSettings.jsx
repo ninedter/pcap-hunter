@@ -10,7 +10,6 @@ export function LogsSettings({ jobs = [] }) {
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="Runtime logs"
         description="Read-only recent analysis activity from the durable job queue."
       />
       <section className="settings-card logs-card">

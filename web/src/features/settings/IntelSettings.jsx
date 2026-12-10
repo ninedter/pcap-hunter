@@ -18,7 +18,6 @@ export function IntelSettings({ config, onChange }) {
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="Threat intelligence"
         description="Choose the default network egress policy and optional enrichment providers."
         badge={`${connectedCount} of ${providers.length} connected`}
       />
@@ -57,7 +56,7 @@ export function IntelSettings({ config, onChange }) {
         </div>
       </section>
       <section className="settings-card">
-        <h3>Enrichment behavior</h3>
+        <h2>Enrichment behavior</h2>
         <div className="form-grid two">
           <label>
             Top public IPs to enrich

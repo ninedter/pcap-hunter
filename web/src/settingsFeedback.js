@@ -3,7 +3,7 @@
 // provider's base-URL host changed without a new key.
 /** @typedef {import("./generated/ui-api").components["schemas"]["UiSettingsSaved"]} UiSettingsSaved */
 
-/** Display label and Settings section for every key the form can submit. */
+/** Display label and Settings sub-page (its URL slug) for every key the form can submit. */
 export const SETTINGS_FIELDS = {
   cfg_llm_provider: { label: "LLM provider", section: "llm" },
   cfg_llm_endpoint: { label: "LM Studio base URL", section: "llm" },
@@ -21,23 +21,23 @@ export const SETTINGS_FIELDS = {
   cfg_openai_key: { label: "LM Studio API key", section: "llm" },
   cfg_openai_cloud_key: { label: "OpenAI API key", section: "llm" },
   cfg_anthropic_key: { label: "Anthropic API key", section: "llm" },
-  cfg_egress_policy: { label: "Default network egress policy", section: "intel" },
-  cfg_vt_key: { label: "VirusTotal API key", section: "intel" },
-  cfg_abuseipdb_key: { label: "AbuseIPDB API key", section: "intel" },
-  cfg_greynoise_key: { label: "GreyNoise API key", section: "intel" },
-  cfg_otx_key: { label: "OTX API key", section: "intel" },
-  cfg_shodan_key: { label: "Shodan API key", section: "intel" },
-  cfg_osint_top_ips: { label: "Top public IPs to enrich", section: "intel" },
-  cfg_osint_cache_enabled: { label: "OSINT cache", section: "intel" },
-  cfg_pyshark_limit: { label: "PyShark packet limit", section: "pipeline" },
-  cfg_zeek_bin: { label: "Zeek binary path", section: "tools" },
-  cfg_tshark_bin: { label: "tshark binary path", section: "tools" },
-  cfg_yara_rules_dir: { label: "YARA rules directory", section: "tools" },
-  cfg_home_continent: { label: "Home continent", section: "map" },
-  cfg_home_country: { label: "Home country", section: "map" },
-  cfg_home_city: { label: "Home city", section: "map" },
-  cfg_home_lat: { label: "Home latitude", section: "map" },
-  cfg_home_lon: { label: "Home longitude", section: "map" },
+  cfg_egress_policy: { label: "Default network egress policy", section: "threat-intelligence" },
+  cfg_vt_key: { label: "VirusTotal API key", section: "threat-intelligence" },
+  cfg_abuseipdb_key: { label: "AbuseIPDB API key", section: "threat-intelligence" },
+  cfg_greynoise_key: { label: "GreyNoise API key", section: "threat-intelligence" },
+  cfg_otx_key: { label: "OTX API key", section: "threat-intelligence" },
+  cfg_shodan_key: { label: "Shodan API key", section: "threat-intelligence" },
+  cfg_osint_top_ips: { label: "Top public IPs to enrich", section: "threat-intelligence" },
+  cfg_osint_cache_enabled: { label: "OSINT cache", section: "threat-intelligence" },
+  cfg_pyshark_limit: { label: "PyShark packet limit", section: "analysis-pipeline" },
+  cfg_zeek_bin: { label: "Zeek binary path", section: "tools-yara" },
+  cfg_tshark_bin: { label: "tshark binary path", section: "tools-yara" },
+  cfg_yara_rules_dir: { label: "YARA rules directory", section: "tools-yara" },
+  cfg_home_continent: { label: "Home continent", section: "map-location" },
+  cfg_home_country: { label: "Home country", section: "map-location" },
+  cfg_home_city: { label: "Home city", section: "map-location" },
+  cfg_home_lat: { label: "Home latitude", section: "map-location" },
+  cfg_home_lon: { label: "Home longitude", section: "map-location" },
 };
 
 export const CLEARED_KEY_MESSAGE = "The stored key was cleared because the API URL now points at a different host. Enter the key for the new host and save again.";

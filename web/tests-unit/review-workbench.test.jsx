@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import { completedAnalysis } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
 import { renderWorkbench, fileOf } from "./render.jsx";
+import { renderSettings } from "./settings-render.jsx";
 import { ThreatIntelWorkspace } from "../src/features/investigate/ThreatIntelWorkspace.jsx";
 import { deriveFindingsVerdict } from "../src/verdict.js";
 
@@ -76,14 +77,12 @@ it("keeps names out of the private upload queue, rejection reasons and accessibl
 it("sends only edited private settings", async () => {
   window.history.replaceState(null, "", "/?privacy=1");
   const bodies = [];
-  const { user } = await renderWorkbench(completedAnalysis(), (call) => {
+  const { user } = await renderSettings(completedAnalysis(), (call) => {
     if (call.method === "PUT") {
       bodies.push(JSON.parse(call.body));
       return jsonResponse({ saved: true });
     }
-  });
-  await user.click(screen.getByRole("button", { name: "Open settings" }));
-  await user.click(await screen.findByRole("button", { name: /Threat intelligence/ }));
+  }, { subPage: "threat-intelligence" });
   const input = screen.getByRole("spinbutton", { name: /Top public IPs/ });
   await user.clear(input);
   await user.type(input, "40");

@@ -75,7 +75,6 @@ export function MapSettings({ config, onChange, getGeoItems, resolveGeoLocation 
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="Map & location"
         description="Choose the analyst’s home point for connection arcs on the world map. Coordinates are filled automatically."
         badge={coordinatesReady ? "Location resolved" : "Select a city"}
       />

@@ -145,6 +145,8 @@ def test_streaming_parser_commands_are_isolated(monkeypatch, tmp_path, stage):
     module = {"pyshark": pyshark_pass, "carve": carve, "tls": tls_certs}[stage]
     monkeypatch.setattr("app.utils.common.find_bin", lambda *args, **kwargs: "/usr/bin/tshark")
     monkeypatch.setattr(module, "find_bin", lambda *args, **kwargs: "/usr/bin/tshark", raising=False)
+    # The frame-field probe is its own child, covered below; where /usr/bin/tshark exists it would launch here too.
+    monkeypatch.setattr(pyshark_pass, "frame_fields", lambda binary: frozenset())
     seen = []
 
     def fake_popen(cmd, **kwargs):
@@ -161,6 +163,23 @@ def test_streaming_parser_commands_are_isolated(monkeypatch, tmp_path, stage):
     else:
         assert tls_certs.extract_certificates_tshark(str(source)) == []
     assert len(seen) == 1
+
+
+def test_frame_field_probe_is_isolated(monkeypatch):
+    from app.pipeline import process_info
+
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        _assert_isolated(cmd, kwargs, "/usr/bin/tshark")
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"F\tFrame\tframe.encap_type\tFT_INT16\n", b"")
+
+    monkeypatch.setattr(process_info.subprocess, "run", fake_run)
+    # Uncached, so no earlier probe answers for this binary.
+    assert process_info._frame_fields.__wrapped__("/usr/bin/tshark", 0) == frozenset({process_info.ENCAP})
+    assert len(seen) == 1
+    assert seen[0][-2:] == ["-G", "fields,frame."]
 
 
 def test_openssl_fallback_is_isolated(monkeypatch):

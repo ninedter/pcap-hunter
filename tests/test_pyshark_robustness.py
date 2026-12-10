@@ -7,11 +7,24 @@ import subprocess
 import threading
 from unittest.mock import patch
 
+import pytest
+
 from app import config as C
 from app.pipeline import pyshark_pass
 from app.pipeline.pyshark_pass import parse_pcap_pyshark
 
 ARTIFACT_KEYS = {"ips", "domains", "urls", "hashes", "ja3", "macs"}
+
+
+@pytest.fixture(autouse=True)
+def _no_frame_field_probe():
+    """Keep TShark's ``-G`` field probe out of the faked Popen.
+
+    These tests patch ``find_bin`` to ``/usr/bin/tshark``. Where that path really exists (the Linux test image),
+    the probe would run through the fake Popen instead of being skipped. Frame numbering has its own tests.
+    """
+    with patch.object(pyshark_pass, "frame_fields", return_value=frozenset()):
+        yield
 
 
 def _line(i: int, *, ts: str | None = None, length: str = "120", src: str = "10.0.0.5") -> str:

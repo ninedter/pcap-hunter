@@ -187,6 +187,17 @@ def test_plain_text_wraps_in_html_and_pdf_styles():
         assert re.search(r"pre\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;", source)
 
 
+def test_html_document_holds_the_whole_report_in_one_main_landmark():
+    generator = PDFReportGenerator(ReportConfig(include_charts=False))
+    html = generator.render_html_document(report_md="ok", features={})
+    body = html.split("<body>", 1)[1].rsplit("</body>", 1)[0].strip()
+    assert html.count("<main>") == 1
+    assert body.startswith("<main>") and body.endswith("</main>")
+    assert '<div class="cover-page">' in body
+    # The PDF keeps its own markup.
+    assert "<main>" not in generator._build_html("ok", {}, None, None, None, None, None)
+
+
 def test_report_narrative_caps_text_before_rendering(monkeypatch):
     generator = PDFReportGenerator(ReportConfig(include_charts=False))
     source = "Normal finding. " * 8192 + "PRIVATE_END"

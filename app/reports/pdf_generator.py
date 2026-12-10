@@ -483,6 +483,10 @@ class PDFReportGenerator:
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             f"<style>\n{self._get_styles()}\n{_SCREEN_STYLES}</style>\n"
         )
+        # One main landmark holds the whole report for screen readers (the PDF keeps its markup).
+        start = document.index("<body>\n") + len("<body>\n")
+        end = document.rindex("\n</body>")
+        document = f"{document[:start]}<main>\n{document[start:end]}\n</main>{document[end:]}"
         return document.replace("</head>", f"{head}</head>", 1)
 
     def _build_html(

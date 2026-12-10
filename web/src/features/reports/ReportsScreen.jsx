@@ -224,7 +224,7 @@ export function ReportsScreen({ workbench, subPage = null }) {
               )}
             </div>
           </article>
-          <aside className="report-sidebar">
+          <aside className="report-sidebar" aria-label="Report details">
             <section className="panel">
               <h2>Evidence coverage</h2>
               <div className="coverage-list">

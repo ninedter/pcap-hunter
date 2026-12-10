@@ -17,13 +17,12 @@ const FLOW_PAGE_2 = flowRecord({ id: "flow-2", src: "10.0.0.9", dst: "198.51.100
 
 describe("evidence pagination and export", () => {
   it("opens the exact original frames for a selected capture-host process", async () => {
+    window.history.replaceState(null, "", "/investigate/raw-data");
     const { user, calls } = await renderWorkbench(completedAnalysis(), (call) => {
       if (call.method === "GET" && call.url.includes("kind=flows")) return jsonResponse(evidencePage({ items: [FLOW] }));
       if (call.url.endsWith("/lineage-filters")) return jsonResponse({ filter: "frame.number in {1, 2}" });
       return undefined;
     });
-    await user.click(screen.getByRole("button", { name: "Investigate" }));
-    await user.click(await screen.findByRole("tab", { name: "Raw data" }));
     await user.click(await screen.findByRole("button", { name: /10\.0\.0\.8.*203\.0\.113\.10/ }));
     const group = await screen.findByRole("region", { name: "Processes on capture host" });
     expect(group).toHaveTextContent("test receiver");

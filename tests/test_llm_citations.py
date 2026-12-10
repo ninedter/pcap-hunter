@@ -556,6 +556,34 @@ def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(
         ("/?debug&v2&json", "/?debug&v2&json"),
         ("/?debug&AKIAIOSFODNN7EXAMPLE&v2&xkqj9vbn2wpl4z8m1r5t&json&token=secret", "/?debug&v2&json&token=[removed]"),
         ("/?long_identifier_parameter=secret&dG9rZW4tc2VjcmV0LXZhbHVl", "/?long_identifier_parameter=[removed]"),
+        # Finding 2: short/medium tokens, mostly-digit IDs, and ordinary/camelCase flags
+        ("/?xkqjzvbnmwplr", "/"),
+        ("/?QWERTZUIOPASD", "/"),
+        ("/?a8f3k2m", "/"),
+        ("/?4111-1111-1111-1111", "/"),
+        ("/?123-45-6789", "/"),
+        (
+            "/?ipv6only&base64url&oauth2callback&withCredentials&showHiddenFiles&disablepagination",
+            "/?ipv6only&base64url&oauth2callback&withCredentials&showHiddenFiles&disablepagination",
+        ),
+        # Finding 3: rule boundary pairs
+        ("/?abcd123", "/?abcd123"),
+        ("/?abcd1234", "/"),
+        ("/?deadbee", "/?deadbee"),
+        ("/?deadbeef", "/"),
+        ("/?xkqjzvbnp", "/?xkqjzvbnp"),
+        ("/?xkqjzvbnpm", "/"),
+        ("/?GgHhJjKkGhg", "/?GgHhJjKkGhg"),
+        ("/?GgHhJjKkMmG", "/"),
+        ("/?abcd-efgh-ijkl-mnop", "/"),
+        # Finding 4: key=value parameter names use the same token/entropy check
+        ("/?xkqj9vbn2wpl4z8m1r5t=1", "/"),
+        ("/?AKIAIOSFODNN7EXAMPLE=", "/"),
+        ("/?4111-1111-1111-1111=1", "/"),
+        (
+            "/?ipv6only=1&withCredentials=true&xkqjzvbnmwplr=secret&deadbeef=1",
+            "/?ipv6only=[removed]&withCredentials=[removed]",
+        ),
     ],
 )
 def test_request_target_keeps_flag_names_and_paths(target, expected):

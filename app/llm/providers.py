@@ -44,6 +44,7 @@ from app.llm.context_window import (
 from app.llm.deadline import ReportFailure, call_until_deadline
 from app.llm.subscription_cli import CLI_FOR_PROVIDER, CLI_LABELS, SubscriptionCliError
 from app.security.egress import EgressDenied, EgressPolicy, egress_denial, policy_http_client, require_llm_egress
+from app.utils.string_utils import common_bigram_ratio
 
 logger = logging.getLogger(__name__)
 
@@ -135,18 +136,49 @@ def _shannon_entropy(text: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
-def _is_high_entropy_flag(name: str) -> bool:
-    """Return True when a flag-only query parameter looks like an opaque token or secret."""
+def _is_camel_case_words(segment: str) -> bool:
+    """Return True when a mixed-case segment is lowercase-leading camelCase words."""
+    if not segment or not segment[0].islower():
+        return False
+    if not re.fullmatch(r"[a-z]+(?:[A-Z][a-z]{2,})+", segment):
+        return False
+    ratio = common_bigram_ratio(segment)
+    return ratio is not None and ratio >= 0.45
+
+
+def _is_high_entropy_name(name: str) -> bool:
+    """Return True when a query parameter name looks like an opaque token, secret, or numeric ID."""
+    alnum = [ch for ch in name if ch.isalnum()]
+    digits = sum(ch.isdigit() for ch in alnum)
+    if len(alnum) >= 6 and digits > len(alnum) * 0.5:
+        return True
     for segment in (part for part in re.split(r"[._-]+", name) if part):
         if len(segment) >= 8 and re.fullmatch(r"[A-Fa-f0-9]+", segment):
             return True
+        if len(re.findall(r"\d+", segment)) >= 2:
+            return True
+        seg_digits = sum(ch.isdigit() for ch in segment)
+        if len(segment) >= 8 and re.search(r"[A-Za-z]", segment) and seg_digits > 0:
+            ratio = common_bigram_ratio(segment)
+            if segment.isupper() or seg_digits * 2 >= len(segment) or ratio is None or ratio < 0.30:
+                return True
         entropy = _shannon_entropy(segment)
-        if len(segment) >= 8 and re.search(r"[a-z]", segment) and re.search(r"[A-Z]", segment) and entropy >= 3.2:
+        if (
+            len(segment) >= 8
+            and re.search(r"[a-z]", segment)
+            and re.search(r"[A-Z]", segment)
+            and not _is_camel_case_words(segment)
+            and entropy >= 3.2
+        ):
             return True
-        if len(segment) >= 8 and re.search(r"[A-Za-z]", segment) and re.search(r"[0-9]", segment) and entropy >= 3.0:
-            return True
-        if len(segment) >= 14 and entropy >= 3.4:
-            return True
+        if len(segment) >= 10 and (segment.islower() or segment.isupper()):
+            if segment.isupper() and entropy >= 3.0:
+                return True
+            ratio = common_bigram_ratio(segment)
+            if entropy >= 3.0 and (ratio is None or ratio < 0.45):
+                return True
+            if len(segment) >= 14 and entropy >= 3.6:
+                return True
     return len(name) >= 14 and _shannon_entropy(name) >= 3.85
 
 
@@ -169,7 +201,7 @@ def _minimize_query(query: str) -> str:
         padded = separator and not value and "." not in name and len(pair) % 4 == 0
         if padded and base64.urlsafe_b64encode(base64.urlsafe_b64decode(pair)).decode("ascii") == pair:
             continue
-        if not separator and _is_high_entropy_flag(name):
+        if _is_high_entropy_name(name):
             continue
         kept.append(f"{name}=[removed]" if separator else name)
     return "&".join(kept)

@@ -20,6 +20,12 @@ import pandas as pd
 from app.pipeline.state import PhaseHandle
 from app.pipeline.zeek import parse_zeek_timestamp
 from app.services.lineage import clean_uid, dns_observation_evidence
+from app.utils.string_utils import (
+    COMMON_BIGRAMS as COMMON_BIGRAMS,
+)
+from app.utils.string_utils import (
+    common_bigram_ratio as _common_bigram_ratio,
+)
 
 if TYPE_CHECKING:
     from app.detectors.profiles import DetectionProfile
@@ -143,134 +149,6 @@ MULTI_PART_SUFFIXES = frozenset(
     }
 )
 # fmt: on
-
-# Most frequent English letter pairs. Pronounceable names (dictionary words and
-# brand names alike) are built largely from these; uniformly random strings hit
-# them only ~18% of the time (the set covers 120 of the 676 possible pairs).
-COMMON_BIGRAMS = frozenset(
-    [
-        "th",
-        "he",
-        "in",
-        "er",
-        "an",
-        "re",
-        "on",
-        "at",
-        "en",
-        "nd",
-        "ti",
-        "es",
-        "or",
-        "te",
-        "of",
-        "ed",
-        "is",
-        "it",
-        "al",
-        "ar",
-        "st",
-        "to",
-        "nt",
-        "ng",
-        "se",
-        "ha",
-        "as",
-        "ou",
-        "io",
-        "le",
-        "ve",
-        "co",
-        "me",
-        "de",
-        "hi",
-        "ri",
-        "ro",
-        "ic",
-        "ne",
-        "ea",
-        "ra",
-        "ce",
-        "li",
-        "ch",
-        "ll",
-        "be",
-        "ma",
-        "si",
-        "om",
-        "ur",
-        "ca",
-        "el",
-        "ta",
-        "la",
-        "ns",
-        "di",
-        "fo",
-        "ho",
-        "pe",
-        "ec",
-        "pr",
-        "no",
-        "ct",
-        "us",
-        "ac",
-        "ot",
-        "il",
-        "tr",
-        "ly",
-        "nc",
-        "et",
-        "ut",
-        "ss",
-        "so",
-        "rs",
-        "un",
-        "lo",
-        "wa",
-        "ge",
-        "ie",
-        "wh",
-        "ee",
-        "wi",
-        "em",
-        "ad",
-        "ol",
-        "rt",
-        "po",
-        "we",
-        "na",
-        "ul",
-        "ni",
-        "ts",
-        "mo",
-        "ow",
-        "pa",
-        "im",
-        "mi",
-        "ai",
-        "sh",
-        "ir",
-        "su",
-        "id",
-        "os",
-        "iv",
-        "ia",
-        "am",
-        "fi",
-        "ci",
-        "vi",
-        "pl",
-        "ig",
-        "tu",
-        "ev",
-        "ld",
-        "ry",
-        "mp",
-        "fe",
-        "bl",
-        "ab",
-    ]
-)
 
 # Common benign long domain patterns (pre-compiled for performance)
 BENIGN_PATTERNS = [
@@ -492,27 +370,7 @@ def is_whitelisted_domain(domain: str) -> bool:
 
 
 _VOWELS = frozenset("aeiou")
-_ALPHA_RUN_PATTERN = re.compile(r"[a-z]+")
 _HEX_LABEL_PATTERN = re.compile(r"^[0-9a-f]+$")
-
-
-def _common_bigram_ratio(label: str) -> float | None:
-    """Fraction of adjacent letter pairs that are common English bigrams.
-
-    Returns:
-        Ratio in ``[0, 1]``, or None when the label has fewer than four letter
-        pairs (too little evidence either way).
-    """
-    pairs = 0
-    common = 0
-    for run in _ALPHA_RUN_PATTERN.findall(label.lower()):
-        for i in range(len(run) - 1):
-            pairs += 1
-            if run[i : i + 2] in COMMON_BIGRAMS:
-                common += 1
-    if pairs < 4:
-        return None
-    return common / pairs
 
 
 def _max_consonant_run(label: str) -> int:

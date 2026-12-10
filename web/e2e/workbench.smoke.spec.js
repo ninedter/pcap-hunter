@@ -26,6 +26,11 @@ const test = playwrightTest.extend({
     }
     await use(`http://127.0.0.1:${port}`);
   },
+  // Recorded from before the first navigation, so a frame scan reads the response the analyst saw.
+  page: async ({ page }, use) => {
+    recordFrameDocuments(page);
+    await use(page);
+  },
 });
 
 let uploadedAnalysisId = "";
@@ -413,7 +418,15 @@ test.describe("workbench smokes", () => {
       expect(await picker.evaluate((nav) => nav.scrollWidth > nav.clientWidth)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 
+      // A sideways wheel gesture over the row scrolls it and brings the off-screen last link into view.
       const rawData = picker.getByRole("link", { name: "Raw data", exact: true });
+      await expect(rawData).not.toBeInViewport({ ratio: 1 });
+      const scrollLeft = () => picker.evaluate((nav) => nav.scrollLeft);
+      const start = await scrollLeft();
+      await picker.getByRole("link", { name: "Evidence", exact: true }).hover();
+      await page.mouse.wheel(600, 0);
+      await expect.poll(scrollLeft, { message: "the picker scrolls sideways under a wheel gesture" }).toBeGreaterThan(start);
+      await expect(rawData).toBeInViewport({ ratio: 1 });
       await rawData.click();
       await expect(page).toHaveURL(/\/investigate\/raw-data$/);
       await expectSubPage(page, "Investigate", "Raw data");
@@ -493,8 +506,14 @@ test.describe("workbench smokes", () => {
             await expect(picker.getByRole("link", { name: target.title, exact: true })).toHaveAttribute("aria-current", "page");
           }
           await waitForSettledPage(page);
+          await PAGE_READY[target.path]?.(page);
           const counts = await expectNoSeriousAxeViolations(page, target.section.id);
+          // Only the Full report frames a document, and it must have been scanned exactly once.
+          expect(counts.frames, `${label}: framed documents scanned`).toEqual(
+            target.path === "/reports/full-report" ? [expect.stringMatching(REPORT_DOCUMENT)] : [],
+          );
           result = `0 serious/critical · ${counts.other.length} moderate/minor${counts.other.length ? ` (${counts.other.join(", ")})` : ""}`;
+          if (counts.frames.length) result += ` · frame ${counts.frameSizes.join(", ")}`;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           failures.push(`${label}\n${message}`);
@@ -513,11 +532,38 @@ function primaryNav(page) {
   return page.getByRole("navigation", { name: "Primary navigation" });
 }
 
-/** The single h1 is the sub-page name; the section name sits above it as plain text. */
+/** The single h1 is the sub-page name; the section name sits beside it in the heading group as plain text. */
 async function expectSubPage(page, section, title) {
-  await expect(page.getByRole("heading", { level: 1, name: title, exact: true })).toBeVisible();
-  await expect(page.locator("#main-content .page-section-label")).toHaveText(section);
+  const heading = page.getByRole("main").getByRole("heading", { level: 1, name: title, exact: true });
+  await expect(heading).toBeVisible();
+  const headingGroup = heading.locator("xpath=..");
+  await expect(headingGroup.getByText(section, { exact: true })).toBeVisible();
+  await expect(headingGroup.getByRole("link", { name: section, exact: true })).toHaveCount(0);
 }
+
+/** The documented report frame's URL: the active analysis's report, shown as HTML. */
+const REPORT_DOCUMENT = /\/api\/ui\/cases\/[^/?#]+\/report\.html\?analysis_id=[^&#]+$/;
+
+/** Pages that show more than their busy markers reveal: wait for their content before a scan. */
+const PAGE_READY = {
+  // The comparison shows "Matching captured packets…" without aria-busy until it returns, so wait
+  // for the seeded two-capture case's map and one of its socket-pair controls.
+  "/visualizations/process-connections": async (page) => {
+    const main = page.getByRole("main");
+    await expect(main.getByRole("region", { name: "Process connection map" })).toBeVisible({ timeout: 30_000 });
+    await expect(main.getByLabel("Matching socket pairs").getByRole("button")
+      .filter({ hasText: "192.0.2.1:42000 ↔ 192.0.2.2:43000" })).toBeVisible();
+  },
+  // The seeded case has an active analysis, so the page frames its report, not the "Analyze a capture" prompt.
+  "/reports/full-report": async (page) => {
+    const main = page.getByRole("main");
+    await expect(main.getByText(/Analyze a capture/)).toHaveCount(0);
+    await expect(main.locator("iframe")).toHaveCount(1);
+    const frame = main.locator('iframe[title="Full analysis report"]');
+    await expect(frame).toBeVisible();
+    await expect(frame).toHaveAttribute("src", REPORT_DOCUMENT);
+  },
+};
 
 /** Wait out lazy chunks and data loads, so axe scans the settled page rather than a placeholder. */
 async function waitForSettledPage(page) {
@@ -568,29 +614,85 @@ async function scanPreparedView(page, screen, label, prepare) {
 /**
  * A frame that forbids scripts, such as the Full report's sandbox="" frame. Axe runs inside each
  * frame it scans and never returns from one where scripts cannot run, so such a frame is left out
- * of the page's scan and its document is scanned on a page of its own.
+ * of the page's scan and the document it received is scanned on a page of its own.
  */
 const SCRIPT_FREE_FRAME = 'iframe[sandbox]:not([sandbox~="allow-scripts"])';
 
+/** The script-free frames the workbench shows, by title, and the document each must hold. */
+const SCRIPT_FREE_DOCUMENTS = new Map([
+  ["Full analysis report", { url: REPORT_DOCUMENT, heading: /^PCAP Analysis Report\b/ }],
+]);
+
+/** Per page: each child frame's latest navigation response, recorded from the page's first request. */
+const frameDocuments = new WeakMap();
+
+function recordFrameDocuments(page) {
+  const documents = new Map();
+  frameDocuments.set(page, documents);
+  page.on("response", (response) => {
+    const request = response.request();
+    if (!request.isNavigationRequest() || request.frame() === page.mainFrame()) return;
+    documents.set(request.frame(), {
+      url: response.url(),
+      status: response.status(),
+      contentType: response.headers()["content-type"] || "",
+      // Read at once, while the browser still holds the body.
+      body: response.body().catch((error) => error),
+    });
+  });
+  page.on("framedetached", (frame) => documents.delete(frame));
+}
+
+/** The response a script-free frame is showing, checked, with the frame's rendered content size. */
+async function framedDocument(page, frame, label) {
+  const title = await frame.getAttribute("title");
+  // Left out of the page scan, the frame element still needs the name axe's frame-title rule asks for.
+  expect(title?.trim(), `${label}: a script-free frame needs a title`).toBeTruthy();
+  const expected = SCRIPT_FREE_DOCUMENTS.get(title);
+  if (!expected) throw new Error(`${label}: unexpected script-free frame "${title}"`);
+  if (await frame.getAttribute("srcdoc") !== null) {
+    throw new Error(`${label}: unsupported frame source: "${title}" uses srcdoc, which has no response to check`);
+  }
+  const content = await (await frame.elementHandle()).contentFrame();
+  const response = content && frameDocuments.get(page)?.get(content);
+  if (!response || response.url !== content.url()) {
+    throw new Error(`${label}: unsupported frame source: "${title}" shows ${content?.url() || "nothing"} without a recorded navigation response`);
+  }
+  expect(response.url, `${label}: "${title}" document`).toMatch(expected.url);
+  const body = await response.body;
+  if (body instanceof Error) throw new Error(`${label}: ${response.url} body unavailable: ${body.message}`);
+  const html = body.toString("utf8");
+  expect(response.status, `${label}: ${response.url} answered ${response.status}\n${html.slice(0, 500)}`).toBe(200);
+  expect(response.contentType, `${label}: ${response.url} content type`).toMatch(/^text\/html\b/);
+  expect(html.trim(), `${label}: ${response.url} is empty`).not.toBe("");
+  const size = await frame.evaluate((element) => {
+    const style = getComputedStyle(element);
+    const inset = (start, end) => (parseFloat(style[start]) || 0) + (parseFloat(style[end]) || 0);
+    return {
+      width: Math.round(element.clientWidth - inset("paddingLeft", "paddingRight")),
+      height: Math.round(element.clientHeight - inset("paddingTop", "paddingBottom")),
+    };
+  });
+  expect(size.width > 0 && size.height > 0, `${label}: "${title}" renders at ${size.width}×${size.height}`).toBe(true);
+  return { url: response.url, html, size, expected };
+}
+
 async function expectNoSeriousAxeViolations(page, label) {
   const results = await new AxeBuilder({ page }).exclude(SCRIPT_FREE_FRAME).analyze();
-  const counts = await expectNoBlockingViolations(page, label, results);
+  const counts = { ...(await expectNoBlockingViolations(page, label, results)), frames: [], frameSizes: [] };
   for (const frame of await page.locator(SCRIPT_FREE_FRAME).all()) {
-    // Left out of the scan, the frame element still needs the name axe's frame-title rule asks for.
-    await expect(frame, `${label}: a script-free frame needs a title`).toHaveAttribute("title", /\S/);
-    const src = await frame.getAttribute("src");
-    if (!src) continue;
-    const response = await page.request.get(new URL(src, page.url()).href);
-    const html = await response.text();
-    expect(response.ok(), `${label}: ${src}\n${html.slice(0, 500)}`).toBeTruthy();
-    // The same markup and inline styles, without the frame's script-free sandbox.
+    const framed = await framedDocument(page, frame, label);
+    // The bytes the frame received, at the frame's content size, without its script-free sandbox.
     const framePage = await page.context().newPage();
     try {
-      await framePage.setViewportSize(page.viewportSize() || DESKTOP);
-      await framePage.setContent(html);
+      await framePage.setViewportSize(framed.size);
+      await framePage.setContent(framed.html);
+      await expect(framePage.getByRole("heading", { level: 1 }).first(), `${label}: ${framed.url} heading`).toHaveText(framed.expected.heading);
       const frameResults = await new AxeBuilder({ page: framePage }).analyze();
-      const frameCounts = await expectNoBlockingViolations(framePage, `${label} · frame ${src}`, frameResults);
+      const frameCounts = await expectNoBlockingViolations(framePage, `${label} · frame ${framed.url}`, frameResults);
       counts.other.push(...frameCounts.other.map((id) => `frame ${id}`));
+      counts.frames.push(framed.url);
+      counts.frameSizes.push(`${framed.size.width}×${framed.size.height}`);
     } finally {
       await framePage.close();
     }

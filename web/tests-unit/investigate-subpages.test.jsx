@@ -1,11 +1,11 @@
-import { render, screen, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { InvestigateScreen } from "../src/features/investigate/InvestigateScreen.jsx";
 import { completedAnalysis } from "./fixtures/bootstrap.js";
 import { evidencePage, evidenceRecord } from "./fixtures/evidence.js";
-import { installWorkbenchFetch, jsonResponse } from "./fetch.js";
+import { jsonResponse } from "./fetch.js";
+import { renderScreen } from "./render.jsx";
 
 const IP = "203.0.113.10";
 
@@ -18,37 +18,22 @@ const PAGES = [
   ["raw-data", "Raw data", "heading", { level: 2, name: "Complete saved flow inventory" }],
 ];
 
-function workbenchFor(overrides = {}) {
-  const payload = completedAnalysis(overrides);
-  return {
-    ...payload,
-    analysisChoices: [],
-    activeResourceId: () => payload.active_analysis_id,
-    selectAnalysis: vi.fn(),
-    lookupWhois: vi.fn(async () => null),
-  };
+function serveEvidence(call) {
+  if (call.method !== "GET" || !call.url.includes("/evidence")) return undefined;
+  const kind = new URL(call.url, "http://127.0.0.1").searchParams.get("kind");
+  if (kind === "evidence") return jsonResponse(evidencePage({ items: [evidenceRecord({ value: IP })] }));
+  return jsonResponse(evidencePage({ items: [] }));
 }
 
-function serveEvidence() {
-  return installWorkbenchFetch(completedAnalysis(), (call) => {
-    if (call.method !== "GET" || !call.url.includes("/evidence")) return undefined;
-    const kind = new URL(call.url, "http://127.0.0.1").searchParams.get("kind");
-    if (kind === "evidence") return jsonResponse(evidencePage({ items: [evidenceRecord({ value: IP })] }));
-    return jsonResponse(evidencePage({ items: [] }));
-  });
-}
-
-function renderInvestigate(subPage, workbench = workbenchFor()) {
-  const onNavigate = vi.fn();
-  const view = render(<InvestigateScreen workbench={workbench} subPage={subPage} onNavigate={onNavigate} onOpenTrafficView={vi.fn()} />);
-  const show = (next) => view.rerender(<InvestigateScreen workbench={workbench} subPage={next} onNavigate={onNavigate} onOpenTrafficView={vi.fn()} />);
-  return { ...view, onNavigate, show };
+/** Investigate with the real workbench hook; `show(subPage)` switches sub-pages without a remount. */
+async function renderInvestigate(subPage, props = {}) {
+  const view = await renderScreen(InvestigateScreen, { subPage, onOpenTrafficView: vi.fn(), ...props }, completedAnalysis(), serveEvidence);
+  return { ...view, show: (next) => view.rerender({ subPage: next }) };
 }
 
 describe("investigate sub-pages", () => {
   it("renders the sub-page named in the route", async () => {
-    serveEvidence();
-    const { show } = renderInvestigate("evidence");
+    const { show } = await renderInvestigate("evidence");
     for (const [id, label, role, options] of PAGES) {
       show(id);
       expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(label);
@@ -61,9 +46,8 @@ describe("investigate sub-pages", () => {
   });
 
   it("falls back to Evidence for a missing or unknown sub-page and ignores the legacy tab state", async () => {
-    serveEvidence();
     window.history.replaceState({ investigateTab: "raw" }, "", "/investigate");
-    const { show } = renderInvestigate(null);
+    const { show } = await renderInvestigate(null);
     expect(screen.getByRole("heading", { level: 1, name: "Evidence" })).toBeVisible();
     expect(await screen.findByRole("heading", { level: 2, name: "Complete saved evidence inventory" })).toBeVisible();
     show("trafic");
@@ -71,9 +55,7 @@ describe("investigate sub-pages", () => {
   });
 
   it("evidence → open traffic for an IP keeps the IP on the traffic page", async () => {
-    serveEvidence();
-    const user = userEvent.setup();
-    const { onNavigate, show } = renderInvestigate("evidence");
+    const { user, onNavigate, show } = await renderInvestigate("evidence");
     await user.click(await screen.findByRole("button", { name: new RegExp(IP.replaceAll(".", "\\.")) }));
     const panel = (await screen.findByRole("heading", { level: 2, name: IP })).closest("section");
     await user.click(within(panel).getByRole("button", { name: "Open in traffic replay" }));
@@ -95,9 +77,7 @@ describe("investigate sub-pages", () => {
   });
 
   it("keeps the pivot IP into Traffic and drops it once the menu leaves Traffic", async () => {
-    serveEvidence();
-    const user = userEvent.setup();
-    const { onNavigate, show } = renderInvestigate("evidence");
+    const { user, onNavigate, show } = await renderInvestigate("evidence");
     await user.click(await screen.findByRole("button", { name: new RegExp(IP.replaceAll(".", "\\.")) }));
     const panel = (await screen.findByRole("heading", { level: 2, name: IP })).closest("section");
     await user.click(within(panel).getByRole("button", { name: "Open in traffic replay" }));
@@ -116,13 +96,10 @@ describe("investigate sub-pages", () => {
   });
 
   it("reports a cleared Raw data scope to the app shell", async () => {
-    serveEvidence();
-    const user = userEvent.setup();
-    const workbench = workbenchFor();
-    const mapFlows = { analysisId: workbench.activeResourceId(), endpoint: IP };
+    const mapFlows = { analysisId: completedAnalysis().active_analysis_id, endpoint: IP };
     window.history.replaceState({ mapFlows, trafficProtocol: "UDP" }, "", "/investigate/raw-data");
     const onFlowScopeCleared = vi.fn();
-    render(<InvestigateScreen workbench={workbench} subPage="raw-data" onNavigate={vi.fn()} onOpenTrafficView={vi.fn()} onFlowScopeCleared={onFlowScopeCleared} />);
+    const { user } = await renderInvestigate("raw-data", { onFlowScopeCleared });
     await screen.findByRole("heading", { level: 2, name: "Complete saved flow inventory" });
 
     await user.click(screen.getByRole("button", { name: "Clear", exact: true }));
@@ -131,8 +108,7 @@ describe("investigate sub-pages", () => {
   });
 
   it("no investigation tablist remains", async () => {
-    serveEvidence();
-    const { show } = renderInvestigate("evidence");
+    const { show } = await renderInvestigate("evidence");
     for (const [id, , role, options] of PAGES) {
       show(id);
       await screen.findByRole(role, options);

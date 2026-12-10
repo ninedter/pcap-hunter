@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -306,6 +307,20 @@ describe("app shell routing", () => {
 
     expect(fullPath()).toBe("/findings?privacy=1");
     await screenProps("findings");
+  });
+
+  it("a legacy view param is dropped once and never carried to later URLs", async () => {
+    renderAt("/?view=runs&privacy=1");
+    expect(fullPath()).toBe("/analyze/run-queue?privacy=1");
+    expect(await screen.findByRole("heading", { level: 1, name: "Run queue" })).toBeVisible();
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "New analysis" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
+    expect(fullPath()).toBe("/analyze/upload?privacy=1");
+
+    const picker = screen.getByRole("navigation", { name: "Analyze pages" });
+    fireEvent.click(within(picker).getByRole("link", { name: "Run queue" }));
+    expect(fullPath()).toBe("/analyze/run-queue?privacy=1");
   });
 
   it("pivots no longer write the legacy investigate tab", async () => {

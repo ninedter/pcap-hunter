@@ -5,7 +5,7 @@ import { AnalyzeScreen } from "../src/features/analyze/AnalyzeScreen.jsx";
 import { ReportsScreen } from "../src/features/reports/ReportsScreen.jsx";
 import { buildBootstrap, completedAnalysis } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { fileOf, renderScreen } from "./render.jsx";
+import { fileOf, renderScreen, renderWorkbench } from "./render.jsx";
 
 const DONE_JOB = { id: "job-1", case_id: "case-1", name: "sample.pcap", status: "done" };
 const pageTitle = () => screen.getAllByRole("heading", { level: 1 }).map((heading) => heading.textContent);
@@ -31,6 +31,25 @@ describe("analyze sub-pages", () => {
     expect(pageTitle()).toEqual(["Run queue"]);
     expect(screen.getByRole("heading", { level: 2, name: /threat hunting run/ })).toBeVisible();
     expect(screen.queryByRole("button", { name: /Analyze capture/ })).toBeNull();
+  });
+
+  it("a queued file survives upload → run queue → upload through the app router", async () => {
+    window.history.replaceState(null, "", "/analyze/upload?privacy=1");
+    const { user } = await renderWorkbench(buildBootstrap({ jobs: [DONE_JOB] }));
+    await user.upload(document.querySelector("input[type=file]"), fileOf("sample.pcap", 64));
+    expect(screen.getByText("1 files")).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Remove / })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Run queue" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Run queue" })).toBeVisible();
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/analyze/run-queue?privacy=1");
+
+    await user.click(screen.getByRole("button", { name: "New analysis" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/analyze/upload?privacy=1");
+    // Section-level state: the screen was not remounted, so the queue is intact.
+    expect(screen.getByText("1 files")).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Remove / })).toBeVisible();
   });
 
   it("run queue survives a reload", async () => {

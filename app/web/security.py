@@ -6,7 +6,7 @@ import logging
 import re
 import secrets
 from functools import partial
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import quote, unquote_plus, urlsplit
 
 from fastapi.exceptions import ResponseValidationError
 from pydantic import ValidationError
@@ -20,6 +20,10 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _SESSION_COOKIE = "pcap_hunter_ui_session"
 _TOKEN_PARAMETER = "token"
+# RFC 3986 query characters kept as sent when the sign-in redirect echoes
+# non-token parameters into Location, plus "%" so existing percent-escapes stay
+# intact. Everything else (control characters, "#", "\", non-ASCII) is encoded.
+_LOCATION_QUERY_SAFE = "/!$&'()*+,;=:@%?"
 
 # Content-Security-Policy for the built React workbench and its UI API.
 #
@@ -219,6 +223,7 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
             return reject("local_workbench_host_required", 400)
 
         if self._launch_token and path == "/" and token_values:
+            remaining_query = request.scope.pop(_HANDLER_QUERY, b"")
             if (
                 request.method != "GET"
                 or len(token_values) != 1
@@ -226,7 +231,8 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
             ):
                 response = JSONResponse({"detail": "invalid_ui_token"}, status_code=403)
             else:
-                response = RedirectResponse("/", status_code=303)
+                location = f"/?{quote(remaining_query, safe=_LOCATION_QUERY_SAFE)}" if remaining_query else "/"
+                response = RedirectResponse(location, status_code=303)
                 response.set_cookie(
                     _SESSION_COOKIE,
                     self._session_token,

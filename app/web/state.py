@@ -355,6 +355,26 @@ def _latest_case_and_analysis(summaries: CaseSummaries) -> tuple[Case | None, An
     return latest_case, latest_analysis
 
 
+def _utc_iso(value: datetime | None) -> str | None:
+    """A stored case, note or analysis time as UTC ISO 8601 text with its offset.
+
+    Case and note times are written with naive ``datetime.now()``: wall-clock time in the server's
+    zone, which is UTC in the Docker image. Sent without an offset, a browser in another zone reads
+    that text as its own local time, so it is converted here, by the server that wrote it. Times
+    stored with an offset (new ``analyzed_at`` values) keep their instant.
+    """
+    if value is None:
+        return None
+    try:
+        return (value if value.tzinfo is not None else value.astimezone()).astimezone(UTC).isoformat()
+    except (OverflowError, OSError):
+        return value.replace(tzinfo=UTC).isoformat()
+
+
+def _serialize_note(note) -> dict[str, Any]:
+    return note.to_dict() | {"created_at": _utc_iso(note.created_at), "updated_at": _utc_iso(note.updated_at)}
+
+
 def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for case, analyses in summaries:
@@ -366,8 +386,8 @@ def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[
                 "status": case.status.value,
                 "severity": case.severity.value,
                 "tags": case.tags,
-                "created_at": case.created_at.isoformat(),
-                "updated_at": case.updated_at.isoformat(),
+                "created_at": _utc_iso(case.created_at),
+                "updated_at": _utc_iso(case.updated_at),
                 "analysis_count": len(analyses),
                 "ioc_count": sum(analysis.ioc_count for analysis in analyses),
                 "note_count": len(case.notes),
@@ -378,11 +398,11 @@ def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[
                         "packet_count": analysis.packet_count,
                         "flow_count": analysis.flow_count,
                         "ioc_count": analysis.ioc_count,
-                        "analyzed_at": analysis.analyzed_at.isoformat(),
+                        "analyzed_at": _utc_iso(analysis.analyzed_at),
                     }
                     for analysis in analyses
                 ],
-                "notes": [note.to_dict() for note in case.notes],
+                "notes": [_serialize_note(note) for note in case.notes],
             }
         )
     return rows

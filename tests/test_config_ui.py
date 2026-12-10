@@ -321,3 +321,16 @@ class TestContextWindowControl:
         slider = [slider for slider in at.slider if slider.label == "Model context window"][0]
         assert at.session_state["cfg_llm_unlimited_context"] is True
         assert slider.disabled is True
+
+
+class TestReportLanguageControl:
+    def test_picker_offers_the_backend_languages_and_shows_a_legacy_saved_value(self):
+        from app.llm.client import LANGUAGE_ZH_TW, REPORT_LANGUAGES
+
+        at = _make_app()
+        at.session_state["cfg_lm_language"] = "Tradition Chinese (zh-tw)"  # saved by releases before the rename
+        at.run()
+
+        picker = at.selectbox(key="widget_lm_language")
+        assert list(picker.options) == list(REPORT_LANGUAGES)
+        assert picker.value == LANGUAGE_ZH_TW

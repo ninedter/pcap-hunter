@@ -12,6 +12,10 @@ import { Notice } from "../../components/Notice.jsx";
 import { Toggle } from "../../components/Toggle.jsx";
 import { FieldFeedback, SettingsHeader } from "./SettingsShared.jsx";
 
+// Releases before the label was corrected saved this misspelling; the backend still accepts it.
+/** @type {Record<string, string>} */
+const LEGACY_LANGUAGES = { "Tradition Chinese (zh-tw)": "Traditional Chinese (zh-tw)" };
+
 /** @param {unknown} error */
 function policyErrorMessage(error) {
   return error instanceof Error && "status" in error && error.status === 403 ? error.message : "";
@@ -268,7 +272,7 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
         <div className="form-grid two">
           <label>
             Report language
-            <select value={config.cfg_llm_language || "US English"} onChange={(event) => onChange("cfg_llm_language", event.target.value)}>
+            <select value={LEGACY_LANGUAGES[config.cfg_llm_language] || config.cfg_llm_language || "US English"} onChange={(event) => onChange("cfg_llm_language", event.target.value)}>
               {["US English", "Traditional Chinese (zh-tw)", "Simplified Chinese (zh-cn)", "Japanese", "Korean", "Italian", "Spanish", "French", "German"].map((lang) => (
                 <option key={lang}>{lang}</option>
               ))}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -45,12 +46,25 @@ class CitedReport(_StrictModel):
     dropped_claims: int = 0
 
 
+@dataclass(frozen=True)
+class NarrativeText:
+    """Wording resolve_claims writes around the model's claims, in the report language."""
+
+    heading: str = "Model-generated claims linked to saved evidence."
+    citation: str = " (Evidence IDs: {ids})"
+    insufficient: str = "Insufficient evidence to support model claims. Review the saved deterministic findings."
+
+
+ENGLISH_NARRATIVE = NarrativeText()
+
+
 def resolve_claims(
     response: ModelCitedReport,
     records: list[dict],
     snapshot_id: str,
     *,
     allowed_techniques: set[str] | None = None,
+    text: NarrativeText = ENGLISH_NARRATIVE,
 ) -> CitedReport:
     """Keep claims only when every citation names evidence supplied to the model."""
     by_id = {row["id"]: row for row in records if isinstance(row.get("id"), str)}
@@ -79,17 +93,17 @@ def resolve_claims(
     if not claims:
         return CitedReport(
             outcome="insufficient_evidence",
-            summary="Insufficient evidence to support model claims. Review the saved deterministic findings.",
+            summary=text.insufficient,
             claims=[],
             snapshot_id=snapshot_id,
             prompted_evidence_count=len(records),
             dropped_claims=dropped,
         )
-    narrative = ["Model-generated claims linked to saved evidence."]
+    narrative = [text.heading]
     for claim in claims:
         statement = " ".join(claim.statement.split())
-        ids = ", ".join(claim.evidence_ids)
-        narrative.append(f"- {statement} (Evidence IDs: {ids})")
+        citation = text.citation.format(ids=", ".join(claim.evidence_ids))
+        narrative.append(f"- {statement}{citation}")
     summary = "\n\n".join(narrative)
     return CitedReport(
         outcome="resolved",

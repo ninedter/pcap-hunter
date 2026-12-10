@@ -29,12 +29,15 @@ const evidence = {
   status: "Observed", source: "Flow analysis",
 };
 
-it("exposes the profiling heatmap as a single named image with a caption describing its scale", () => {
+it("exposes the profiling heatmap as a named table of time-labelled rows with a caption describing how to read it", () => {
   const { dashboard } = completedAnalysis({ dashboard: { heatmap: Array.from({ length: 48 }, (_, i) => i % 6) } });
   render(<TrafficHeatmap data={dashboard} />);
-  const heatmap = screen.getByRole("img", { name: "Traffic timeline heatmap · sampled packet activity" });
-  expect(heatmap).toHaveAccessibleDescription("Brighter cells indicate more sampled packets in that interval.");
-  expect(heatmap.children).toHaveLength(48);
+  const heatmap = screen.getByRole("table", { name: "Traffic timeline heatmap · sampled packet activity" });
+  expect(heatmap).toHaveAccessibleDescription(
+    "Rows run left to right from capture start, each labelled with the time span it covers. Brighter cells indicate more sampled packets in that interval.",
+  );
+  expect(within(heatmap).getAllByRole("rowheader")).toHaveLength(4);
+  expect(within(heatmap).getAllByRole("cell")).toHaveLength(48);
   expect(heatmap.querySelector("button, a, [tabindex]")).toBeNull();
 });
 

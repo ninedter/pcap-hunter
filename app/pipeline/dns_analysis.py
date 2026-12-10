@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 
 from app.pipeline.state import PhaseHandle
+from app.pipeline.zeek import parse_zeek_timestamp
 from app.services.lineage import clean_uid, dns_observation_evidence
 
 if TYPE_CHECKING:
@@ -896,8 +897,9 @@ def detect_fast_flux(
     timestamps: list[float] = []
     response_sets: list[frozenset[str]] = []
 
-    for r in sorted(relevant, key=lambda rec: rec.ts):
-        timestamps.append(r.ts)
+    for r in sorted(relevant, key=lambda rec: (not rec.timed, rec.ts)):
+        if r.timed:
+            timestamps.append(r.ts)
         # Filter for IP-like answers (A/AAAA records)
         ips = frozenset(a for a in r.answers if IP_LIKE_PATTERN.match(a) or ":" in a)
         if ips:
@@ -1062,7 +1064,8 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
 
     results = []
     for src, queries in src_records.items():
-        timestamps = [record.ts for record in queries]
+        timed_queries = [record for record in queries if record.timed]
+        timestamps = [record.ts for record in timed_queries]
         if len(timestamps) < 10:
             continue
 
@@ -1096,7 +1099,7 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
                 "qps": round(qps, 1),
                 "score": score,
                 "is_suspicious": qps > QUERY_VELOCITY_THRESHOLD,
-                **dns_observation_evidence(queries),
+                **dns_observation_evidence(timed_queries),
             }
         )
 
@@ -1124,12 +1127,12 @@ def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
 
     for row in df.to_dict(orient="records"):
         try:
-            # Handle different column naming conventions
-            if "ts" in row:
-                ts = float(row["ts"])
-                timed = math.isfinite(ts)
-            else:
+            # Handle different column naming conventions; unset or non-finite ts stays untimed.
+            parsed_ts = parse_zeek_timestamp(row.get("ts"))
+            if parsed_ts is None:
                 ts, timed = 0.0, False
+            else:
+                ts, timed = parsed_ts, True
             src = str(row.get("id.orig_h", row.get("id_orig_h", "")))
             dst = str(row.get("id.resp_h", row.get("id_resp_h", "")))
             query = str(row.get("query", ""))

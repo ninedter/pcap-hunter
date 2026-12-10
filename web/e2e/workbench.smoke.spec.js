@@ -236,6 +236,85 @@ test.describe("workbench smokes", () => {
     });
   });
 
+  test("the process connections map is readable at phone width", async ({ page }) => {
+    // The two-capture case from the previous test is the latest analysis; a new context starts at the default view.
+    const client = "map-client.pcapng";
+    await page.setViewportSize(PHONE);
+    await page.goto("/visualizations/process-connections");
+    await expect(page.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
+    const map = page.getByRole("region", { name: "Process connection map" });
+    await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
+    const transform = () => map.locator(".react-flow__viewport").evaluate((el) => el.style.transform);
+    const measure = () => map.evaluate((canvas, name) => {
+      const box = canvas.getBoundingClientRect();
+      const top = box.top + canvas.clientTop;
+      const left = box.left + canvas.clientLeft;
+      const inner = { top, left, bottom: top + canvas.clientHeight, right: left + canvas.clientWidth };
+      // Rendered size: the label's font size times the map's scale (its drawn height over its layout height).
+      const labels = [...canvas.querySelectorAll(".map-node-label")].map((label) =>
+        parseFloat(getComputedStyle(label).fontSize) * label.getBoundingClientRect().height / label.offsetHeight);
+      const nodes = [...canvas.querySelectorAll(".react-flow__node")].map((node) => node.getBoundingClientRect());
+      const inside = (rect) => rect.left >= inner.left - 0.5 && rect.right <= inner.right + 0.5
+        && rect.top >= inner.top - 0.5 && rect.bottom <= inner.bottom + 0.5;
+      return {
+        smallestLabel: Math.min(...labels),
+        firstInside: inside(canvas.querySelector(`.react-flow__node[aria-label="Machine ${name}"]`).getBoundingClientRect()),
+        allInside: nodes.every(inside),
+        topBand: Math.min(...nodes.map((rect) => rect.top)) - inner.top,
+        bottomBand: inner.bottom - Math.max(...nodes.map((rect) => rect.bottom)),
+        height: box.height,
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    }, client);
+
+    await test.step("The default view is readable, starts at the first machine and has no empty bands", async () => {
+      await expect.poll(async () => (await measure()).smallestLabel).toBeGreaterThanOrEqual(11);
+      const phone = await measure();
+      expect(phone.firstInside).toBe(true);
+      expect(phone.pageOverflow).toBeLessThanOrEqual(0);
+      // The fixture graph is two rows: padding plus the canvas's minimum height, centred.
+      expect(phone.height).toBeLessThan(560);
+      expect(Math.abs(phone.topBand - phone.bottomBand)).toBeLessThanOrEqual(2);
+      expect(Math.max(phone.topBand, phone.bottomBand)).toBeLessThanOrEqual(60);
+    });
+
+    await test.step("Both Fit view buttons return to that view after zooming in", async () => {
+      const start = await transform();
+      for (const fit of [
+        page.getByRole("button", { name: "Fit view", exact: true }),
+        map.getByRole("button", { name: "Fit View", exact: true }),
+      ]) {
+        await map.getByRole("button", { name: "Zoom In", exact: true }).click();
+        await expect.poll(transform).not.toBe(start);
+        await fit.click();
+        await expect.poll(transform).toBe(start);
+      }
+    });
+
+    await test.step("Expand all keeps the labels readable", async () => {
+      const summary = page.getByText(/^Showing \d+ nodes? and \d+ process links?$/);
+      const before = await summary.textContent();
+      await page.getByRole("button", { name: "Expand all" }).click();
+      await expect(summary).not.toHaveText(before);
+      await expect.poll(async () => (await measure()).smallestLabel).toBeGreaterThanOrEqual(11);
+      expect((await measure()).firstInside).toBe(true);
+    });
+
+    await test.step("Widening past the phone breakpoint refits the whole map in the 560 px canvas", async () => {
+      await page.setViewportSize(DESKTOP);
+      await expect.poll(async () => (await measure()).height).toBe(560);
+      await expect.poll(async () => (await measure()).allInside).toBe(true);
+    });
+
+    await test.step("A desktop load keeps the 560 px canvas and fits the whole map", async () => {
+      await page.reload();
+      await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
+      await expect(map).not.toHaveAttribute("style", /height/);
+      await expect.poll(async () => (await measure()).height).toBe(560);
+      await expect.poll(async () => (await measure()).allInside).toBe(true);
+    });
+  });
+
   test("deep link opens the sub-page directly", async ({ page }) => {
     await page.goto("/investigate/traffic?privacy=1");
     await expectSubPage(page, "Investigate", "Traffic");

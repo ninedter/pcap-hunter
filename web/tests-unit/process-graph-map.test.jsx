@@ -522,3 +522,85 @@ it("shows the full value of long labels", () => {
   expect(text.textContent.endsWith("…")).toBe(true);
   expect(screen.getByRole("button", { name: `Expand ${long}` })).toBeInTheDocument();
 });
+
+// Phone width: the app's 560 px breakpoint, with the map canvas as wide as on a 390 px phone.
+const PHONE_QUERY = "(max-width: 560px)";
+function phoneWidth(canvasWidth = 290) {
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: query === PHONE_QUERY,
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  }));
+  // React Flow measures its own box; every other element keeps the jsdom sizes from setup.js.
+  const offsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth").get;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function () {
+    return this.classList.contains("react-flow") ? canvasWidth : offsetWidth.call(this);
+  });
+}
+const NUMBER = "(-?[\\d.]+(?:e-?\\d+)?)";
+const viewportOf = () => {
+  const transform = map().querySelector(".react-flow__viewport").style.transform;
+  const match = new RegExp(`translate\\(${NUMBER}px,\\s*${NUMBER}px\\)\\s*scale\\(${NUMBER}\\)`).exec(transform);
+  return { transform, x: Number(match?.[1]), y: Number(match?.[2]), zoom: Number(match?.[3]) };
+};
+const nodeAt = (node) => {
+  const match = new RegExp(`translate\\(${NUMBER}px,\\s*${NUMBER}px\\)`).exec(node.style.transform);
+  return { x: Number(match?.[1]), y: Number(match?.[2]) };
+};
+// Node labels are 13 px; on a phone they must render at 11 px or more.
+const readable = (zoom) => 13 * zoom >= 11;
+
+it("fits a readable map on a phone-width canvas and refits to the same view", async () => {
+  phoneWidth(290);
+  const { user } = renderMap();
+  const canvas = map();
+  await waitFor(() => expect(readable(viewportOf().zoom)).toBe(true));
+  const view = viewportOf();
+
+  // The first machine starts at the left edge, whole, so the analyst pans from there.
+  const first = nodeAt(within(canvas).getByRole("group", { name: "Machine macbook.pcapng" }));
+  const left = view.x + first.x * view.zoom;
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left + 184 * view.zoom).toBeLessThanOrEqual(290);
+
+  // The canvas is as tall as the graph plus padding, with the graph in the middle: no empty bands.
+  const ys = [...canvas.querySelectorAll(".react-flow__node")].map((node) => nodeAt(node).y);
+  const top = view.y + Math.min(...ys) * view.zoom;
+  const bottom = view.y + (Math.max(...ys) + 40) * view.zoom;
+  const height = parseFloat(canvas.style.height);
+  expect(height).toBeLessThan(560);
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(top).toBeLessThanOrEqual(24);
+  expect(Math.abs(top - (height - bottom))).toBeLessThan(1);
+  // Its controls move to the right, away from the first machine.
+  expect(canvas.querySelector(".react-flow__controls")).toHaveClass("bottom", "right");
+
+  // Zooming in and then either Fit view button brings back the same readable view.
+  const zoomIn = within(canvas).getByRole("button", { name: "Zoom In" });
+  await user.click(zoomIn);
+  expect(viewportOf().transform).not.toBe(view.transform);
+  await user.click(screen.getByRole("button", { name: "Fit view", exact: true }));
+  await waitFor(() => expect(viewportOf().transform).toBe(view.transform));
+  await user.click(zoomIn);
+  expect(viewportOf().transform).not.toBe(view.transform);
+  await user.click(within(canvas).getByRole("button", { name: "Fit View", exact: true }));
+  await waitFor(() => expect(viewportOf().transform).toBe(view.transform));
+
+  // Expand all refits at the same readable size.
+  await user.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByText(/^Showing (\d+) nodes/).textContent).not.toBe("Showing 8 nodes and 3 process links");
+  await waitFor(() => expect(viewportOf().zoom).toBe(view.zoom));
+});
+
+it("keeps the desktop canvas and React Flow's own fit above phone width", () => {
+  renderMap();
+  const canvas = map();
+  expect(canvas.style.height).toBe("");
+  expect(canvas.querySelector(".react-flow__controls")).toHaveClass("bottom", "left");
+  expect(canvas.querySelector(".react-flow__controls-fitview")).toHaveAccessibleName("Fit View");
+});

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { getSection, parseRoute, splitTarget } from "../src/routes.js";
+import { LEGACY_DASHBOARD_HASHES, getSection, parseRoute, splitTarget } from "../src/routes.js";
 import * as trafficViews from "../src/trafficViews.js";
 
 const { getTrafficViewTool, trafficViewTools } = trafficViews;
@@ -34,4 +34,21 @@ test("each visualization tool's old dashboard anchor redirects to the page the t
     assert.equal(parseRoute("/dashboard", "", `#${tool.target}`).redirect, `/${tool.route}`, tool.target);
   }
   assert.equal("getDashboardViewForTarget" in trafficViews, false);
+});
+
+test("traffic tools and the legacy dashboard anchors cannot drift apart", () => {
+  // Each tool's old /dashboard#<target> link lands where the tool now goes.
+  for (const tool of trafficViewTools) {
+    const route = parseRoute("/dashboard", "", `#${tool.target}`);
+    if (tool.route === "dashboard") assert.deepEqual(route, { section: "dashboard", subPage: null, redirect: null }, tool.target);
+    else assert.equal(route.redirect, `/${tool.route}`, tool.target);
+  }
+  // Every legacy anchor but the old deep-dive block's is a tool, and maps to that tool's page.
+  const anchors = Object.keys(LEGACY_DASHBOARD_HASHES).filter((hash) => hash !== "dashboard-deep-dives");
+  assert.equal(anchors.length, 7);
+  for (const hash of anchors) {
+    const tool = getTrafficViewTool(hash);
+    assert.ok(tool, hash);
+    assert.equal(`visualizations/${LEGACY_DASHBOARD_HASHES[hash]}`, tool.route, hash);
+  }
 });

@@ -75,7 +75,7 @@ export const SECTIONS = [
 const DEFAULT_SECTION = "analyze";
 
 /** Legacy `/dashboard#hash` anchors that moved to a visualization page. */
-const LEGACY_DASHBOARD_HASHES = {
+export const LEGACY_DASHBOARD_HASHES = {
   "sankey-flow": "sankey-flow",
   "network-graph": "network-graph",
   "process-connections": "process-connections",

@@ -5,7 +5,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js";
-import { processInfoSupport } from "./process-capability.js";
 import { SECTIONS } from "../src/routes.js";
 import { trafficViewTools } from "../src/trafficViews.js";
 import {
@@ -172,8 +171,7 @@ test.describe("workbench smokes", () => {
     expect(failures, failures.join("\n")).toEqual([]);
   });
 
-  // Later smokes use this two-capture case, so its upload runs even where process info is unavailable.
-  test("two endpoint captures analyze into one case", async ({ page }) => {
+  test("the process connections map reorders levels and filters matching socket pairs", async ({ page }) => {
     const client = "map-client.pcapng";
     const server = "map-server.pcapng";
     await test.step("Analyze two endpoint captures in one case", async () => {
@@ -197,13 +195,7 @@ test.describe("workbench smokes", () => {
         throw new Error(`Two-capture analysis did not complete:\n${details.join("\n")}`);
       }
     });
-  });
 
-  test("the process connections map reorders levels and filters matching socket pairs", async ({ page }) => {
-    const { supported, reason } = processInfoSupport();
-    test.skip(!supported, reason);
-    const client = "map-client.pcapng";
-    const server = "map-server.pcapng";
     // Process connections moved from the Dashboard's deep-dive tabs to its own Visualizations page.
     await page.goto("/visualizations/process-connections");
     await expect(page.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
@@ -242,10 +234,7 @@ test.describe("workbench smokes", () => {
       expect(violations.filter(({ impact }) => impact === "serious" || impact === "critical")).toEqual([]);
       await expectNoSeriousAxeViolations(page, "visualizations");
     });
-  });
 
-  // Split from the process map smoke: these pages need the two-capture case, not process info.
-  test("traffic profiling pages, Investigate traffic, case IOCs and runtime logs have no serious accessibility violations", async ({ page }) => {
     await test.step("Traffic profiling pages, Investigate traffic, and case IOCs have no serious accessibility violations", async () => {
       const failures = [];
       // The old "Traffic profiling" tab is now three Visualizations pages.
@@ -304,9 +293,7 @@ test.describe("workbench smokes", () => {
   });
 
   test("the process connections map is readable at phone width", async ({ page }) => {
-    const { supported, reason } = processInfoSupport();
-    test.skip(!supported, reason);
-    // The two-capture case from the upload smoke is the latest analysis; a new context starts at the default view.
+    // The two-capture case from the previous test is the latest analysis; a new context starts at the default view.
     const client = "map-client.pcapng";
     const server = "map-server.pcapng";
     await page.setViewportSize(PHONE);
@@ -1995,15 +1982,9 @@ const REPORT_DOCUMENT = /\/api\/ui\/cases\/[^/?#]+\/report\.html\?analysis_id=[^
 /** Pages that show more than their busy markers reveal: wait for their content before a scan. */
 const PAGE_READY = {
   // The comparison shows "Matching captured packets…" without aria-busy until it returns, so wait
-  // for the seeded two-capture case's map and one of its socket-pair controls. Without process info
-  // (see process-capability.js) the comparison finds no socket pairs, so wait for its counts instead.
+  // for the seeded two-capture case's map and one of its socket-pair controls.
   "/visualizations/process-connections": async (page) => {
     const main = page.getByRole("main");
-    if (!processInfoSupport().supported) {
-      await expect(main.getByText("with both PIDs in captures")).toBeVisible({ timeout: 30_000 });
-      await expect(main.getByText("Matching captured packets…")).toHaveCount(0);
-      return;
-    }
     await expect(main.getByRole("region", { name: "Process connection map" })).toBeVisible({ timeout: 30_000 });
     await expect(main.getByLabel("Matching socket pairs").getByRole("button")
       .filter({ hasText: "192.0.2.1:42000 ↔ 192.0.2.2:43000" })).toBeVisible();

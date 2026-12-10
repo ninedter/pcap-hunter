@@ -7,6 +7,10 @@ compares it with the fixture. The web test renders the same rows with the real R
 compares the checklist. So a backend change that alters a row, or a UI change that alters a checklist,
 fails one of the two.
 
+The worker's exact moments are covered: a stage whose completion was just published with nothing saved
+yet, inside a provider call, after the save, inside the AI report, failed, completed, a reclaimed attempt,
+and rows written before attempts recorded their own stage outcomes.
+
 Set ``UPDATE_RUN_QUEUE_STATES=1`` to rewrite the ``job`` rows after an intended backend change; the
 ``checklist`` lists are written by hand.
 """
@@ -17,7 +21,7 @@ import gzip
 import json
 import os
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -245,6 +249,16 @@ def _runtime_skip(table: _Table) -> None:
         at={"yara-published": "runtime-skip/running-before-save", "saved": "runtime-skip/running-saved"},
     )
     assert table.record("runtime-skip/completed", "job-runtime")["status"] == "done"
+    # The same scan with a provider configured: polled from inside the provider call, before anything is saved.
+    with_provider = options | {"egress_policy": "intel-only", "osint_enabled": True}
+    table.create("job-runtime-provider", with_provider)
+    table.run(
+        "job-runtime-provider",
+        with_provider,
+        keys={"VT": "synthetic-key"},
+        at={"provider-call": "runtime-skip/running-provider-call"},
+        stop=RuntimeError("The AI report stage stopped"),
+    )
     table.create("job-runtime-failed", options)
     table.run(
         "job-runtime-failed",
@@ -253,6 +267,16 @@ def _runtime_skip(table: _Table) -> None:
         stop=RuntimeError("The AI report stage stopped"),
     )
     assert table.record("runtime-skip/failed", "job-runtime-failed")["status"] == "failed"
+
+
+def _deadline(table: _Table) -> None:
+    """The job's time ran out before the scan: the scan, the enrichment and the AI report are all skipped for it."""
+    options = {"egress_policy": "intel-only", "osint_enabled": True, "do_yara": True, "llm_enabled": True}
+    table.create("job-deadline", options)
+    with table.monkeypatch.context() as patched:
+        patched.setattr(worker.C, "JOB_DEADLINE_SECONDS", 0)
+        table.run("job-deadline", options, keys={"VT": "synthetic-key"}, at={"saved": "deadline/running-saved"})
+    assert table.record("deadline/completed", "job-deadline")["status"] == "done"
 
 
 def _reclaimed(table: _Table) -> None:
@@ -284,10 +308,10 @@ def _reclaimed(table: _Table) -> None:
 
 
 def _stored_before_upgrade(table: _Table, job_ids) -> None:
-    """Leave the rows as a version without ``attempt_started_at`` wrote them."""
+    """Leave the rows as a version without the attempt's stage outcome record wrote them."""
     with table.repo._get_conn() as conn:
         for job_id in job_ids:
-            conn.execute("UPDATE jobs SET attempt_started_at=NULL WHERE id=?", (job_id,))
+            conn.execute("UPDATE jobs SET stage_outcomes=NULL WHERE id=?", (job_id,))
 
 
 def _legacy_retries(table: _Table) -> None:
@@ -324,17 +348,52 @@ def _legacy_retries(table: _Table) -> None:
         for job_id, raw in stored.items():
             conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (raw, job_id))
     _stored_before_upgrade(table, stored)
+    # The round-4 review's case: the deadline analysis is saved again, moments after its retry, with
+    # llm_not_configured. Which save the retry copied is then unclear.
+    saved = fixture["analyses"]["analysis-deadline"]
+    table.repo.save_analysis(
+        Analysis(
+            id="analysis-deadline",
+            case_id=case_id,
+            pcap_path="/data/capture.pcap",
+            report=saved["report"],
+            session_artifacts={
+                "pipeline_stages": saved["stages"],
+                "pipeline_warnings": [*saved["warnings"], "llm_not_configured"],
+            },
+        )
+    )
     for job_id in stored:
         table.record("legacy-retry/" + job_id.removeprefix("job-retry-"), job_id)
 
 
 def _failed_before_upgrade(table: _Table) -> None:
-    """A job that failed before attempts recorded an absolute start: its naive start names no instant."""
+    """Jobs that failed before attempts recorded their own stage outcomes.
+
+    The first ran once, saved one analysis that records the skipped scan, then failed in the AI report stage
+    (the round-4 review's case). The second failed without saving anything: only the counter is left.
+    """
     options = {"egress_policy": "offline", "osint_enabled": False, "do_yara": True, "llm_enabled": True}
     table.create("job-old-failed", options)
     table.run("job-old-failed", options, stop=RuntimeError("The AI report stage stopped"))
     _stored_before_upgrade(table, ["job-old-failed"])
+    with table.repo._get_conn() as conn:
+        assert conn.execute("SELECT count(*) FROM evidence_snapshots WHERE case_id='case-ui'").fetchone()[0] >= 1
     row = table.record("before-upgrade/failed", "job-old-failed")
+    assert row["status"] == "failed"
+    # The saved analysis is the only record: the scan it records as skipped is never read as run.
+    assert "yara_scan_skipped" in row["stages"] and "yara_scan" not in row["stages"]
+    assert row["skip_reasons"]["yara_scan"] == "nothing_to_scan"
+
+    table.repo.create_case(Case(id="case-unsaved", title="unsaved.pcap"))
+    table.repo.create_job(
+        Job(id="job-old-unsaved", case_id="case-unsaved", pcap_path=str(table.pcap), options_json=json.dumps(options))
+    )
+    assert table.repo.update_job_status("job-old-unsaved", JobStatus.RUNNING)
+    table.repo.update_job_progress("job-old-unsaved", "HTTP carving (tshark)", 7, 10, 100, "Carved 0 files")
+    assert table.repo.fail_job_if_active("job-old-unsaved", "pipeline_error", "The worker stopped")
+    _stored_before_upgrade(table, ["job-old-unsaved"])
+    row = table.record("before-upgrade/failed-unsaved", "job-old-unsaved")
     assert (row["status"], row["stages"]) == ("failed", None)
 
 
@@ -345,6 +404,7 @@ def test_every_run_queue_state_reads_the_same_in_any_time_zone_and_matches_the_s
     table = _Table(monkeypatch, tmp_path, set_zone, writer_zone)
     _settings_skip(table)
     _runtime_skip(table)
+    _deadline(table)
     _reclaimed(table)
     _legacy_retries(table)
     _failed_before_upgrade(table)
@@ -365,36 +425,61 @@ def test_every_run_queue_state_reads_the_same_in_any_time_zone_and_matches_the_s
 
     # The reviews' cases, by what the row must say.
     rows = table.states
-    saved = rows["runtime-skip/running-saved"]
-    # The scan is complete and the worker still names it: the row carries its recorded outcome.
-    assert (saved["status"], saved["stage"], saved["stage_progress"]) == ("running", "YARA Scanning", 100)
-    assert saved["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
-    assert saved["skip_reasons"] == {"yara_scan": "nothing_to_scan", "osint": "offline"}
-    for state in ("runtime-skip/running-report", "runtime-skip/failed"):
-        assert (rows[state]["stages"], rows[state]["skip_reasons"]) == (saved["stages"], saved["skip_reasons"]), state
+    recorded = [*_DETECTOR_STAGES, "yara_scan_skipped", "osint_skipped"]
+    # The worker published the scan's completion and nothing is saved yet: the same write recorded its skip.
+    before_save = rows["runtime-skip/running-before-save"]
+    assert (before_save["status"], before_save["stage"], before_save["stage_progress"]) == (
+        "running",
+        "YARA Scanning",
+        100,
+    )
+    assert before_save["stage_message"] == "Skipped — no carved files"
+    assert before_save["stages"] == recorded
+    assert before_save["skip_reasons"] == {"yara_scan": "nothing_to_scan", "osint": "offline"}
+    for state in ("runtime-skip/running-saved", "runtime-skip/running-report", "runtime-skip/failed"):
+        assert (rows[state]["stages"], rows[state]["skip_reasons"]) == (recorded, before_save["skip_reasons"]), state
+    # Inside the provider call that follows the scan, the scan's skip is still recorded and nothing says
+    # how the enrichment went.
+    provider = rows["runtime-skip/running-provider-call"]
+    assert (provider["status"], provider["stage"]) == ("running", "OSINT enrichment")
+    assert provider["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    assert provider["skip_reasons"] == {"yara_scan": "nothing_to_scan"}
+    # A skip the worker recorded for the deadline keeps that reason while running and once the job is done.
+    assert rows["deadline/running-saved"]["skip_reasons"] == {"yara_scan": "deadline", "osint": "deadline"}
+    assert rows["deadline/completed"]["skip_reasons"] == {
+        "yara_scan": "deadline",
+        "osint": "deadline",
+        "llm": "deadline",
+    }
+    for state in ("deadline/running-saved", "deadline/completed"):
+        assert "yara_scan_skipped" in rows[state]["stages"], state
     # Inside the second attempt's provider call, nothing of the expired attempt carries over.
+    assert rows["reclaimed/first-attempt-saved"]["skip_reasons"]["osint"] == "not_configured"
     inside = rows["reclaimed/second-attempt-provider-call"]
-    assert (inside["status"], inside["stage"], inside["stages"]) == ("running", "OSINT enrichment", None)
+    assert (inside["status"], inside["stage"]) == ("running", "OSINT enrichment")
+    assert inside["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
     assert inside["skip_reasons"] == {"yara_scan": "disabled", "llm": "disabled"}
     assert rows["reclaimed/second-attempt-saved"]["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped", "osint"]
     assert rows["legacy-retry/generated"]["skip_reasons"] == rows["legacy-retry/generated-gzip"]["skip_reasons"] == {}
     assert rows["legacy-retry/missing-key"]["skip_reasons"] == {"llm": "not_configured"}
     assert rows["legacy-retry/failed"]["skip_reasons"] == {"llm": "failed"}
+    # The old retry whose copied save is unclear: its recorded deadline is never turned into "nothing to scan",
+    # and the AI report has no reason.
+    unclear = rows["legacy-retry/deadline-missing-key"]
+    assert "yara_scan_skipped" in unclear["stages"]
+    assert "yara_scan" not in unclear["skip_reasons"] and "llm" not in unclear["skip_reasons"]
 
 
-@pytest.mark.parametrize("writer_zone", ZONES)
-def test_an_attempt_start_is_stored_as_an_instant_whatever_the_writer_time_zone(tmp_path, set_zone, writer_zone):
-    set_zone(writer_zone)
+def _outcomes(repo, job_id):
+    with repo._get_conn() as conn:
+        value = conn.execute("SELECT stage_outcomes FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+    return None if value is None else json.loads(value)
+
+
+def test_every_way_a_job_starts_gives_its_attempt_an_empty_stage_outcome_record(tmp_path):
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="case-ui", title="capture.pcap"))
-    before = datetime.now(UTC)
-
-    def attempt_start(job_id):
-        with repo._get_conn() as conn:
-            value = conn.execute("SELECT attempt_started_at FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
-        return None if value is None else datetime.fromisoformat(value)
-
-    # Every way a job starts: a lease claim, the legacy pool's start, a status update and a relayed progress event.
+    # A lease claim, the legacy pool's start and a status update.
     starts = {
         "leased": lambda job_id: jobs_service.claim_job(repo, job_id, expected_owner=None),
         "pooled": lambda job_id: repo.start_job_if_queued(job_id),
@@ -402,9 +487,97 @@ def test_an_attempt_start_is_stored_as_an_instant_whatever_the_writer_time_zone(
     }
     for job_id, start in starts.items():
         repo.create_job(Job(id=job_id, case_id="case-ui", pcap_path="/data/capture.pcap"))
-        assert attempt_start(job_id) is None  # A queued job has no attempt yet.
+        assert _outcomes(repo, job_id) is None  # A queued job has no attempt yet.
         assert start(job_id)
-        started = attempt_start(job_id)
-        assert started.utcoffset() == timedelta(0)
-        assert before <= started <= datetime.now(UTC)
+        assert _outcomes(repo, job_id) == {}
         assert repo.get_job(job_id).status == JobStatus.RUNNING
+    # A repeated status update keeps what the running attempt recorded.
+    repo.complete_job_stage("status", "YARA Scanning", "Skipped by run settings", outcomes={"yara_scan": "disabled"})
+    assert repo.update_job_status("status", JobStatus.RUNNING)
+    assert _outcomes(repo, "status") == {"yara_scan": "disabled"}
+
+
+def test_a_reclaim_empties_the_record_and_the_expired_attempt_can_no_longer_write_to_it(tmp_path):
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-ui", title="capture.pcap"))
+    repo.create_job(Job(id="job-leased", case_id="case-ui", pcap_path="/data/capture.pcap"))
+    first = jobs_service.claim_job(repo, "job-leased", expected_owner=None)
+    expired = CaseRepository(str(repo._db_path), job_lease=first)
+    expired.complete_job_stage("job-leased", "OSINT enrichment", None, outcomes={"osint": "not_configured"})
+    expired.record_job_stage_outcomes("job-leased", {"carve": "done"})
+    assert _outcomes(repo, "job-leased") == {"osint": "not_configured", "carve": "done"}
+    assert repo.job_stage_outcomes(["job-leased"]) == {"job-leased": {"osint": "not_configured", "carve": "done"}}
+
+    with repo._get_conn() as conn:
+        conn.execute(
+            "UPDATE jobs SET heartbeat_at=? WHERE id=?",
+            ((datetime.now() - timedelta(hours=1)).isoformat(), "job-leased"),
+        )
+    second = jobs_service.claim_job(repo, "job-leased", expected_owner=first.token)
+    assert second is not None
+    assert _outcomes(repo, "job-leased") == {}
+    # The expired attempt's late writes are fenced by its lease, like its progress.
+    expired.complete_job_stage("job-leased", "YARA Scanning", None, outcomes={"yara_scan": "nothing_to_scan"})
+    expired.record_job_stage_outcomes("job-leased", {"osint": "failed"})
+    assert _outcomes(repo, "job-leased") == {}
+    current = CaseRepository(str(repo._db_path), job_lease=second)
+    current.complete_job_stage("job-leased", "OSINT enrichment", None, outcomes={"osint": "done"})
+    assert _outcomes(repo, "job-leased") == {"osint": "done"}
+    # Only the fixed outcome codes are stored.
+    with pytest.raises(ValueError):
+        current.record_job_stage_outcomes("job-leased", {"osint": "/data/private/path"})
+    assert _outcomes(repo, "job-leased") == {"osint": "done"}
+
+
+def test_the_stored_skip_reason_codes_are_the_ones_the_jobs_contract_can_send():
+    from typing import get_args
+
+    from app.contracts.ui import UiStageSkipReason
+    from app.database.job_store import STAGE_SKIP_REASONS
+
+    assert set(get_args(UiStageSkipReason)) == STAGE_SKIP_REASONS
+
+
+def test_pipeline_stage_outcomes_come_from_the_returned_result_and_the_run_options():
+    result = PipelineResult(
+        case_id="case-ui",
+        stages_run=["pcap_count", "pyshark_pass", "carve"],
+        warnings=[runner_mod.WARNING_BEACON_FAILED, "job_deadline"],
+    )
+    # Zeek is off, which also turns DNS and TLS analysis off; ranking failed; the rest ran.
+    assert worker._pipeline_stage_outcomes(result, {"do_zeek": False}) == {
+        "pcap_count": "done",
+        "pyshark_pass": "done",
+        "zeek": "disabled",
+        "dns_analysis": "disabled",
+        "tls_certs": "disabled",
+        "beacon": "failed",
+        "carve": "done",
+    }
+    # Carving that never started for the deadline, and stages that did not run for a cause the pipeline does not name.
+    stopped = PipelineResult(case_id="case-ui", stages_run=["pcap_count"], warnings=["job_deadline"])
+    assert worker._pipeline_stage_outcomes(stopped, {}) == {
+        "pcap_count": "done",
+        "pyshark_pass": "skipped",
+        "zeek": "skipped",
+        "dns_analysis": "skipped",
+        "tls_certs": "skipped",
+        "beacon": "skipped",
+        "carve": "deadline",
+    }
+
+
+def test_the_isolated_capture_jobs_scan_outcome_is_read_from_its_result():
+    def outcome(stages, *, warnings=(), carved=(), **opts):
+        result = PipelineResult(case_id="case-ui", stages_run=list(stages), warnings=list(warnings))
+        result.carved_items = list(carved)
+        return worker._container_yara_outcome(result, opts)
+
+    carved = [{"path": "/carved/a.bin"}]
+    assert outcome(["carve", "yara_scan"], carved=carved) == "done"
+    assert outcome(["carve"], warnings=[worker.WARNING_YARA_FAILED], carved=carved) == "failed"
+    assert outcome(["carve", "yara_scan_skipped"], carved=carved, do_yara=False) == "disabled"
+    assert outcome(["carve", "yara_scan_skipped"]) == "nothing_to_scan"
+    # The scan is on and there are files: the isolated job skips it only for an expired deadline.
+    assert outcome(["carve", "yara_scan_skipped"], carved=carved) == "deadline"
+    assert outcome(["carve"], carved=carved) == "skipped"

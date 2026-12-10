@@ -200,11 +200,13 @@ test("a running or failed job shows the skips its run settings prove instead of 
 
 // What the worker saved before the AI report stage: YARA was reached with nothing carved, the
 // deadline stopped OSINT, and the record holds no Beaconing result. None of these has a reason.
-const SAVED_BEFORE_REPORT = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "carve", "yara_scan_skipped"];
+// What the jobs endpoint sends for an unfinished or stopped job: the attempt's own record, with an entry for
+// every stage it completed. A stage that did not run is listed as `<key>_skipped`.
+const RECORDED_BEFORE_REPORT = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon_skipped", "carve", "yara_scan_skipped", "osint_skipped"];
 
-test("a running or failed job ticks only the passed stages its saved analysis records", () => {
+test("a running or failed job ticks only the stages its attempt recorded as run", () => {
   for (const status of ["running", "failed", "cancelled"]) {
-    const byLabel = stateByLabel({ status, stage: "LLM report", completed_stages: 8, total_stages: 10, stage_progress: 5, stages: SAVED_BEFORE_REPORT, skip_reasons: {} });
+    const byLabel = stateByLabel({ status, stage: "LLM report", completed_stages: 8, total_stages: 10, stage_progress: 5, stages: RECORDED_BEFORE_REPORT, skip_reasons: {} });
     assert.equal(byLabel["HTTP carving"].state, "done", status);
     assert.equal(byLabel["YARA scanning"].state, "skipped", status);
     assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
@@ -214,16 +216,43 @@ test("a running or failed job ticks only the passed stages its saved analysis re
   }
 });
 
-test("a record saved before the AI report leaves that stage and unpassed stages to the progress checklist", () => {
-  // The job failed after the counter passed the AI report: the saved record cannot say how it went.
-  const late = stateByLabel({ status: "failed", stage: "LLM report", completed_stages: 10, total_stages: 10, stages: SAVED_BEFORE_REPORT, skip_reasons: {} });
+test("a recorded outcome decides its stage whatever the counter says, and only an unrecorded stage uses the counter", () => {
+  // The job failed after the counter passed the AI report: nothing recorded says how it went, so the counter stands.
+  const late = stateByLabel({ status: "failed", stage: "LLM report", completed_stages: 10, total_stages: 10, stages: RECORDED_BEFORE_REPORT, skip_reasons: {} });
   assert.equal(late["LLM report"].state, "done");
   assert.equal(late["YARA scanning"].state, "skipped");
-  // A retried attempt that has not passed a stage again does not take that stage from an earlier attempt's record.
-  const early = stateByLabel({ status: "running", stage: "Zeek processing", completed_stages: 2, total_stages: 10, stages: SAVED_BEFORE_REPORT, skip_reasons: {} });
-  assert.equal(early["Packet parsing"].state, "done");
-  assert.equal(early["Zeek processing"].state, "active");
-  assert.equal(early["YARA scanning"].state, "pending");
+  // The counter misses stages that publish nothing, so it lags: a recorded skip or run still shows.
+  const lagging = stateByLabel({ status: "running", stage: "LLM report", completed_stages: 5, total_stages: 10, stage_progress: 5, stages: RECORDED_BEFORE_REPORT, skip_reasons: {} });
+  assert.equal(lagging["HTTP carving"].state, "done");
+  assert.equal(lagging["YARA scanning"].state, "skipped");
+  // Only the scan was recorded: the stages before it have no entry and keep the counter's tick, never "skipped".
+  const partial = stateByLabel({ status: "running", stage: "YARA Scanning", stage_message: "Skipped — no carved files", completed_stages: 8, total_stages: 10, stage_progress: 100, stages: ["yara_scan_skipped"], skip_reasons: { yara_scan: "nothing_to_scan" } });
+  assert.equal(partial["HTTP carving"].name, "HTTP carving, done");
+  assert.equal(partial["YARA scanning"].name, "YARA scanning, skipped: nothing to scan");
+  assert.equal(partial["OSINT enrichment"].state, "pending");
+  // A new attempt starts with an empty record: nothing of an earlier attempt is shown.
+  const fresh = stateByLabel({ status: "running", stage: "Zeek processing", completed_stages: 2, total_stages: 10, stage_progress: 40, stages: null, skip_reasons: {} });
+  assert.equal(fresh["Packet parsing"].state, "done");
+  assert.equal(fresh["Zeek processing"].state, "active");
+  assert.equal(fresh["YARA scanning"].state, "pending");
+});
+
+test("with only the counter to go on, a stage whose skip the worker published is never ticked", () => {
+  // The row the round-4 jobs endpoint sent right after the scan completed with nothing to scan: no record and
+  // no reason, eight completed steps, 100% stage progress and the worker's own "Skipped" message.
+  const published = { status: "running", stage: "YARA Scanning", stage_message: "Skipped — no carved files", completed_stages: 8, total_stages: 10, stage_progress: 100, stages: null, skip_reasons: { osint: "offline" } };
+  const byLabel = stateByLabel(published);
+  assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
+  assert.equal(byLabel["HTTP carving"].state, "done");
+  for (const status of ["failed", "cancelled"]) {
+    assert.equal(stateByLabel({ ...published, status })["YARA scanning"].state, "skipped", status);
+  }
+  // The deadline's message is a published skip too.
+  assert.equal(stateByLabel({ ...published, stage_message: "Skipped: job deadline reached" })["YARA scanning"].state, "skipped");
+  // A completed stage whose message reports work keeps the counter's tick, as before.
+  assert.equal(stateByLabel({ ...published, stage_message: "YARA scan complete" })["YARA scanning"].state, "done");
+  // The message belongs to the stage the worker names: no other stage is affected.
+  assert.equal(stateByLabel({ ...published, stage: "LLM report", stage_progress: 5 })["YARA scanning"].state, "done");
 });
 
 test("a finished job without recorded stages still shows the skips its settings prove", () => {

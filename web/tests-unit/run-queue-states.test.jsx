@@ -13,17 +13,20 @@ import { renderScreen } from "./render.jsx";
 const STATES = JSON.parse(readFileSync(resolve(__dirname, "../../tests/fixtures/run_queue_states.json"), "utf8"));
 
 // Every combination the reviews used: a settings skip and a runtime skip (running, failed, completed),
-// a reclaimed attempt, old report retries, and a job from before attempts stored an absolute start.
+// a deadline, a reclaimed attempt, old report retries, and jobs from before attempts recorded their own stage outcomes.
 const REQUIRED = [
   "settings-skip/running-yara-published",
   "settings-skip/running-saved",
   "settings-skip/failed",
   "settings-skip/completed",
   "runtime-skip/running-before-save",
+  "runtime-skip/running-provider-call",
   "runtime-skip/running-saved",
   "runtime-skip/running-report",
   "runtime-skip/failed",
   "runtime-skip/completed",
+  "deadline/running-saved",
+  "deadline/completed",
   "reclaimed/first-attempt-saved",
   "reclaimed/second-attempt-provider-call",
   "reclaimed/second-attempt-saved",
@@ -32,7 +35,9 @@ const REQUIRED = [
   "legacy-retry/generated-gzip",
   "legacy-retry/missing-key",
   "legacy-retry/failed",
+  "legacy-retry/deadline-missing-key",
   "before-upgrade/failed",
+  "before-upgrade/failed-unsaved",
 ];
 
 const STATE_CLASS = { done: "done", "in progress": "active", skipped: "skipped" };

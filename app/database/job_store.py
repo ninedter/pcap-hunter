@@ -72,11 +72,6 @@ _NAIVE_EARLIEST = timedelta(hours=-14)
 _NAIVE_LATEST = timedelta(hours=12)
 
 
-def _attempt_now() -> str:
-    """The current instant for ``jobs.attempt_started_at``: UTC with its offset, like evidence snapshot times."""
-    return datetime.now(UTC).isoformat()
-
-
 def _instant_bounds(value: Any) -> tuple[datetime, datetime] | None:
     """The earliest and latest instant a stored time can mean, or None when unreadable.
 
@@ -100,6 +95,40 @@ def _instant(value: Any) -> datetime | None:
     """A time stored with its UTC offset as an aware instant; None for a naive or unreadable one."""
     bounds = _instant_bounds(value)
     return bounds[0] if bounds is not None and bounds[0] == bounds[1] else None
+
+
+# How one stage of the current attempt ended, as the worker records it in ``jobs.stage_outcomes``:
+# it ran to completion, it did not run for a reason the worker names, or it did not run and the
+# worker has no fixed reason for it.
+STAGE_DONE = "done"
+STAGE_SKIPPED = "skipped"
+STAGE_SKIP_REASONS = frozenset(
+    {
+        "disabled",
+        "offline",
+        "egress_policy",
+        "not_configured",
+        "settings_unavailable",
+        "failed",
+        "deadline",
+        "nothing_to_scan",
+    }
+)
+_STAGE_OUTCOMES = STAGE_SKIP_REASONS | {STAGE_DONE, STAGE_SKIPPED}
+
+
+def _outcomes_json(outcomes: dict[str, str]) -> str:
+    """The JSON patch for ``jobs.stage_outcomes``; rejects anything but a fixed outcome code."""
+    for stage, outcome in outcomes.items():
+        if not isinstance(stage, str) or not stage or outcome not in _STAGE_OUTCOMES:
+            raise ValueError(f"Unknown stage outcome: {stage!r}={outcome!r}")
+    return json.dumps(outcomes)
+
+
+# Merges newly recorded outcomes into the attempt's record inside the same UPDATE as its progress.
+_MERGE_OUTCOMES_SQL = (
+    "stage_outcomes=json_patch(CASE WHEN json_valid(stage_outcomes) THEN stage_outcomes ELSE '{}' END, ?)"
+)
 
 
 def _flag(value: Any) -> bool | None:
@@ -467,29 +496,79 @@ class JobStore:
                 candidates[job_id].extend(during.get(job_id, []))
         return candidates
 
-    def run_stage_records(self, runs: dict[str, str]) -> dict[str, dict[str, Any]]:
-        """Stage keys, warnings and egress policy that the current attempt of unfinished or stopped jobs saved so far.
+    def job_stage_outcomes(self, job_ids: list[str]) -> dict[str, dict[str, str]]:
+        """How each stage of a job's current attempt ended, as its worker recorded it.
 
-        A worker saves its analysis, with the stages run so far, before the AI
-        report stage, so a running job, or one that failed or was cancelled
-        later, already has a record. Each evidence snapshot keeps the run's
-        ingest receipt, whose ``run_id`` is the job ID. Only a snapshot saved
-        since the job's current attempt started counts: claiming or reclaiming a
-        lease sets ``attempt_started_at``, so an expired attempt's save does not
-        stand for the attempt that replaced it. Both that time and the
-        snapshot's are stored in UTC with their offset, so the comparison does
-        not depend on the reader's time zone. A job started before
-        ``attempt_started_at`` existed has only a naive local start, which names
-        no instant: its attempt cannot be told from an earlier one, so it has no
-        record. The latest snapshot of the current attempt wins. Its manifest is
-        plain JSON, so SQLite extracts the fields.
+        The worker writes a stage's outcome in the same statement that publishes
+        the stage's completion, and a claim or reclaim empties the record, so it
+        only ever describes the attempt that holds the job. Nothing is matched
+        against saved analyses or their times.
+
+        Returns:
+            ``{job_id: {stage_key: "done" | "skipped" | reason code}}`` for every job that
+            has a record, which may be empty. A job without one (a row written before the
+            record existed, or one no attempt has started) is left out.
+        """
+        records: dict[str, dict[str, str]] = {}
+        ids = list(dict.fromkeys(job_ids))
+        conn = self._get_conn()
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                rows = conn.execute(
+                    "SELECT id, stage_outcomes FROM jobs WHERE stage_outcomes IS NOT NULL "
+                    f"AND id IN ({', '.join('?' for _ in chunk)})",  # noqa: S608 - placeholders only
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    try:
+                        stored = json.loads(row["stage_outcomes"])
+                    except (TypeError, ValueError):
+                        stored = None
+                    stored = stored if isinstance(stored, dict) else {}
+                    records[row["id"]] = {
+                        stage: outcome
+                        for stage, outcome in stored.items()
+                        if isinstance(outcome, str) and outcome in _STAGE_OUTCOMES
+                    }
+        finally:
+            conn.close()
+        return records
+
+    def record_job_stage_outcomes(self, job_id: str, outcomes: dict[str, str]) -> None:
+        """Record how stages ended when no progress is published with them; the attempt's lease guards the write."""
+        if not outcomes:
+            return
+        guard, lease_params = self._job_write_guard(job_id)
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                f"UPDATE jobs SET {_MERGE_OUTCOMES_SQL}, heartbeat_at=? "  # noqa: S608 - fixed clauses
+                "WHERE id=? AND status IN ('queued','running')" + guard,
+                (_outcomes_json(outcomes), datetime.now().isoformat(), job_id, *lease_params),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def stopped_run_stage_records(self, runs: dict[str, str]) -> dict[str, dict[str, Any]]:
+        """The saved stage record of failed or cancelled jobs that have no attempt record of their own.
+
+        Only for a row written before ``jobs.stage_outcomes`` existed. Such a
+        job's worker saved its analysis, with the stages run so far, before the
+        AI report stage, and each evidence snapshot keeps the run's ingest
+        receipt, whose ``run_id`` is the job ID. The run's latest snapshot is
+        the record its analysis holds, the one the Dashboard counts. Which
+        attempt saved it is not recorded and is not guessed from times: the job
+        has stopped, so no attempt is running against it. The manifest is plain
+        JSON, so SQLite extracts the fields.
 
         Args:
             runs: ``{job_id: case_id}`` of the jobs to look up.
 
         Returns:
             ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``,
-            only for jobs whose current attempt saved a record.
+            only for jobs whose run saved a record.
         """
         records: dict[str, dict[str, Any]] = {}
         job_ids = sorted(runs)
@@ -498,22 +577,21 @@ class JobStore:
             for start in range(0, len(job_ids), 400):
                 chunk = job_ids[start : start + 400]
                 rows = conn.execute(
-                    "SELECT j.id AS run_id, s.case_id, j.attempt_started_at, s.created_at, "
+                    "SELECT j.id AS run_id, s.case_id, "
                     "json_array(json_extract(s.manifest, '$.coverage.pipeline_stages'), "
                     "json_extract(s.manifest, '$.warnings'), json_extract(s.manifest, '$.provenance.egress.policy')) "
                     "AS fields FROM jobs j JOIN analyses a ON a.case_id=j.case_id "
                     "JOIN evidence_snapshots s ON s.analysis_id=a.id AND s.case_id=j.case_id "
-                    f"WHERE j.id IN ({', '.join('?' for _ in chunk)}) AND json_valid(s.manifest) "  # noqa: S608 - placeholders only
+                    f"WHERE j.id IN ({', '.join('?' for _ in chunk)}) AND j.stage_outcomes IS NULL "  # noqa: S608 - placeholders only
+                    "AND j.status IN ('failed','cancelled') AND json_valid(s.manifest) "
                     "AND json_type(s.manifest, '$.coverage.pipeline_stages')='array' "
                     "AND json_extract(s.manifest, '$.provenance.run_id')=j.id "
                     "ORDER BY s.created_at, s.rowid",
                     chunk,
                 ).fetchall()
                 for row in rows:
-                    started, saved = _instant(row["attempt_started_at"]), _instant(row["created_at"])
-                    current = started is not None and saved is not None and saved >= started
-                    if current and runs.get(row["run_id"]) == row["case_id"]:
-                        records[row["run_id"]] = _stage_record(*json.loads(row["fields"]))
+                    if runs.get(row["run_id"]) == row["case_id"]:
+                        records[row["run_id"]] = _stage_record(*json.loads(row["fields"]))  # In save order.
         finally:
             conn.close()
         return records
@@ -571,9 +649,10 @@ class JobStore:
         try:
             if status == JobStatus.RUNNING:
                 cur = conn.execute(
-                    "UPDATE jobs SET status=?, started_at=?, attempt_started_at=?, heartbeat_at=? "
+                    "UPDATE jobs SET status=?, started_at=?, heartbeat_at=?, "
+                    "stage_outcomes=CASE WHEN status='queued' THEN '{}' ELSE stage_outcomes END "
                     "WHERE id=? AND status IN ('queued','running')",
-                    (status.value, now, _attempt_now(), now, job_id),
+                    (status.value, now, now, job_id),
                 )
             elif status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
                 result_json = self._version_result(conn, job_id, result_json)
@@ -605,9 +684,9 @@ class JobStore:
         conn = self._get_conn()
         try:
             cur = conn.execute(
-                "UPDATE jobs SET status='running', started_at=?, attempt_started_at=?, heartbeat_at=?, "
+                "UPDATE jobs SET status='running', started_at=?, heartbeat_at=?, stage_outcomes='{}', "
                 "owner_token=COALESCE(?, owner_token) WHERE id=? AND status='queued'",
-                (now, _attempt_now(), now, owner_token, job_id),
+                (now, now, owner_token, job_id),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -655,10 +734,12 @@ class JobStore:
             conn.execute("BEGIN IMMEDIATE")
             now = datetime.now().isoformat()
             cur = conn.execute(
-                "UPDATE jobs SET status='running', owner_token=?, started_at=?, attempt_started_at=?, heartbeat_at=?, "
-                "progress_stage=NULL, progress_done=0, progress_percent=0, progress_message='Starting analysis' "
+                "UPDATE jobs SET status='running', owner_token=?, started_at=?, heartbeat_at=?, "
+                "progress_stage=NULL, progress_done=0, progress_percent=0, progress_message='Starting analysis', "
+                # The stage outcomes belong to the attempt, like the progress above: a new attempt starts with none.
+                "stage_outcomes='{}' "
                 f"WHERE id=? AND owner_token IS ? AND {_DISPATCHABLE}",
-                (lease.token, now, _attempt_now(), now, lease.job_id, expected_owner, _lease_cutoff()),
+                (lease.token, now, now, lease.job_id, expected_owner, _lease_cutoff()),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -843,9 +924,9 @@ class JobStore:
         now = datetime.now().isoformat()
         guard, lease_params = self._job_write_guard(job_id)
         conn.execute(
-            "UPDATE jobs SET status='running', started_at=?, attempt_started_at=?, heartbeat_at=? "
+            "UPDATE jobs SET status='running', started_at=?, heartbeat_at=?, stage_outcomes='{}' "
             "WHERE id=? AND status='queued'",
-            (now, _attempt_now(), now, job_id),
+            (now, now, job_id),
         )
         cur = conn.execute(
             "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, heartbeat_at=? "
@@ -854,16 +935,40 @@ class JobStore:
         )
         return cur.rowcount > 0
 
-    def complete_job_stage(self, job_id: str, stage: str, progress_message: str | None = None) -> None:
-        """Atomically finish one stage so parallel workers cannot lose increments."""
+    def complete_job_stage(
+        self,
+        job_id: str,
+        stage: str,
+        progress_message: str | None = None,
+        *,
+        outcomes: dict[str, str] | None = None,
+    ) -> None:
+        """Atomically finish one stage so parallel workers cannot lose increments.
+
+        Args:
+            job_id: Job whose stage finished.
+            stage: Display name of the stage.
+            progress_message: Text shown with the completed stage.
+            outcomes: How the stage ended, by stage key: ``"done"``, ``"skipped"`` or a skip
+                reason code. Written in the same statement as the completion, so no reader
+                sees the stage counted as complete without how it ended.
+        """
         guard, lease_params = self._job_write_guard(job_id)
+        merge = f", {_MERGE_OUTCOMES_SQL}" if outcomes else ""
         conn = self._get_conn()
         try:
             conn.execute(
-                "UPDATE jobs SET progress_stage=?, "
+                "UPDATE jobs SET progress_stage=?, "  # noqa: S608 - fixed clauses
                 "progress_done=MIN(progress_done + 1, progress_total), progress_percent=100, "
-                "progress_message=?, heartbeat_at=? WHERE id=?" + guard,
-                (stage, progress_message, datetime.now().isoformat(), job_id, *lease_params),
+                f"progress_message=?, heartbeat_at=?{merge} WHERE id=?" + guard,
+                (
+                    stage,
+                    progress_message,
+                    datetime.now().isoformat(),
+                    *((_outcomes_json(outcomes),) if outcomes else ()),
+                    job_id,
+                    *lease_params,
+                ),
             )
             conn.commit()
         finally:

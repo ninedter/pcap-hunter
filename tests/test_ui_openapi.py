@@ -281,8 +281,11 @@ def test_running_and_failed_jobs_use_the_outcomes_their_saved_analysis_records(m
     running = poll()
     dashboard = client.get("/api/ui/bootstrap").json()["dashboard"]
     assert (running.status, running.stage) == ("running", "LLM report")
-    # The saved analysis already records the skipped YARA scan, as the Dashboard shows it.
-    assert running.stages == dashboard["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    # The saved analysis records the skipped YARA scan, as the Dashboard shows it.
+    assert dashboard["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    # The job carries what this attempt recorded as each stage completed. Only the scan was run through
+    # the worker here; _worker_run also records the pipeline's stages (see tests/test_run_queue_states.py).
+    assert running.stages == ["yara_scan_skipped"]
     assert running.skip_reasons == {"yara_scan": "nothing_to_scan", "osint": "offline"}
 
     assert repo.fail_job_if_active("job-live", "pipeline_error", "The AI report stage stopped")
@@ -362,12 +365,12 @@ def test_a_reclaimed_job_is_judged_by_its_current_attempt_not_the_one_whose_leas
 
     during = inside[0]
     assert (during.status, during.stage) == ("running", "OSINT enrichment")
-    # Nothing this attempt saved yet: the expired attempt's record and its "not configured" do not carry over.
+    # Nothing this attempt completed yet: the expired attempt's record and its "not configured" do not carry over.
     assert during.stages is None
     assert during.skip_reasons == {"yara_scan": "disabled", "llm": "disabled"}
-    # Once the second attempt saves its own analysis, the job shows that record.
+    # Once the second attempt completes the enrichment, the job shows that attempt's own record.
     after = poll()
-    assert after.stages == [*_DETECTOR_STAGES, "osint"]
+    assert after.stages == ["osint"]
     assert after.skip_reasons == {"yara_scan": "disabled", "llm": "disabled"}
 
 
@@ -452,7 +455,9 @@ def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_it
     case_id = fixture["case_id"]
     coverage = [*_DETECTOR_STAGES, "yara_scan", "osint"]
 
-    def judge(name, analysis_id, receipt, *, long_before=(), before=(), during=(), after=(), long_after=()):
+    def judge(
+        name, analysis_id, receipt, *, long_before=(), before=(), during=(), after=(), long_after=(), stages=coverage
+    ):
         """Save the analysis with each warning list before, while and after the retry runs; return its job row.
 
         ``long_before`` and ``long_after`` saves are a day away from the retry, the others moments away.
@@ -510,7 +515,7 @@ def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_it
         response = client.get("/api/ui/jobs")
         assert response.status_code == 200
         (job,) = UiJobsResponse.model_validate(response.json()).jobs
-        assert job.stages == coverage
+        assert job.stages == stages
         return job.skip_reasons
 
     failed = json.loads(fixture["jobs"]["job-retry-failed"]["stored_result"])
@@ -571,6 +576,48 @@ def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_it
         )
         == {}
     )
+
+    # The round-4 review's case. A capture ran out of time before its scan: the analysis saved
+    # yara_scan_skipped and job_deadline. An old report retry then stopped for a missing key, and the analysis
+    # was saved again moments later with llm_not_configured. Which save the retry copied is unclear, so its own
+    # outcome is too, and the AI report is not recorded. The scan's recorded skip keeps no reason: the deadline
+    # may have stopped it, so "nothing to scan" is never put in its place.
+    deadline = json.loads(fixture["jobs"]["job-retry-deadline-missing-key"]["stored_result"])
+    assert deadline["warnings"] == ["job_deadline", "llm_legacy_live_settings", "llm_not_configured"]
+    assert deadline["capture_metrics"]["egress"]["llm"]["attempted"] is False
+    deadline_stages = [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    assert deadline["stages_run"] == deadline_stages
+    # The later save kept the deadline: the analysis's own, whichever save the retry copied. It also explains
+    # the enrichment that never ran.
+    assert judge(
+        "deadline-kept",
+        "analysis-deadline",
+        "job-retry-deadline-missing-key",
+        before=(["job_deadline"],),
+        after=(["job_deadline", "llm_not_configured"],),
+        stages=deadline_stages,
+    ) == {"osint": "deadline"}
+    # The later save has no deadline: the one in the receipt is the analysis's or the retry's own, so nothing
+    # is concluded from it, or from its absence, for any stage.
+    assert (
+        judge(
+            "deadline-unclear",
+            "analysis-deadline",
+            "job-retry-deadline-missing-key",
+            before=(["job_deadline"],),
+            after=(["llm_not_configured"],),
+            stages=deadline_stages,
+        )
+        == {}
+    )
+    # With the one save it certainly copied, the retry's own outcome is known and the deadline is the analysis's.
+    assert judge(
+        "deadline-copied",
+        "analysis-deadline",
+        "job-retry-deadline-missing-key",
+        before=(["job_deadline"],),
+        stages=deadline_stages,
+    ) == {"osint": "deadline", "llm": "not_configured"}
 
 
 def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tmp_path):

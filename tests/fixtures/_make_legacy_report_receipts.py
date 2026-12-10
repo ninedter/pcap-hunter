@@ -23,12 +23,15 @@ ANALYSES = {
     "analysis-reported": {"stages": [*COVERAGE, "llm"], "warnings": ["llm_failed"], "report": "# Good old report"},
     # A run that had no model configured: the same warning a missing-key retry writes.
     "analysis-unconfigured": {"stages": COVERAGE, "warnings": ["llm_not_configured"], "report": ""},
+    # A run whose deadline passed before the scan: YARA and OSINT were skipped and no report was asked for.
+    "analysis-deadline": {"stages": [*COVERAGE[:7], "yara_scan_skipped"], "warnings": ["job_deadline"], "report": ""},
 }
 # (job id, analysis id, LLM outcome of this retry)
 RETRIES = [
     ("job-retry-missing-key", "analysis-reported", "missing_key"),
     ("job-retry-generated", "analysis-reported", "generated"),
     ("job-retry-failed", "analysis-unconfigured", "failed"),
+    ("job-retry-deadline-missing-key", "analysis-deadline", "missing_key"),
 ]
 
 

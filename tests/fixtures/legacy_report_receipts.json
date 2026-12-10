@@ -1,5 +1,21 @@
 {
  "analyses": {
+  "analysis-deadline": {
+   "report": "",
+   "stages": [
+    "pcap_count",
+    "pyshark_pass",
+    "zeek",
+    "dns_analysis",
+    "tls_certs",
+    "beacon",
+    "carve",
+    "yara_scan_skipped"
+   ],
+   "warnings": [
+    "job_deadline"
+   ]
+  },
   "analysis-reported": {
    "report": "# Good old report",
    "stages": [
@@ -38,6 +54,15 @@
  },
  "case_id": "case-legacy-retry",
  "jobs": {
+  "job-retry-deadline-missing-key": {
+   "options": {
+    "_analysis_id": "analysis-deadline",
+    "_job_type": "llm_report",
+    "egress_policy": "full",
+    "llm_enabled": true
+   },
+   "stored_result": "{\"kind\":\"llm_report\",\"case_id\":\"case-legacy-retry\",\"analysis_id\":\"analysis-deadline\",\"packet_count\":0,\"duration_seconds\":0.0,\"stages_run\":[\"pcap_count\",\"pyshark_pass\",\"zeek\",\"dns_analysis\",\"tls_certs\",\"beacon\",\"carve\",\"yara_scan_skipped\"],\"warnings\":[\"job_deadline\",\"llm_legacy_live_settings\",\"llm_not_configured\"],\"summary_narrative\":null,\"mitre_techniques\":[],\"attack_mapping\":null,\"capture_metrics\":{\"egress\":{\"policy\":\"full\",\"rdns\":{\"lookups\":0,\"skipped\":0,\"cache_hits\":0,\"timeouts\":0},\"osint_requests\":{},\"llm\":{\"provider\":\"anthropic\",\"endpoint_class\":\"cloud\",\"attempted\":false,\"blocked\":false}},\"perf\":{\"schema_version\":1,\"child_cpu_scope\":\"process_wide_interval\",\"rss_scope\":\"process_and_children_high_water\",\"stages\":{\"llm\":{\"wall_seconds\":0.002575,\"child_cpu_seconds\":0.0,\"peak_rss_bytes\":167297024,\"bytes_read\":null,\"bytes_written\":null,\"partial\":false}},\"parallel_groups\":{}}},\"dns_analysis\":{},\"tls_analysis\":{},\"beacon_df_records\":[],\"http_analysis\":{},\"notice_analysis\":{},\"zeek_file_hashes\":[],\"schema_version\":1}"
+  },
   "job-retry-failed": {
    "options": {
     "_analysis_id": "analysis-unconfigured",

@@ -158,11 +158,9 @@ token 會維持不變，直到您修改變數並重建容器。兩種模式下�
   瀏覽器會向伺服器讀取這些上限。
 - 若驗證或排入佇列失敗，該批次已寫入的檔案與暫時案件都會被移除。
 
-<!-- ![Analyze 的 Upload & configure 子頁面](../images/workbench-v3/01-analyze-upload.png) -->
-<!-- SCREENSHOT: capture 01-analyze-upload.png per README-screenshot-plan.md -->
+![Analyze 的 Upload & configure 子頁面：一個已遮蔽、準備上傳的擷取檔，Run setup 設為 Offline 政策、Balanced 設定檔且不產生 AI 報告](../images/workbench-v3/01-analyze-upload.png)
 
-<!-- ![Analyze 的 Run queue 子頁面](../images/workbench-v3/02-analyze-run-queue.png) -->
-<!-- SCREENSHOT: capture 02-analyze-run-queue.png per README-screenshot-plan.md -->
+![Analyze 的 Run queue 子頁面：一次已完成、進度 100% 的單一擷取檔分析，每個階段都已打勾](../images/workbench-v3/02-analyze-run-queue.png)
 
 ### Dashboard — 地理概覽
 
@@ -186,7 +184,7 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
 頁面。
 
 - **Sankey flow** 追蹤從用戶端、服務到伺服器的流量。
-- **Network graph** 顯示主機以及主機之間的連線。
+- **Network graph** 以節點呈現每台主機，節點大小代表連線數，本機主機以紅色標示。
 - **Process connections** 比較同一批次中兩台端點的 PCAPNG 擷取檔，把兩台機器上
   交換了相同封包的行程連起來。節點可拖曳，也可依機器、行程、IP、連接埠與 PID
   逐層展開，展開順序可調整。每個擷取檔上限為 64 MiB 與 100,000 個封包。隱私檢視會
@@ -195,17 +193,13 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
 - **Traffic heatmap** 顯示從擷取開始到結束的取樣封包活動。
 - **Attack timeline** 依擷取分鐘與嚴重程度排列分析觀察結果。時間軸為空，不代表什麼事都沒發生。
 
-<!-- ![Visualizations 的 Sankey flow 子頁面](../images/workbench-v3/04-visualizations-sankey-flow.png) -->
-<!-- SCREENSHOT: capture 04-visualizations-sankey-flow.png per README-screenshot-plan.md -->
+![Visualizations 的 Sankey flow 子頁面：已遮蔽的用戶端節點經由 DNS 與 TCP 服務流向已遮蔽的目的地](../images/workbench-v3/04-visualizations-sankey-flow.png)
 
-<!-- ![Visualizations 的 Network graph 子頁面](../images/workbench-v3/05-visualizations-network-graph.png) -->
-<!-- SCREENSHOT: capture 05-visualizations-network-graph.png per README-screenshot-plan.md -->
+![Visualizations 的 Network graph 子頁面：12 台已遮蔽的主機以節點呈現，節點大小代表連線數，本機主機為紅色](../images/workbench-v3/05-visualizations-network-graph.png)
 
-<!-- ![Visualizations 的 Traffic heatmap 子頁面](../images/workbench-v3/06-visualizations-traffic-heatmap.png) -->
-<!-- SCREENSHOT: capture 06-visualizations-traffic-heatmap.png per README-screenshot-plan.md -->
+![Visualizations 的 Traffic heatmap 子頁面：從擷取開始到結束的取樣封包活動方格圖](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
-<!-- ![Visualizations 的 Attack timeline 子頁面](../images/workbench-v3/07-visualizations-attack-timeline.png) -->
-<!-- SCREENSHOT: capture 07-visualizations-attack-timeline.png per README-screenshot-plan.md -->
+![Visualizations 的 Attack timeline 子頁面：依擷取分鐘標示的一筆高嚴重程度觀察結果](../images/workbench-v3/07-visualizations-attack-timeline.png)
 
 ### Findings — 結論與後續行動
 
@@ -219,8 +213,7 @@ Findings 會說明目前的結論，並持續顯示管線涵蓋範圍與因政�
 發現。每個發現都能開啟 **Packet lineage**：可複製的顯示篩選器，以及佐證 PCAP 下載
 （請見[安全模型](#隔離的解析器與匯出)）。
 
-<!-- ![Findings](../images/workbench-v3/08-findings.png) -->
-<!-- SCREENSHOT: capture 08-findings.png per README-screenshot-plan.md -->
+![Findings 頁面：中度風險結論、因網路政策而略過的階段、嚴重程度與偵測器分類，以及一張 DNS tunneling 發現卡片](../images/workbench-v3/08-findings.png)
 
 ### Investigate — 證據、流量與情資
 
@@ -242,20 +235,23 @@ Findings 會說明目前的結論，並持續顯示管線涵蓋範圍與因政�
   YARA 的中繼資料。選擇一筆流量會開啟細節面板；若擷取檔有記錄行程，可使用
   **Processes on capture host → View frames**。
 
-<!-- ![Investigate 的 Evidence 子頁面](../images/workbench-v3/09-investigate-evidence.png) -->
-<!-- SCREENSHOT: capture 09-investigate-evidence.png per README-screenshot-plan.md -->
+![Investigate 的 Evidence 子頁面：位址已遮蔽的 IP 清冊，旁邊是在隱私檢視中隱藏內容的細節面板](../images/workbench-v3/09-investigate-evidence.png)
 
-<!-- ![Investigate 的 Traffic 子頁面](../images/workbench-v3/10-investigate-traffic.png) -->
-<!-- SCREENSHOT: capture 10-investigate-traffic.png per README-screenshot-plan.md -->
+*在隱私檢視中，選取記錄後的細節面板只會顯示提示訊息；關閉隱私檢視時，面板才會顯示上述的細節內容。*
 
-<!-- ![Investigate 的 MITRE ATT&CK 子頁面](../images/workbench-v3/11-investigate-mitre-attack.png) -->
-<!-- SCREENSHOT: capture 11-investigate-mitre-attack.png per README-screenshot-plan.md -->
+![Investigate 的 Traffic 子頁面：停在起點的通訊重播，包含控制列、選取的 DNS 交換，以及內部、外部與特殊位址分道](../images/workbench-v3/10-investigate-traffic.png)
 
-<!-- ![Investigate 的 Threat intel 子頁面](../images/workbench-v3/12-investigate-threat-intel.png) -->
-<!-- SCREENSHOT: capture 12-investigate-threat-intel.png per README-screenshot-plan.md -->
+*Traffic 頁面下方的通訊重播，停在起點。開啟「減少動態效果」時，播放會保持暫停。*
 
-<!-- ![Investigate 的 Raw data 子頁面](../images/workbench-v3/13-investigate-raw-data.png) -->
-<!-- SCREENSHOT: capture 13-investigate-raw-data.png per README-screenshot-plan.md -->
+![Investigate 的 MITRE ATT&CK 子頁面：兩項技術假設（DNS 命令與控制、資料外洩），信心度 70%，尚未審查](../images/workbench-v3/11-investigate-mitre-attack.png)
+
+![Investigate 的 Threat intel 子頁面：五個供應商都顯示 Not configured，已遮蔽的 IP 只列為 Observed only](../images/workbench-v3/12-investigate-threat-intel.png)
+
+*在 Offline 政策下且未儲存任何 OSINT 金鑰時，每個供應商都顯示 Not configured，每個位址都只列為 Observed only，沒有豐富化資料。*
+
+![Investigate 的 Raw data 子頁面：端點已遮蔽的已儲存流量清冊，旁邊是在隱私檢視中隱藏內容的細節面板](../images/workbench-v3/13-investigate-raw-data.png)
+
+*在隱私檢視中，選取流量後的細節面板只會顯示提示訊息。*
 
 ### Reports — 報告與匯出
 
@@ -265,8 +261,8 @@ Findings 會說明目前的結論，並持續顯示管線涵蓋範圍與因政�
   隱私檢視會隱藏此頁面。
 - **AI threat report** 顯示已儲存的敘事報告，以及證據涵蓋範圍、引用來源與對外連線
   收據。**Refresh** 只會重新載入已儲存的狀態，不會啟動新的 LLM 工作。
-- **Exports** 可下載 Markdown 格式的敘事報告、JSON 格式的已儲存證據與流量，以及
-  CSV 格式的證據清冊。
+- **Exports** 可下載 PDF 報告、Markdown 格式的敘事報告、JSON 格式的已儲存證據與
+  流量，以及 CSV 格式的證據清冊。
 
 Full report 與 **Download PDF** 使用工作台中選取的分析：預設為最新一筆，也可以是您在
 **Investigate → Saved analysis** 選取或從 **Cases** 開啟的分析。整合 API 的
@@ -276,8 +272,7 @@ Full report 與 **Download PDF** 使用工作台中選取的分析：預設為�
 <!-- ![Reports 的 AI threat report 子頁面](../images/workbench-v3/14-reports-ai-report.png) -->
 <!-- SCREENSHOT: capture 14-reports-ai-report.png per README-screenshot-plan.md -->
 
-<!-- ![Reports 的 Exports 子頁面](../images/workbench-v3/15-reports-exports.png) -->
-<!-- SCREENSHOT: capture 15-reports-exports.png per README-screenshot-plan.md -->
+![Reports 的 Exports 子頁面：PDF 報告、Markdown 報告、JSON 證據與 CSV IOC 清冊的下載卡片](../images/workbench-v3/15-reports-exports.png)
 
 ### Cases — 調查案件
 
@@ -285,8 +280,9 @@ Full report 與 **Download PDF** 使用工作台中選取的分析：預設為�
 程度、狀態、標籤與筆記。開啟案件可查看 **Analyses**、**Notes** 與 **IOCs** 分頁，
 也能在 Investigate 中開啟已儲存的分析。
 
-<!-- ![Cases](../images/workbench-v3/16-cases.png) -->
-<!-- SCREENSHOT: capture 16-cases.png per README-screenshot-plan.md -->
+![Cases 頁面：開啟在 Analyses 分頁的案件，標題已遮蔽，並顯示狀態、嚴重程度與一筆已儲存的分析](../images/workbench-v3/16-cases.png)
+
+*開啟中的案件，停在 Analyses 分頁。開啟案件時，這個檢視會取代案件清單。*
 
 ### Settings — 設定
 
@@ -304,8 +300,7 @@ Settings 位於選單底部，旁邊是系統健康狀態摘要。每個子頁�
 - **Data & retention**：保留中的資料筆數與保留狀態。瀏覽器不會刪除任何資料。
 - **Runtime logs**：工作佇列最近 50 筆項目，唯讀。
 
-<!-- ![Settings 的 LLM & reports 子頁面](../images/workbench-v3/17-settings-llm.png) -->
-<!-- SCREENSHOT: capture 17-settings-llm.png per README-screenshot-plan.md -->
+![Settings 的 LLM & reports 子頁面：已選取 LM Studio、base URL 已遮蔽、API 金鑰欄位空白，以及儲存列；選單中列出 Settings 的九個子頁面](../images/workbench-v3/17-settings-llm.png)
 
 ---
 

@@ -64,7 +64,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 3. 選取 **Analyze capture**。工作台會切換到 **Analyze → Run queue**，顯示每個工作的階段、進度及失敗原因。重新整理頁面或稍後再回來，不會中止背景工作；完成的分析會另外存入案件。
 4. 完成後選取 **Review findings**，再查看 **Dashboard**、**Visualizations** 各頁面、**Investigate → Evidence**、**Investigate → Traffic** 與 **Cases**。此合成樣本沒有 TLS 握手，也不一定有情資結果，因此相關區塊可能是空的；這不代表其他擷取檔沒有威脅。
 
-![v3 工作台的上傳與執行設定畫面](../images/workbench-v3/01-analyze.png)
+![v3 工作台的上傳與執行設定畫面](../images/workbench-v3/01-analyze-upload.png)
 
 ## 加入擷取檔
 

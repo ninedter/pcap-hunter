@@ -173,11 +173,9 @@ closing the browser does not stop them.
 - If validation or queueing fails, files created for that batch and the
   provisional case are removed.
 
-<!-- ![Analyze, Upload & configure](docs/images/workbench-v3/01-analyze-upload.png) -->
-<!-- SCREENSHOT: capture 01-analyze-upload.png per README-screenshot-plan.md -->
+![Analyze, Upload & configure: one masked capture ready to upload, with Run setup on the Offline policy, the Balanced profile and no AI report](docs/images/workbench-v3/01-analyze-upload.png)
 
-<!-- ![Analyze, Run queue](docs/images/workbench-v3/02-analyze-run-queue.png) -->
-<!-- SCREENSHOT: capture 02-analyze-run-queue.png per README-screenshot-plan.md -->
+![Analyze, Run queue: a completed one-capture run at 100%, with every stage checked](docs/images/workbench-v3/02-analyze-run-queue.png)
 
 ### Dashboard
 
@@ -206,7 +204,7 @@ connections has its own controls. Dashboard map, protocol and country
 selections do not filter these pages.
 
 - **Sankey flow** traces traffic from client to service to server.
-- **Network graph** shows hosts and the connections between them.
+- **Network graph** plots each host as a node sized by its connection count, with local hosts in red.
 - **Process connections** compares two endpoint PCAPNG captures from the same
   batch. It links the processes on each machine that exchanged the same packets.
   Nodes can be dragged and expanded through machine, process, IP, port and PID,
@@ -216,17 +214,13 @@ selections do not filter these pages.
 - **Traffic heatmap** shows sampled packet activity from the start to the end of the capture.
 - **Attack timeline** orders analytical observations by capture minute and severity. An empty timeline is not evidence that nothing happened.
 
-<!-- ![Visualizations, Sankey flow](docs/images/workbench-v3/04-visualizations-sankey-flow.png) -->
-<!-- SCREENSHOT: capture 04-visualizations-sankey-flow.png per README-screenshot-plan.md -->
+![Visualizations, Sankey flow: masked client nodes flowing through DNS and TCP services to masked destinations](docs/images/workbench-v3/04-visualizations-sankey-flow.png)
 
-<!-- ![Visualizations, Network graph](docs/images/workbench-v3/05-visualizations-network-graph.png) -->
-<!-- SCREENSHOT: capture 05-visualizations-network-graph.png per README-screenshot-plan.md -->
+![Visualizations, Network graph: twelve masked hosts plotted as nodes sized by their connection count, with local hosts in red](docs/images/workbench-v3/05-visualizations-network-graph.png)
 
-<!-- ![Visualizations, Traffic heatmap](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png) -->
-<!-- SCREENSHOT: capture 06-visualizations-traffic-heatmap.png per README-screenshot-plan.md -->
+![Visualizations, Traffic heatmap: a grid of sampled packet activity from the start to the end of the capture](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
-<!-- ![Visualizations, Attack timeline](docs/images/workbench-v3/07-visualizations-attack-timeline.png) -->
-<!-- SCREENSHOT: capture 07-visualizations-attack-timeline.png per README-screenshot-plan.md -->
+![Visualizations, Attack timeline: one high-severity observation plotted by capture minute](docs/images/workbench-v3/07-visualizations-attack-timeline.png)
 
 ### Findings
 
@@ -242,8 +236,7 @@ links two findings from different detector families that share a process.
 Each finding can open **Packet lineage**: copy-ready display filters and a
 supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
 
-<!-- ![Findings](docs/images/workbench-v3/08-findings.png) -->
-<!-- SCREENSHOT: capture 08-findings.png per README-screenshot-plan.md -->
+![Findings: a medium-risk verdict, stages skipped by network policy, severity and detector breakdowns, and a DNS tunneling finding card](docs/images/workbench-v3/08-findings.png)
 
 ### Investigate
 
@@ -269,20 +262,23 @@ supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
   records and carved-file and YARA metadata. Selecting a flow opens a drill-down,
   including **Processes on capture host → View frames** when the capture recorded them.
 
-<!-- ![Investigate, Evidence](docs/images/workbench-v3/09-investigate-evidence.png) -->
-<!-- SCREENSHOT: capture 09-investigate-evidence.png per README-screenshot-plan.md -->
+![Investigate, Evidence: the IP inventory with masked addresses beside the details panel, which privacy view hides](docs/images/workbench-v3/09-investigate-evidence.png)
 
-<!-- ![Investigate, Traffic](docs/images/workbench-v3/10-investigate-traffic.png) -->
-<!-- SCREENSHOT: capture 10-investigate-traffic.png per README-screenshot-plan.md -->
+*In privacy view, the details panel for a selected record shows only a notice. Outside privacy view it holds the drill-down described above.*
 
-<!-- ![Investigate, MITRE ATT&CK](docs/images/workbench-v3/11-investigate-mitre-attack.png) -->
-<!-- SCREENSHOT: capture 11-investigate-mitre-attack.png per README-screenshot-plan.md -->
+![Investigate, Traffic: the communication replay paused at the start, with its controls, the selected DNS exchange and the internal, external and special-address lanes](docs/images/workbench-v3/10-investigate-traffic.png)
 
-<!-- ![Investigate, Threat intel](docs/images/workbench-v3/12-investigate-threat-intel.png) -->
-<!-- SCREENSHOT: capture 12-investigate-threat-intel.png per README-screenshot-plan.md -->
+*The communication replay further down the Traffic page, paused at the start. With reduced motion turned on, playback stays paused.*
 
-<!-- ![Investigate, Raw data](docs/images/workbench-v3/13-investigate-raw-data.png) -->
-<!-- SCREENSHOT: capture 13-investigate-raw-data.png per README-screenshot-plan.md -->
+![Investigate, MITRE ATT&CK: two technique hypotheses, DNS command and control and exfiltration, at 70% confidence and not yet reviewed](docs/images/workbench-v3/11-investigate-mitre-attack.png)
+
+![Investigate, Threat intel: all five providers not configured, and masked IPs listed as observed only](docs/images/workbench-v3/12-investigate-threat-intel.png)
+
+*Offline, with no OSINT keys stored: every provider reads Not configured and each address is Observed only, with no enrichment data.*
+
+![Investigate, Raw data: the saved flow inventory with masked endpoints beside the details panel, which privacy view hides](docs/images/workbench-v3/13-investigate-raw-data.png)
+
+*In privacy view, the details panel for a selected flow shows only a notice.*
 
 ### Reports
 
@@ -294,8 +290,8 @@ supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
 - **AI threat report** shows the saved narrative with its evidence coverage,
   citations and egress receipt. **Refresh** reloads saved state; it does not
   start a new LLM job.
-- **Exports** downloads the narrative as Markdown, saved evidence and flows as
-  JSON, and the evidence inventory as CSV.
+- **Exports** downloads the PDF report, the narrative as Markdown, saved
+  evidence and flows as JSON, and the evidence inventory as CSV.
 
 The Full report and **Download PDF** use the analysis selected in the
 workbench: the latest by default, or the one you chose in
@@ -306,8 +302,7 @@ unless the request names one with `analysis_id`.
 <!-- ![Reports, AI threat report](docs/images/workbench-v3/14-reports-ai-report.png) -->
 <!-- SCREENSHOT: capture 14-reports-ai-report.png per README-screenshot-plan.md -->
 
-<!-- ![Reports, Exports](docs/images/workbench-v3/15-reports-exports.png) -->
-<!-- SCREENSHOT: capture 15-reports-exports.png per README-screenshot-plan.md -->
+![Reports, Exports: download cards for the PDF report, the Markdown report, the JSON evidence and the CSV IOC inventory](docs/images/workbench-v3/15-reports-exports.png)
 
 ### Cases
 
@@ -316,8 +311,9 @@ severity, status, tags and notes together across sessions. Open a case to see
 its **Analyses**, **Notes** and **IOCs** tabs, or open a saved analysis in
 Investigate.
 
-<!-- ![Cases](docs/images/workbench-v3/16-cases.png) -->
-<!-- SCREENSHOT: capture 16-cases.png per README-screenshot-plan.md -->
+![Cases: an open case on its Analyses tab, with a redacted title, its status and severity, and one saved analysis](docs/images/workbench-v3/16-cases.png)
+
+*An open case on its Analyses tab. Opening a case replaces the case list with this view.*
 
 ### Settings
 
@@ -336,8 +332,7 @@ in the browser and encrypted at rest.
 - **Data & retention**: retained counts and retention status. The browser never deletes data.
 - **Runtime logs**: the 50 most recent job-queue entries, read-only.
 
-<!-- ![Settings, LLM & reports](docs/images/workbench-v3/17-settings-llm.png) -->
-<!-- SCREENSHOT: capture 17-settings-llm.png per README-screenshot-plan.md -->
+![Settings, LLM & reports: LM Studio selected with a masked base URL, an empty API key field and the save bar, with the nine Settings sub-pages in the menu](docs/images/workbench-v3/17-settings-llm.png)
 
 ---
 

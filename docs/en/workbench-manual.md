@@ -64,7 +64,7 @@ The repository includes a small, fully synthetic sample at [`tests/fixtures/e2e_
 3. Select **Analyze capture**. The workbench opens **Analyze → Run queue** and shows each job's stage, progress, and any failure. You can reload the page or return later; the background job and completed case are saved independently of the browser.
 4. When it finishes, select **Review findings**, then inspect **Dashboard**, the **Visualizations** pages, **Investigate → Evidence**, **Investigate → Traffic**, and **Cases**. Expected empty TLS or enrichment sections are normal for this synthetic file; do not read them as a clean verdict for other captures.
 
-![Analyze upload and run setup in the v3 workbench](../images/workbench-v3/01-analyze.png)
+![Analyze upload and run setup in the v3 workbench](../images/workbench-v3/01-analyze-upload.png)
 
 ## Add captures
 

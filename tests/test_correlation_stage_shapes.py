@@ -516,6 +516,424 @@ class TestTimelineSeverityFollowsFindings:
         assert dashboard["finding_counts"].get("high", 0) == 0
 
 
+# analyze_dns scores these: a DGA detection under the detector's high cut (0.64) and one above it (0.80).
+MEDIUM_DGA_DOMAIN = "xkqjzvbn.net"
+HIGH_DGA_DOMAIN = "kjhgfdsazx.info"
+MEDIUM_TUNNEL_BASE = "sync-cdn.net"
+
+
+def _dns_stage(queries: list[tuple[str, str]]) -> dict:
+    """``analyze_dns`` output for dns.log rows of ``(query, qtype)``, one second apart."""
+    log = pd.DataFrame(
+        [
+            {
+                "ts": T0 + 20 + i,
+                "id.orig_h": CLIENT,
+                "id.resp_h": "192.168.1.1",
+                "rcode_name": "NOERROR",
+                "answers": "-",
+                "TTLs": "-",
+                "query": query,
+                "qtype_name": qtype,
+            }
+            for i, (query, qtype) in enumerate(queries)
+        ]
+    )
+    return analyze_dns({"dns.log": log})
+
+
+def _medium_tunnel_queries() -> list[tuple[str, str]]:
+    """150 long encoded names under one base over A records: tunneling scored 0.7, not 0.9 as over TXT."""
+    return [
+        (f"{i:04d}aGVsbG8gd29ybGQgdGhpcyBpcyBlbmNvZGVkIGRhdGE{i:04d}.{MEDIUM_TUNNEL_BASE}", "A") for i in range(150)
+    ]
+
+
+def _tls_stage(tmp_path) -> dict:
+    """``analyze_certificates`` output for one self-signed certificate served by the beacon destination."""
+    pcap = tmp_path / "tls.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+    line = _tshark_cert_line(_self_signed_der("c2-panel.net"), C2_IP, CLIENT, T0 + 0.5)
+    with (
+        patch.object(tls_mod, "find_bin", return_value="/usr/bin/tshark"),
+        patch.object(tls_mod.subprocess, "Popen", return_value=FakePopen([line])),
+    ):
+        return analyze_certificates(pcap_path=pcap)
+
+
+def _tls_saved_without_severity(stage: dict) -> dict:
+    """The stage's alerts as a saved list-shaped ``alerts`` whose alerts carry no severity.
+
+    ``certificate_alerts_from_analysis`` still reads this shape for analyses saved before
+    ``certificate_alerts``; the detector defaults a self-signed alert to high there.
+    """
+    return {"alerts": [{k: v for k, v in alert.items() if k != "severity"} for alert in stage["certificate_alerts"]]}
+
+
+def _real_yara_scan(tmp_path) -> dict:
+    """``scan_carved_files`` output for one carved file two rules match, one tagged malware."""
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "dropper.yar").write_text(
+        'rule Suspicious_Dropper : malware { strings: $a = "EVIL_MARKER_PAYLOAD" condition: $a }\n'
+        'rule Packed_Loader { strings: $b = "UPX!" condition: $b }\n'
+    )
+    hit = tmp_path / "stream7_0123456789.bin"
+    hit.write_bytes(b"MZ\x90\x00 UPX! EVIL_MARKER_PAYLOAD \x00")
+    item = {
+        "time": f"{T0 + 300:.6f}",
+        "tcp_stream": "7",
+        "content_type": "application/octet-stream",
+        "content_length": str(hit.stat().st_size),
+        "sha256": "unused-by-scanner",
+        "path": str(hit),
+    }
+    return scan_carved_files([item], rules_dirs=[str(rules_dir)])
+
+
+def _detector_findings(**stages):
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    findings, _ = run_detectors(DetectionContext(features={"flows": []}, **stages))
+    return findings
+
+
+class TestEveryTimelineEventFollowsItsFindings:
+    """Every timeline event with a matching detector finding shows that finding's severity.
+
+    Each case is one the narrator used to grade on its own rule (review of ede2555,
+    finding 3). A summary event takes the most severe of the findings it stands for.
+    """
+
+    @pytest.mark.skipif(not yara_mod.YARA_AVAILABLE, reason="yara-python not installed")
+    def test_yara_event_takes_its_rule_findings_severity(self, tmp_path):
+        yara_results = _real_yara_scan(tmp_path)
+        (result,) = yara_results["results"]
+        assert result["severity"] == "critical"  # the YARA stage grades the malware tag
+        findings = _detector_findings(yara=yara_results)
+        yara_findings = [f for f in findings if f.detector == "yara"]
+        assert sorted(f.title for f in yara_findings) == ["YARA match: Packed_Loader", "YARA match: Suspicious_Dropper"]
+        assert {f.severity for f in yara_findings} == {"high"}
+
+        (event,) = AttackNarrator().create_timeline(yara_results=yara_results, findings=findings)
+
+        assert event.event_type == "yara_match"
+        assert event.severity == "high"
+        # Without the findings the event keeps the stage's own grade.
+        (event,) = AttackNarrator().create_timeline(yara_results=yara_results)
+        assert event.severity == "critical"
+
+    def test_dga_event_takes_its_domain_findings_severity(self):
+        dns = _dns_stage([(MEDIUM_DGA_DOMAIN, "A"), ("www.google.com", "A")])
+        assert [(d["domain"], d["is_dga"], d["score"]) for d in dns["dga_detections"]] == [
+            (MEDIUM_DGA_DOMAIN, True, 0.64)
+        ]
+        findings = _detector_findings(dns=dns)
+        assert [(f.detector, f.severity) for f in findings] == [("dns_dga", "medium")]
+
+        (event,) = AttackNarrator().create_timeline(dns_analysis=dns, findings=findings)
+
+        assert (event.event_type, event.severity) == ("dga_detection", "medium")
+
+        # The one DGA event lists every detection; it takes the most severe of their findings.
+        dns = _dns_stage([(MEDIUM_DGA_DOMAIN, "A"), (HIGH_DGA_DOMAIN, "A")])
+        findings = _detector_findings(dns=dns)
+        assert sorted(f.severity for f in findings) == ["high", "medium"]
+        (event,) = AttackNarrator().create_timeline(dns_analysis=dns, findings=findings)
+        assert set(event.iocs) == {MEDIUM_DGA_DOMAIN, HIGH_DGA_DOMAIN}
+        assert event.severity == "high"
+
+    def test_tunneling_event_takes_its_domain_findings_severity(self):
+        dns = _dns_stage(_medium_tunnel_queries())
+        assert [(t["domain"], t["is_tunneling"], round(t["score"], 2)) for t in dns["tunneling_detections"]] == [
+            (MEDIUM_TUNNEL_BASE, True, 0.7)
+        ]
+        findings = _detector_findings(dns=dns)
+        assert [(f.detector, f.severity) for f in findings] == [("dns_tunnel", "medium")]
+
+        (event,) = AttackNarrator().create_timeline(dns_analysis=dns, findings=findings)
+
+        assert (event.event_type, event.severity) == ("dns_tunneling", "medium")
+
+    def test_tls_event_takes_its_certificate_finding_severity(self, tmp_path):
+        stage = _tls_stage(tmp_path)
+        saved = _tls_saved_without_severity(stage)
+        findings = _detector_findings(tls=saved)
+        assert [(f.detector, f.severity) for f in findings] == [("tls_cert_alerts", "high")]
+
+        (event,) = AttackNarrator().create_timeline(tls_analysis=saved, findings=findings)
+
+        assert (event.event_type, event.severity) == ("tls_anomaly", "high")
+        # Today's stage output grades the alert itself, and both sides read it.
+        findings = _detector_findings(tls=stage)
+        (event,) = AttackNarrator().create_timeline(tls_analysis=stage, findings=findings)
+        assert event.severity == [f.severity for f in findings][0] == "medium"
+
+
+class _ParentNarrator(AttackNarrator):
+    """The narrator as finalization used it before ede2555: no findings reached the timeline."""
+
+    def create_timeline(self, *args, findings=None, **kwargs):
+        return super().create_timeline(*args, **kwargs)
+
+
+# Severity of each event type as the parent's finalization saved it, and as its finding grades it.
+PARENT_SEVERITIES = {
+    "c2_beacon": "high",
+    "yara_match": "critical",
+    "dga_detection": "high",
+    "dns_tunneling": "high",
+    "tls_anomaly": "medium",
+}
+FINDING_SEVERITIES = {
+    "c2_beacon": "medium",
+    "yara_match": "high",
+    "dga_detection": "medium",
+    "dns_tunneling": "medium",
+    "tls_anomaly": "high",
+}
+
+
+def _by_type(events) -> dict[str, str]:
+    return {event["event_type"]: event["severity"] for event in events}
+
+
+class TestTimelinesSavedBeforeTheFix:
+    """An analysis finalized with the parent's timeline reads back with its findings' severities."""
+
+    @pytest.fixture
+    def saved_before_fix(self, tmp_path, monkeypatch):
+        """A case finalized through ``finalize_analysis`` with the parent's timeline, from real stage output."""
+        from app.api.deps import get_queue, get_repo, get_settings
+        from app.contracts.analysis import FinalizationInput, Ja3Evidence
+        from app.database.models import Case
+        from app.services.analysis import finalize_analysis
+
+        monkeypatch.setenv("PCAP_HUNTER_API_KEY", "MAIN")
+        monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(tmp_path / "cases.db"))
+        monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
+        monkeypatch.delenv("PCAP_HUNTER_API_REPORTS_DIR", raising=False)
+        for getter in (get_settings, get_repo, get_queue):
+            getter.cache_clear()
+        repo = get_repo()
+
+        flows, beacons = _medium_beacon_capture()
+        dns = _dns_stage([(MEDIUM_DGA_DOMAIN, "A"), *_medium_tunnel_queries()])
+        carve_item = {
+            "time": f"{T0 + 300:.6f}",
+            "tcp_stream": "7",
+            "content_type": "application/octet-stream",
+            "content_length": "4096",
+            "sha256": "0123456789" + "a" * 54,
+            "path": str(tmp_path / "stream7_0123456789.bin"),
+        }
+        case_id = repo.create_case(Case(title="saved before the timeline fix"))
+        source = FinalizationInput(
+            case_id=case_id,
+            pcap_path="capture.pcap",
+            pcap_hash="b" * 64,
+            packet_count=sum(flow["count"] for flow in flows),
+            features={"flows": flows, "artifacts": {"ips": [CLIENT, C2_IP], "domains": [MEDIUM_DGA_DOMAIN]}},
+            osint={},
+            yara_results=_yara_results_from_dataclasses(carve_item),
+            dns_analysis=dns,
+            tls_analysis=_tls_saved_without_severity(_tls_stage(tmp_path)),
+            beacon_records=beacons,
+            zeek_tables={},
+            zeek_log_paths={},
+            ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
+            carved_items=[carve_item],
+            stages_run=["pyshark_pass", "beacon", "dns", "tls", "yara"],
+            warnings=[],
+            duration_seconds=1.0,
+            report="",
+            provenance=None,
+            rdns_map={},
+        )
+        with monkeypatch.context() as parent:
+            parent.setattr("app.services.analysis.AttackNarrator", _ParentNarrator)
+            analysis_id = finalize_analysis(source, repo=repo).id
+        yield repo, case_id, analysis_id
+        for getter in (get_settings, get_repo, get_queue):
+            getter.cache_clear()
+
+    @staticmethod
+    def _stored_timeline(repo, analysis_id) -> list[dict]:
+        import sqlite3
+
+        from app.contracts.blobs import decode_blob
+
+        with sqlite3.connect(repo._db_path) as conn:
+            (blob,) = conn.execute("SELECT attack_timeline_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+        return decode_blob("attack_timeline", blob)
+
+    def test_every_reader_shows_the_finding_severity(self, saved_before_fix, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        from app.api.app import create_app
+        from app.api.routers.cases import _report_inputs, build_case_report_html
+        from app.reports import charts
+        from app.utils.config_manager import ConfigManager
+        from app.web.state import build_workbench_state
+
+        repo, case_id, analysis_id = saved_before_fix
+        assert _by_type(self._stored_timeline(repo, analysis_id)) == PARENT_SEVERITIES
+
+        analysis = repo.get_analysis(analysis_id)
+        detectors = {
+            "c2_beacon": "beacon",
+            "yara_match": "yara",
+            "dga_detection": "dns_dga",
+            "dns_tunneling": "dns_tunnel",
+            "tls_anomaly": "tls_cert_alerts",
+        }
+        assert {
+            kind: {f.severity for f in analysis.findings if f.detector == name} for kind, name in detectors.items()
+        } == {kind: {severity} for kind, severity in FINDING_SEVERITIES.items()}
+        assert _by_type(analysis.attack_timeline) == FINDING_SEVERITIES
+
+        # Web Attack timeline
+        monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY", raising=False)
+        monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY_FILE", raising=False)
+        manager = ConfigManager(tmp_path / "settings.json")
+        monkeypatch.setattr("app.web.state.get_config_manager", lambda: manager)
+        rows = build_workbench_state(repo)["dashboard"]["attack_timeline"]
+        assert {row["event_type"]: row["severity_label"] for row in rows} == FINDING_SEVERITIES
+
+        # Case API
+        response = TestClient(create_app()).get(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
+        assert response.status_code == 200
+        (saved,) = response.json()["analyses"]
+        assert _by_type(saved["attack_timeline"]) == FINDING_SEVERITIES
+
+        # PDF/HTML report: the inputs and what the shared chart is drawn from
+        assert _by_type(_report_inputs(case_id, analysis)["attack_timeline"]) == FINDING_SEVERITIES
+        drawn = []
+        plot = charts.plot_attack_timeline
+        monkeypatch.setattr(charts, "plot_attack_timeline", lambda events: drawn.append(events) or plot(events))
+        assert build_case_report_html(case_id, repo).status_code == 200
+        assert [_by_type(events) for events in drawn] == [FINDING_SEVERITIES]
+
+        # Nothing was written back: the stored row keeps what the parent saved.
+        assert _by_type(self._stored_timeline(repo, analysis_id)) == PARENT_SEVERITIES
+
+    def test_pdf_cached_before_the_fix_is_rendered_again(self, saved_before_fix, monkeypatch):
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from app.api.app import create_app
+        from app.reports.pdf_generator import PDFReportGenerator
+
+        repo, case_id, _analysis_id = saved_before_fix
+        rendered = []
+
+        def fake_generate(self, report_md="", **kwargs):
+            rendered.append(_by_type(kwargs["attack_timeline"]))
+            return SimpleNamespace(content=b"%PDF-" + str(len(rendered)).encode())
+
+        monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+        monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+        client = TestClient(create_app())
+        url, auth = f"/api/v1/cases/{case_id}/report.pdf", {"Authorization": "Bearer MAIN"}
+
+        # The parent read the saved timeline as stored and cached that PDF. (Not raising: the
+        # parent has no reconciliation to switch off; the next assertion proves this one is off.)
+        with monkeypatch.context() as parent:
+            parent.setattr(
+                "app.database.analysis_store.reconcile_timeline_severities",
+                lambda timeline, *a, **k: timeline,
+                raising=False,
+            )
+            assert client.get(url, headers=auth).content == b"%PDF-1"
+        assert rendered == [PARENT_SEVERITIES]
+
+        assert client.get(url, headers=auth).content == b"%PDF-2"
+        assert client.get(url, headers=auth).content == b"%PDF-2"
+        assert rendered == [PARENT_SEVERITIES, FINDING_SEVERITIES], "re-rendered once, then cached again"
+
+    def test_restored_legacy_dashboard_charts_the_finding_severity(self, saved_before_fix, monkeypatch):
+        import streamlit as st
+
+        from app.ui import attack_timeline as dashboard
+        from app.ui.cases_tab import _restore_analysis_to_session
+
+        repo, _case_id, analysis_id = saved_before_fix
+        drawn = []
+        monkeypatch.setattr(dashboard, "plot_attack_timeline", lambda events: drawn.append(events) or object())
+        monkeypatch.setattr(st, "plotly_chart", lambda *args, **kwargs: None)
+        st.session_state.clear()
+        try:
+            _restore_analysis_to_session(repo.get_analysis(analysis_id))
+            # The Dashboard tab's call, with the restored beacon rows.
+            dashboard.render_dashboard_attack_timeline(st.session_state["beacon_df"].to_dict("records"))
+        finally:
+            st.session_state.clear()
+
+        assert [_by_type(events) for events in drawn] == [FINDING_SEVERITIES]
+
+
+def test_saved_events_without_one_clear_finding_keep_their_severity():
+    from app.analysis.narrator import reconcile_timeline_severities
+    from app.detectors.registry import DetectionContext, run_detectors
+
+    flows, beacons = _medium_beacon_capture()
+    reported = beacons[0]
+    # The same series under another aggregation: an identical event, but only one has a finding.
+    twin = reported | {"aggregation": "host_pair"}
+    findings, _ = run_detectors(DetectionContext(features={"flows": flows}, beacons=[reported]))
+    assert [f.severity for f in findings if f.detector == "beacon"] == ["medium"]
+    saved = [e.to_dict() for e in _ParentNarrator().create_timeline(beacon_results=[reported, twin])]
+    assert [e["severity"] for e in saved] == ["high", "high"]
+
+    def reconcile(timeline, rows):
+        return reconcile_timeline_severities(timeline, [f.to_dict() for f in findings], beacon_records=rows)
+
+    assert [e["severity"] for e in reconcile(saved, [reported, twin])] == ["high", "high"], "ambiguous"
+    assert [e["severity"] for e in reconcile(saved[:1], [reported])] == ["medium"]
+    # An event saved in an older wording matches no rebuilt event.
+    older = [saved[0] | {"description": f"Beacon to {C2_IP}"}]
+    assert reconcile(older, [reported]) == older
+    # Nothing to match against: the saved timeline is returned as is.
+    assert reconcile(saved, []) == saved
+    assert reconcile_timeline_severities(saved, [], beacon_records=[reported]) is saved
+
+
+def test_live_legacy_dashboard_keeps_the_score_severity_without_findings(monkeypatch):
+    import streamlit as st
+
+    from app.ui import attack_timeline as dashboard
+
+    _flows, beacons = _medium_beacon_capture()
+    drawn = []
+    monkeypatch.setattr(dashboard, "plot_attack_timeline", lambda events: drawn.append(events) or object())
+    monkeypatch.setattr(st, "plotly_chart", lambda *args, **kwargs: None)
+    st.session_state.clear()
+    try:
+        st.session_state["attack_timeline"] = None  # the live build failed, or none was made
+        dashboard.render_dashboard_attack_timeline(beacons)
+    finally:
+        st.session_state.clear()
+
+    assert [_by_type(events) for events in drawn] == [{"c2_beacon": "high"}]
+
+
+def test_legacy_dashboard_draws_the_session_timeline():
+    """The Dashboard tab no longer rebuilds its chart from beacon rows that have no findings."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path("app/main.py").read_text())
+    calls = [
+        node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+    ]
+    assert calls.count("render_dashboard_attack_timeline") == 1
+    assert "plot_attack_timeline" not in calls
+    assert calls.count("create_timeline") == 1  # the live run's own timeline
+
+
 class TestAttackMapping:
     def test_mapping_from_real_stage_outputs(self, stage_outputs):
         mapping = ATTACKMapper().map_analysis(

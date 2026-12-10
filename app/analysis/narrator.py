@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from app.contracts.epoch import EPOCH_TEXT, epoch_datetime, exact_epoch
 from app.contracts.tls import certificate_alerts_from_analysis
+from app.detectors.keys import (
+    beacon_finding_key,
+    dns_finding_key,
+    finding_ids,
+    tls_finding_key,
+    yara_finding_keys,
+)
 
 if TYPE_CHECKING:
     from app.contracts.findings import Finding
@@ -120,6 +128,9 @@ class TimelineEvent:
     # False when no time was observed for this event; ``timestamp`` is then
     # ``NO_OBSERVED_TIME`` rather than an invented value.
     time_observed: bool = True
+    # Severity of the detector finding(s) this event stands for, or None when it has
+    # none and ``severity`` is the narrator's fallback. Not part of the saved event.
+    finding_severity: str | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -226,28 +237,79 @@ def _finding_severities(findings: Iterable[Finding | dict] | None) -> dict[str, 
     return severities
 
 
-def _beacon_severity(beacon: dict, score: float, finding_severities: dict[str, str]) -> str:
-    """Severity of a beacon timeline event.
+def _matched_severity(ids: Iterable[str], finding_severities: dict[str, str]) -> str | None:
+    """Severity of the detector findings a timeline event stands for, or None when it has none.
 
-    Single source of truth: a beacon the detector reported as a finding carries
-    that finding's severity, so the timeline agrees with Findings and the
-    Dashboard. Only a beacon with no finding (none passed, at or under the
-    profile's finding score, or trimmed from the stored findings) falls back
-    to a severity derived from its score.
+    Single source of truth: an event that corresponds to a detector finding carries that
+    finding's severity, so the timeline agrees with Findings and the Dashboard. An event
+    that summarizes several findings (a file matched by several YARA rules, the DGA or
+    tunneling event across its domains) takes the most severe of them; the parts it lists
+    that have no finding do not count. Only an event with no finding at all (none passed,
+    under the detector's threshold, or trimmed from the stored findings) keeps the
+    narrator's own fallback severity.
     """
-    if finding_severities:
-        from app.contracts.findings import finding_id
-        from app.detectors.registry import beacon_finding_key
+    matched = [finding_severities[i] for i in ids if i in finding_severities]
+    return min(matched, key=SEVERITY_ORDER.__getitem__) if matched else None
 
-        key = beacon_finding_key(beacon)
-        try:
-            severity = finding_severities.get(finding_id("beacon", key)) if key is not None else None
-        except ValueError:
-            # A key JSON cannot encode (a NaN from a DataFrame round trip) has no finding either.
-            severity = None
-        if severity is not None:
-            return severity
-    return "critical" if score >= 0.8 else "high"
+
+def _event_identity(event: Mapping[str, Any]) -> str:
+    """What a saved event observed, apart from its severity and time: the reconciliation match key."""
+    return json.dumps(
+        [event.get(name) for name in ("event_type", "description", "source_ip", "dest_ip", "iocs")],
+        default=str,
+    )
+
+
+def reconcile_timeline_severities(
+    timeline: list[dict] | None,
+    findings: Iterable[Finding | dict] | None,
+    *,
+    beacon_records: list | None = None,
+    dns_analysis: dict | None = None,
+    tls_analysis: dict | None = None,
+    yara_results: dict | None = None,
+) -> list[dict] | None:
+    """Saved timeline events with the severity of their matching saved findings.
+
+    Analyses finalized before timeline events took their finding's severity keep the
+    narrator's own severity in storage. Every reader gets the saved timeline through
+    this function: it rebuilds the events from the saved stage outputs and findings.
+    A saved event takes a finding severity when every rebuilt event it matches (same
+    type, description, endpoints and IOCs) got that one severity from its findings.
+    An event that matches none, or matches rebuilt events that disagree or have no
+    finding, keeps its saved severity. The input list and stored rows are not modified.
+    """
+    if not timeline or not findings:
+        return timeline
+    try:
+        rebuilt = AttackNarrator()._timeline_events(
+            dns_analysis=dns_analysis,
+            yara_results=yara_results,
+            beacon_results=beacon_records,
+            tls_analysis=tls_analysis,
+            findings=findings,
+        )
+    except Exception:
+        logger.exception("Could not match saved timeline events to their findings")
+        return timeline
+    severities: dict[str, set[str | None]] = {}
+    for event in rebuilt:
+        severities.setdefault(_event_identity(event.to_dict()), set()).add(event.finding_severity)
+
+    reconciled: list[dict] = []
+    changed = False
+    for event in timeline:
+        if isinstance(event, dict):
+            matched = severities.get(_event_identity(event), set())
+            severity = next(iter(matched)) if len(matched) == 1 else None
+            if severity is not None and severity != event.get("severity"):
+                event = {**event, "severity": severity}
+                changed = True
+        reconciled.append(event)
+    if changed:
+        # Keep the saved order (most severe first); events of equal severity keep their order.
+        reconciled.sort(key=lambda e: SEVERITY_ORDER.get(str(e.get("severity")), 5) if isinstance(e, dict) else 5)
+    return reconciled
 
 
 class AttackNarrator:
@@ -289,40 +351,76 @@ class AttackNarrator:
                 per-event times; events now carry only times observed in the
                 capture. Use ``capture_start`` for the capture's first flow time.
             findings: The analysis's detector findings (``Finding`` objects or
-                their saved dicts). A beacon event with a finding takes the
-                finding's severity.
+                their saved dicts). An event with a matching finding takes the
+                finding's severity (see ``_matched_severity``).
 
         Returns:
             List of TimelineEvents sorted by severity. Events whose source record
             has no time carry ``timestamp == NO_OBSERVED_TIME`` and
             ``time_observed=False``.
         """
+        events = self._timeline_events(
+            dns_analysis=dns_analysis,
+            yara_results=yara_results,
+            beacon_results=beacon_results,
+            tls_analysis=tls_analysis,
+            findings=findings,
+        )
+
+        # Sort by severity
+        events.sort(key=lambda e: SEVERITY_ORDER.get(e.severity, 5))
+
+        # Limit total events to prevent unbounded memory usage
+        if len(events) > MAX_TIMELINE_EVENTS:
+            logger.warning("Limiting timeline to %d events (from %d)", MAX_TIMELINE_EVENTS, len(events))
+            events = events[:MAX_TIMELINE_EVENTS]
+
+        return events
+
+    def _timeline_events(
+        self,
+        *,
+        dns_analysis: dict | None,
+        yara_results: dict | None,
+        beacon_results: list | None,
+        tls_analysis: dict | None,
+        findings: Iterable[Finding | dict] | None,
+    ) -> list[TimelineEvent]:
+        """Every timeline event in source order, before the severity sort and the overall limit.
+
+        Each event looks up the detector findings for the stage rows it came from, by the
+        detectors' own observation keys (``app.detectors.keys``), and takes their severity.
+        The severity written below each event is the fallback for an event with no finding.
+        """
         events: list[TimelineEvent] = []
+        finding_severities = _finding_severities(findings)
 
         def add(
             source: dict | None,
             event_type: str,
             description: str,
-            severity: str,
+            fallback_severity: str,
             *,
+            ids: Iterable[str] = (),
             observed: datetime | None = None,
             **fields: Any,
         ) -> None:
             when = observed or self._get_event_timestamp(source or {})
+            matched = _matched_severity(ids, finding_severities)
             events.append(
                 TimelineEvent(
                     timestamp=when if when is not None else NO_OBSERVED_TIME,
                     event_type=event_type,
                     description=description,
-                    severity=severity,
+                    severity=matched or fallback_severity,
                     time_observed=when is not None,
+                    finding_severity=matched,
                     **fields,
                 )
             )
 
-        # Add beacon events (highest priority)
+        # Add beacon events (highest priority). Fallback: the score.
         if beacon_results:
-            finding_severities = _finding_severities(findings)
             for beacon in beacon_results[:MAX_BEACON_RESULTS]:
                 if isinstance(beacon, dict):
                     score = beacon.get("score", 0)
@@ -332,13 +430,16 @@ class AttackNarrator:
                             "c2_beacon",
                             f"C2 beaconing to {beacon.get('dst', 'unknown')}:{beacon.get('dport', '')} "
                             f"(score: {score:.2f})",
-                            _beacon_severity(beacon, score, finding_severities),
+                            "critical" if score >= 0.8 else "high",
+                            ids=finding_ids("beacon", [beacon_finding_key(beacon)]),
                             source_ip=beacon.get("src", ""),
                             dest_ip=beacon.get("dst", ""),
                             iocs=[beacon.get("dst", "")],
                         )
 
-        # Add YARA events (``results`` lists every scanned file; only matches are events)
+        # Add YARA events (``results`` lists every scanned file; only matches are events).
+        # One event per file stands for that file's per-rule findings. Fallback: the YARA
+        # stage's tag severity.
         if yara_results and yara_results.get("matched", 0) > 0:
             matched = [
                 r
@@ -346,7 +447,6 @@ class AttackNarrator:
                 if isinstance(r, dict) and (r.get("has_matches") or r.get("matches"))
             ]
             for result in matched[:MAX_YARA_RESULTS]:
-                severity = result.get("severity", "medium")
                 matches = result.get("matches", [])
                 rule_names = [m.get("rule_name", "") for m in matches[:3]]
                 file_name = _yara_file_name(result)
@@ -354,13 +454,15 @@ class AttackNarrator:
                     result,
                     "yara_match",
                     f"Malware detected in {file_name}: {', '.join(rule_names)}",
-                    severity,
+                    result.get("severity", "medium"),
+                    ids=finding_ids("yara", yara_finding_keys(result)),
                     source_ip=str(result.get("src_ip") or ""),
                     dest_ip=str(result.get("dst_ip") or ""),
                     iocs=[file_name],
                 )
 
-        # Add DNS events
+        # Add DNS events: one summary event each for DGA and tunneling, standing for the
+        # per-domain findings of the domains it lists. Fallback: high.
         if dns_analysis:
             alerts = dns_analysis.get("alerts", {})
             if not isinstance(alerts, dict):
@@ -375,6 +477,7 @@ class AttackNarrator:
                     "dga_detection",
                     f"DGA domains detected: {', '.join(domains)}",
                     "high",
+                    ids=finding_ids("dns_dga", [dns_finding_key(d) for d in dga_list if d.get("is_dga")]),
                     observed=self._earliest_time(dga_list, legacy_dns=True),
                     iocs=domains,
                 )
@@ -387,17 +490,18 @@ class AttackNarrator:
                     "dns_tunneling",
                     f"DNS tunneling indicators ({alerts['tunneling_count']} suspicious queries)",
                     "high",
+                    ids=finding_ids("dns_tunnel", [dns_finding_key(t) for t in tunnels[:MAX_DNS_DETECTIONS]]),
                     observed=self._earliest_time(tunnels, legacy_dns=True),
                     iocs=[t.get("domain", "") for t in tunnels[:MAX_DNS_DETECTIONS]],
                 )
 
         # Add TLS events. The stage's ``alerts`` key is a dict of counters; the
         # per-certificate list is resolved by the shared helper for every saved shape.
+        # Fallback: the alert's own severity, else medium.
         if tls_analysis:
             for alert in certificate_alerts_from_analysis(tls_analysis)[:MAX_TLS_ALERTS]:
                 alert_type = alert.get("type", "")
                 cert = alert.get("cert", "unknown")
-                severity = alert.get("severity", "medium")
                 label = {"self_signed": "Self-signed", "expired": "Expired", "not_yet_valid": "Not-yet-valid"}.get(
                     alert_type
                 )
@@ -407,18 +511,11 @@ class AttackNarrator:
                     alert,
                     "tls_anomaly",
                     f"{label} certificate for {cert}",
-                    severity,
+                    alert.get("severity", "medium"),
+                    ids=finding_ids("tls_cert_alerts", [tls_finding_key(alert)]),
                     dest_ip=str(alert.get("dst_ip") or ""),
                     iocs=[cert],
                 )
-
-        # Sort by severity
-        events.sort(key=lambda e: SEVERITY_ORDER.get(e.severity, 5))
-
-        # Limit total events to prevent unbounded memory usage
-        if len(events) > MAX_TIMELINE_EVENTS:
-            logger.warning("Limiting timeline to %d events (from %d)", MAX_TIMELINE_EVENTS, len(events))
-            events = events[:MAX_TIMELINE_EVENTS]
 
         return events
 

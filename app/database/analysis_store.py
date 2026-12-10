@@ -12,6 +12,7 @@ from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from app.analysis.narrator import reconcile_timeline_severities
 from app.contracts.blobs import (
     MAX_STORED_JSON_BYTES,
     UnsupportedBlobVersion,
@@ -515,10 +516,20 @@ class AnalysisStore:
         attack_mapping = decode_blob("attack_mapping", row.get("attack_mapping_json"))
         capture_metrics = decode_blob("capture_metrics", row.get("capture_metrics_json"))
         correlations = decode_blob("correlations", row.get("correlations_json"))
-        attack_timeline = decode_blob("attack_timeline", row.get("attack_timeline_json"))
         session_artifacts = decode_blob("session_artifacts", row.get("session_artifacts_json"))
         findings = [Finding.from_dict(item) for item in (decode_blob("findings", row.get("findings_json")) or [])]
         findings = self._apply_finding_suppressions(findings, self._finding_rules(conn, row["id"], findings, at=at))
+        # Every reader (web state, case API, PDF/HTML report and its cache key, legacy
+        # restore) loads here, so events saved before they took their finding's severity
+        # show it. The stored row keeps the severity it was saved with.
+        attack_timeline = reconcile_timeline_severities(
+            decode_blob("attack_timeline", row.get("attack_timeline_json")),
+            findings,
+            beacon_records=(session_artifacts or {}).get("beacon_records") or features.get("beacon_records"),
+            dns_analysis=dns_analysis,
+            tls_analysis=tls_analysis,
+            yara_results=yara_results,
+        )
         detector_versions = decode_blob("detector_versions", row.get("detector_versions_json")) or {}
 
         if iocs is None:

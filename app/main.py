@@ -29,6 +29,7 @@ from app.pipeline.state import (
     is_run_active,
 )
 from app.security.egress import EgressKind, EgressPolicy, allows
+from app.ui.attack_timeline import render_dashboard_attack_timeline
 from app.ui.background_analysis import (
     BACKGROUND_RUN_KEY,
     find_recoverable_background_run,
@@ -38,7 +39,6 @@ from app.ui.background_analysis import (
 )
 from app.ui.charts import (
     build_sankey_html,
-    plot_attack_timeline,
     plot_flow_timeline,
     plot_inter_arrival_histogram,
     plot_network_graph,
@@ -1492,25 +1492,10 @@ with tab_dashboard:
                 st.plotly_chart(fig, width="stretch")
                 render_chart_hint("Node size = connections. Color: blue=low, red=high threat.")
 
-    # Attack timeline (full-width, if available)
+    # Attack timeline (full-width, if available): the restored or live session timeline,
+    # so a restored event keeps its finding's severity.
     try:
-        from app.analysis.narrator import AttackNarrator
-
-        narrator = AttackNarrator()
-        timeline = narrator.create_timeline(
-            features=feats,
-            dns_analysis=st.session_state.get("dns_analysis"),
-            yara_results=st.session_state.get("yara_results"),
-            beacon_results=(dashboard_beacons.to_dict("records") if not dashboard_beacons.empty else []),
-            tls_analysis=st.session_state.get("tls_analysis"),
-        )
-        if timeline:
-            timeline_dicts = [e.to_dict() for e in timeline]
-            st.plotly_chart(
-                plot_attack_timeline(timeline_dicts),
-                width="stretch",
-            )
-            render_chart_hint("Diamond markers show events by severity and time.")
+        render_dashboard_attack_timeline(dashboard_beacons.to_dict("records") if not dashboard_beacons.empty else [])
     except Exception as e:
         logger.debug("chart rendering failed: %s", e)
 

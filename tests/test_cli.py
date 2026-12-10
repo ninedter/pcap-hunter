@@ -61,6 +61,7 @@ def test_analyze_rejects_missing_capture(capsys, tmp_path):
 
 
 def test_analyze_refuses_docker_socket_before_parsing(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr("app.security.capture_guard._configured_sockets", set())
     socket = tmp_path / "docker.sock"
     socket.touch()
     monkeypatch.setenv("PCAP_HUNTER_DOCKER_SOCKET", str(socket))

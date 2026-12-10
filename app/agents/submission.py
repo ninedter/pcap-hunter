@@ -16,6 +16,7 @@ from app.agents.routes import actor, idempotency_key, receipt, router
 from app.api.deps import get_queue, get_repo, get_settings
 from app.api.routers.pcaps import _uploads_dir
 from app.api.upload_stream import stream_capture_multipart
+from app.database.job_store import count_active_public_jobs
 from app.database.models import JobKind
 from app.detectors.profiles import load_detection_profile
 from app.utils.config_manager import get_config_manager
@@ -45,8 +46,7 @@ def _check_capacity(conn, principal, bucket):
     ).fetchone()
     if used and used[0] >= principal["daily_submissions"]:
         raise HTTPException(429, "agent_submission_budget_exhausted")
-    active = conn.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
-    if active >= get_settings().queue_depth:
+    if count_active_public_jobs(conn) >= get_settings().queue_depth:
         raise HTTPException(503, "queue_full", headers={"Retry-After": "60"})
 
 

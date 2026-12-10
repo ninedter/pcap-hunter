@@ -276,7 +276,7 @@ def indicator(
 @router.get("/agent/jobs/{job_id}")
 def job_status(job_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     AgentRegistry.require(principal, "jobs:read")
-    job = repo.get_job(job_id)
+    job = repo.get_public_job(job_id)
     if job is None or job.case_id not in principal["cases"]:
         raise HTTPException(404, "job_not_found")
     request.state.agent_case = job.case_id
@@ -355,7 +355,7 @@ def cancel(job_id: str, request: Request, principal=Depends(actor), repo=Depends
     from app.agents.spool import request_stop
 
     AgentRegistry.require(principal, "captures:submit")
-    job = repo.get_job(job_id)
+    job = repo.get_public_job(job_id)
     if job is None or job.case_id not in principal["cases"]:
         raise HTTPException(404, "job_not_found")
     if json.loads(job.options_json or "{}").get("_agent_id") != principal["id"]:

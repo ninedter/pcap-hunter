@@ -36,7 +36,7 @@ def _job_to_response(job) -> JobStatusResponse:
 
 @router.get("/{job_id}", response_model=JobStatusResponse)
 def get_job(job_id: str, _scope=Depends(require_full_scope), repo=Depends(get_repo)):
-    job = repo.get_job(job_id)
+    job = repo.get_public_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job_not_found")
     return _job_to_response(job)
@@ -44,7 +44,7 @@ def get_job(job_id: str, _scope=Depends(require_full_scope), repo=Depends(get_re
 
 @router.get("/{job_id}/result")
 def get_job_result(job_id: str, _scope=Depends(require_full_scope), repo=Depends(get_repo)):
-    job = repo.get_job(job_id)
+    job = repo.get_public_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job_not_found")
     if job.status != JobStatus.DONE:

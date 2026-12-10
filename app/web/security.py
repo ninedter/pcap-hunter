@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+from functools import partial
 from urllib.parse import urlsplit
 
 from fastapi.exceptions import ResponseValidationError
@@ -122,6 +123,11 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
         self._launch_token = launch_token
         self._session_token = secrets.token_urlsafe(32) if launch_token else None
 
+    def _session_valid(self, cookie: str) -> bool:
+        if not self._launch_token:
+            return True
+        return self._session_token is not None and secrets.compare_digest(cookie.encode(), self._session_token.encode())
+
     async def dispatch(self, request: Request, call_next):
         path = request.scope["path"]
         api = path == "/api/ui" or path.startswith("/api/ui/")
@@ -164,9 +170,8 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
             fetch_site = request.headers.get("sec-fetch-site")
             if (origin is not None and _origin(origin) != target) or fetch_site in {"cross-site", "same-site"}:
                 return reject("same_origin_required", 403)
-            if self._launch_token and not secrets.compare_digest(
-                request.cookies.get(_SESSION_COOKIE, "").encode(), self._session_token.encode()
-            ):
+            request.state.ui_session_valid = partial(self._session_valid, request.cookies.get(_SESSION_COOKIE, ""))
+            if not request.state.ui_session_valid():
                 return reject("ui_auth_required", 401)
             if request.method not in _SAFE_METHODS and request.url.path != "/api/ui/uploads":
                 content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()

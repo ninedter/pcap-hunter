@@ -18,7 +18,7 @@ import time
 import zlib
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -361,6 +361,62 @@ def _collect_parser_result(files, limits: TransferLimits = DEFAULT_LIMITS):
     return count, "packet-count.json"
 
 
+@dataclass
+class ParserAttempt:
+    docker: Docker
+    image: str
+    platform: str
+    staging: UploadStaging
+    attempt_id: str
+    inputs: Path
+    output: Path
+    input_volume: Path | None
+    output_volume: Path | None
+
+    def container(self, capture: Path, module: str, command: list[str]):
+        self.output.chmod(0o733)
+        mounts = bind_job_mounts(capture, self.inputs, self.output)
+        for mount, volume, local in zip(
+            mounts,
+            (self.input_volume, self.output_volume),
+            (self.staging.input_root, self.staging.result_root),
+            strict=True,
+        ):
+            if volume is not None:
+                mount["Source"] = str(volume / Path(mount["Source"]).relative_to(local.resolve()))
+        spec = container_spec(
+            self.image,
+            entrypoint=["python", "-m", module],
+            command=[mounts[0]["Target"], *command],
+            mounts=mounts,
+            labels=self.staging.labels(self.attempt_id),
+        )
+        return job_container(self.docker, spec, name=PREFIX + self.attempt_id, platform=self.platform, reconcile=True)
+
+
+@contextmanager
+def parser_attempt(staging: Path | None = None):
+    """Lease the input and result volumes until the launcher confirms parser removal."""
+    image = os.environ.get("PCAP_HUNTER_JOB_IMAGE", "")
+    if not image.strip():
+        raise CaptureConfigurationError("Set PCAP_HUNTER_JOB_IMAGE to a trusted local PCAP Hunter runtime image.")
+
+    staging = _staging_directory(staging or os.environ.get("PCAP_HUNTER_JOB_STAGING"), "PCAP_HUNTER_JOB_STAGING")
+    attempts = _upload_staging(staging)
+    input_staging = _staging_directory(attempts.input_root, "PCAP_HUNTER_JOB_INPUT_STAGING")
+    docker = _docker()
+    image_id, platform = _parser_image(docker, image)
+    result_root = _volume_root(docker, "PCAP_HUNTER_JOB_STAGING_VOLUME")
+    input_root = _volume_root(docker, "PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME")
+    if input_root is None and input_staging == staging:
+        input_root = result_root
+    attempts.reconcile(docker)
+    with attempts.attempt() as (attempt, uploads, result_dir):
+        output = result_dir / "results"
+        output.mkdir()
+        yield ParserAttempt(docker, image_id, platform, attempts, attempt, uploads, output, input_root, result_root)
+
+
 def run_capture_job(
     pcap_path: str,
     case_id: str,
@@ -384,23 +440,10 @@ def run_capture_job(
         phase.done("Skipped: job deadline reached")
         return partial
 
-    image = os.environ.get("PCAP_HUNTER_JOB_IMAGE", "")
-    if not image.strip():
-        raise CaptureConfigurationError("Set PCAP_HUNTER_JOB_IMAGE to a trusted local PCAP Hunter runtime image.")
-
-    staging = _staging_directory(staging or os.environ.get("PCAP_HUNTER_JOB_STAGING"), "PCAP_HUNTER_JOB_STAGING")
-    attempts = _upload_staging(staging)
-    input_staging = _staging_directory(attempts.input_root, "PCAP_HUNTER_JOB_INPUT_STAGING")
-    docker = _docker()
-    image_id, platform = _parser_image(docker, image)
-    result_root = _volume_root(docker, "PCAP_HUNTER_JOB_STAGING_VOLUME")
-    input_root = _volume_root(docker, "PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME")
-    if input_root is None and input_staging == staging:
-        input_root = result_root
-    attempts.reconcile(docker)
-    with attempts.attempt() as (attempt, uploads, result_dir), ExitStack() as checkpoints:
-        output = result_dir / "results"
-        output.mkdir()
+    with parser_attempt(staging) as attempt, ExitStack() as checkpoints:
+        output = attempt.output
+        uploads = attempt.inputs
+        docker = attempt.docker
         capture = uploads / ("capture" + source.suffix.lower())
         identity = _copy_snapshot(source, capture, deadline)
         partial[0].capture_input = identity
@@ -427,30 +470,16 @@ def run_capture_job(
         if deadline.expired():
             phase.done("Stopped: job deadline reached")
             return partial
-        # Bind only this leaf. The private parent prevents access by other host users.
-        output.chmod(0o733)
-        mounts = bind_job_mounts(capture, uploads, output)
-        if input_root is not None:
-            mounts[0]["Source"] = str(input_root / Path(mounts[0]["Source"]).relative_to(input_staging.resolve()))
-        if result_root is not None:
-            mounts[1]["Source"] = str(result_root / Path(mounts[1]["Source"]).relative_to(staging.resolve()))
         remaining = deadline.remaining_seconds()
-        spec = container_spec(
-            image_id,
-            entrypoint=["python", "-m", "app.services.capture_job"],
-            command=[
-                mounts[0]["Target"],
-                case_id,
-                json.dumps({key: getattr(options, key) for key in PARSER_OPTIONS}),
-                str(max(0.001, remaining - min(5.0, remaining / 10))),
-                "--custom-rules" if rules_directory.strip() else "--default-rules",
-            ],
-            mounts=mounts,
-            labels=attempts.labels(attempt),
-        )
+        command = [
+            case_id,
+            json.dumps({key: getattr(options, key) for key in PARSER_OPTIONS}),
+            str(max(0.001, remaining - min(5.0, remaining / 10))),
+            "--custom-rules" if rules_directory.strip() else "--default-rules",
+        ]
         files = {}
         progress_reader = ParserProgressReader(progress)
-        with job_container(docker, spec, name=PREFIX + attempt, platform=platform, reconcile=True) as container:
+        with attempt.container(capture, "app.services.capture_job", command) as container:
             if not deadline.expired():
                 docker.request("POST", f"/containers/{container}/start")
             next_heartbeat = time.monotonic()

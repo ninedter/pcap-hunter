@@ -1337,6 +1337,13 @@ def _worker_run(
         try:
             if job.kind == JobKind.UNKNOWN:
                 raise JobKindError("unknown_job_kind", "Job kind is unknown; resubmit this job.")
+            if job.kind == JobKind.SUPPORTING_EXPORT:
+                from app.services.export_job import run_export_job
+
+                if lease is None or capture_execution() != "container":
+                    raise JobKindError("capture_execution_unavailable", "Isolated export requires the jobs service.")
+                run_export_job(repo, job, options_dict)
+                return
             # A saved policy may have tightened after enqueue. Apply its
             # independent ceiling before any pipeline or report stage runs.
             options.egress_policy = _effective_egress_policy(options_dict)
@@ -1692,6 +1699,8 @@ def recover_stale_running_jobs(
 
 def _job_input_available(repo: CaseRepository, job: Job, options: dict[str, Any]) -> bool:
     """Whether a queued job still has what it needs to run."""
+    if job.kind == JobKind.SUPPORTING_EXPORT:
+        return True  # The export worker checks the bound analysis and returns lineage errors.
     if job.kind == JobKind.LLM_REPORT:
         analysis_id = options.get("_analysis_id")
         return bool(analysis_id) and repo.analysis_exists(str(analysis_id))

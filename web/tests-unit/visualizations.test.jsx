@@ -133,6 +133,8 @@ describe("visualization pages", () => {
     workbench.cases = [{ id: workbench.active_case_id, analyses: [{ id: "analysis-1", name: "one.pcapng" }] }];
     renderPage("process-connections", workbench);
     expect(screen.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
+    // The component's own title sits one level under the page h1 (axe heading-order).
+    expect(screen.getByRole("heading", { level: 2, name: "Cross-host process connections" })).toBeVisible();
     const section = document.getElementById("process-connections");
     expect(section).toHaveClass("dashboard-view-target");
     expect(within(section).getByText(/Upload two endpoint PCAPNG captures together in Analyze/)).toBeVisible();

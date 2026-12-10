@@ -19,7 +19,7 @@
 .level-order {
   min-width: 0;
 }
-.process-graph .level-order h4 {
+.process-graph .level-order h3 {
   margin: 0 0 6px;
   font-size: 0.82rem;
   font-weight: 700;

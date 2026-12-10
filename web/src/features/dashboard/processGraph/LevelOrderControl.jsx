@@ -52,7 +52,7 @@ export function LevelOrderControl({ order, hidden, onChange }) {
 
   return (
     <div className="level-order" role="group" aria-labelledby={headingId}>
-      <h4 id={headingId}>Drill-down order</h4>
+      <h3 id={headingId}>Drill-down order</h3>
       <ol>
         <li className="level-chip level-chip--fixed" title="Machines are always the top level">
           Machine

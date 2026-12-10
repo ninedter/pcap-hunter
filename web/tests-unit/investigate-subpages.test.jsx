@@ -115,6 +115,21 @@ describe("investigate sub-pages", () => {
     expect(screen.queryByLabelText("Filter traffic by IP")).toBeNull();
   });
 
+  it("reports a cleared Raw data scope to the app shell", async () => {
+    serveEvidence();
+    const user = userEvent.setup();
+    const workbench = workbenchFor();
+    const mapFlows = { analysisId: workbench.activeResourceId(), endpoint: IP };
+    window.history.replaceState({ mapFlows, trafficProtocol: "UDP" }, "", "/investigate/raw-data");
+    const onFlowScopeCleared = vi.fn();
+    render(<InvestigateScreen workbench={workbench} subPage="raw-data" onNavigate={vi.fn()} onOpenTrafficView={vi.fn()} onFlowScopeCleared={onFlowScopeCleared} />);
+    await screen.findByRole("heading", { level: 2, name: "Complete saved flow inventory" });
+
+    await user.click(screen.getByRole("button", { name: "Clear", exact: true }));
+    expect(window.history.state).toEqual({ trafficProtocol: "UDP" });
+    expect(onFlowScopeCleared).toHaveBeenCalledTimes(1);
+  });
+
   it("no investigation tablist remains", async () => {
     serveEvidence();
     const { show } = renderInvestigate("evidence");

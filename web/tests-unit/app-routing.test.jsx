@@ -11,12 +11,14 @@ import { buildBootstrap } from "./fixtures/bootstrap.js";
 
 // The lazy section screens are replaced by probes that record the props App passes, so these
 // tests check routing alone. Screens render from `subPage` in their own tasks.
-const probe = vi.hoisted(() => ({ props: {}, mounts: {} }));
+const probe = vi.hoisted(() => ({ props: {}, mounts: {}, scopes: {} }));
 
 function ProbeScreen({ name, ...props }) {
   probe.props[name] = props;
   useEffect(() => {
     probe.mounts[name] = (probe.mounts[name] || 0) + 1;
+    // The map-flow scope this mount was created for (EvidenceExplorer reads it on mount).
+    probe.scopes[name] = window.history.state?.mapFlows ?? null;
   }, []);
   const section = SECTIONS.find((item) => item.id === name);
   const page = section.subPages.find((item) => item.id === props.subPage);
@@ -59,7 +61,15 @@ const fullPath = () => `${window.location.pathname}${window.location.search}${wi
 beforeEach(() => {
   probe.props = {};
   probe.mounts = {};
+  probe.scopes = {};
 });
+
+/** Raw data's "clear", as EvidenceExplorer does it: drop the scope from the entry and report it. */
+function clearFlowScope() {
+  const { mapFlows: _cleared, ...rest } = window.history.state;
+  window.history.replaceState(rest, "");
+  act(() => probe.props.investigate.onFlowScopeCleared());
+}
 
 describe("app shell routing", () => {
   it("root redirects to analyze upload with replace", async () => {
@@ -168,9 +178,7 @@ describe("app shell routing", () => {
   it("a sub-page switch after the flow scope was cleared keeps the screen mounted", async () => {
     renderAt("/investigate/raw-data", { mapFlows: { analysisId: "analysis-1", endpoint: "9.9.9.9" } });
     const investigate = await screenProps("investigate", "raw-data");
-    // Raw data's "clear" drops the scope from the current entry, as EvidenceExplorer does.
-    const { mapFlows: _cleared, ...rest } = window.history.state;
-    window.history.replaceState(rest, "");
+    clearFlowScope();
 
     act(() => investigate.onNavigate("investigate/traffic"));
     await screenProps("investigate", "traffic");
@@ -196,6 +204,59 @@ describe("app shell routing", () => {
     act(() => window.history.back());
     await waitFor(() => expect(probe.mounts.investigate).toBe(3));
     expect(window.history.state).toEqual({ mapFlows: first, frameReturn });
+  });
+
+  it("Back and Forward across a cleared frame pivot mount the scope each entry shows", async () => {
+    const first = { analysisId: "analysis-1", snapshotId: "s-1", instanceKey: "worker", endpoint: "9.9.9.9" };
+    const second = { analysisId: "analysis-1", snapshotId: "s-1", instanceKey: "broker", endpoint: "9.9.9.9" };
+    renderAt("/investigate/raw-data", { mapFlows: first });
+    const investigate = await screenProps("investigate", "raw-data");
+    act(() => investigate.onNavigate("investigate/raw-data", { mapFlows: second }));
+    await waitFor(() => expect(probe.mounts.investigate).toBe(2));
+    clearFlowScope();
+
+    act(() => window.history.back());
+    await waitFor(() => expect(probe.mounts.investigate).toBe(3));
+    expect(probe.scopes.investigate).toEqual(first);
+
+    // The second entry was cleared, so it must not show the first entry's scope.
+    act(() => window.history.forward());
+    await waitFor(() => expect(probe.mounts.investigate).toBe(4));
+    expect(probe.scopes.investigate).toBeNull();
+  });
+
+  it("a multi-entry Back to an unscoped entry drops the mounted scope", async () => {
+    const mapFlows = { analysisId: "analysis-1", snapshotId: "s-1", endpoint: "9.9.9.9" };
+    renderAt("/investigate/evidence");
+    const investigate = await screenProps("investigate", "evidence");
+    act(() => investigate.onNavigate("investigate/raw-data", { mapFlows }));
+    await waitFor(() => expect(probe.mounts.investigate).toBe(2));
+    act(() => probe.props.investigate.onNavigate("investigate/traffic"));
+    await screenProps("investigate", "traffic");
+    expect(probe.mounts.investigate).toBe(2);
+
+    act(() => window.history.go(-2));
+    await screenProps("investigate", "evidence");
+    await waitFor(() => expect(probe.mounts.investigate).toBe(3));
+    expect(probe.scopes.investigate).toBeNull();
+  });
+
+  it("returning to a scoped entry after a clear mounts that scope again", async () => {
+    const mapFlows = { analysisId: "analysis-1", snapshotId: "s-1", endpoint: "9.9.9.9" };
+    renderAt("/investigate/raw-data", { mapFlows });
+    const investigate = await screenProps("investigate", "raw-data");
+    act(() => investigate.onNavigate("investigate/traffic"));
+    await screenProps("investigate", "traffic");
+    act(() => probe.props.investigate.onNavigate("investigate/raw-data"));
+    await screenProps("investigate", "raw-data");
+    clearFlowScope();
+    expect(probe.mounts.investigate).toBe(1);
+
+    // Straight back to the first Raw data entry (same sub-page), which still carries the scope.
+    act(() => window.history.go(-2));
+    await waitFor(() => expect(probe.mounts.investigate).toBe(2));
+    expect(window.history.state.mapFlows).toEqual(mapFlows);
+    expect(probe.scopes.investigate).toEqual(mapFlows);
   });
 
   it("another section never inherits the previous section's pivots", async () => {

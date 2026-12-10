@@ -102,7 +102,11 @@ export function App() {
   };
 
   // `focusRequest` is 0 on the first render; each later route change gets a new number.
-  const [route, setRoute] = useState(() => ({ ...readRoute(), focusRequest: 0 }));
+  // `mount` is the section screen's key and `mountScope` the map-flow scope that mount shows.
+  const [route, setRoute] = useState(() => {
+    const first = readRoute();
+    return { ...first, focusRequest: 0, mount: 0, mountScope: first.flowScope };
+  });
   const focusRequests = useRef(0);
   const { section, subPage } = route;
   const [lazyScreens, setLazyScreens] = useState(createLazyScreens);
@@ -112,14 +116,17 @@ export function App() {
     // The Dashboard moves focus to its own anchored view.
     const anchored = next.section === "dashboard" && Boolean(window.location.hash);
     const focusRequest = anchored ? 0 : ++focusRequests.current;
-    // Raw data's "clear" drops `mapFlows` from its entry; that is not a new scope, so within a
-    // section only another scope changes Investigate's key.
-    setRoute((current) => ({
-      ...next,
-      flowScope: next.section === current.section && !next.flowScope ? current.flowScope : next.flowScope,
-      focusRequest,
-    }));
+    // Within a section the screen stays mounted while the entry shows the scope the mount shows;
+    // any other scope (a frame pivot, or Back/Forward across a cleared one) remounts it.
+    setRoute((current) => {
+      const keep = next.section === current.section && next.flowScope === current.mountScope;
+      return { ...next, focusRequest, mount: keep ? current.mount : current.mount + 1, mountScope: next.flowScope };
+    });
   };
+
+  // Raw data's "clear" drops `mapFlows` from its entry in place; the mounted screen now shows no
+  // scope, so later unscoped entries keep it mounted.
+  const flowScopeCleared = () => setRoute((current) => ({ ...current, mountScope: "" }));
 
   useEffect(() => {
     window.addEventListener("popstate", showRoute);
@@ -173,8 +180,8 @@ export function App() {
     }
     if (section === "investigate") {
       const InvestigateScreen = lazyScreens.investigate;
-      // Only a new map-flow scope remounts Investigate; switching its sub-pages does not.
-      return <InvestigateScreen key={route.flowScope} {...screenProps} onOpenTrafficView={openTrafficView} />;
+      // Only a change of map-flow scope remounts Investigate; switching its sub-pages does not.
+      return <InvestigateScreen key={route.mount} {...screenProps} onOpenTrafficView={openTrafficView} onFlowScopeCleared={flowScopeCleared} />;
     }
     if (section === "reports") {
       const ReportsScreen = lazyScreens.reports;

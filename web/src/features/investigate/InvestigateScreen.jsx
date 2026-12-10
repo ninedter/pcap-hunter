@@ -14,9 +14,10 @@ const investigatePages = getSection("investigate")?.subPages || [];
 /**
  * Investigate section. The route names the sub-page; section-level state (the lazy Traffic
  * module and the pending traffic IP) survives a sub-page switch because the screen stays mounted.
- * @param {{ workbench: any, subPage?: string | null, onNavigate?: (target: string, state?: object) => void, onOpenTrafficView: (target: string) => void }} props
+ * `onFlowScopeCleared` tells the app shell that Raw data's map-flow scope was cleared in place.
+ * @param {{ workbench: any, subPage?: string | null, onNavigate?: (target: string, state?: object) => void, onOpenTrafficView: (target: string) => void, onFlowScopeCleared?: () => void }} props
  */
-export function InvestigateScreen({ workbench, subPage = null, onNavigate = undefined, onOpenTrafficView }) {
+export function InvestigateScreen({ workbench, subPage = null, onNavigate = undefined, onOpenTrafficView, onFlowScopeCleared = undefined }) {
   const page = investigatePages.find((item) => item.id === subPage) || investigatePages[0];
   const [TrafficWorkspaceComponent, setTrafficWorkspaceComponent] = useState(() => lazy(loadTrafficWorkspace));
   const [trafficIp, setTrafficIp] = useState("");
@@ -50,7 +51,7 @@ export function InvestigateScreen({ workbench, subPage = null, onNavigate = unde
       )}
       {page.id === "mitre-attack" && <MitreWorkspace data={workbench.dashboard} initialView={window.history.state?.mitreView || "findings"} />}
       {page.id === "threat-intel" && <ThreatIntelWorkspace data={workbench.dashboard} config={workbench.config} lookupWhois={workbench.lookupWhois} />}
-      {page.id === "raw-data" && <EvidenceExplorer workbench={workbench} onNavigate={onNavigate} kind="flows" onOpenTraffic={openTraffic} />}
+      {page.id === "raw-data" && <EvidenceExplorer workbench={workbench} onNavigate={onNavigate} kind="flows" onOpenTraffic={openTraffic} onScopeCleared={onFlowScopeCleared} />}
     </div>
   );
 }

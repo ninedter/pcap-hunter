@@ -27,7 +27,7 @@ function indicatorFromRecord(record) {
   return { value: String(record.value ?? ""), type: String(record.type || inferIndicatorType(record.value)), severity: record.severity, context: record.context, record };
 }
 
-export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined, onNavigate = undefined }) {
+export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined, onNavigate = undefined, onScopeCleared = undefined }) {
   const analysisId = workbench.activeResourceId?.();
   const privateView = isPrivacyMode(window.location.search);
   const [requestedScope] = useState(() => window.history.state?.mapFlows);
@@ -120,6 +120,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
       window.history.replaceState(rest, "");
       setClearedScope(true);
       setFocus(null);
+      onScopeCleared?.();
     }
     setValue(""); setType(""); setQuery({ value: "", type: "" }); setCursor(null); setPrevious([]);
   }

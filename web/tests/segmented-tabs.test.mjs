@@ -31,7 +31,7 @@ test("SegmentedTabs and TabPanel wire unique ARIA IDs, roving tabindex, keyboard
           items,
           active,
           onChange: setActive,
-          label: "Investigation workspace",
+          label: "Example workspace",
           idPrefix: tabsId,
         }),
         React.createElement(
@@ -52,7 +52,7 @@ test("SegmentedTabs and TabPanel wire unique ARIA IDs, roving tabindex, keyboard
 
     const tablist = container.querySelector('[role="tablist"]');
     assert.ok(tablist, "tablist must be rendered");
-    assert.equal(tablist.getAttribute("aria-label"), "Investigation workspace");
+    assert.equal(tablist.getAttribute("aria-label"), "Example workspace");
 
     const tabs = container.querySelectorAll('[role="tab"]');
     assert.equal(tabs.length, 3);

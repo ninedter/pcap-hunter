@@ -414,6 +414,108 @@ class TestNarrator:
         assert "MITRE ATT&CK Coverage" in narrative
 
 
+def _medium_beacon_capture() -> tuple[list[dict], list[dict]]:
+    """Flows and ``rank_beaconing`` rows for a 60 s check-in where every other one is 10 s late.
+
+    The connection-series score lands between the beacon finding threshold (0.5)
+    and the detector's high cut (0.75), where the timeline used to say "high".
+    """
+    flows = [_flow(CLIENT, C2_IP, 49152 + i, 443, T0 + i * 60.0 + (10.0 if i % 2 else 0.0)) for i in range(25)]
+    return flows, rank_beaconing(flows, top_n=20).to_dict("records")
+
+
+class TestTimelineSeverityFollowsFindings:
+    """A timeline event for a detector finding shows that finding's severity (walk-a problem 2)."""
+
+    def test_medium_beacon_finding_is_medium_on_the_timeline(self):
+        from app.detectors.registry import DetectionContext, run_detectors
+
+        flows, beacons = _medium_beacon_capture()
+        features = {"flows": flows}
+        assert 0.5 < beacons[0]["score"] < 0.75, beacons[0]
+        findings, _ = run_detectors(DetectionContext(features=features, beacons=beacons))
+        (finding,) = [f for f in findings if f.detector == "beacon"]
+        assert finding.severity == "medium"
+
+        timeline = AttackNarrator().create_timeline(features=features, beacon_results=beacons, findings=findings)
+
+        (event,) = [e for e in timeline if e.event_type == "c2_beacon"]
+        assert event.severity == finding.severity == "medium"
+        assert event.dest_ip == C2_IP
+        # Saved findings come back from storage as dicts in some callers; the link holds.
+        saved = [f.to_dict() for f in findings]
+        (event,) = AttackNarrator().create_timeline(features=features, beacon_results=beacons, findings=saved)
+        assert event.severity == "medium"
+
+    def test_beacon_without_a_finding_keeps_its_score_severity(self):
+        from app.detectors.registry import DetectionContext, run_detectors
+
+        flows, beacons = _medium_beacon_capture()
+        findings, _ = run_detectors(DetectionContext(features={"flows": flows}, beacons=beacons))
+        assert [f.severity for f in findings if f.detector == "beacon"] == ["medium"]
+        # The same series on another port has no finding of its own.
+        unreported = [beacons[0] | {"dport": "8443"}]
+
+        for given in (None, [], findings):
+            (event,) = AttackNarrator().create_timeline(beacon_results=unreported, findings=given)
+            assert event.severity == "high"
+
+        # A row a mixed DataFrame filled with NaN cannot be a finding key; it still reaches the timeline.
+        (event,) = AttackNarrator().create_timeline(
+            beacon_results=[beacons[0] | {"aggregation": float("nan")}], findings=findings
+        )
+        assert event.severity == "high"
+
+    def test_saved_timeline_matches_saved_finding_through_finalization(self, tmp_path, monkeypatch):
+        from app.contracts.analysis import FinalizationInput, Ja3Evidence
+        from app.database.models import Case
+        from app.database.repository import CaseRepository
+        from app.services.analysis import finalize_analysis
+        from app.utils.config_manager import ConfigManager
+        from app.web.state import build_workbench_state
+
+        flows, beacons = _medium_beacon_capture()
+        repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+        case_id = repo.create_case(Case(title="medium beacon"))
+        source = FinalizationInput(
+            case_id=case_id,
+            pcap_path="capture.pcap",
+            pcap_hash="b" * 64,
+            packet_count=sum(flow["count"] for flow in flows),
+            features={"flows": flows, "artifacts": {"ips": [CLIENT, C2_IP], "domains": []}},
+            osint={},
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            beacon_records=beacons,
+            zeek_tables={},
+            zeek_log_paths={},
+            ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
+            carved_items=[],
+            stages_run=["pyshark_pass", "beacon"],
+            warnings=[],
+            duration_seconds=1.0,
+            report="",
+            provenance=None,
+            rdns_map={},
+        )
+
+        saved = repo.get_analysis(finalize_analysis(source, repo=repo).id)
+
+        (finding,) = [f for f in saved.findings if f.detector == "beacon"]
+        (event,) = [e for e in saved.attack_timeline if e["event_type"] == "c2_beacon"]
+        assert event["severity"] == finding.severity == "medium"
+
+        # The web Attack timeline reads the saved timeline; it must agree with Findings.
+        monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY", raising=False)
+        monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY_FILE", raising=False)
+        manager = ConfigManager(tmp_path / "settings.json")
+        monkeypatch.setattr("app.web.state.get_config_manager", lambda: manager)
+        dashboard = build_workbench_state(repo)["dashboard"]
+        assert [row["severity_label"] for row in dashboard["attack_timeline"]] == ["medium"]
+        assert dashboard["finding_counts"].get("high", 0) == 0
+
+
 class TestAttackMapping:
     def test_mapping_from_real_stage_outputs(self, stage_outputs):
         mapping = ATTACKMapper().map_analysis(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePath
@@ -12,6 +13,7 @@ from app.contracts.epoch import EPOCH_TEXT, epoch_datetime, exact_epoch
 from app.contracts.tls import certificate_alerts_from_analysis
 
 if TYPE_CHECKING:
+    from app.contracts.findings import Finding
     from app.detectors.profiles import DetectionProfile
     from app.threat_intel.attack_mapping import AttackMapping
 
@@ -43,6 +45,8 @@ EVENT_TIME_FIELDS = (
 )
 # Placeholder ``TimelineEvent.timestamp`` for an event whose time was not observed.
 NO_OBSERVED_TIME = ""
+# Timeline order of event severities, most severe first.
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
 def parse_observed_time(value: Any) -> datetime | None:
@@ -144,8 +148,12 @@ def build_saved_findings(
     tls_analysis: dict | None = None,
     yara_results: dict | None = None,
     profile: DetectionProfile | None = None,
+    findings: Iterable[Finding | dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Build JSON-safe correlation and timeline records for every analysis writer."""
+    """Build JSON-safe correlation and timeline records for every analysis writer.
+
+    Pass the analysis's detector ``findings`` so timeline events carry their severity.
+    """
     correlations: list[dict] = []
     timeline: list[dict] = []
     try:
@@ -179,6 +187,7 @@ def build_saved_findings(
                 yara_results=yara_results,
                 beacon_results=beacon_records or [],
                 tls_analysis=tls_analysis,
+                findings=findings,
             )
         ]
     except Exception:
@@ -202,6 +211,43 @@ def _yara_file_name(result: dict) -> str:
     """Display name of a scanned file (results carry ``file_path``, older callers ``file_name``)."""
     name = result.get("file_name") or PurePath(str(result.get("file_path") or "")).name
     return name or "unknown"
+
+
+def _finding_severities(findings: Iterable[Finding | dict] | None) -> dict[str, str]:
+    """Severity of each detector finding by ID, from ``Finding`` objects or their saved dicts."""
+    severities: dict[str, str] = {}
+    for finding in findings or ():
+        if isinstance(finding, dict):
+            finding_id, severity = finding.get("id"), finding.get("severity")
+        else:
+            finding_id, severity = getattr(finding, "id", None), getattr(finding, "severity", None)
+        if isinstance(finding_id, str) and severity in SEVERITY_ORDER:
+            severities[finding_id] = severity
+    return severities
+
+
+def _beacon_severity(beacon: dict, score: float, finding_severities: dict[str, str]) -> str:
+    """Severity of a beacon timeline event.
+
+    Single source of truth: a beacon the detector reported as a finding carries
+    that finding's severity, so the timeline agrees with Findings and the
+    Dashboard. Only a beacon with no finding (none passed, at or under the
+    profile's finding score, or trimmed from the stored findings) falls back
+    to a severity derived from its score.
+    """
+    if finding_severities:
+        from app.contracts.findings import finding_id
+        from app.detectors.registry import beacon_finding_key
+
+        key = beacon_finding_key(beacon)
+        try:
+            severity = finding_severities.get(finding_id("beacon", key)) if key is not None else None
+        except ValueError:
+            # A key JSON cannot encode (a NaN from a DataFrame round trip) has no finding either.
+            severity = None
+        if severity is not None:
+            return severity
+    return "critical" if score >= 0.8 else "high"
 
 
 class AttackNarrator:
@@ -228,6 +274,7 @@ class AttackNarrator:
         beacon_results: list | None = None,
         tls_analysis: dict | None = None,
         base_timestamp: datetime | None = None,
+        findings: Iterable[Finding | dict] | None = None,
     ) -> list[TimelineEvent]:
         """
         Extract chronological events from analysis results.
@@ -241,6 +288,9 @@ class AttackNarrator:
             base_timestamp: Deprecated and ignored. It used to seed fabricated
                 per-event times; events now carry only times observed in the
                 capture. Use ``capture_start`` for the capture's first flow time.
+            findings: The analysis's detector findings (``Finding`` objects or
+                their saved dicts). A beacon event with a finding takes the
+                finding's severity.
 
         Returns:
             List of TimelineEvents sorted by severity. Events whose source record
@@ -272,6 +322,7 @@ class AttackNarrator:
 
         # Add beacon events (highest priority)
         if beacon_results:
+            finding_severities = _finding_severities(findings)
             for beacon in beacon_results[:MAX_BEACON_RESULTS]:
                 if isinstance(beacon, dict):
                     score = beacon.get("score", 0)
@@ -281,7 +332,7 @@ class AttackNarrator:
                             "c2_beacon",
                             f"C2 beaconing to {beacon.get('dst', 'unknown')}:{beacon.get('dport', '')} "
                             f"(score: {score:.2f})",
-                            "critical" if score >= 0.8 else "high",
+                            _beacon_severity(beacon, score, finding_severities),
                             source_ip=beacon.get("src", ""),
                             dest_ip=beacon.get("dst", ""),
                             iocs=[beacon.get("dst", "")],
@@ -362,8 +413,7 @@ class AttackNarrator:
                 )
 
         # Sort by severity
-        severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-        events.sort(key=lambda e: severity_order.get(e.severity, 5))
+        events.sort(key=lambda e: SEVERITY_ORDER.get(e.severity, 5))
 
         # Limit total events to prevent unbounded memory usage
         if len(events) > MAX_TIMELINE_EVENTS:
@@ -443,6 +493,7 @@ class AttackNarrator:
         attack_mapping: AttackMapping | None = None,
         language: str = "English",
         llm_config: dict | None = None,
+        findings: Iterable[Finding | dict] | None = None,
     ) -> str:
         """
         Generate attack narrative using LLM.
@@ -456,6 +507,7 @@ class AttackNarrator:
             attack_mapping: ATT&CK mapping
             language: Output language
             llm_config: LLM configuration (base_url, api_key, model)
+            findings: Detector findings whose severities timeline events carry
 
         Returns:
             Generated narrative text
@@ -467,6 +519,7 @@ class AttackNarrator:
             yara_results=yara_results,
             beacon_results=beacon_results,
             tls_analysis=tls_analysis,
+            findings=findings,
         )
 
         # If no LLM function provided, return basic narrative

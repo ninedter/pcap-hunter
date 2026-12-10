@@ -91,22 +91,6 @@ def finalize_analysis(
         warnings.append(WARNING_CORRELATION_UNAVAILABLE)
 
     try:
-        timeline = [
-            event.to_dict()
-            for event in AttackNarrator().create_timeline(
-                features=features,
-                dns_analysis=source.dns_analysis,
-                yara_results=source.yara_results,
-                beacon_results=beacons,
-                tls_analysis=source.tls_analysis,
-            )
-        ]
-    except Exception:
-        logger.exception("Could not finalize timeline for case %s", source.case_id)
-        timeline = None
-        warnings.append(WARNING_TIMELINE_UNAVAILABLE)
-
-    try:
         mapping = (
             ATTACKMapper()
             .map_analysis(
@@ -141,6 +125,24 @@ def finalize_analysis(
         warnings=warnings,
         omitted_by_detector=omitted_by_detector,
     )
+
+    # Built after the detectors so a timeline event shows its finding's severity.
+    try:
+        timeline = [
+            event.to_dict()
+            for event in AttackNarrator().create_timeline(
+                features=features,
+                dns_analysis=source.dns_analysis,
+                yara_results=source.yara_results,
+                beacon_results=beacons,
+                tls_analysis=source.tls_analysis,
+                findings=findings,
+            )
+        ]
+    except Exception:
+        logger.exception("Could not finalize timeline for case %s", source.case_id)
+        timeline = None
+        warnings.append(WARNING_TIMELINE_UNAVAILABLE)
 
     metrics = build_capture_metrics(
         {

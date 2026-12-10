@@ -339,9 +339,12 @@ def test_persist_analysis_saves_correlation_signals_and_timeline(tmp_path, monke
     chart_rows = _dashboard_state(analysis)["attack_timeline"]
     assert len(chart_rows) == 1
     assert chart_rows[0]["time"] == 0  # earliest observed event anchors a capture with no flow timestamps
-    assert chart_rows[0]["severity"] == 4
+    # The event carries the saved beacon finding's severity, as Findings and the Dashboard show it.
+    (finding,) = [f for f in analysis.findings if f.detector == "beacon"]
+    assert finding.severity == "high"
+    assert chart_rows[0]["severity"] == 3
     assert chart_rows[0]["size"] > 0
-    assert analysis.attack_timeline[0]["severity"] == "critical"  # canonical PDF record remains unchanged
+    assert analysis.attack_timeline[0]["severity"] == finding.severity  # canonical PDF record remains unchanged
 
 
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")

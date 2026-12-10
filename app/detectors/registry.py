@@ -254,19 +254,31 @@ def _dns_rows(ctx: DetectionContext, source: str, flag: str, detector: str, titl
     return result
 
 
+def beacon_finding_key(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Observation key of the beacon finding for one beacon stage row, or None without endpoints.
+
+    The attack timeline uses it with ``finding_id`` to give a beacon event the finding's severity.
+    """
+    src, dst, port = str(row.get("src") or ""), str(row.get("dst") or ""), str(row.get("dport") or "")
+    if not src or not dst:
+        return None
+    return {"src": src, "dst": dst, "port": port, "aggregation": row.get("aggregation")}
+
+
 def _beacon(ctx: DetectionContext) -> list[Finding]:
     result = []
     for row in ctx.beacons:
         score = float(row.get("score") or 0)
         if score <= ctx.profile.get("beacon_finding_score"):
             continue
-        src, dst, port = str(row.get("src") or ""), str(row.get("dst") or ""), str(row.get("dport") or "")
-        if not src or not dst:
+        key = beacon_finding_key(row)
+        if key is None:
             continue
+        src, dst, port = key["src"], key["dst"], key["port"]
         result.append(
             _finding(
                 "beacon",
-                {"src": src, "dst": dst, "port": port, "aggregation": row.get("aggregation")},
+                key,
                 category="beacon",
                 severity="high" if score >= 0.75 else "medium",
                 confidence=score,

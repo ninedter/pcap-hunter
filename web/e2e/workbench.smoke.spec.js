@@ -486,6 +486,77 @@ test.describe("workbench smokes", () => {
     expect(failures, failures.join("\n\n")).toEqual([]);
   });
 
+  test("top talkers show long IPv6 labels whole or around an ellipsis, never clipped", async ({ page }) => {
+    const ipv6 = ["2001:db8:85a3:8d3:1319:8a2e:370:7348", "2001:db8:85a3::8a2e:370:7334"];
+    const topTalkers = async () => {
+      await page.goto("/investigate/traffic");
+      await expect(page.getByRole("heading", { level: 1, name: "Traffic" })).toBeVisible();
+      const panel = page.locator(".chart-panel").filter({ has: page.getByText("Top talkers", { exact: true }) });
+      await expect(panel.locator(".recharts-yAxis-tick-labels text").first()).toBeVisible();
+      // Each label's box against the chart's: the SVG clips anything left of its edge.
+      const labels = await panel.evaluate((el) => {
+        const chart = el.querySelector("svg.recharts-surface").getBoundingClientRect();
+        return [...el.querySelectorAll(".recharts-yAxis-tick-labels text")].map((text) => {
+          const box = text.getBoundingClientRect();
+          return { text: text.textContent, x: text.getAttribute("x"), inset: box.left - chart.left, title: text.closest("g[role=group]")?.querySelector("title")?.textContent ?? null };
+        });
+      });
+      return { panel, labels };
+    };
+    const ipv4 = {};
+    try {
+      for (const viewport of [DESKTOP, PHONE]) {
+        await page.setViewportSize(viewport);
+        // tiny.pcap's IPv4 talkers: whole, on the 104 px axis (label end at 8 + 104 − 8).
+        const { labels } = await topTalkers();
+        expect(labels.length, `${viewport.width}px`).toBeGreaterThan(0);
+        for (const label of labels) {
+          expect(label.text, `${viewport.width}px`).toMatch(/^\d{1,3}(\.\d{1,3}){3}$/);
+          expect(label.x).toBe("104");
+          expect(label.title).toBeNull();
+          expect(label.inset).toBeGreaterThanOrEqual(0);
+        }
+        ipv4[viewport.width] = labels.map((label) => label.text);
+      }
+      // tiny.pcap has no IPv6 traffic, so add two IPv6 talkers to the saved analysis's bootstrap.
+      await page.route(/\/api\/ui\/bootstrap(\?|$)/, async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.dashboard.top_talkers = [{ name: ipv6[0], bytes: 9_000 }, { name: ipv6[1], bytes: 6_000 }, ...body.dashboard.top_talkers];
+        await route.fulfill({ response, json: body });
+      });
+      const shown = {};
+      for (const viewport of [DESKTOP, PHONE]) {
+        await page.setViewportSize(viewport);
+        const { panel, labels } = await topTalkers();
+        const width = `${viewport.width}px`;
+        expect(labels.map((label) => label.text.includes("…") ? label.title : label.text), width).toEqual([...ipv6, ...ipv4[viewport.width]]);
+        for (const label of labels) {
+          expect(label.inset, `${width} ${label.text}`).toBeGreaterThanOrEqual(0);
+          if (label.text.includes("…")) {
+            // Shortened: both ends kept, and the full value is the hover title and the accessible name.
+            const [head, tail] = label.text.split("…");
+            expect(label.title.startsWith(head) && label.title.endsWith(tail), `${width} ${label.text}`).toBe(true);
+            await expect(panel.getByRole("group", { name: label.title, exact: true })).toHaveCount(1);
+          } else {
+            expect(label.title, `${width} ${label.text}`).toBeNull();
+          }
+        }
+        shown[viewport.width] = labels.slice(0, 2).map((label) => label.text);
+        // Keyboard focus on the chart announces the first talker's full address in its tooltip.
+        await panel.locator("svg.recharts-surface").focus();
+        await expect(panel.getByRole("status")).toContainText(ipv6[0]);
+      }
+      console.log(`top talkers · 1440px: ${shown[1440].join(" | ")} · 390px: ${shown[390].join(" | ")}`);
+      // The 36-character address needs more than half of either chart (about 285 px wide at 1440 in the
+      // three-column card, 326 px at 390), so both widths shorten it.
+      expect(shown[1440][0]).toContain("…");
+      expect(shown[390][0]).toContain("…");
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
   test("every page has no serious accessibility violations at desktop and 390 px", async ({ page }) => {
     // 29 pages × 2 widths, each loaded fresh and scanned.
     test.setTimeout(900_000);

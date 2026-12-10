@@ -1,5 +1,7 @@
 """The map and raw-data inventory must select the same saved evidence."""
 
+from contextlib import closing
+
 import pytest
 from fastapi import HTTPException
 
@@ -82,7 +84,7 @@ def test_map_flow_scope_both_directions_pid_reuse_and_old_flows(tmp_path, monkey
     assert store.destination_processes("map", endpoint, "UDP") == result
 
     # The local selection metadata also counts towards the evidence page byte budget.
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         record_size = conn.execute(
             "SELECT length(CAST(record AS BLOB)) FROM evidence_records WHERE analysis_id=? AND snapshot_id=? AND id=?",
             ("map", result["snapshot_id"], first["items"][0]["id"]),

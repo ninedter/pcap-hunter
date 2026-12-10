@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -288,7 +289,7 @@ def test_gc_uses_independent_case_capture_and_carved_ttls(tmp_path, monkeypatch)
     repo.create_case(Case(id="old-case", title="saved analysis"))
     repo.create_case(Case(id="new-case", title="recent analysis"))
     old_time = (datetime.now() - timedelta(days=10)).timestamp()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE cases SET updated_at=? WHERE id='old-case'",
             (datetime.fromtimestamp(old_time).isoformat(),),
@@ -322,7 +323,7 @@ def test_gc_preserve_saved_data_keeps_cases_but_reaps_raw_files(tmp_path, monkey
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     repo.create_case(Case(id="saved-case", title="saved analysis"))
     old_time = (datetime.now() - timedelta(days=10)).timestamp()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE cases SET updated_at=? WHERE id='saved-case'",
             (datetime.fromtimestamp(old_time).isoformat(),),
@@ -347,7 +348,7 @@ def test_gc_zero_ttls_keep_cases_captures_and_carved_files(tmp_path, monkeypatch
     repo = CaseRepository(db_path=str(tmp_path / "t.db"))
     repo.create_case(Case(id="saved-case", title="saved analysis"))
     old_time = (datetime.now() - timedelta(days=10)).timestamp()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE cases SET updated_at=? WHERE id='saved-case'",
             (datetime.fromtimestamp(old_time).isoformat(),),
@@ -380,7 +381,7 @@ def test_gc_keeps_old_case_with_recent_analysis_or_active_job(tmp_path, monkeypa
     repo.create_case(Case(id="active-job", title="active job"))
     repo.create_job(Job(case_id="active-job", pcap_path="capture.pcap"))
     old = (datetime.now() - timedelta(days=10)).isoformat()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET updated_at=?", (old,))
 
     monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "1")
@@ -406,7 +407,7 @@ def test_gc_compares_recent_utc_analysis_against_utc_cutoff(tmp_path, monkeypatc
     case_id = repo.create_case(Case(title="recent UTC analysis"))
     repo.save_analysis(Analysis(case_id=case_id, pcap_path="capture.pcap", analyzed_at=utc_now - timedelta(hours=19)))
     old_local = (utc_now - timedelta(days=3) + timedelta(hours=8)).replace(tzinfo=None)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old_local.isoformat(), case_id))
 
     monkeypatch.setattr(gc, "datetime", UTCPlusEightClock)
@@ -423,10 +424,10 @@ def test_gc_keeps_case_after_report_rewrite(tmp_path, monkeypatch):
     old = datetime.now(UTC) - timedelta(days=10)
     analysis = Analysis(id="report-rewrite", case_id=case_id, pcap_path="capture.pcap", analyzed_at=old, report="old")
     repo.save_analysis(analysis)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old.isoformat(), case_id))
     repo.save_analysis(replace(analysis, report="rewritten today"))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT report_updated_at FROM analyses WHERE id=?", (analysis.id,)).fetchone()[0]
     monkeypatch.setenv("PCAP_HUNTER_CASE_TTL_DAYS", "1")
 
@@ -442,7 +443,7 @@ def test_gc_rechecks_case_after_second_connection_writes(tmp_path, monkeypatch, 
     case_id = repo.create_case(Case(title="concurrent work"))
     old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
     now = datetime.now(UTC).isoformat()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old, case_id))
         if fresh_activity == "report":
             conn.execute(
@@ -504,14 +505,14 @@ def test_gc_checks_and_deletes_under_one_writer_lock(tmp_path, monkeypatch):
     repo = CaseRepository(db_path=str(db_path))
     case_id = repo.create_case(Case(title="expired"))
     old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old, case_id))
     original_delete_rows = repo._delete_case_rows
     lock_observed = False
 
     def delete_with_competing_writer(conn, selected_id):
         nonlocal lock_observed
-        with sqlite3.connect(str(db_path), timeout=0.1) as writer:
+        with closing(sqlite3.connect(str(db_path), timeout=0.1)) as writer, writer:
             with pytest.raises(sqlite3.OperationalError, match="locked"):
                 writer.execute("UPDATE cases SET title='late edit' WHERE id=?", (selected_id,))
             lock_observed = True
@@ -538,7 +539,7 @@ def test_gc_normalizes_utc_report_rewrite_on_utc_plus_eight_host(tmp_path, monke
     old = utc_now - timedelta(days=3)
     analysis_id = repo.save_analysis(Analysis(case_id=case_id, pcap_path="capture.pcap", analyzed_at=old))
     old_local = (old + timedelta(hours=8)).replace(tzinfo=None)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET updated_at=? WHERE id=?", (old_local.isoformat(), case_id))
         conn.execute(
             "UPDATE analyses SET report_updated_at=? WHERE id=?",

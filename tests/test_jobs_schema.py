@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 
 import app.database.models as database_models
 from app.database.models import Job, JobKind, JobStatus
@@ -79,7 +80,7 @@ def test_new_job_options_are_flat_versioned_and_hydrate_without_metadata(tmp_pat
     repo = CaseRepository(str(tmp_path / "jobs.db"))
     options = {"_agent_id": "a_1", "pyshark_packet_limit": 0}
     job_id = repo.create_job(Job(case_id="case", pcap_path="capture.pcap", options_json=json.dumps(options)))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         stored = json.loads(conn.execute("SELECT options_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
     assert stored == options | {"schema_version": 1}
     assert json.loads(repo.get_job(job_id).options_json) == options
@@ -91,19 +92,19 @@ def test_job_results_are_flat_versioned_and_hydrate_without_metadata(tmp_path):
     payload = {"analysis_id": "a1", "case_id": "case"}
     assert repo.complete_job(job_id, json.dumps(payload).encode("utf-8"))
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         stored = json.loads(conn.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
     assert stored == payload | {"schema_version": 1, "kind": "analysis"}
     assert json.loads(repo.get_job(job_id).result_json) == payload
 
     status_job_id = repo.create_job(Job(case_id="case", pcap_path="capture.pcap", kind=JobKind.LLM_REPORT))
     assert repo.update_job_status(status_job_id, JobStatus.DONE, result_json=b'{"ok":true}')
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         stored = json.loads(conn.execute("SELECT result_json FROM jobs WHERE id=?", (status_job_id,)).fetchone()[0])
     assert stored == {"ok": True, "schema_version": 1, "kind": "llm_report"}
     assert json.loads(repo.get_job(status_job_id).result_json) == {"ok": True}
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (b'{"legacy":true}', status_job_id))
     assert json.loads(repo.get_job(status_job_id).result_json) == {"legacy": True}
 
@@ -128,7 +129,7 @@ def test_large_pipeline_result_finalizes_and_legacy_listing_is_lazy(tmp_path, mo
     job_id = repo.create_job(Job(case_id="case", pcap_path="capture.pcap"))
     assert repo.complete_job(job_id, raw)
     assert repo.get_job(job_id).status is JobStatus.DONE
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         stored = conn.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
         assert json.loads(stored)["schema_version"] == 1
         conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (raw, job_id))

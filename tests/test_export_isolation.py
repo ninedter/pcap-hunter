@@ -6,6 +6,7 @@ import json
 import shutil
 import time
 import zipfile
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -222,7 +223,7 @@ def test_waiter_abandons_request_on_disconnect_or_timeout(case, disconnect, monk
     assert (error.value.status_code, error.value.detail) == (
         (422, "supporting_export_failed") if disconnect else (503, "supporting_export_busy")
     )
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM supporting_exports").fetchone()[0] == 0
 
 

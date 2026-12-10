@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -95,7 +96,7 @@ def test_derived_path_cannot_follow_symlink_outside_root(tmp_path):
 def test_custom_root_with_populated_legacy_db_requires_migration(tmp_path):
     legacy = tmp_path / "legacy"
     legacy.mkdir()
-    with sqlite3.connect(legacy / "cases.db") as conn:
+    with closing(sqlite3.connect(legacy / "cases.db")) as conn, conn:
         conn.execute("CREATE TABLE cases (id TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO cases (id) VALUES ('saved-case')")
     paths = DataPaths.resolve(root=tmp_path / "new", environ={"PCAP_HUNTER_DATA_DIR": str(tmp_path / "new")})
@@ -120,7 +121,7 @@ def test_custom_root_allows_explicit_combined_db_path(tmp_path):
 def test_populated_legacy_cache_is_not_silently_abandoned(tmp_path):
     legacy = tmp_path / "legacy"
     legacy.mkdir()
-    with sqlite3.connect(legacy / "osint_cache.db") as conn:
+    with closing(sqlite3.connect(legacy / "osint_cache.db")) as conn, conn:
         conn.execute("CREATE TABLE osint_cache (indicator TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO osint_cache (indicator) VALUES ('example.org')")
     paths = DataPaths.resolve(root=tmp_path / "new", environ={})
@@ -136,7 +137,7 @@ def test_custom_root_checks_a_cache_written_relative_to_the_working_directory(tm
     working_dir = tmp_path / "operator"
     working_cache = working_dir / "data"
     working_cache.mkdir(parents=True)
-    with sqlite3.connect(working_cache / "rdns_cache.db") as conn:
+    with closing(sqlite3.connect(working_cache / "rdns_cache.db")) as conn, conn:
         conn.execute("CREATE TABLE rdns_cache (address TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO rdns_cache (address) VALUES ('192.0.2.1')")
     monkeypatch.setattr(paths_module, "_PROJECT_DATA", checkout_data)
@@ -298,3 +299,27 @@ def test_bridge_transport_reads_token_from_current_data_root(tmp_path, monkeypat
     monkeypatch.delenv(subscription.BRIDGE_TOKEN_FILE_ENV, raising=False)
 
     assert subscription.bridge_token() == "current-token"
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="needs /dev/fd to count descriptors")
+def test_inspecting_a_legacy_database_closes_it(tmp_path):
+    import gc
+
+    from app.services.paths import _has_rows
+
+    database = tmp_path / "cases.db"
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("CREATE TABLE cases (id TEXT)")
+        conn.execute("INSERT INTO cases VALUES ('case-001')")
+    conn.close()
+    # An unclosed connection sits in a reference cycle; with collection paused it keeps its descriptor.
+    gc.collect()
+    gc.disable()
+    try:
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(20):
+            assert _has_rows(database, ("cases",))
+        after = len(os.listdir("/dev/fd"))
+    finally:
+        gc.enable()
+    assert after == before

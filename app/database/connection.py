@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -23,3 +24,25 @@ def connect_sqlite(
             conn.close()
             raise
     return conn
+
+
+class ThreadConnection:
+    """Close a thread-local connection when its thread's local storage is released.
+
+    A ``sqlite3.Connection`` sits in a reference cycle, so a connection dropped
+    with a finished thread keeps its file descriptors until a full cyclic
+    collection, which a long-running process may not run for a long time. This
+    holder is outside that cycle: when the thread ends, its last reference goes
+    at once and it closes the connection. Closing an already closed connection
+    does nothing.
+    """
+
+    __slots__ = ("conn",)
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def __del__(self) -> None:
+        # At interpreter shutdown the connection may already be gone.
+        with suppress(Exception):
+            self.conn.close()

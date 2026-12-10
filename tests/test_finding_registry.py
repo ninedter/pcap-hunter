@@ -192,7 +192,7 @@ def test_ja3_pair_from_saved_evidence_reaches_attack_mapping(tmp_path):
 
     for analysis in (saved, replace(saved, id="without-iocs", iocs=[])):
         repo.save_analysis(analysis)
-        with repo._get_conn() as conn:
+        with closing(repo._get_conn()) as conn, conn:
             records = conn.execute(
                 "SELECT record FROM evidence_records WHERE analysis_id=? AND type='ja3'",
                 (analysis.id,),

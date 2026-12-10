@@ -2154,7 +2154,7 @@ def test_stuck_retired_inbox_does_not_block_other_cleanup_or_repeat_warnings(
     other = root / "inbox" / JOB_B
     other.mkdir()
     atomic_json(other / "request.json", {"job_id": JOB_B, "case_id": "retired-case"})
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         if legacy_orphan:
             conn.execute("DELETE FROM agent_capture_inputs WHERE job_id=?", (job.id,))
         conn.execute("INSERT INTO agent_capture_inputs(job_id,case_id,retired) VALUES (?, 'retired-case', 1)", (JOB_B,))
@@ -2174,12 +2174,12 @@ def test_stuck_retired_inbox_does_not_block_other_cleanup_or_repeat_warnings(
             spool.reap_inputs(repo, time.time())
         assert stuck.exists() and (stuck / "cancel.json").is_file()
         assert not other.exists() and not orphan.exists()
-        with repo._get_conn() as conn:
+        with closing(repo._get_conn()) as conn, conn:
             expected = [] if legacy_orphan else [job.id]
             assert [r[0] for r in conn.execute("SELECT job_id FROM agent_capture_inputs")] == expected
         warnings = [r for r in caplog.records if r.levelname == "WARNING" and job.id in r.getMessage()]
         assert len(warnings) == 1
     spool.reap_inputs(repo, time.time())
     assert not stuck.exists()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert not conn.execute("SELECT job_id FROM agent_capture_inputs").fetchall()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -135,7 +136,7 @@ def test_counts_and_expiring_window_mix_naive_and_aware_rows(tmp_path):
     }
     for index, (name, expires_at) in enumerate(rows.items()):
         repo.create_key(APIKey(key_hash=f"h{index}", key_prefix="phk_test", name=name, scope=Scope.FULL))
-        with repo._get_conn() as conn:  # store the raw text, as a pre-fix PATCH would have
+        with closing(repo._get_conn()) as conn, conn:  # store the raw text, as a pre-fix PATCH would have
             conn.execute("UPDATE api_keys SET expires_at=? WHERE name=?", (expires_at.isoformat(), name))
             conn.commit()
 

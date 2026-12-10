@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import time
+from contextlib import closing
 from dataclasses import dataclass
 
 import numpy as np
@@ -180,7 +181,7 @@ def test_analysis_reads_mixed_legacy_and_current_blobs_and_rejects_future(tmp_pa
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="case1", title="Case"))
     repo.save_analysis(Analysis(id="analysis1", case_id="case1", pcap_path="x.pcap", features={"flows": []}))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE analyses SET dns_json=?,tls_json=? WHERE id='analysis1'",
             (
@@ -192,7 +193,7 @@ def test_analysis_reads_mixed_legacy_and_current_blobs_and_rejects_future(tmp_pa
     assert saved.features == {"flows": []}
     assert saved.dns_analysis == {"queries": []}
     assert saved.tls_analysis == {"alerts": {}}
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE analyses SET tls_json=? WHERE id='analysis1'", (b'{"schema_version":99,"kind":"tls","data":{}}',)
         )
@@ -257,7 +258,7 @@ def test_supported_200k_flow_analysis_saves_reopens_and_lists_legacy_blob(tmp_pa
     assert len(repo.get_analysis("large-analysis").features["flows"]) == 200_000
     assert repo.list_case_summaries()[0][1][0].flow_count == 200_000
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE analyses SET features_json=? WHERE id='large-analysis'", (legacy_blob,))
     from app.database.analysis_store import _flow_count_cache
 

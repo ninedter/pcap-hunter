@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
@@ -47,7 +48,7 @@ def test_production_shaped_findings_round_trip_and_snapshot_is_immutable(tmp_pat
     saved = repo.get_analysis(analysis.id)
     assert saved.correlations == [correlation.to_dict()]
     assert saved.attack_timeline == [timeline.to_dict()]
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         snapshot = conn.execute(
             "SELECT snapshot_id FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,)
         ).fetchone()[0]
@@ -59,7 +60,7 @@ def test_production_shaped_findings_round_trip_and_snapshot_is_immutable(tmp_pat
             conn.execute("UPDATE evidence_snapshots SET case_id='changed' WHERE snapshot_id=?", (snapshot,))
         conn.rollback()
     repo.save_analysis(analysis)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert (
             conn.execute("SELECT count(*) FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,)).fetchone()[0]
             == 1
@@ -69,7 +70,7 @@ def test_production_shaped_findings_round_trip_and_snapshot_is_immutable(tmp_pat
 def test_cancelled_agent_analysis_cannot_be_inserted(tmp_path):
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="case1", title="Case"))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "INSERT INTO jobs (id,case_id,pcap_path,status) VALUES ('j_cancel','case1','sample.pcap','cancelled')"
         )
@@ -110,7 +111,7 @@ def test_snapshot_keeps_id_and_serializes_outside_write_transaction(tmp_path, mo
     def observe(value):
         # A second SQLite connection can acquire a write lock while the
         # snapshot is built only if the first writer has not started yet.
-        with repo._get_conn() as conn:
+        with closing(repo._get_conn()) as conn, conn:
             conn.execute("PRAGMA busy_timeout=0")
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -123,7 +124,7 @@ def test_snapshot_keeps_id_and_serializes_outside_write_transaction(tmp_path, mo
 
     monkeypatch.setattr(evidence_store, "canonical", observe)
     repo.save_analysis(analysis)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         snapshot_id = conn.execute("SELECT snapshot_id FROM evidence_snapshots").fetchone()[0]
         records = conn.execute("SELECT kind, position FROM evidence_records ORDER BY kind, position").fetchall()
     assert snapshot_id == "fd9fe3144b773759f1f09a52758472bd3d53f11143b8481f5cc9c457b4f45be8"

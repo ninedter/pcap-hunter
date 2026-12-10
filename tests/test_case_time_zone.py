@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -118,7 +119,7 @@ def _case_row(tmp_path: Path, zone: str, monkeypatch) -> tuple[dict, dict, dict]
     )
     note_id = repo.add_note("case-tz", "Beacon interval confirmed in Zeek conn.log.")
     # Pin the stored text to what the server writes at these moments: naive local wall-clock time.
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE cases SET created_at=?, updated_at=? WHERE id=?", (_local(UPDATED), _local(UPDATED), "case-tz")
         )
@@ -178,7 +179,7 @@ def test_a_time_that_cannot_be_converted_is_sent_unchanged_and_never_fails_the_r
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="edge", title="Boundary row"))
     repo.add_note("edge", "boundary note")
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE cases SET created_at=?, updated_at=? WHERE id='edge'", (stored, stored))
         conn.execute("UPDATE notes SET created_at=? WHERE case_id='edge'", (stored,))
         conn.commit()
@@ -210,7 +211,7 @@ def test_job_submission_time_reaches_the_ui_in_utc(tmp_path, set_zone, monkeypat
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="case-job", title="capture.pcap"))
     repo.create_job(Job(id="job-1", case_id="case-job", pcap_path="/data/capture.pcap"))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE jobs SET submitted_at='2026-12-11T03:21:50' WHERE id='job-1'")
         conn.commit()
     client = _client(monkeypatch, repo)

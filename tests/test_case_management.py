@@ -4,6 +4,7 @@ import gzip
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -198,7 +199,7 @@ class TestAnalysis:
         repo = CaseRepository(db_path=str(db))
         old = Analysis(id="old-analysis", pcap_path="old.pcap")
         repo.save_analysis(old)
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("ALTER TABLE analyses DROP COLUMN correlations_json")
             conn.execute("ALTER TABLE analyses DROP COLUMN attack_timeline_json")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -336,7 +337,7 @@ def test_report_update_preserves_saved_findings_and_snapshot(tmp_path, reload_fo
     )
     analysis = finalize_analysis(source, repo=repo)
     original = repo.get_analysis(analysis.id)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         before_snapshots = [
             row[0]
             for row in conn.execute("SELECT snapshot_id FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,))
@@ -384,7 +385,7 @@ def test_report_update_preserves_saved_findings_and_snapshot(tmp_path, reload_fo
     assert reopened.correlations == original.correlations
     assert reopened.attack_timeline == original.attack_timeline
     assert reopened.session_artifacts["ja3_coverage"] == "not_run"
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         after_snapshots = [
             row[0]
             for row in conn.execute("SELECT snapshot_id FROM evidence_snapshots WHERE analysis_id=?", (analysis.id,))
@@ -809,7 +810,7 @@ def test_saved_case_and_snapshot_agree_with_exported_zeek_hash_provenance(tmp_pa
     assert all(contexts[value].startswith("Zeek files.log fuid=F1 conn_uids=C1") for value in (md5, sha1, shared))
     assert contexts[carved] == "Carved file"
     repo = CaseRepository(str(tmp_path / "hashes.db"))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         records = conn.execute("SELECT record FROM evidence_records WHERE analysis_id=?", (saved.id,)).fetchall()
     assert {
         row["value"]: row["context"] for (record,) in records if (row := json.loads(record))["type"] == "hash"

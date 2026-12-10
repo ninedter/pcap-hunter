@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
@@ -120,7 +121,7 @@ def test_snapshot_is_immutable_and_cursor_does_not_drift(environment):
 def test_trusted_case_deletion_purges_only_its_saved_evidence(environment):
     client, repo, _, key = environment
     assert repo.delete_case("case-a")
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT count(*) FROM evidence_records WHERE analysis_id='analysis-a'").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM evidence_snapshots WHERE case_id='case-a'").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM evidence_snapshots WHERE case_id='case-b'").fetchone()[0] == 1
@@ -428,3 +429,37 @@ def test_case_authorized_agent_cannot_read_or_cancel_export_job(environment):
     url = "/api/v1/agent/jobs/" + job_id
     for response in (client.get(url, headers=headers(agent)), client.post(url + "/cancel", headers=headers(agent))):
         assert response.status_code == 404 and response.json()["detail"] == "job_not_found"
+
+
+def _open_descriptors():
+    import os
+
+    return len(os.listdir("/dev/fd"))
+
+
+@pytest.mark.skipif(not __import__("os").path.isdir("/dev/fd"), reason="needs /dev/fd to count descriptors")
+def test_agent_reads_close_their_database_connections(environment):
+    import gc
+
+    client, _, _, key = environment
+    urls = [
+        "/api/v1/agent/cases",
+        "/api/v1/agent/cases/case-a",
+        "/api/v1/cases/case-a/analyses",
+        "/api/v1/analyses/analysis-a/evidence",
+    ]
+    for url in urls:
+        assert client.get(url, headers=headers(key)).status_code == 200
+    # A connection left open sits in a reference cycle, so only the cyclic collector frees its
+    # descriptors. With collection paused, every unclosed connection shows up in the count.
+    gc.collect()
+    gc.disable()
+    try:
+        before = _open_descriptors()
+        for _ in range(10):
+            for url in urls:
+                assert client.get(url, headers=headers(key)).status_code == 200
+        after = _open_descriptors()
+    finally:
+        gc.enable()
+    assert after == before, f"{after - before} descriptors stayed open after 40 agent reads"

@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta
 from logging import WARNING
 from pathlib import Path
@@ -174,7 +175,7 @@ def test_claim_race_expiry_and_fencing(repo):
     old_repo = CaseRepository(str(repo._db_path), job_lease=old)
     assert old_repo.touch_job_heartbeat(job_id)
     assert jobs.claim_job(repo, job_id, expected_owner=old.token) is None
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE jobs SET heartbeat_at=? WHERE id=?",
             ((datetime.now() - timedelta(hours=1)).isoformat(), job_id),

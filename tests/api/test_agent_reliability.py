@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
@@ -156,7 +157,7 @@ def test_audit_failure_on_a_write_is_recoverable_by_an_idempotent_retry(environm
     assert refused.status_code == 503 and refused.json() == {"detail": "agent_audit_unavailable"}
     retried = client.post("/api/v1/agent/captures", headers=auth, files={"pcap": ("test.pcap", PCAP)})
     assert retried.status_code == 202
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1  # one job, now audited
         audited = conn.execute(
             "SELECT count(*) FROM agent_audit WHERE actor=? AND action='POST /api/v1/agent/captures' AND outcome=202",
@@ -182,7 +183,7 @@ def test_cancel_records_a_finish_time_and_does_not_recreate_removed_input(enviro
     # Job retention can now reap the row.
     from app.api.gc import _gc_old_jobs
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE jobs SET finished_at='2000-01-01T00:00:00' WHERE id=?", (job.id,))
         conn.commit()
     from app.agents.spool import discard_input

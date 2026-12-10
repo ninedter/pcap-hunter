@@ -1,4 +1,6 @@
 import json
+import sys
+from contextlib import closing
 from datetime import UTC
 
 import pytest
@@ -27,7 +29,7 @@ def test_new_and_missing_analysis_timestamps_are_absolute_utc(tmp_path):
     repo.create_case(Case(id="timezone", title="UTC timestamp regression"))
     fresh = Analysis(id="new", case_id="timezone")
     repo.save_analysis(fresh)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE analyses SET analyzed_at=NULL WHERE id=?", (fresh.id,))
         conn.commit()
     recovered = repo.get_case("timezone").analyses[0]
@@ -479,12 +481,18 @@ def test_a_poll_holds_one_compressed_legacy_result_at_a_time(tmp_path, monkeypat
         return decode(kind, raw, **kwargs)
 
     monkeypatch.setattr(job_store, "decode_blob", measured_decode)
+    # A line tracer (coverage under make verify) builds a frame object for every call and records
+    # each newly run line while the poll is measured. That memory is the tracer's, not the poll's,
+    # so the tracer is paused for the measured call and the bound below stays the product's own.
+    tracer = sys.gettrace()
+    sys.settrace(None)
     tracemalloc.start()
     try:
         baseline = tracemalloc.get_traced_memory()[0]
         records = repo.job_stage_records([*legacy_ids, *current_ids])
     finally:
         tracemalloc.stop()
+        sys.settrace(tracer)
 
     # Every legacy result went through the bounded decoder, and the mixed batch keeps its coverage.
     assert len(held_at_decode) == len(legacy_ids)
@@ -1007,7 +1015,7 @@ def test_saved_packet_charts_are_versioned_and_legacy_rows_recompute(tmp_path):
         analysis.features | {"_bootstrap_charts": {"schema_version": 0}},
         analysis.features | {"_bootstrap_charts": version_one | {"schema_version": 1}},
     ):
-        with repo._get_conn() as conn:
+        with closing(repo._get_conn()) as conn, conn:
             conn.execute(
                 "UPDATE analyses SET features_json=? WHERE id=?",
                 (encode_blob("features", legacy, gzip_bytes=True), analysis.id),
@@ -1105,7 +1113,7 @@ def test_saved_version_one_heatmap_without_samples_reaches_the_dashboard_unlabel
     bounds = {"src": "10.0.0.1", "dst": "10.0.0.2", "first_ts": 1_000.0, "last_ts": 1_600.0}
     repo.save_analysis(Analysis(id="old", case_id="legacy", features={"flows": [bounds]}))
     legacy = encode_blob("features", {"flows": [bounds], "_bootstrap_charts": _VERSION_ONE_CHARTS}, gzip_bytes=True)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE analyses SET features_json=? WHERE id=?", (legacy, "old"))
     dashboard = build_workbench_state(repo)["dashboard"]
     assert dashboard["heatmap"] == _VERSION_ONE_CHARTS["heatmap"]

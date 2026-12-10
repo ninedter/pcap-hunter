@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -48,7 +49,7 @@ sys.stdout.write("ok\\n")
 def _seed_historical_db(path: Path, tag: str) -> None:
     """Populate every user table from the checked-in tag's DDL snapshot."""
     schema = (HISTORICAL_SCHEMAS / f"historical_schema_{tag}.sql").read_text(encoding="utf-8")
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript(schema)
         conn.execute("INSERT INTO cases (id,title) VALUES ('case-old','Historical case')")
         conn.execute(
@@ -127,7 +128,7 @@ def _seed_historical_db(path: Path, tag: str) -> None:
 def _historical_rows(
     path: Path, columns: dict[str, tuple[str, ...]] | None = None
 ) -> tuple[dict[str, tuple[int, str]], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         tables = [
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
@@ -156,7 +157,7 @@ def _historical_rows(
 
 
 def _version(path):
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         return conn.execute("PRAGMA user_version").fetchone()[0]
 
 
@@ -167,7 +168,7 @@ def test_new_and_partial_legacy_case_schema_are_upgraded(tmp_path):
     assert _version(fresh) == _version(tmp_path / "fresh.db")
 
     legacy = tmp_path / "legacy.db"
-    with sqlite3.connect(legacy) as conn:
+    with closing(sqlite3.connect(legacy)) as conn, conn:
         conn.execute("CREATE TABLE cases (id TEXT PRIMARY KEY, title TEXT NOT NULL)")
         conn.execute("INSERT INTO cases VALUES ('old', 'kept')")
         conn.execute("CREATE TABLE analyses (id TEXT PRIMARY KEY, case_id TEXT, pcap_path TEXT NOT NULL)")
@@ -183,7 +184,7 @@ def test_new_and_partial_legacy_case_schema_are_upgraded(tmp_path):
             ],
         )
     migrated = CaseRepository(str(legacy))
-    with migrated._get_conn() as conn:
+    with closing(migrated._get_conn()) as conn, conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("SELECT title FROM cases WHERE id='old'").fetchone()[0] == "kept"
         assert dict(conn.execute("SELECT id,kind FROM jobs")) == {
@@ -204,7 +205,7 @@ def test_simultaneous_migrators_serialize_and_future_version_rejects(tmp_path):
         ids = list(pool.map(lambda _: CaseRepository(str(path))._db_path, range(2)))
     assert ids == [path, path]
     assert _version(path) == 9
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("PRAGMA user_version=999")
     with pytest.raises(UnsupportedSchemaVersion):
         CaseRepository(str(path))
@@ -215,7 +216,7 @@ def test_combined_path_promotes_existing_case_database(tmp_path):
     path = tmp_path / "combined.db"
     CaseRepository(str(path))
     KeyRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='api_keys'").fetchone()
 
@@ -226,7 +227,7 @@ def test_simultaneous_case_and_key_startup_promotes_to_combined(tmp_path):
         cases = pool.submit(CaseRepository, str(path))
         keys = pool.submit(KeyRepository, str(path))
         assert cases.result()._db_path == keys.result()._db_path == path
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='agent_cancelled_job_no_analysis'").fetchone()
     assert _version(path) == 9
@@ -236,18 +237,18 @@ def test_api_shared_path_initializes_combined_schema_before_key_repo(tmp_path, m
     path = tmp_path / "api.db"
     monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(path))
     CaseRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='api_keys'").fetchone()
 
 
 def test_partial_legacy_key_schema_is_added_without_losing_key(tmp_path):
     path = tmp_path / "keys.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE api_keys (id TEXT PRIMARY KEY, key_hash TEXT UNIQUE, key_prefix TEXT, name TEXT)")
         conn.execute("INSERT INTO api_keys VALUES ('k1','hash','prefix','name')")
     repo = KeyRepository(str(path))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert tuple(conn.execute("SELECT name,scope FROM api_keys WHERE id='k1'").fetchone()) == ("name", "feed")
     assert _version(path) == 1
 
@@ -255,7 +256,7 @@ def test_partial_legacy_key_schema_is_added_without_losing_key(tmp_path):
 @pytest.mark.parametrize("future_version", [2, 3])
 def test_key_only_future_version_rejects_before_any_ddl(tmp_path, future_version):
     path = tmp_path / "future-keys.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE api_keys (id TEXT PRIMARY KEY, key_hash TEXT UNIQUE, key_prefix TEXT, name TEXT)")
         conn.execute("INSERT INTO api_keys VALUES ('k1','hash','prefix','name')")
         conn.execute(f"PRAGMA user_version={future_version}")
@@ -264,7 +265,7 @@ def test_key_only_future_version_rejects_before_any_ddl(tmp_path, future_version
     for repository in (KeyRepository, CaseRepository):
         with pytest.raises(UnsupportedSchemaVersion):
             repository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall() == before
         assert conn.execute("SELECT id,key_hash FROM api_keys").fetchall() == [("k1", "hash")]
         assert conn.execute("PRAGMA user_version").fetchone()[0] == future_version
@@ -272,7 +273,7 @@ def test_key_only_future_version_rejects_before_any_ddl(tmp_path, future_version
 
 def test_failed_ddl_rolls_back_and_retry_completes(tmp_path, monkeypatch):
     path = tmp_path / "retry.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("PRAGMA user_version=2")
     original = migrations._evidence_schema
 
@@ -283,7 +284,7 @@ def test_failed_ddl_rolls_back_and_retry_completes(tmp_path, monkeypatch):
     monkeypatch.setattr(migrations, "_evidence_schema", fail_after_first_ddl)
     with pytest.raises(RuntimeError, match="injected DDL failure"):
         CaseRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='injected_partial'").fetchone()
     monkeypatch.setattr(migrations, "_evidence_schema", original)
@@ -327,7 +328,7 @@ def test_populated_historical_db_survives_two_process_start_and_repeat_open(tmp_
                 worker.kill()
                 worker.wait(timeout=5)
 
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
@@ -347,7 +348,7 @@ def test_populated_historical_db_survives_two_process_start_and_repeat_open(tmp_
 def test_v5_capture_ownership_and_quota_survive_job_expiry_and_reopen(tmp_path, malformed):
     path = tmp_path / "agent.db"
     repo = CaseRepository(str(path))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("DROP TRIGGER deleted_agent_job_no_analysis")
         conn.execute("DROP INDEX idx_deleted_agent_job")
         conn.execute("DROP TABLE agent_capture_inputs")
@@ -373,7 +374,7 @@ def test_v5_capture_ownership_and_quota_survive_job_expiry_and_reopen(tmp_path, 
                 "INSERT INTO agent_retries VALUES ('actor','broken','capture','digest','{','2026-12-10T02:00:00+00:00')"
             )
     for _ in range(2):
-        with CaseRepository(str(path))._get_conn() as conn:
+        with closing(CaseRepository(str(path))._get_conn()) as conn, conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
             assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert tuple(conn.execute("SELECT job_id,pcap_path FROM agent_capture_inputs").fetchone()) == (job, owned)
@@ -381,14 +382,14 @@ def test_v5_capture_ownership_and_quota_survive_job_expiry_and_reopen(tmp_path, 
                 "SELECT count FROM agent_usage WHERE actor='actor' AND bucket='captures:2026-12-10'"
             ).fetchone()[0] == (2 if malformed else 1)
     assert repo.delete_case("old")
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT count(*) FROM agent_retries WHERE key='broken'").fetchone()[0] == int(malformed)
 
 
 def test_v6_ioc_spelling_upgrade_preserves_rows_and_indexes_aliases(tmp_path):
     path = tmp_path / "variants.db"
     CaseRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         # Replace only this table with its v6 definition.
         conn.execute("DROP TABLE iocs")
         conn.execute(
@@ -405,7 +406,7 @@ def test_v6_ioc_spelling_upgrade_preserves_rows_and_indexes_aliases(tmp_path):
         )
         conn.execute("PRAGMA user_version=6")
     CaseRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         rows = conn.execute("SELECT id,value,severity,lookup_alias FROM iocs ORDER BY id").fetchall()
         assert rows == [
             (7, "Mixed.Test.", "high", "mixed.test"),
@@ -475,7 +476,7 @@ def test_version_8_database_gains_the_stage_outcome_record_and_serves_jobs(tmp_p
     else:
         monkeypatch.delenv("PCAP_HUNTER_API_DB_PATH", raising=False)
     repo = CaseRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == profile
@@ -515,6 +516,6 @@ def test_version_8_database_gains_the_stage_outcome_record_and_serves_jobs(tmp_p
 
     # A second start finds the schema current and changes nothing.
     CaseRepository(str(path))
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2

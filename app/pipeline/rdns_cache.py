@@ -14,7 +14,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
-from app.database.connection import connect_sqlite
+from app.database.connection import ThreadConnection, connect_sqlite
 from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
@@ -76,6 +76,7 @@ class RDNSCache:
     def _get_conn(self) -> Generator[sqlite3.Connection]:
         if not hasattr(self._local, "conn") or self._local.conn is None:
             self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
+            self._local.owner = ThreadConnection(self._local.conn)
         try:
             yield self._local.conn
         except sqlite3.Error as e:

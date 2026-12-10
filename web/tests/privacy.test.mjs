@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 
 import { NARRATIVE_REDACTED, isPrivacyMode, resetPrivacyRegistry, sanitizeWorkbenchPayload } from "../src/privacy.js";
-import { CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, isPart, reassemble, savedEvidence } from "./helpers/saved-evidence.mjs";
+import {
+  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, isPart,
+  numberDifferences, reassemble, savedEvidence, savedRepros, total,
+} from "./helpers/saved-evidence.mjs";
 
 beforeEach(() => resetPrivacyRegistry());
 
@@ -484,4 +487,149 @@ test("privacy sanitizer keeps an indicator row's one-line context and withholds 
   assert.equal(row.context, "Observed in saved capture");
   assert.equal(contextOf("ja3", "e7d705a3286e19ea42f587b344ee6865", "Known client").context, "Known client");
   assert.equal(contextOf("ip", "203.0.113.10", { locator: "/site 43.60, 1.44", data: "Toulouse" }).context, "[UNRECOGNISED VALUE REDACTED]");
+});
+
+// Round 5: the re-review's four repros, on records written by the real EvidenceStore.prepare.
+
+const partsOf = (items, type, value) => items.filter((item) => item.type === type && item.value === value && isPart(item.context)).map((item) => item.context);
+const wholeOf = (items, type, value) => items.find((item) => item.type === type && item.value === value).context;
+
+test("privacy sanitizer withholds rule metadata that looks like a stored text fragment, numbers included", () => {
+  const { whole, split } = savedRepros();
+  const saved = partsOf(split.evidence, "yara", "results").find((part) => part.locator === "/0/matches/0/meta");
+  assert.deepEqual(saved.data, { text_fragment: "Rule author text kept beside the numbers", part: 314159, parts: 628318 }, "the fixture has the block as one part");
+  for (const [label, form] of [["whole", whole], ["split", split]]) {
+    const serialized = JSON.stringify(sanitizeWorkbenchPayload({ items: form.evidence, dashboard: { yara_results: form.yara_results } }));
+    for (const fragment of [...REPRO_META_NUMBERS, REPRO_META_TEXT]) assert.equal(serialized.includes(fragment), false, `${label} shows ${fragment}`);
+  }
+  const shown = partsOf(sanitizeWorkbenchPayload({ items: split.evidence }).items, "yara", "results");
+  assert.deepEqual(shown.filter((part) => part.locator === "/0/matches/0/meta").map((part) => part.data), ["[RULE METADATA REDACTED]"]);
+  // Fragment bookkeeping is read only where the schema saves one text: never at a block, a list or a row.
+  const fragment = { text_fragment: "Toulouse desk", part: 314159, parts: 628318 };
+  assert.equal(contextOf("yara", "results", { locator: "/0/matches/0/meta", data: fragment }).context.data, "[RULE METADATA REDACTED]");
+  assert.equal(contextOf("yara", "results", { locator: "/0/matches", data: fragment }).context.data, "[UNRECOGNISED VALUE REDACTED]");
+  // At a row its three keys are fields the schema does not have: each key one token, each value withheld.
+  const atRow = contextOf("yara", "results", { locator: "/0", data: fragment }).context.data;
+  assert.deepEqual(Object.values(atRow), Array(3).fill("[UNRECOGNISED VALUE REDACTED]"));
+  for (const key of Object.keys(atRow)) assert.match(key, /^\[KEY \d{2,}\]$/);
+  assert.equal(contextOf("dns", "query_types", { locator: "/A", data: fragment }).context.data, "[UNRECOGNISED VALUE REDACTED]");
+  // A real fragment of a note or of a structured text keeps its numbering.
+  assert.deepEqual(contextOf("attack_mapping", "techniques", { locator: "/0/analyst_note", data: { text_fragment: "Toulouse desk", part: 2, parts: 3 } }).context.data, { text_fragment: "[NOTE REDACTED]", part: 2, parts: 3 });
+  assert.deepEqual(contextOf("notice", "notices", { locator: "/0/msg", data: { text_fragment: "Toulouse desk", part: 2, parts: 3 } }).context.data, { text_fragment: "[TEXT PART REDACTED]", part: 2, parts: 3 });
+  // Numbering the store could not have written is not a fragment.
+  assert.equal(contextOf("notice", "notices", { locator: "/0/msg", data: { text_fragment: "Toulouse desk", part: 4, parts: 3 } }).context.data, "[UNRECOGNISED VALUE REDACTED]");
+});
+
+test("privacy sanitizer redacts a case ID and a file hash in a rule name and a tag that have a valid form", () => {
+  const { whole, split } = savedRepros();
+  for (const [label, form] of [["whole", whole], ["split", split]]) {
+    resetPrivacyRegistry();
+    const result = sanitizeWorkbenchPayload({
+      active_case_id: form.case_id,
+      dashboard: { file_hash: form.sample_sha256, yara_results: form.yara_results },
+      items: form.evidence,
+    });
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes(form.case_id), false, `${label} shows the case ID`);
+    assert.equal(serialized.includes(form.sample_sha256), false, `${label} shows the sample hash`);
+    const [named, ordinary] = result.dashboard.yara_results.results[0].matches;
+    // The same tokens the case ID and the hash get everywhere else.
+    assert.equal(named.rule_name, result.active_case_id);
+    assert.match(named.rule_name, /^\[ID \d{2}\]$/);
+    assert.deepEqual(named.rule_tags, [result.dashboard.file_hash, "local"]);
+    assert.match(named.rule_tags[0], /^\[HASH \d{2}\]$/);
+    assert.deepEqual([ordinary.rule_name, ordinary.rule_tags], ["LocalRule", ["suspicious"]]);
+    const rows = reassemble(result.items)["yara/results"];
+    assert.deepEqual(rows[0].matches.map((match) => [match.rule_name, match.rule_tags]), [[named.rule_name, named.rule_tags], ["LocalRule", ["suspicious"]]]);
+    // A warning code the scanner itself writes stays, though it has the form of a job ID.
+    assert.deepEqual(result.dashboard.yara_results.warnings, ["job_deadline"]);
+  }
+  // Text that only passes the grammar is redacted like any other text; a rule author's code is not a fixed label.
+  const yara = sanitizeWorkbenchPayload({ dashboard: { yara_results: { warnings: ["yara_budget_exceeded", "run_20261210"], results: [] } } }).dashboard.yara_results;
+  assert.equal(yara.warnings[0], "yara_budget_exceeded");
+  assert.match(yara.warnings[1], /^\[ID \d{2}\]$/);
+});
+
+test("privacy sanitizer keeps the pipeline's own count names and never merges two counts", () => {
+  const { whole, split } = savedRepros();
+  for (const [label, form] of [["whole", whole], ["split", split]]) {
+    const { items } = sanitizeWorkbenchPayload({ items: form.evidence });
+    assert.deepEqual(wholeOf(items, "http", "alerts"), wholeOf(form.evidence, "http", "alerts"), `${label} HTTP alert names`);
+    assert.deepEqual(Object.keys(wholeOf(items, "http", "alerts")).sort(), [...HTTP_ALERT_NAMES].sort());
+    assert.deepEqual(wholeOf(items, "yara", "by_severity"), { critical: 0, high: 1, medium: 0, low: 0, clean: 0 });
+    // "No Error" and "NO ERROR" are two counts: 5 + 4 + 2.
+    const codes = wholeOf(items, "dns", "response_codes");
+    assert.deepEqual(Object.values(codes), Object.values(wholeOf(form.evidence, "dns", "response_codes")), `${label} response codes`);
+    assert.deepEqual(Object.values(codes).sort(), [2, 4, 5]);
+    assert.equal(total(codes), 11);
+    assert.equal(codes.NXDOMAIN, 2);
+    assert.equal(Object.keys(codes).filter((key) => /^\[KEY \d{2,}\]$/.test(key)).length, 2);
+    // The same section carried whole in the workbench payload.
+    const dashboard = sanitizeWorkbenchPayload({ dashboard: { dns_analysis: form.dns_analysis } }).dashboard.dns_analysis;
+    assert.equal(total(dashboard.response_codes), 11);
+    assert.equal(Object.keys(dashboard.response_codes).length, 3);
+  }
+  // A count map saved in parts: every count keeps its own locator, though the names differ only in case.
+  const saved = partsOf(split.evidence, "attack_mapping", "tactics_summary");
+  const shown = partsOf(sanitizeWorkbenchPayload({ items: split.evidence }).items, "attack_mapping", "tactics_summary");
+  assert.equal(saved.length, 121);
+  assert.equal(new Set(shown.map((part) => part.locator)).size, 121);
+  assert.deepEqual(shown.map((part) => part.data), saved.map((part) => part.data));
+  assert.equal(shown[0].locator, "/command-and-control");
+  for (const part of shown.slice(1)) assert.match(part.locator, /^\/\[KEY \d{2,}\]$/);
+  // One name gets one token, in a whole map and in a locator; names that differ only in case get two.
+  const map = contextOf("dns", "query_types", { "Type A": 1, "TYPE A": 2, A: 3 }).context;
+  assert.equal(Object.keys(map).length, 3);
+  assert.equal(contextOf("dns", "query_types", { locator: "/Type A", data: 1 }).context.locator, `/${Object.keys(map)[0]}`);
+  assert.equal(contextOf("dns", "query_types", { locator: "/TYPE A", data: 2 }).context.locator, `/${Object.keys(map)[1]}`);
+  // A count name that is itself an identifier is replaced whole.
+  const hashed = contextOf("dns", "query_types", { e7d705a3286e19ea42f587b344ee6865: 1, E7D705A3286E19EA42F587B344EE6865: 2 }).context;
+  assert.deepEqual(Object.values(hashed), [1, 2]);
+  for (const key of Object.keys(hashed)) assert.match(key, /^\[KEY \d{2,}\]$/);
+  // Two fields the schema does not have stay two fields.
+  const [row] = contextOf("attack_mapping", "techniques", [{ technique_id: "T1041", "Site Note": "a", "SITE NOTE": "b" }]).context;
+  assert.equal(Object.keys(row).length, 3);
+});
+
+test("privacy sanitizer reads a whole count map with counts named locator and data as a count map", () => {
+  const { whole, split } = savedRepros();
+  for (const form of [whole, split]) {
+    const { items } = sanitizeWorkbenchPayload({ items: form.evidence });
+    assert.deepEqual(wholeOf(items, "dns", "query_types"), { A: 5, AAAA: 3, locator: 1, data: 2 });
+    assert.deepEqual(wholeOf(items, "notice", "alerts"), { locator: 1, data: 2 });
+    assert.deepEqual(sanitizeWorkbenchPayload({ dashboard: { dns_analysis: form.dns_analysis } }).dashboard.dns_analysis.query_types, { A: 5, AAAA: 3, locator: 1, data: 2 });
+  }
+  // Only the store's own wrapper is a part: a text locator and the data, and nothing else.
+  assert.deepEqual(contextOf("dns", "query_types", { locator: 1, data: 2, A: 5 }).context, { locator: 1, data: 2, A: 5 });
+  assert.deepEqual(contextOf("dns", "query_types", { locator: "/A", data: 5 }).context, { locator: "/A", data: 5 });
+  // Inside a part, keys named locator and data are ordinary content.
+  assert.deepEqual(contextOf("dns", "nxdomain_analysis", { locator: "", data: { nxdomain_count: 2, locator: "/x", data: 1 } }).context.data.nxdomain_count, 2);
+});
+
+test("privacy sanitizer changes no number, total or entry count of schema-valid saved records", () => {
+  const forms = [...Object.entries(savedRepros()), ...Object.entries(savedEvidence())];
+  assert.equal(forms.length, 4);
+  for (const [label, form] of forms) {
+    resetPrivacyRegistry();
+    const sections = Object.fromEntries(["attack_mapping", "yara_results", "dns_analysis"].filter((key) => form[key]).map((key) => [key, form[key]]));
+    const result = sanitizeWorkbenchPayload({ items: form.evidence, dashboard: sections });
+    assert.equal(JSON.stringify(result).includes("[UNRECOGNISED VALUE REDACTED]"), false, `${label}: a schema-valid value was not recognised`);
+    assert.equal(result.items.length, form.evidence.length);
+    form.evidence.forEach((record, index) => {
+      const shown = result.items[index];
+      assert.deepEqual([shown.type, isPart(shown.context)], [record.type, isPart(record.context)]);
+      // A part under a withheld block is addressed at the block; everything else is compared in full.
+      const [saved, private_] = isPart(record.context) ? [record.context.data, shown.context.data] : [record.context, shown.context];
+      const fragment = isPart(record.context) && saved && typeof saved === "object" && "text_fragment" in saved && typeof private_ === "object";
+      assert.deepEqual(numberDifferences(fragment ? { part: saved.part, parts: saved.parts } : saved, fragment ? { part: private_.part, parts: private_.parts } : private_), [], `${label} ${record.type}/${record.value}`);
+    });
+    assert.deepEqual(numberDifferences(sections, result.dashboard), [], `${label} dashboard sections`);
+  }
+});
+
+test("the fixed labels of the privacy schema are untouched by identifier redaction", async () => {
+  const { FIXED_LABELS } = await import("../src/privacySchema.js");
+  assert.ok(FIXED_LABELS.includes("job_deadline") && FIXED_LABELS.includes("basic_auth_count") && FIXED_LABELS.includes("confirmed"));
+  const shown = sanitizeWorkbenchPayload({ notes_for_test: FIXED_LABELS.filter((label) => !/^(?:case|analysis|job|run)[-_]/.test(label)) }).notes_for_test;
+  assert.deepEqual(shown, FIXED_LABELS.filter((label) => !/^(?:case|analysis|job|run)[-_]/.test(label)));
 });

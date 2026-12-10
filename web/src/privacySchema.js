@@ -18,19 +18,40 @@ const scalars = (names) => Object.fromEntries(names.split(/\s+/).filter(Boolean)
 /** An object with a fixed set of fields. A field that is not listed is withheld, key included. */
 const row = (names, extra = {}) => ({ kind: "row", fields: { ...scalars(names), ...extra } });
 const list = (item) => ({ kind: "list", item });
-/** Free text an analyst, a rule author or a failing tool wrote: replaced whole, keys included. */
-const withheld = (placeholder) => ({ kind: "withheld", placeholder });
-/** Text that is shown only when it is one of `values`; anything else is replaced whole. */
-const oneOf = (values, replacement) => ({ kind: "choice", values: new Set(values), ...replacement });
-/** Text that is shown only when it matches `pattern` whole; anything else becomes one token. */
-const shaped = (pattern, label) => ({ kind: "shaped", pattern, label });
+/**
+ * The labels our own code writes: detector and alert names, the names of the counts the pipeline
+ * emits, fixed messages and warning codes. Privacy view shows these exactly as saved. Everything else
+ * (text a user, a rule author, a model or the wire supplied) is redacted, tokenised or withheld.
+ */
+const fixedLabels = new Set();
+const fixed = (values) => {
+  for (const value of values) fixedLabels.add(value);
+  return new Set(values);
+};
+
+/**
+ * Free text an analyst, a rule author or a failing tool wrote: replaced whole, keys included.
+ * `text: true` marks a position that saves one text (a note); without it the position saves a block
+ * (a rule's metadata map), which the evidence store never cuts into text fragments.
+ */
+const withheld = (placeholder, { text = false } = {}) => ({ kind: "withheld", placeholder, text });
+/** Text that is shown only when it is one of the fixed `values`; anything else is replaced whole. */
+const oneOf = (values, replacement) => ({ kind: "choice", values: fixed(values), ...replacement });
+/**
+ * Text that is shown when it is one of the fixed `labels`, or when it matches `pattern` whole and holds
+ * no identifier the ordinary redaction would replace; anything else becomes one token.
+ */
+const shaped = (pattern, label, labels = []) => ({ kind: "shaped", pattern, label, fixed: fixed(labels) });
 /** Text that always becomes one token, such as a local file path. */
 const token = (label) => ({ kind: "token", label });
 /**
- * A map from a name to a count. The saved schema lets the name be any text, so it is shown only when
- * it is a single plain word (a severity, a tactic, a DNS record type) and becomes one token otherwise.
+ * A map from a name to a count. A name the pipeline itself writes (`labels`) is shown as saved. The
+ * saved schema lets any other name be any text, so it is shown only when it is a single plain word
+ * with no identifier in it (a tactic, a DNS record type) and becomes one token otherwise. Each name
+ * is decided on its own, so the same name gives the same result in a whole map and in a part's
+ * locator, and two different names never give the same result.
  */
-const COUNTS = { kind: "counts" };
+const counts = (labels = []) => ({ kind: "counts", labels: fixed(labels) });
 
 export const NOTE_REDACTED = "[NOTE REDACTED]";
 export const DISPOSITION_REDACTED = "[DISPOSITION REDACTED]";
@@ -42,6 +63,7 @@ export const UNSTRUCTURED_REDACTED = "[UNRECOGNISED VALUE REDACTED]";
 export const TEXT_PART_REDACTED = "[TEXT PART REDACTED]";
 
 export const UNSTRUCTURED = withheld(UNSTRUCTURED_REDACTED);
+/** A plain word: the only form in which a count name that is not one of ours is shown. */
 export const COUNT_KEY = /^[A-Za-z][A-Za-z0-9-]{0,39}$/;
 
 // The only dispositions an analyst can give an ATT&CK hypothesis (app/threat_intel/attack_mapping.py).
@@ -58,7 +80,9 @@ const RULE_IDENTIFIER = shaped(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, "RULE");
 const RULE_STRING = shaped(/^\$[A-Za-z0-9_]{0,127}$/, "RULE STRING");
 // A rule file that did not compile, by its file name, or one of the scanner's two fixed messages.
 const RULE_ERROR = oneOf(["rule file limit reached", "combined rule compilation failed"], { label: "RULE FILE" });
-const WARNING_CODE = shaped(/^[a-z][a-z0-9_]{0,63}$/, "WARNING");
+// The scanner's own warning codes (app/pipeline/yara_scan.py); another snake-case code is redacted like any text.
+const WARNING_CODE = shaped(/^[a-z][a-z0-9_]{0,63}$/, "WARNING", ["yara_rule_compile_failed", "yara_budget_exceeded", "job_deadline"]);
+const SEVERITY_COUNTS = ["critical", "high", "medium", "low", "info", "clean"];
 const LOCAL_PATH = token("PATH");
 
 const EVIDENCE = {
@@ -91,7 +115,7 @@ const YARA_MATCH = row("file_hash", {
 const TECHNIQUE = row("technique_id technique_name tactic confidence analytic_id", {
   evidence: list(SCALAR), data_components: list(SCALAR), limitations: list(SCALAR), references: list(SCALAR),
   disposition: oneOf(TECHNIQUE_DISPOSITIONS, { placeholder: DISPOSITION_REDACTED }),
-  analyst_note: withheld(NOTE_REDACTED),
+  analyst_note: withheld(NOTE_REDACTED, { text: true }),
 });
 
 /**
@@ -113,8 +137,9 @@ export const SECTIONS = {
       sources: list(row("nxdomain_count total_queries src ratio is_suspicious", EVIDENCE)),
     }),
     alerts: row("dga_count tunneling_count fast_flux_count high_velocity_sources nxdomain_suspicious nxdomain_ratio"),
-    query_types: COUNTS,
-    response_codes: COUNTS,
+    // Record types and response codes are named by the wire, not by us.
+    query_types: counts(),
+    response_codes: counts(),
   },
   tls: {
     ...scalars("total_certificates unique_fingerprints self_signed expired not_yet_valid high_risk skipped "
@@ -133,7 +158,7 @@ export const SECTIONS = {
   yara: {
     ...scalars("scanned matched errors rule_count yara_available truncated"),
     error: ERROR,
-    by_severity: COUNTS,
+    by_severity: counts(SEVERITY_COUNTS),
     warnings: list(WARNING_CODE),
     rule_errors: list(RULE_ERROR),
     results: list(row("severity src_ip dst_ip content_type file_size tcp_stream file_hash scan_time observed_time has_matches", {
@@ -151,7 +176,7 @@ export const SECTIONS = {
   },
   attack_mapping: {
     ...scalars("attack_version kill_chain_phase overall_severity mapping_schema_version"),
-    tactics_summary: COUNTS,
+    tactics_summary: counts(),
     techniques: list(TECHNIQUE),
   },
   http: {
@@ -160,10 +185,11 @@ export const SECTIONS = {
     suspicious_user_agents: list(row(`${HTTP_ROW} user_agent reason count`, EVIDENCE)),
     periodic_posts: list(row(`${HTTP_ROW} count sample_count score mean_gap`, EVIDENCE)),
     caps: list(row("dimension cap population retained dropped")),
-    alerts: COUNTS,
+    // The four alert names of app/pipeline/http_analysis.py.
+    alerts: counts(["ip_literal_host_count", "suspicious_ua_count", "periodic_post_count", "basic_auth_count"]),
     truncated: SCALAR,
   },
-  notice: { notices: NOTICE, findings: NOTICE, alerts: COUNTS },
+  notice: { notices: NOTICE, findings: NOTICE, alerts: counts(SEVERITY_COUNTS) },
   files: {
     records: list(row("fuid mime_type source filename md5 sha1 sha256 hash", {
       fuids: list(SCALAR), conn_uids: list(SCALAR), tx_hosts: list(SCALAR), rx_hosts: list(SCALAR), ...EVIDENCE,
@@ -171,6 +197,9 @@ export const SECTIONS = {
   },
   ja3: { malware_ja3: list(row("src dst ja3 ja3_client", EVIDENCE)) },
 };
+
+/** Every label the table shows exactly as saved. */
+export const FIXED_LABELS = [...fixedLabels];
 
 /** The same sections where the workbench payload carries them whole, by the key that holds them. */
 export const PAYLOAD_SECTIONS = {

@@ -66,7 +66,8 @@ const LABELS = {
 function createTokenRegistry() {
   const registries = new Map();
   return (kind, rawValue) => {
-    const normalized = kind === "ID" ? String(rawValue) : String(rawValue).toLowerCase();
+    // A key token stands for one exact key, so that two keys of a map never become one entry.
+    const normalized = kind === "ID" || kind === "KEY" ? String(rawValue) : String(rawValue).toLowerCase();
     if (!registries.has(kind)) registries.set(kind, new Map());
     const registry = registries.get(kind);
     if (!registry.has(normalized)) registry.set(normalized, registry.size + 1);
@@ -132,11 +133,29 @@ function isEmpty(value) {
   return value === "" || value == null || (typeof value === "object" && !Object.keys(value).length);
 }
 
-/** One fragment of a long text that the evidence store saved in several parts. */
-function isTextFragment(value) {
-  return isPlainObject(value) && typeof value.text_fragment === "string"
-    && Object.keys(value).every((key) => key === "text_fragment" || key === "part" || key === "parts");
+/**
+ * The evidence store's wrapper around one part of a split record: a JSON Pointer text and the data,
+ * and nothing else. It is looked for in one place only, the `context` field of an evidence record.
+ * No whole value the saved schema allows there has this shape (a count map holds numbers, a row has
+ * its own field names), so a whole record is never read as a part.
+ */
+function isPartWrapper(context) {
+  return isPlainObject(context) && typeof context.locator === "string" && "data" in context && Object.keys(context).length === 2;
 }
+
+/** The store's numbering of one fragment of a long text: `part` of `parts`, counted from one. */
+function isTextFragment(value) {
+  return isPlainObject(value) && Object.keys(value).length === 3 && typeof value.text_fragment === "string"
+    && Number.isInteger(value.part) && Number.isInteger(value.parts) && value.part >= 1 && value.part <= value.parts;
+}
+
+/** A position that saves one text, which is the only kind of value the store cuts into fragments. */
+function savesText(node) {
+  return node.kind === "scalar" || node.kind === "choice" || node.kind === "shaped" || node.kind === "token"
+    || (node.kind === "withheld" && node.text);
+}
+
+const WHOLE_TOKEN = /^\[[A-Z][A-Z ]* \d+\]$/;
 
 export function sanitizeWorkbenchPayload(payload) {
   const tokenFor = sharedTokenFor;
@@ -185,8 +204,22 @@ export function sanitizeWorkbenchPayload(payload) {
     return value;
   };
 
-  /** The name a count is filed under: shown when it is one plain word, one token otherwise. */
-  const countKey = (key) => (COUNT_KEY.test(key) ? key : tokenFor("KEY", key));
+  /**
+   * The name a count is filed under. One of the pipeline's own names is shown as saved; any other name
+   * is shown when it is one plain word that holds no identifier, and is one whole token otherwise. The
+   * answer depends on the name alone, and different names always get different answers.
+   */
+  const countKey = (node, key) => (node.labels.has(key) || (COUNT_KEY.test(key) && redactString(key) === key) ? key : tokenFor("KEY", key));
+
+  /**
+   * Text that passed a grammar check (a rule name, a tag) is still text someone else chose: the ordinary
+   * identifier redaction runs on it. It is replaced whole, never in part.
+   */
+  const shapedText = (node, value) => {
+    const redacted = redactString(value);
+    if (redacted === value || WHOLE_TOKEN.test(redacted)) return redacted;
+    return tokenFor(node.label, value);
+  };
 
   /**
    * The one decision for saved detector data. `node` is the value's position in the saved schema
@@ -201,8 +234,9 @@ export function sanitizeWorkbenchPayload(payload) {
         if (isEmpty(value) || (typeof value === "string" && node.values.has(value))) return value;
         return node.label && typeof value === "string" ? tokenFor(node.label, value) : node.placeholder ?? UNSTRUCTURED_REDACTED;
       case "shaped":
-        if (isEmpty(value) || (typeof value === "string" && node.pattern.test(value))) return value;
-        return typeof value === "string" ? tokenFor(node.label, value) : UNSTRUCTURED_REDACTED;
+        if (isEmpty(value) || (typeof value === "string" && node.fixed.has(value))) return value;
+        if (typeof value !== "string") return UNSTRUCTURED_REDACTED;
+        return node.pattern.test(value) ? shapedText(node, value) : tokenFor(node.label, value);
       case "token":
         if (isEmpty(value)) return value;
         return typeof value === "string" ? tokenFor(node.label, value) : UNSTRUCTURED_REDACTED;
@@ -215,7 +249,7 @@ export function sanitizeWorkbenchPayload(payload) {
           : [tokenFor("KEY", key), applySchema(UNSTRUCTURED, child, path)])));
       case "counts":
         if (!isPlainObject(value)) return applySchema(UNSTRUCTURED, value, path);
-        return Object.fromEntries(Object.entries(value).map(([key, count]) => [countKey(key), applySchema(COUNT, count, path)]));
+        return Object.fromEntries(Object.entries(value).map(([key, count]) => [countKey(node, key), applySchema(COUNT, count, path)]));
       case "count":
         return typeof value === "number" ? value : applySchema(UNSTRUCTURED, value, path);
       default:
@@ -227,15 +261,15 @@ export function sanitizeWorkbenchPayload(payload) {
   /**
    * A part of a split record: `locator` is the JSON Pointer of `data` inside the value saved under the
    * record's key. Walk the pointer through the schema to find the position, then apply the same
-   * decision as for a whole record. A segment that is not a schema name (a rule author's metadata key,
-   * the name of a count) never leaves here in pieces: the locator stops at the withheld position, or
-   * carries the same whole token the key gets in a whole record.
+   * decision as for a whole record. What `data` holds never changes how it is read, with one exception
+   * the position itself allows: where the schema saves one text, the store may have saved a fragment
+   * of it. A segment that is not a schema name (a rule author's metadata key, the name of a count)
+   * never leaves here in pieces: the locator stops at the withheld position, or carries the same whole
+   * token the key gets in a whole record.
    */
   const applySchemaPart = (node, part, path) => {
-    const extra = Object.keys(part).filter((key) => key !== "locator" && key !== "data");
-    const unknown = Object.fromEntries(extra.map((key) => [tokenFor("KEY", key), UNSTRUCTURED_REDACTED]));
     const segments = pointerSegments(part.locator);
-    if (!segments) return { ...unknown, locator: "[LOCATOR REDACTED]", data: UNSTRUCTURED_REDACTED };
+    if (!segments) return { locator: "[LOCATOR REDACTED]", data: UNSTRUCTURED_REDACTED };
     const kept = [];
     let below = false;
     for (const segment of segments) {
@@ -246,7 +280,7 @@ export function sanitizeWorkbenchPayload(payload) {
         kept.push(segment);
         node = node.fields[segment];
       } else if (node.kind === "counts") {
-        kept.push(countKey(segment));
+        kept.push(countKey(node, segment));
         node = COUNT;
       } else {
         // Below a withheld value, or at a place the schema does not have.
@@ -259,13 +293,12 @@ export function sanitizeWorkbenchPayload(payload) {
     const located = [...path, ...kept];
     let data;
     if (below) data = node.placeholder;
-    else if (isTextFragment(part.data)) {
-      // A fragment of a long text. Patterns cannot be matched across the cuts, so none of it is shown.
-      const container = node.kind === "list" || node.kind === "row" || node.kind === "counts";
-      const text = container ? UNSTRUCTURED_REDACTED : node.kind === "withheld" ? node.placeholder : TEXT_PART_REDACTED;
-      data = { ...part.data, text_fragment: text, part: Number(part.data.part) || 0, parts: Number(part.data.parts) || 0 };
+    else if (savesText(node) && isTextFragment(part.data)) {
+      // A fragment of a long text. Patterns cannot be matched across the cuts, so none of it is shown;
+      // its place in the sequence stays.
+      data = { text_fragment: node.kind === "withheld" ? node.placeholder : TEXT_PART_REDACTED, part: part.data.part, parts: part.data.parts };
     } else data = applySchema(node, part.data, located);
-    return { ...unknown, locator: pointerFrom(kept), data };
+    return { locator: pointerFrom(kept), data };
   };
 
   /** The `context` of a saved evidence record, which `type` and `value` place in the saved schema. */
@@ -273,8 +306,8 @@ export function sanitizeWorkbenchPayload(payload) {
     const { type, context } = record;
     const key = String(record.value);
     const node = sectionNode(type, key);
-    const isPart = isPlainObject(context) && "locator" in context && "data" in context;
-    if (node) return { value: record.value, context: isPart ? applySchemaPart(node, context, path) : applySchema(node, context, path) };
+    // Whole or split is settled here, on the record's own `context` field, and nowhere below it.
+    if (node) return { value: record.value, context: isPartWrapper(context) ? applySchemaPart(node, context, path) : applySchema(node, context, path) };
     // An indicator row (IP, domain, URL, hash, JA3, MAC): its context is one line of text.
     const indicator = !Object.hasOwn(SECTIONS, type) || (type === "ja3" && /^[0-9a-f]{32}$/i.test(key));
     if (indicator) {

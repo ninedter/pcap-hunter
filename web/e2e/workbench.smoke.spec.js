@@ -8,7 +8,8 @@ import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js
 import { SECTIONS } from "../src/routes.js";
 import { trafficViewTools } from "../src/trafficViews.js";
 import {
-  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, RULE_DESCRIPTION, isPart, reassemble, savedEvidence,
+  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, RULE_DESCRIPTION,
+  isPart, numberDifferences, reassemble, savedEvidence, savedRepros, total,
 } from "../tests/helpers/saved-evidence.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -485,6 +486,105 @@ test.describe("workbench smokes", () => {
     const ordinaryDashboard = JSON.parse(await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }))).dashboard;
     expect(ordinaryDashboard.attack_mapping).toEqual(saved.whole.attack_mapping);
     expect(ordinaryDashboard.yara_results).toEqual(saved.whole.yara_results);
+  });
+
+  test("privacy view keeps every count and redacts identifiers in rule names, on the re-review's records", async ({ page }) => {
+    // Records written by the real EvidenceStore.prepare (tests/test_privacy_evidence_fixture.py): rule
+    // metadata that looks like a stored text fragment, a rule named for the case and tagged with the
+    // sample hash, the HTTP detector's own count names, counts whose names differ only in case, and
+    // whole count maps with counts named "locator" and "data".
+    const saved = savedRepros();
+    const sections = ["attack_mapping", "yara_results", "dns_analysis"];
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, ...Object.fromEntries(sections.map((key) => [key, saved[form][key]])) },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const dashboardDownload = async (search) => {
+      await page.goto(`/dashboard${search}`);
+      return downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    };
+    const whole = (items, type, value) => items.find((item) => item.type === type && item.value === value && !isPart(item.context)).context;
+
+    for (form of ["whole", "split"]) {
+      const secrets = [saved[form].case_id, saved[form].sample_sha256, ...REPRO_META_NUMBERS, REPRO_META_TEXT];
+      const absent = (text, label) => {
+        for (const secret of secrets) expect(text.includes(secret), `${label} (${form}) contains ${secret}`).toBe(false);
+      };
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(saved[form].evidence);
+      for (const text of [ordinary.json, ordinary.csv]) for (const secret of secrets) expect(text).toContain(secret);
+
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      absent(json, "Evidence JSON");
+      absent(csv, "IOC CSV");
+      const { items } = JSON.parse(json);
+      expect(json).not.toContain("[UNRECOGNISED VALUE REDACTED]");
+      // 1. Rule metadata is withheld as a block, whatever its keys are called.
+      const [named, plain] = reassemble(items)["yara/results"][0].matches;
+      expect(named.meta).toBe("[RULE METADATA REDACTED]");
+      // 2. A rule name and a tag with a valid form still get the case-ID and hash redaction.
+      expect(named.rule_name).toMatch(/^\[ID \d{2}\]$/);
+      expect(named.rule_tags[0]).toMatch(/^\[HASH \d{2}\]$/);
+      expect(plain).toMatchObject({ rule_name: "LocalRule", rule_tags: ["suspicious"] });
+      // 3. The detector's own count names stay, and counts are never merged.
+      expect(whole(items, "http", "alerts")).toEqual(whole(saved[form].evidence, "http", "alerts"));
+      for (const name of HTTP_ALERT_NAMES) expect(csv).toContain(name);
+      expect(Object.keys(whole(items, "dns", "response_codes"))).toHaveLength(3);
+      expect(total(whole(items, "dns", "response_codes"))).toBe(11);
+      // 4. A whole count map with counts named "locator" and "data" keeps all of them.
+      expect(whole(items, "dns", "query_types")).toEqual({ A: 5, AAAA: 3, locator: 1, data: 2 });
+      expect(whole(items, "notice", "alerts")).toEqual({ locator: 1, data: 2 });
+      // No number, total or entry count differs from the ordinary download.
+      const differences = saved[form].evidence.flatMap((record, index) => {
+        const context = items[index].context;
+        if (isPart(record.context) !== isPart(context)) return [`${record.type}/${record.value}: whole and split confused`];
+        return isPart(context) ? numberDifferences(record.context.data, context.data, record.context.locator.slice(0, 24))
+          : numberDifferences(record.context, context, `${record.type}/${record.value}`);
+      });
+      expect(differences).toEqual([]);
+      const locators = (records) => new Set(records.filter((item) => item.value === "tactics_summary" && isPart(item.context)).map((item) => item.context.locator)).size;
+      expect(locators(items)).toBe(locators(saved[form].evidence));
+
+      const privateText = await dashboardDownload("?privacy=1");
+      absent(privateText, "Dashboard JSON");
+      const privateDashboard = JSON.parse(privateText).dashboard;
+      const ordinaryDashboard = JSON.parse(await dashboardDownload("")).dashboard;
+      for (const key of sections) {
+        expect(ordinaryDashboard[key]).toEqual(saved[form][key]);
+        expect(numberDifferences(ordinaryDashboard[key], privateDashboard[key], key)).toEqual([]);
+      }
+      expect(total(privateDashboard.dns_analysis.response_codes)).toBe(11);
+      expect(privateDashboard.dns_analysis.query_types).toEqual({ A: 5, AAAA: 3, locator: 1, data: 2 });
+      expect(privateDashboard.yara_results.results[0].matches[0].rule_name).toMatch(/^\[ID \d{2}\]$/);
+      expect(privateDashboard.yara_results.warnings).toEqual(["job_deadline"]);
+    }
   });
 
   test("back and forward move between sub-pages", async ({ page }) => {

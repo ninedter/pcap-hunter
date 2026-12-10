@@ -30,6 +30,16 @@ CUSTOM_META_KEY = "handover/site 43.60, 1.44"
 CUSTOM_META_VALUE = "Ask the Toulouse desk before sharing"
 PART_BYTES = evidence_store._DETECTOR_PART_BYTES
 
+# Round-5 re-review repros: schema-valid values that privacy view once misread.
+REPRO_FIXTURE = FIXTURE.with_name("saved-evidence-repros.json.gz")
+REPRO_CASE_ID = "case_review44"
+REPRO_SAMPLE_SHA256 = "ab54d286f1c6e2a1b0c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829"
+REPRO_FRAGMENT_META = {"text_fragment": "Rule author text kept beside the numbers", "part": 314159, "parts": 628318}
+HTTP_ALERTS = {"ip_literal_host_count": 3, "suspicious_ua_count": 2, "periodic_post_count": 1, "basic_auth_count": 4}
+RESPONSE_CODES = {"No Error": 5, "NO ERROR": 4, "NXDOMAIN": 2}
+QUERY_TYPES = {"A": 5, "AAAA": 3, "locator": 1, "data": 2}
+NOTICE_ALERTS = {"locator": 1, "data": 2}
+
 
 def _technique(technique_id: str, disposition: str, note: str, evidence: list[str]) -> dict:
     return {
@@ -132,6 +142,163 @@ def _saved(tmp_path, name: str, *, oversized: bool) -> dict:
     }
 
 
+def _repro_data(*, oversized: bool) -> dict:
+    """Detector sections holding the round-5 repros, padded past the part size when ``oversized``."""
+    strings = [{"offset": 12, "identifier": "$cfg", "data": "6265616b6f6e"}]
+    tactics = {"command-and-control": 1}
+    if oversized:
+        # Matched bytes push the match past the part size, so the store emits its ``meta`` block as one part.
+        strings += [{"offset": 100 + index, "identifier": f"$pad{index}", "data": "00" * 30_000} for index in range(3)]
+        # Count names that differ only in letter case, long enough for the store to save each count apart.
+        for index in range(60):
+            tactics[f"É{index:02d}" + "é" * 200] = index + 1
+            tactics[f"é{index:02d}" + "é" * 200] = index + 2
+
+    def match(name: str, tags: list[str], meta: dict, strings: list[dict]) -> dict:
+        return {"rule_name": name, "rule_tags": tags, "strings": strings, "meta": meta}
+
+    yara_results = {
+        "scanned": 1,
+        "matched": 1,
+        "errors": 0,
+        "rule_count": 2,
+        "yara_available": True,
+        "by_severity": {"critical": 0, "high": 1, "medium": 0, "low": 0, "clean": 0},
+        "warnings": ["job_deadline"],
+        "results": [
+            {
+                "severity": "high",
+                "has_matches": True,
+                "file_hash": REPRO_SAMPLE_SHA256,
+                "matches": [
+                    match(REPRO_CASE_ID, [REPRO_SAMPLE_SHA256, "local"], REPRO_FRAGMENT_META, strings),
+                    match("LocalRule", ["suspicious"], {"severity": 3}, strings[:1]),
+                ],
+            }
+        ],
+    }
+    dns_analysis = {
+        "total_records": 11,
+        "records": 11,
+        "unique_domains": 2,
+        "query_types": QUERY_TYPES,
+        "response_codes": RESPONSE_CODES,
+        "alerts": {"dga_count": 0, "tunneling_count": 0, "fast_flux_count": 0},
+    }
+    attack_mapping = {
+        "attack_version": "17",
+        "mapping_schema_version": 2,
+        "kill_chain_phase": "command-and-control",
+        "overall_severity": "high",
+        "tactics_summary": tactics,
+        "techniques": [_technique("T1071.001", "confirmed", "", ["Beaconing detected with score 0.91"])],
+    }
+    features = {
+        "http_analysis": {
+            "ip_literal_hosts": [],
+            "basic_auth": [],
+            "suspicious_user_agents": [],
+            "periodic_posts": [],
+            "alerts": HTTP_ALERTS,
+            "truncated": False,
+        },
+        "notice_analysis": {"notices": [], "findings": [], "alerts": NOTICE_ALERTS},
+    }
+    assert all(capture_schema._YARA_MATCH(row) for row in yara_results["results"][0]["matches"])
+    for counts in (tactics, HTTP_ALERTS, RESPONSE_CODES, QUERY_TYPES, NOTICE_ALERTS, yara_results["by_severity"]):
+        assert capture_schema._COUNT_MAP(counts)
+    return {
+        "yara_results": yara_results,
+        "dns_analysis": dns_analysis,
+        "attack_mapping": attack_mapping,
+        "features": features,
+    }
+
+
+def _saved_repro(tmp_path, name: str, *, oversized: bool) -> dict:
+    repo = CaseRepository(str(tmp_path / f"repro-{name}.db"))
+    repo.create_case(Case(id=REPRO_CASE_ID, title="Case"))
+    data = _repro_data(oversized=oversized)
+    repo.save_analysis(
+        Analysis(
+            id=f"analysis-repro-{name}",
+            case_id=REPRO_CASE_ID,
+            pcap_path="sample.pcap",
+            pcap_hash=REPRO_SAMPLE_SHA256,
+            analyzed_at=datetime(2026, 12, 10, tzinfo=UTC),
+            **data,
+        )
+    )
+    saved = repo.get_analysis(f"analysis-repro-{name}")
+    for key, value in data.items():
+        assert getattr(saved, key) == value, key
+    manifest, _, records = evidence_store.EvidenceStore(repo).prepare(saved)
+    evidence = [
+        EvidenceRecord.model_validate(json.loads(row[-1])).model_dump(mode="json")
+        for row in records
+        if row[2] == "evidence"
+    ]
+    return {
+        "case_id": REPRO_CASE_ID,
+        "sample_sha256": REPRO_SAMPLE_SHA256,
+        "yara_results": saved.yara_results,
+        "dns_analysis": saved.dns_analysis,
+        "attack_mapping": saved.attack_mapping,
+        "evidence": evidence,
+        "warnings": manifest["warnings"],
+    }
+
+
+def _check_fixture(path: Path, built: dict) -> None:
+    text = json.dumps(built, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    if os.environ.get("UPDATE_PRIVACY_FIXTURE"):
+        path.write_bytes(gzip.compress(text.encode(), compresslevel=9, mtime=0))
+    assert json.loads(gzip.decompress(path.read_bytes())) == json.loads(text), (
+        "web fixture is stale: rerun with UPDATE_PRIVACY_FIXTURE=1"
+    )
+
+
+def test_repro_fixture_is_what_the_evidence_store_writes(tmp_path):
+    built = {
+        "whole": _saved_repro(tmp_path, "whole", oversized=False),
+        "split": _saved_repro(tmp_path, "split", oversized=True),
+    }
+    whole = {(row["type"], row["value"]): row["context"] for row in built["whole"]["evidence"]}
+    assert built["whole"]["warnings"] == []
+    # Whole count maps, two of them with counts filed under "locator" and "data".
+    assert whole[("dns", "query_types")] == QUERY_TYPES
+    assert whole[("dns", "response_codes")] == RESPONSE_CODES
+    assert whole[("http", "alerts")] == HTTP_ALERTS
+    assert whole[("notice", "alerts")] == NOTICE_ALERTS
+    first = whole[("yara", "results")][0]["matches"][0]
+    assert (first["rule_name"], first["rule_tags"][0], first["meta"]) == (
+        REPRO_CASE_ID,
+        REPRO_SAMPLE_SHA256,
+        REPRO_FRAGMENT_META,
+    )
+
+    split = built["split"]["evidence"]
+    assert "detector_evidence_chunked_with_locators" in built["split"]["warnings"]
+    parts = {
+        (row["type"], row["value"], row["context"]["locator"]): row["context"]["data"]
+        for row in split
+        if isinstance(row["context"], dict) and isinstance(row["context"].get("locator"), str)
+    }
+    # The metadata block is one part: an object that looks like the store's own text fragment.
+    assert parts[("yara", "results", "/0/matches/0/meta")] == REPRO_FRAGMENT_META
+    assert parts[("yara", "results", "/0/matches/0/rule_name")] == REPRO_CASE_ID
+    assert parts[("yara", "results", "/0/matches/0/rule_tags")] == [REPRO_SAMPLE_SHA256, "local"]
+    # Each count of the oversized map is a part addressed by its name.
+    tactic_parts = {key[2]: value for key, value in parts.items() if key[:2] == ("attack_mapping", "tactics_summary")}
+    assert len(tactic_parts) == 121
+    assert sum(tactic_parts.values()) == sum(built["split"]["attack_mapping"]["tactics_summary"].values())
+    # The small count maps stay whole beside the split sections.
+    by_key = {(row["type"], row["value"]): row["context"] for row in split}
+    assert by_key[("dns", "query_types")] == QUERY_TYPES
+    assert by_key[("notice", "alerts")] == NOTICE_ALERTS
+    _check_fixture(REPRO_FIXTURE, built)
+
+
 def build(tmp_path) -> dict:
     return {
         "whole": _saved(tmp_path, "whole", oversized=False),
@@ -171,9 +338,4 @@ def test_saved_evidence_fixture_is_what_the_evidence_store_writes(tmp_path):
     assert fragments[0]["text_fragment"].startswith(TECHNIQUE_NOTE)
     assert all(len(evidence_store.canonical(row["context"]).encode()) <= PART_BYTES + 64 for row in split)
 
-    text = json.dumps(built, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    if os.environ.get("UPDATE_PRIVACY_FIXTURE"):
-        FIXTURE.write_bytes(gzip.compress(text.encode(), compresslevel=9, mtime=0))
-    assert json.loads(gzip.decompress(FIXTURE.read_bytes())) == json.loads(text), (
-        "web fixture is stale: rerun with UPDATE_PRIVACY_FIXTURE=1"
-    )
+    _check_fixture(FIXTURE, built)

@@ -13,6 +13,52 @@ export function savedEvidence() {
   return JSON.parse(gunzipSync(readFileSync(FIXTURE)).toString("utf8"));
 }
 
+const REPRO_FIXTURE = join(dirname(FIXTURE), "saved-evidence-repros.json.gz");
+
+/**
+ * The round-5 re-review repros, written by the same pytest with the real EvidenceStore.prepare: a rule
+ * named for the case and tagged with the sample hash, rule metadata that looks like a text fragment,
+ * the HTTP detector's own count names, count names that differ only in case, and whole count maps with
+ * counts filed under "locator" and "data".
+ * @returns {{ whole: SavedRepro, split: SavedRepro }}
+ */
+export function savedRepros() {
+  return JSON.parse(gunzipSync(readFileSync(REPRO_FIXTURE)).toString("utf8"));
+}
+
+/** @typedef {SavedAnalysis & { case_id: string, sample_sha256: string, dns_analysis: any }} SavedRepro */
+
+export const REPRO_META_NUMBERS = ["314159", "628318"];
+export const REPRO_META_TEXT = "Rule author text";
+export const HTTP_ALERT_NAMES = ["ip_literal_host_count", "suspicious_ua_count", "periodic_post_count", "basic_auth_count"];
+/** Replacements that stand for a whole withheld value, which may have been a block with numbers in it. */
+export const WITHHELD = new Set(["[RULE METADATA REDACTED]", "[NOTE REDACTED]", "[DISPOSITION REDACTED]", "[NARRATIVE REDACTED]"]);
+
+/**
+ * Privacy view may replace text or withhold a value, but it never changes a number, a total, or how
+ * many entries a list or a map has. Returns the places where `shown` breaks that against `saved`.
+ */
+export function numberDifferences(saved, shown, at = "") {
+  if (typeof shown === "string" && WITHHELD.has(shown)) return [];
+  if (typeof saved === "number" || typeof saved === "boolean" || saved === null) return Object.is(saved, shown) ? [] : [`${at}: ${saved} became ${JSON.stringify(shown)}`];
+  if (typeof saved === "string") return typeof shown === "string" ? [] : [`${at}: text became ${JSON.stringify(shown)}`];
+  if (Array.isArray(saved)) {
+    if (!Array.isArray(shown) || shown.length !== saved.length) return [`${at}: a list of ${saved.length} became ${JSON.stringify(shown)?.slice(0, 80)}`];
+    return saved.flatMap((item, index) => numberDifferences(item, shown[index], `${at}/${index}`));
+  }
+  const entries = Object.entries(saved);
+  const shownEntries = shown && typeof shown === "object" && !Array.isArray(shown) ? Object.entries(shown) : null;
+  if (!shownEntries || shownEntries.length !== entries.length) return [`${at}: a map of ${entries.length} became ${JSON.stringify(shown)?.slice(0, 80)}`];
+  // Entries keep their order; a name may have been replaced by a token.
+  return entries.flatMap(([key, item], index) => numberDifferences(item, shownEntries[index][1], `${at}/${key.slice(0, 24)}`));
+}
+
+/** The sum of every number in a value. */
+export function total(value) {
+  if (typeof value === "number") return value;
+  return value && typeof value === "object" ? Object.values(value).reduce((sum, item) => sum + total(item), 0) : 0;
+}
+
 /** @typedef {{ attack_mapping: any, yara_results: any, evidence: any[], warnings: string[] }} SavedAnalysis */
 
 // The re-review's synthetic analyst text and rule metadata key, and the other free text in the fixture.
@@ -26,7 +72,8 @@ export const FREE_TEXT_FRAGMENTS = [
 ];
 
 export function isPart(context) {
-  return Boolean(context) && typeof context === "object" && !Array.isArray(context) && "locator" in context && "data" in context;
+  return Boolean(context) && typeof context === "object" && !Array.isArray(context)
+    && typeof context.locator === "string" && "data" in context && Object.keys(context).length === 2;
 }
 
 function segmentsOf(locator) {

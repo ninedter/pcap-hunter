@@ -553,7 +553,11 @@ Saved detector evidence is shown by its place in the saved schema: a field the
 schema does not list is withheld, an ATT&CK disposition other than `unreviewed`,
 `confirmed` or `dismissed` becomes `[DISPOSITION REDACTED]`, and a local path, a
 rule file name or a free-form key becomes one whole label. This applies equally
-to a large record that was saved in parts.
+to a large record that was saved in parts. Privacy view never changes a number,
+a total or how many entries a list or a count map has: names the pipeline itself
+writes (alert and severity names) stay as saved, two different names never share
+a label, and a rule name or tag that repeats a case ID or a file hash gets the
+same label as that ID or hash.
 Privacy view is a display mode for screenshots and design handoffs;
 it does not change saved data, and edits made in it never save placeholders as
 settings.

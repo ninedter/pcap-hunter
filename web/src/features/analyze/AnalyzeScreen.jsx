@@ -173,7 +173,7 @@ export function AnalyzeScreen({ onNavigate, workbench, subPage = null }) {
             <section className="panel">
               <div className="panel-title compact">
                 <div><span className="eyebrow">Step 2</span><h2>Run setup</h2></div>
-                <button type="button" className="text-button" onClick={() => onNavigate("settings")}>Edit settings</button>
+                <button type="button" className="text-button" onClick={() => onNavigate("settings/llm")}>Edit settings</button>
               </div>
               <div className="setup-summary">
                 {runSetup.rows.map(({ label, value }) => (

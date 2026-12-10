@@ -132,6 +132,18 @@ describe("reports sub-pages", () => {
   });
 });
 
+describe("landmark names", () => {
+  // Axe's landmark-unique rule: the app menu is the one unnamed complementary landmark on a page.
+  it("upload names its run setup aside apart from the app menu", async () => {
+    window.history.replaceState(null, "", "/analyze/upload");
+    await renderWorkbench(buildBootstrap());
+    expect(await screen.findByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
+
+    expect(screen.getByRole("complementary", { name: "Run setup" })).toHaveTextContent("Run setup");
+    expect(screen.getAllByRole("complementary", { name: "" })).toHaveLength(1);
+  });
+});
+
 describe("no in-page tab bars", () => {
   it("no analyze or report tablist remains", async () => {
     const noTabs = () => {

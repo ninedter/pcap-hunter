@@ -169,7 +169,7 @@ export function AnalyzeScreen({ onNavigate, workbench, subPage = null }) {
             </div>
           </section>
 
-          <aside className="analysis-setup">
+          <aside className="analysis-setup" aria-label="Run setup">
             <section className="panel">
               <div className="panel-title compact">
                 <div><span className="eyebrow">Step 2</span><h2>Run setup</h2></div>

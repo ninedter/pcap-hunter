@@ -1450,11 +1450,17 @@ summary:focus-visible,
 .table-panel { padding: 0; overflow: hidden; }
 .table-panel .panel-title { padding: 18px 20px 0; }
 .data-table { width: 100%; overflow-x: auto; }
-.table-row { width: 100%; min-height: 49px; display: grid; grid-template-columns: 1.25fr .55fr 1.25fr 1fr .8fr; align-items: center; gap: 14px; border: 0; border-top: 1px solid var(--soft-line); padding: 9px 20px; background: #fff; color: #526079; text-align: left; font-size: 11px; }
+.table-row { width: 100%; min-height: 49px; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, .55fr) minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, .8fr); align-items: center; gap: 14px; border: 0; border-top: 1px solid var(--soft-line); padding: 9px 20px; background: #fff; color: #526079; text-align: left; font-size: 11px; }
 button.table-row { cursor: pointer; }
 button.table-row:hover { background: #f8fafc; }
 .table-row.table-head { min-height: 38px; border-top: 1px solid var(--line); background: #f5f7fa; color: var(--subtle); font-size: 9px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; }
 .table-row strong { color: #193255; font-size: 12px; }
+/* minmax(0, …) tracks keep each row on the header's columns, so cells wrap instead of widening them. */
+.case-ioc-table .table-row > * { min-width: 0; overflow-wrap: anywhere; }
+.ioc-context { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.ioc-context-text { max-width: 100%; }
+.ioc-context-text.clamped { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
+.ioc-context .text-button { min-height: 24px; padding: 2px 0; font-size: 11px; }
 .indicator-value { display: flex; min-width: 0; flex-direction: column; align-items: flex-start; gap: 3px; }
 .indicator-value > span { max-width: 100%; overflow-wrap: anywhere; white-space: normal; line-height: 1.35; }
 .indicator-value small { max-width: 100%; overflow-wrap: anywhere; color: var(--subtle); font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; font-weight: 600; line-height: 1.35; }
@@ -1768,7 +1774,7 @@ button.table-row:hover { background: #f8fafc; }
   .evidence-detail { grid-template-columns: 1fr; }
   .provider-config-list > div { grid-template-columns: 36px 1fr 76px; padding-block: 8px; }
   .provider-config-list input { grid-column: 2 / 4; }
-  .data-table:not(.mitre-table):not(.intel-table) .table-row { grid-template-columns: 1.6fr .45fr 1fr 1fr .7fr; gap: 10px; padding-inline: 14px; }
+  .data-table:not(.mitre-table):not(.intel-table) .table-row { grid-template-columns: minmax(0, 1.6fr) minmax(0, .45fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, .7fr); gap: 10px; padding-inline: 14px; }
   .case-row { grid-template-columns: 42px 1fr auto 18px; }
   .case-row .severity-tag,
   .case-row .case-updated { display: none; }

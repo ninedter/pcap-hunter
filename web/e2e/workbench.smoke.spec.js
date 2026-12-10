@@ -460,6 +460,93 @@ test.describe("workbench smokes", () => {
     });
   });
 
+  test("case IOC hash rows keep their digests readable and the table inside its card", async ({ page }) => {
+    // A real run can give each digest Zeek files.log provenance: comma-joined file and connection
+    // ids with no break opportunity (app/utils/ioc_export.py file_hash_contexts). The smoke captures
+    // carry no files, so such rows are added to the active analysis' evidence as the page loads it.
+    const ids = (prefix, count) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(17, "0")}`).join(",");
+    const context = `Zeek files.log fuid=${ids("F", 6)} conn_uids=${ids("C", 30)} tx_hosts=192.0.2.10 rx_hosts=192.0.2.20`;
+    const digests = [
+      "d41d8cd98f00b204e9800998ecf8427e",
+      "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ];
+    await page.route(/\/api\/ui\/bootstrap(?:\?|$)/, async (route) => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      const evidence = payload.dashboard?.evidence ?? [];
+      const source = evidence[0]?.source ?? "map-client.pcapng";
+      payload.dashboard = {
+        ...payload.dashboard,
+        evidence: [
+          { type: "IP", value: "198.51.100.7", hostname: null, context: "Contacted public endpoint", status: "Medium", source },
+          ...digests.map((value) => ({ type: "Hash", value, hostname: null, context, status: "Medium", source })),
+          ...evidence,
+        ],
+      };
+      await route.fulfill({ response, json: payload });
+    });
+
+    await page.goto("/cases");
+    await expect(page.getByRole("heading", { level: 1, name: "Cases" })).toBeVisible();
+    await page.getByRole("button", { name: /Batch analysis · 2 captures/ }).click();
+    await page.getByRole("tablist", { name: "Case detail" }).getByRole("tab", { name: "IOCs", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Case IOCs", exact: true })).toBeVisible();
+    const card = page.locator(".table-panel").filter({ has: page.getByRole("heading", { name: "Case IOCs", exact: true }) });
+    await expect(card.getByText(digests[2], { exact: true })).toBeVisible();
+
+    for (const [name, viewport, minValueWidth, maxValueLines] of [["1440", DESKTOP, 200, 3], ["390", PHONE, 150, 4]]) {
+      await test.step(`At ${name} px each digest reads on a few lines and every row keeps the header's columns`, async () => {
+        await page.setViewportSize(viewport);
+        const layout = await caseIocLayout(card);
+        const at = (label) => `${name} px · ${label}`;
+        expect(layout.pageOverflow, at("page scrolls sideways")).toBeLessThanOrEqual(0);
+        if (viewport === DESKTOP) expect(layout.tableOverflow, at("table wider than its card")).toBeLessThanOrEqual(0);
+        const hashes = layout.rows.filter((row) => row.type === "Hash");
+        const ips = layout.rows.filter((row) => row.type === "IP");
+        expect(hashes.map((row) => row.value).sort(), at("hash rows")).toEqual([...digests].sort());
+        expect(ips.length, at("IP rows")).toBeGreaterThan(0);
+        for (const row of layout.rows) {
+          expect(row.overflow, at(`${row.value} spills past its row`)).toBeLessThanOrEqual(0);
+          row.cells.forEach(([left, width], index) => {
+            const [headLeft, headWidth] = layout.head[index];
+            expect(Math.abs(left - headLeft) + Math.abs(width - headWidth), at(`${row.value} column ${index + 1} off the header`)).toBeLessThanOrEqual(1);
+          });
+        }
+        for (const row of hashes) {
+          expect(row.valueWidth, at(`${row.value} value width`)).toBeGreaterThanOrEqual(minValueWidth);
+          expect(row.valueLines, at(`${row.value} value lines`)).toBeLessThanOrEqual(maxValueLines);
+          expect(row.valueRight, at(`${row.value} value hidden sideways`)).toBeLessThanOrEqual(layout.tableRight);
+          expect(row.height, at(`${row.value} row height`)).toBeLessThanOrEqual(140);
+        }
+        for (const row of ips) expect(row.height, at(`${row.value} row height`)).toBeLessThanOrEqual(60);
+        await expectNoSeriousAxeViolations(page, "cases");
+      });
+    }
+
+    await test.step("Show full context reveals the whole Zeek context inside the card", async () => {
+      await page.setViewportSize(DESKTOP);
+      const row = card.locator(".table-row").filter({ hasText: digests[2] });
+      // The row's one button; its name changes when it opens.
+      const toggle = row.getByRole("button");
+      await expect(toggle).toHaveAccessibleName("Show full context");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      const text = page.locator(`[id="${await toggle.getAttribute("aria-controls")}"]`);
+      await expect(text).toHaveText(context);
+      const collapsed = (await row.boundingBox()).height;
+      await toggle.click();
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await expect(toggle).toHaveText("Show less");
+      expect(await text.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+      expect((await row.boundingBox()).height).toBeGreaterThan(collapsed);
+      const layout = await caseIocLayout(card);
+      expect(layout.tableOverflow).toBeLessThanOrEqual(0);
+      await toggle.click();
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect((await row.boundingBox()).height).toBeCloseTo(collapsed, 0);
+    });
+  });
+
   test("deep link opens the sub-page directly", async ({ page }) => {
     await page.goto("/investigate/traffic?privacy=1");
     await expectSubPage(page, "Investigate", "Traffic");
@@ -1231,6 +1318,40 @@ async function expectSavedEvidence(page, response) {
   await expect(page.getByText(label)).toBeVisible();
   const value = String(body.items[0].value);
   await expect(page.getByRole("button", { name: new RegExp(escapeRegExp(value)) }).first()).toBeVisible();
+}
+
+/** Geometry of the Case IOCs card: overflow, the header's columns, and each row's cells and Value. */
+function caseIocLayout(card) {
+  return card.evaluate((panel) => {
+    const table = panel.querySelector(".data-table");
+    const [head, ...rows] = table.querySelectorAll(".table-row");
+    const box = (element) => element.getBoundingClientRect();
+    const columns = (row) => [...row.children].map((cell) => [box(cell).left, box(cell).width]);
+    const lines = (element) => {
+      const style = getComputedStyle(element);
+      const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+      return Math.round(box(element).height / lineHeight);
+    };
+    return {
+      pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      tableOverflow: table.scrollWidth - table.clientWidth,
+      tableRight: box(table).right,
+      head: columns(head),
+      rows: rows.map((row) => {
+        const [value, type] = row.children;
+        return {
+          type: type.textContent.trim(),
+          value: value.textContent.trim(),
+          height: box(row).height,
+          overflow: row.scrollWidth - row.clientWidth,
+          cells: columns(row),
+          valueWidth: box(value).width,
+          valueLines: lines(value),
+          valueRight: box(value).right,
+        };
+      }),
+    };
+  });
 }
 
 function escapeRegExp(value) {

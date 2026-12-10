@@ -7,6 +7,30 @@ import { ScrollableDataTable } from "../../components/ScrollableDataTable.jsx";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Notice } from "../../components/Notice.jsx";
 
+/** Context longer than this wraps to its first lines behind a toggle; shorter context shows in full. */
+const LONG_CONTEXT = 120;
+
+/**
+ * An IOC's context. Zeek file provenance can run to hundreds of characters of comma-joined ids,
+ * so long text is cut to a few lines with a button that shows all of it. A button rather than a
+ * title tooltip, because a tooltip is out of reach by keyboard and on a touch screen; the full text
+ * stays in the document either way, so a screen reader reads it all.
+ */
+function IocContext({ text }) {
+  const id = useId();
+  const [expanded, setExpanded] = useState(false);
+  const value = String(text ?? "");
+  if (value.length <= LONG_CONTEXT) return <span className="ioc-context">{value}</span>;
+  return (
+    <span className="ioc-context">
+      <span id={id} className={expanded ? "ioc-context-text" : "ioc-context-text clamped"}>{value}</span>
+      <button type="button" className="text-button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded((open) => !open)}>
+        {expanded ? "Show less" : "Show full context"}
+      </button>
+    </span>
+  );
+}
+
 export function CaseDetail({ item, workbench, onBack }) {
   const tabsId = useId();
   const [tab, setTab] = useState("analyses");
@@ -134,7 +158,7 @@ export function CaseDetail({ item, workbench, onBack }) {
               <p>{caseEvidence.length ? "Evidence from the active analysis." : "Open the active case to view its in-memory evidence inventory."}</p>
             </div>
           </div>
-          <ScrollableDataTable label="Case IOCs">
+          <ScrollableDataTable className="case-ioc-table" label="Case IOCs">
             <div className="table-row table-head">
               <span>Value</span><span>Type</span><span>Context</span><span>Severity</span><span>Analysis</span>
             </div>
@@ -142,7 +166,7 @@ export function CaseDetail({ item, workbench, onBack }) {
               <div className="table-row" key={`${entry.type}-${entry.value}`}>
                 <strong>{entry.value}</strong>
                 <span>{entry.type}</span>
-                <span>{entry.context}</span>
+                <IocContext text={entry.context} />
                 <span>{entry.status}</span>
                 <span>{entry.source}</span>
               </div>

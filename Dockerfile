@@ -148,6 +148,8 @@ COPY --chown=runner:runner web/package.json ./web/package.json
 COPY --chown=runner:runner web/package-lock.json ./web/package-lock.json
 # The report-language tests check the settings screen offers the languages the backend handles.
 COPY --chown=runner:runner web/src/features/settings/LlmSettings.jsx ./web/src/features/settings/LlmSettings.jsx
+# The privacy evidence tests check the web fixtures match what the evidence store writes.
+COPY --chown=runner:runner web/tests-unit/fixtures/ ./web/tests-unit/fixtures/
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 # Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.

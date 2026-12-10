@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from app.database.repository import CaseRepository
+from app.utils.config_manager import ConfigManager
 from app.web import app as web_app
 
 # Requests go out as absolute URLs: httpx strips the leading slashes of a
@@ -129,3 +131,161 @@ def test_traversal_attempts_still_404(client, path):
     assert response.status_code == 404
     assert response.json() == {"detail": "not_found"}
     assert "outside the static directory" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("requested", "location"),
+    [
+        # An encoded slash inside a segment is part of that segment: the client
+        # router reads "settings%2Fllm" as one segment, not as Settings → LLM.
+        ("//settings%2Fllm?privacy=1", "/settings%2Fllm?privacy=1"),
+        ("//settings%2fllm", "/settings%2fllm"),
+        ("//cases/a%20b/c%3Fd", "/cases/a%20b/c%3Fd"),
+        ("//reports/x%252Fy", "/reports/x%252Fy"),
+        # Leading encoded slashes are leading separators: the route sees them as
+        # "/" too, so they collapse with the rest instead of looping.
+        ("/%2Fcases", "/cases"),
+        ("//%2f%2Fcases%2Fx", "/cases%2Fx"),
+        ("//%2F%2Fevil.example/x", "/evil.example/x"),
+    ],
+)
+def test_only_the_leading_separators_change_and_the_rest_of_the_path_is_kept_as_sent(client, requested, location):
+    response = client.get(BASE + requested)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == location
+
+
+def test_a_server_without_raw_path_still_redirects_to_a_local_path(client):
+    # ASGI makes raw_path optional. Without it the redirect falls back to the
+    # decoded path, re-encoded, which keeps the single-slash guarantee.
+    app = client.app
+
+    async def without_raw_path(scope, receive, send):
+        scope.pop("raw_path", None)
+        await app(scope, receive, send)
+
+    fallback = TestClient(without_raw_path, base_url=BASE, follow_redirects=False)
+
+    assert fallback.get(BASE + "///settings/llm?privacy=1").headers["location"] == "/settings/llm?privacy=1"
+    assert fallback.get(BASE + "//%5Cevil.example/x").headers["location"] == "/%5Cevil.example/x"
+
+
+def test_a_leading_encoded_slash_does_not_loop(client):
+    response = client.get(BASE + "/%2F%2Fcases", follow_redirects=True)
+
+    assert response.status_code == 200
+    assert response.url.path == "/cases"
+    assert response.text == SHELL
+
+
+# Token mode: the middleware removes the launch-token credential from the query
+# before any handler or access log sees it. The redirect must still carry the
+# other parameters, privacy view above all, and must never echo the token.
+LAUNCH_TOKEN = "test-launch-token-secret"
+SYNTHETIC_TOKEN = "synthetic-link-token-value"
+
+
+@pytest.fixture
+def token_app(tmp_path, monkeypatch):
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "index.html").write_text(SHELL)
+    monkeypatch.setattr(web_app, "STATIC_DIR", static)
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_CONFIG_KEY_FILE", raising=False)
+    manager = ConfigManager(tmp_path / "settings.json")
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.web.state.get_config_manager", lambda: manager)
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", LAUNCH_TOKEN)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    return web_app.create_app()
+
+
+@pytest.fixture
+def token_client(token_app):
+    return TestClient(token_app, base_url=BASE, follow_redirects=False)
+
+
+@pytest.mark.parametrize(
+    ("requested", "location"),
+    [
+        (f"//cases?privacy=1&token={SYNTHETIC_TOKEN}", "/cases?privacy=1"),
+        (f"//cases?token={SYNTHETIC_TOKEN}&privacy=1", "/cases?privacy=1"),
+        (
+            f"///reports/full-report?analysis_id=a1&token={SYNTHETIC_TOKEN}&tag=x&tag=y&q=a%20b%26c+d&privacy=1",
+            "/reports/full-report?analysis_id=a1&tag=x&tag=y&q=a%20b%26c+d&privacy=1",
+        ),
+        (f"//cases?privacy=1&token={SYNTHETIC_TOKEN}&token={LAUNCH_TOKEN}", "/cases?privacy=1"),
+        # Starlette decodes the parameter name, so an encoded "token" is the
+        # credential too and is removed the same way.
+        (f"//cases?tok%65n={SYNTHETIC_TOKEN}&privacy=1", "/cases?privacy=1"),
+        (f"//cases?token={SYNTHETIC_TOKEN}", "/cases"),
+        (f"//?token={LAUNCH_TOKEN}", "/"),
+        (f"//settings%2Fllm?token={SYNTHETIC_TOKEN}&privacy=1", "/settings%2Fllm?privacy=1"),
+    ],
+)
+def test_token_mode_redirect_keeps_every_parameter_but_the_token(token_client, caplog, requested, location):
+    response = token_client.get(BASE + requested)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == location
+    sent = str(response.headers) + response.text + caplog.text
+    assert SYNTHETIC_TOKEN not in sent
+    assert LAUNCH_TOKEN not in sent
+    assert "set-cookie" not in response.headers
+
+
+def test_token_mode_redirect_keeps_privacy_without_a_token_in_the_query(token_client):
+    response = token_client.get(BASE + "//cases?privacy=1&analysis_id=a1")
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/cases?privacy=1&analysis_id=a1"
+
+
+def test_token_mode_still_hides_the_token_from_the_access_log(token_app):
+    # Uvicorn's access logger reads scope["query_string"] when the response
+    # starts; the redirect must not undo the middleware's removal.
+    seen = {}
+
+    async def recording(scope, receive, send):
+        await token_app(scope, receive, send)
+        if scope["type"] == "http":
+            seen["query_string"] = scope["query_string"]
+
+    client = TestClient(recording, base_url=BASE, follow_redirects=False)
+    response = client.get(BASE + f"//cases?privacy=1&token={SYNTHETIC_TOKEN}")
+
+    assert response.headers["location"] == "/cases?privacy=1"
+    assert seen["query_string"] == b""
+
+
+def test_signed_in_analyst_lands_on_cases_with_privacy_view_still_authenticated(token_client):
+    exchange = token_client.get("/", params={"token": LAUNCH_TOKEN})
+    assert exchange.status_code == 303
+    assert token_client.get("/api/ui/bootstrap").status_code == 200
+
+    response = token_client.get(BASE + f"//cases?privacy=1&token={SYNTHETIC_TOKEN}", follow_redirects=True)
+
+    assert response.status_code == 200
+    assert response.text == SHELL
+    assert response.url.path == "/cases"
+    assert response.url.query == b"privacy=1"
+    assert [hop.status_code for hop in response.history] == [307]
+    # The session cookie survives the hop, so the shell's API calls still work.
+    assert token_client.get("/api/ui/bootstrap").status_code == 200
+
+
+def test_signed_out_visitor_gets_what_other_routes_give_them(token_client):
+    response = token_client.get(BASE + f"//cases?privacy=1&token={SYNTHETIC_TOKEN}", follow_redirects=True)
+    direct = token_client.get(BASE + f"/cases?privacy=1&token={SYNTHETIC_TOKEN}")
+
+    assert response.url.path == "/cases"
+    assert response.url.query == b"privacy=1"
+    # A client route serves the shell without a session; the shell's API calls
+    # are what require one. The redirect neither signs the visitor in nor out.
+    assert (response.status_code, response.text) == (direct.status_code, direct.text) == (200, SHELL)
+    assert "set-cookie" not in response.headers and "set-cookie" not in direct.headers
+    assert token_client.get("/api/ui/bootstrap").status_code == 401

@@ -88,7 +88,7 @@ from app.utils.network_utils import _validate_domain, get_whois_info, is_public_
 from app.web.agent_routes import router as local_agent_router
 from app.web.lineage_routes import router as lineage_router
 from app.web.process_pair_routes import router as process_pair_router
-from app.web.security import LocalWorkbenchMiddleware
+from app.web.security import LocalWorkbenchMiddleware, query_without_token
 from app.web.state import build_workbench_state, public_config, serialize_jobs
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,12 @@ STATIC_DIR = pathlib.Path(__file__).with_name("static")
 # Location header. Everything else is percent-encoded, including the backslash
 # that browsers read as a slash and the tab and newline they silently drop.
 _LOCATION_PATH_SAFE = "/!$&'()*+,;=:@"
+# A path or query echoed as received keeps its own percent-escapes, so "%" stays.
+_LOCATION_RAW_PATH_SAFE = _LOCATION_PATH_SAFE + "%"
+_LOCATION_QUERY_SAFE = _LOCATION_RAW_PATH_SAFE + "?"
+# The separators the route reads as the leading "/" of the decoded path: a
+# literal slash, or an encoded one that decodes to it.
+_LEADING_SEPARATORS = re.compile(rb"^(?:/|%2[fF])+")
 UPLOADS_DIR_DEFAULT = DataPaths.resolve(environ={}).uploads
 MAX_CAPTURE_FILES = 50
 MAX_CAPTURE_TOTAL_BYTES = C.UPLOAD_MAX_BATCH_BYTES
@@ -1000,7 +1006,7 @@ def create_app() -> FastAPI:
     @app.get("/{asset_path:path}")
     def frontend(asset_path: str, request: Request) -> Response:
         if asset_path.startswith("/"):
-            return _collapse_leading_slashes(asset_path, request.url.query)
+            return _collapse_leading_slashes(asset_path, request)
         candidate = (STATIC_DIR / asset_path).resolve()
         try:
             candidate.relative_to(STATIC_DIR.resolve())
@@ -1016,15 +1022,28 @@ def create_app() -> FastAPI:
     return app
 
 
-def _collapse_leading_slashes(asset_path: str, query: str) -> RedirectResponse:
+def _collapse_leading_slashes(asset_path: str, request: Request) -> RedirectResponse:
     """Send ``//cases`` to ``/cases`` so the client's route table can take over.
 
-    The path arrives percent-decoded and is re-encoded here, so the target is
-    always a path on this origin: one leading slash, never followed by a slash
-    or a backslash that would turn it into another host (``//evil.example``
-    becomes ``/evil.example``). The query string is kept as sent.
+    Only the leading separators change. The rest of the path is echoed as the
+    browser sent it, so an encoded slash inside a segment stays encoded
+    (``//settings%2Fllm`` becomes ``/settings%2Fllm``, not ``/settings/llm``).
+    Anything outside the RFC 3986 path characters is percent-encoded, so the
+    target is always a path on this origin: one leading slash, never followed
+    by a slash or a backslash that would turn it into another host
+    (``//evil.example`` becomes ``/evil.example``).
+
+    The query is kept as sent, minus the launch token the middleware removes in
+    token mode, so privacy view and the other parameters survive the hop.
     """
-    location = "/" + quote(asset_path.lstrip("/"), safe=_LOCATION_PATH_SAFE)
+    raw_path = request.scope.get("raw_path")
+    if isinstance(raw_path, bytes):
+        rest = quote(_LEADING_SEPARATORS.sub(b"", raw_path), safe=_LOCATION_RAW_PATH_SAFE)
+    else:
+        # ASGI makes raw_path optional; without it only the decoded path is known.
+        rest = quote(asset_path.lstrip("/"), safe=_LOCATION_PATH_SAFE)
+    location = "/" + rest
+    query = query_without_token(request)
     if query:
-        location = f"{location}?{query}"
+        location = f"{location}?{quote(query, safe=_LOCATION_QUERY_SAFE)}"
     return RedirectResponse(location, status_code=307)

@@ -142,3 +142,14 @@ test("splitTarget separates section and sub-page", () => {
   assert.deepEqual(splitTarget("investigate/traffic"), { section: "investigate", subPage: "traffic" });
   assert.deepEqual(splitTarget("investigate"), { section: "investigate", subPage: null });
 });
+
+test("legacy view=runs on the root and bare analyze maps to the run queue and the view param is dropped", () => {
+  assert.equal(parseRoute("/", "?view=runs&privacy=1").redirect, "/analyze/run-queue?privacy=1");
+  assert.equal(parseRoute("/", "?privacy=1&view=runs").redirect, "/analyze/run-queue?privacy=1");
+  assert.equal(parseRoute("/", "?view=upload").redirect, "/analyze/upload");
+  assert.equal(
+    parseRoute("/dashboard", "?view=runs&privacy=1", "#sankey-flow").redirect,
+    "/visualizations/sankey-flow?privacy=1",
+  );
+  assert.equal(parseRoute("/nope", "?view=runs").redirect, "/analyze/upload");
+});

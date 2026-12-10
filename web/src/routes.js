@@ -138,6 +138,13 @@ export function splitTarget(target) {
  * @returns {{ section: string, subPage: string | null, redirect: string | null }}
  */
 export function parseRoute(pathname, search = "", hash = "", state = null) {
+  const rawParams = new URLSearchParams(String(search || "").replace(/^\?/, ""));
+  const legacyView = rawParams.get("view");
+  if (rawParams.has("view")) {
+    // The legacy `view` param never survives a redirect; other params are kept.
+    rawParams.delete("view");
+    search = rawParams.toString();
+  }
   const segments = String(pathname || "").split("/").filter(Boolean);
   const requested = segments[0] || "";
   const section = getSection(requested);
@@ -148,7 +155,8 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
   });
 
   if (!section) {
-    return canonical(DEFAULT_SECTION, defaultSubPage(DEFAULT_SECTION));
+    const sub = !requested && legacyView === "runs" ? "run-queue" : defaultSubPage(DEFAULT_SECTION);
+    return canonical(DEFAULT_SECTION, sub);
   }
 
   const hashId = String(hash || "").replace(/^#/, "");
@@ -162,11 +170,7 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
   }
 
   if (section.id === "analyze" && segments.length === 1) {
-    const params = new URLSearchParams(String(search || "").replace(/^\?/, ""));
-    if (params.get("view") === "runs") {
-      params.delete("view");
-      return canonical("analyze", "run-queue", params.toString());
-    }
+    if (legacyView === "runs") return canonical("analyze", "run-queue");
   }
 
   if (!section.subPages.length) {

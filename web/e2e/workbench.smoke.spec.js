@@ -278,6 +278,188 @@ test.describe("workbench smokes", () => {
     });
   });
 
+  test("the process connections map is readable at phone width", async ({ page }) => {
+    // The two-capture case from the previous test is the latest analysis; a new context starts at the default view.
+    const client = "map-client.pcapng";
+    const server = "map-server.pcapng";
+    await page.setViewportSize(PHONE);
+    await page.goto("/visualizations/process-connections");
+    await expect(page.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
+    const map = page.getByRole("region", { name: "Process connection map" });
+    await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
+    const toolbarFit = page.getByRole("button", { name: "Fit view", exact: true });
+    const controlsFit = map.getByRole("button", { name: "Fit View", exact: true });
+    const zoomIn = map.getByRole("button", { name: "Zoom In", exact: true });
+    const transform = () => map.locator(".react-flow__viewport").evaluate((el) => el.style.transform);
+    const measure = () => map.evaluate((canvas, names) => {
+      const box = canvas.getBoundingClientRect();
+      const top = box.top + canvas.clientTop;
+      const left = box.left + canvas.clientLeft;
+      const inner = { top, left, bottom: top + canvas.clientHeight, right: left + canvas.clientWidth };
+      // Rendered size: the text's font size times the map's scale (its drawn height over its layout height).
+      const rendered = (selector) => [...canvas.querySelectorAll(selector)].map((text) =>
+        parseFloat(getComputedStyle(text).fontSize) * text.getBoundingClientRect().height / text.offsetHeight);
+      const labels = rendered(".map-node-label");
+      const counts = rendered(".map-node-count");
+      const nodes = [...canvas.querySelectorAll(".react-flow__node")].map((node) => node.getBoundingClientRect());
+      const inside = (rect) => rect.left >= inner.left - 0.5 && rect.right <= inner.right + 0.5
+        && rect.top >= inner.top - 0.5 && rect.bottom <= inner.bottom + 0.5;
+      const machineInside = (name) =>
+        inside(canvas.querySelector(`.react-flow__node[aria-label="Machine ${name}"]`).getBoundingClientRect());
+      return {
+        labels: labels.length,
+        counts: counts.length,
+        smallestLabel: Math.min(...labels),
+        smallestCount: Math.min(...counts),
+        firstInside: machineInside(names[0]),
+        secondInside: machineInside(names[1]),
+        allInside: nodes.every(inside),
+        topBand: Math.min(...nodes.map((rect) => rect.top)) - inner.top,
+        bottomBand: inner.bottom - Math.max(...nodes.map((rect) => rect.bottom)),
+        height: box.height,
+        innerHeight: canvas.clientHeight,
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    }, [client, server]);
+    // Node names and socket-pair counts both render at 11 px or more, and there is at least one of each.
+    const expectReadable = async () => {
+      await expect.poll(async () => (await measure()).smallestLabel).toBeGreaterThanOrEqual(11);
+      await expect.poll(async () => (await measure()).smallestCount).toBeGreaterThanOrEqual(11);
+      const { labels, counts } = await measure();
+      expect(labels).toBeGreaterThan(0);
+      expect(counts).toBeGreaterThan(0);
+    };
+    // Waits out a pan animation (a keyboard-focused node pans into view over 200 ms).
+    const settled = async () => {
+      let last = "";
+      await expect.poll(async () => {
+        const now = await transform();
+        const same = now === last;
+        last = now;
+        return same;
+      }, { intervals: [300] }).toBe(true);
+    };
+    // Reaches a control inside the map from the keyboard, as an analyst would; focus pans its node into view.
+    const tabTo = async (target) => {
+      await page.getByRole("button", { name: "Reset layout" }).focus();
+      for (let i = 0; i < 400 && !(await target.evaluate((el) => el === document.activeElement)); i++) {
+        await page.keyboard.press("Tab");
+      }
+      await expect(target).toBeFocused();
+      await settled();
+    };
+
+    await test.step("The default view is readable, starts at the first machine and has no empty bands", async () => {
+      await expectReadable();
+      const phone = await measure();
+      expect(phone.firstInside).toBe(true);
+      expect(phone.pageOverflow).toBeLessThanOrEqual(0);
+      // The fixture graph is two rows: padding plus the canvas's minimum height, centred.
+      expect(phone.height).toBeLessThan(560);
+      expect(Math.abs(phone.topBand - phone.bottomBand)).toBeLessThanOrEqual(2);
+      expect(Math.max(phone.topBand, phone.bottomBand)).toBeLessThanOrEqual(60);
+    });
+
+    await test.step("Both Fit view buttons return to that view after zooming in", async () => {
+      const start = await transform();
+      for (const fit of [toolbarFit, controlsFit]) {
+        await zoomIn.click();
+        await expect.poll(transform).not.toBe(start);
+        await fit.click();
+        await expect.poll(transform).toBe(start);
+      }
+    });
+
+    await test.step("Expand all keeps the names and counts readable", async () => {
+      const summary = page.getByText(/^Showing \d+ nodes? and \d+ process links?$/);
+      const before = await summary.textContent();
+      await page.getByRole("button", { name: "Expand all" }).click();
+      await expect(summary).not.toHaveText(before);
+      await expectReadable();
+      expect((await measure()).firstInside).toBe(true);
+    });
+
+    await test.step("A machine collapsed with its own button stays in view while the map relays out", async () => {
+      // Every level is open, so the second machine sits far to the right; collapsing it narrows the layout.
+      const collapse = map.getByRole("button", { name: `Collapse ${server}`, exact: true });
+      await tabTo(collapse);
+      expect((await measure()).secondInside).toBe(true);
+      await page.keyboard.press("Enter");
+      await expect(map.getByRole("button", { name: `Expand ${server}`, exact: true })).toBeFocused();
+      await settled();
+      expect((await measure()).secondInside).toBe(true);
+    });
+
+    await test.step("A saved node far from the machines still opens and fits on the first machine", async () => {
+      // The review's case: one process restored at a valid dragged position up and to the left of everything else.
+      const process = await map.locator(`.react-flow__node[aria-label^="Process "][aria-label$=" on ${client}"]`)
+        .first().getAttribute("data-id");
+      await page.evaluate((id) => {
+        const key = Object.keys(sessionStorage).find((name) => name.startsWith("pcap-hunter.process-map.v1."));
+        const positions = { "process>ip>port>pid": { [decodeURIComponent(id)]: { x: -360, y: -820 } } };
+        sessionStorage.setItem(key, JSON.stringify({ order: ["process", "ip", "port", "pid"], hidden: [], expanded: {}, positions }));
+      }, process);
+      await page.reload();
+      await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
+      await expect.poll(async () => (await measure()).firstInside).toBe(true);
+      await expectReadable();
+      for (const fit of [toolbarFit, controlsFit]) {
+        await zoomIn.click();
+        await zoomIn.click();
+        await expect.poll(async () => (await measure()).firstInside).toBe(false);
+        await fit.click();
+        await expect.poll(async () => (await measure()).firstInside).toBe(true);
+      }
+    });
+
+    await test.step("Collapsing the first machine shrinks the canvas and keeps that machine in view", async () => {
+      const tall = (await measure()).height;
+      expect(tall).toBeGreaterThan(400);
+      await tabTo(map.getByRole("button", { name: `Collapse ${client}`, exact: true }));
+      await page.keyboard.press("Enter");
+      await expect.poll(async () => (await measure()).height).toBeLessThan(tall);
+      await settled();
+      expect((await measure()).firstInside).toBe(true);
+      // Opening it again keeps it in view as the canvas grows back.
+      await page.keyboard.press("Enter");
+      await expect.poll(async () => (await measure()).height).toBe(tall);
+      await settled();
+      expect((await measure()).firstInside).toBe(true);
+    });
+
+    await test.step("Fit view uses the canvas's measured height after a manual resize", async () => {
+      // Drag the canvas's resize handle (its bottom-right corner) up to about 162 px.
+      await map.evaluate((el) => el.scrollIntoView({ block: "center" }));
+      const box = await map.boundingBox();
+      const handle = { x: box.x + box.width - 4, y: box.y + box.height - 4 };
+      await page.mouse.move(handle.x, handle.y);
+      await page.mouse.down();
+      await page.mouse.move(handle.x, handle.y - (box.height - 162), { steps: 10 });
+      await page.mouse.up();
+      await expect.poll(async () => (await measure()).innerHeight).toBeLessThan(200);
+      for (const fit of [toolbarFit, controlsFit]) {
+        await zoomIn.click();
+        await zoomIn.click();
+        await fit.click();
+        await expect.poll(async () => (await measure()).firstInside).toBe(true);
+      }
+    });
+
+    await test.step("Widening past the phone breakpoint refits the whole map in the 560 px canvas", async () => {
+      await page.setViewportSize(DESKTOP);
+      await expect.poll(async () => (await measure()).height).toBe(560);
+      await expect.poll(async () => (await measure()).allInside).toBe(true);
+    });
+
+    await test.step("A desktop load keeps the 560 px canvas and fits the whole map", async () => {
+      await page.reload();
+      await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
+      await expect(map).not.toHaveAttribute("style", /height/);
+      await expect.poll(async () => (await measure()).height).toBe(560);
+      await expect.poll(async () => (await measure()).allInside).toBe(true);
+    });
+  });
+
   test("deep link opens the sub-page directly", async ({ page }) => {
     await page.goto("/investigate/traffic?privacy=1");
     await expectSubPage(page, "Investigate", "Traffic");

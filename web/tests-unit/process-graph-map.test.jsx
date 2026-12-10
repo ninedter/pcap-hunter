@@ -522,3 +522,169 @@ it("shows the full value of long labels", () => {
   expect(text.textContent.endsWith("…")).toBe(true);
   expect(screen.getByRole("button", { name: `Expand ${long}` })).toBeInTheDocument();
 });
+
+// Phone width: the app's 560 px breakpoint, with the map canvas as wide as on a 390 px phone.
+const PHONE_QUERY = "(max-width: 560px)";
+const PHONE_CANVAS = 290;
+function phoneWidth(canvasWidth = PHONE_CANVAS) {
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    matches: query === PHONE_QUERY,
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  }));
+  // React Flow measures its pane (.react-flow__renderer); every other element keeps the jsdom sizes from setup.js.
+  const offsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth").get;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function () {
+    return this.classList.contains("react-flow__renderer") ? canvasWidth : offsetWidth.call(this);
+  });
+  // The canvas's inner height is its inline height, as in a browser (content-box, set by the map or the resize handle).
+  const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight").get;
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function () {
+    return this.classList.contains("process-graph-canvas") ? parseFloat(this.style.height) || 0 : clientHeight.call(this);
+  });
+}
+const NUMBER = "(-?[\\d.]+(?:e-?\\d+)?)";
+const viewportOf = () => {
+  const transform = map().querySelector(".react-flow__viewport").style.transform;
+  const match = new RegExp(`translate\\(${NUMBER}px,\\s*${NUMBER}px\\)\\s*scale\\(${NUMBER}\\)`).exec(transform);
+  return { transform, x: Number(match?.[1]), y: Number(match?.[2]), zoom: Number(match?.[3]) };
+};
+const nodeAt = (node) => {
+  const match = new RegExp(`translate\\(${NUMBER}px,\\s*${NUMBER}px\\)`).exec(node.style.transform);
+  return { x: Number(match?.[1]), y: Number(match?.[2]) };
+};
+// Node names are 13 px and socket-pair counts 10.5 px; on a phone both must render at 11 px or more.
+const readable = (zoom) => 13 * zoom >= 11 && 10.5 * zoom >= 11;
+/** True when the node's whole 184 × 40 box is inside the phone canvas. */
+const shown = (node) => {
+  const view = viewportOf();
+  const at = nodeAt(node);
+  const left = view.x + at.x * view.zoom;
+  const top = view.y + at.y * view.zoom;
+  return left >= 0 && top >= 0 && left + 184 * view.zoom <= PHONE_CANVAS && top + 40 * view.zoom <= map().clientHeight;
+};
+
+it("fits a readable map on a phone-width canvas and refits to the same view", async () => {
+  phoneWidth();
+  const { user } = renderMap();
+  const canvas = map();
+  await waitFor(() => expect(readable(viewportOf().zoom)).toBe(true));
+  const view = viewportOf();
+
+  // The first machine starts at the left edge, whole, so the analyst pans from there.
+  const first = nodeAt(within(canvas).getByRole("group", { name: "Machine macbook.pcapng" }));
+  const left = view.x + first.x * view.zoom;
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left + 184 * view.zoom).toBeLessThanOrEqual(290);
+
+  // The canvas is as tall as the graph plus padding, with the graph in the middle: no empty bands.
+  const ys = [...canvas.querySelectorAll(".react-flow__node")].map((node) => nodeAt(node).y);
+  const top = view.y + Math.min(...ys) * view.zoom;
+  const bottom = view.y + (Math.max(...ys) + 40) * view.zoom;
+  const height = parseFloat(canvas.style.height);
+  expect(height).toBeLessThan(560);
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(top).toBeLessThanOrEqual(24);
+  expect(Math.abs(top - (height - bottom))).toBeLessThan(1);
+  // Its controls move to the right, away from the first machine.
+  expect(canvas.querySelector(".react-flow__controls")).toHaveClass("bottom", "right");
+
+  // Zooming in and then either Fit view button brings back the same readable view.
+  const zoomIn = within(canvas).getByRole("button", { name: "Zoom In" });
+  await user.click(zoomIn);
+  expect(viewportOf().transform).not.toBe(view.transform);
+  await user.click(screen.getByRole("button", { name: "Fit view", exact: true }));
+  await waitFor(() => expect(viewportOf().transform).toBe(view.transform));
+  await user.click(zoomIn);
+  expect(viewportOf().transform).not.toBe(view.transform);
+  await user.click(within(canvas).getByRole("button", { name: "Fit View", exact: true }));
+  await waitFor(() => expect(viewportOf().transform).toBe(view.transform));
+
+  // Expand all refits at the same readable size.
+  await user.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByText(/^Showing (\d+) nodes/).textContent).not.toBe("Showing 8 nodes and 3 process links");
+  await waitFor(() => expect(viewportOf().zoom).toBe(view.zoom));
+});
+
+it("keeps the desktop canvas and React Flow's own fit above phone width", () => {
+  renderMap();
+  const canvas = map();
+  expect(canvas.style.height).toBe("");
+  expect(canvas.querySelector(".react-flow__controls")).toHaveClass("bottom", "left");
+  expect(canvas.querySelector(".react-flow__controls-fitview")).toHaveAccessibleName("Fit View");
+});
+
+it("opens and fits a phone-width map on its first machine when a saved node lies far from it", async () => {
+  // The review's case: a valid saved position up and to the left of every machine.
+  savePerspective({ positions: { "process>ip>port>pid": { [sshId]: { x: -360, y: -820 } } } });
+  phoneWidth();
+  const { user } = renderMap();
+  const canvas = map();
+  const machine = within(canvas).getByRole("group", { name: "Machine macbook.pcapng" });
+  await waitFor(() => expect(shown(machine)).toBe(true));
+  expect(readable(viewportOf().zoom)).toBe(true);
+  const zoomIn = within(canvas).getByRole("button", { name: "Zoom In" });
+  for (const fit of [
+    screen.getByRole("button", { name: "Fit view", exact: true }),
+    within(canvas).getByRole("button", { name: "Fit View", exact: true }),
+  ]) {
+    await user.click(zoomIn);
+    await user.click(zoomIn);
+    await waitFor(() => expect(shown(machine)).toBe(false));
+    await user.click(fit);
+    await waitFor(() => expect(shown(machine)).toBe(true));
+  }
+});
+
+it("keeps a phone-width machine in view when its own button collapses it", async () => {
+  // The review's case: 40 processes per machine, then each machine collapsed with its own button.
+  phoneWidth();
+  const { user } = renderMap({ links: linksOf(pidRows(40)) });
+  const canvas = map();
+  await waitFor(() => expect(canvas.style.height).toBe("560px"));
+  const first = within(canvas).getByRole("group", { name: "Machine macbook.pcapng" });
+  const second = within(canvas).getByRole("group", { name: "Machine henrys-mac-mini.pcapng" });
+  await waitFor(() => expect(shown(first)).toBe(true));
+  await user.click(within(first).getByRole("button", { name: "Collapse macbook.pcapng" }));
+  await waitFor(() => expect(shown(first)).toBe(true));
+  await user.click(within(second).getByRole("button", { name: "Collapse henrys-mac-mini.pcapng" }));
+  await waitFor(() => expect(canvas.style.height).toBe("160px"));
+  await waitFor(() => expect(shown(second)).toBe(true));
+  // Opening it again keeps it in view as the canvas grows back.
+  await user.click(within(second).getByRole("button", { name: "Expand henrys-mac-mini.pcapng" }));
+  await waitFor(() => expect(canvas.style.height).toBe("560px"));
+  await waitFor(() => expect(shown(second)).toBe(true));
+});
+
+it("fits a manually resized phone-width canvas to its measured height", async () => {
+  phoneWidth();
+  const { user } = renderMap({ links: linksOf(pidRows(40)) });
+  const canvas = map();
+  await waitFor(() => expect(canvas.style.height).toBe("560px"));
+  const first = within(canvas).getByRole("group", { name: "Machine macbook.pcapng" });
+  await waitFor(() => expect(shown(first)).toBe(true));
+  // The review's case: the resize handle sets the canvas to 162 px, then the analyst presses Fit view.
+  canvas.style.height = "162px";
+  expect(shown(first)).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Fit view", exact: true }));
+  await waitFor(() => expect(shown(first)).toBe(true));
+  expect(canvas.style.height).toBe("162px");
+});
+
+it("leaves the desktop viewport alone when a machine collapses", async () => {
+  const { user } = renderMap({ links: linksOf(pidRows(40)) });
+  const canvas = map();
+  const before = await waitFor(() => {
+    const view = viewportOf();
+    expect(view.zoom).toBeGreaterThan(0);
+    return view.transform;
+  });
+  await user.click(within(canvas).getByRole("button", { name: "Collapse macbook.pcapng" }));
+  expect(screen.getByText(/^Showing \d+ nodes/).textContent).toMatch(/^Showing 42 nodes/);
+  expect(viewportOf().transform).toBe(before);
+});

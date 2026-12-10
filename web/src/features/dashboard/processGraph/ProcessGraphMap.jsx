@@ -1,8 +1,9 @@
 // @ts-check
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowCounterClockwise, ArrowsInSimple, ArrowsOutSimple, CornersOut } from "@phosphor-icons/react";
 import {
   Background,
+  ControlButton,
   Controls,
   MiniMap,
   Position,
@@ -11,6 +12,7 @@ import {
   applyNodeChanges,
   useKeyPress,
   useReactFlow,
+  useStore,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { LevelOrderControl } from "./LevelOrderControl.jsx";
@@ -37,6 +39,7 @@ import {
   perspectiveKey,
   savePerspective,
 } from "./perspective.js";
+import { COMPACT_QUERY, compactHeight, compactViewport, follow, nodeBounds } from "./viewport.js";
 import "./processGraph.css";
 
 /** @typedef {import("./model.js").Machine} Machine */
@@ -46,6 +49,10 @@ import "./processGraph.css";
 /** @typedef {import("./perspective.js").Perspective} Perspective */
 /** @typedef {ReturnType<typeof visibleGraph>} VisibleGraph */
 /** @typedef {{ key: string, perspective: Perspective, persist: boolean }} SavedView */
+/**
+ * A node expanded or collapsed at phone width: its flow position, the viewport and the canvas height before.
+ * @typedef {{ id: string, before: { x: number, y: number }, viewport: import("@xyflow/react").Viewport, height: number }} Toggled
+ */
 
 const NODE_TYPES = { mapNode: MapNode };
 // includeHiddenNodes makes the fit use each node's declared size, so a fit that runs while new nodes
@@ -80,6 +87,22 @@ const ARIA_LABELS = {
   "minimap.ariaLabel": "Process map overview",
 };
 const NO_STORAGE = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+// React Flow's name for its own fit button, which the phone layout replaces.
+const FIT_VIEW_LABEL = "Fit View";
+
+/** @param {() => void} onChange */
+function subscribeCompact(onChange) {
+  const media = window.matchMedia?.(COMPACT_QUERY);
+  media?.addEventListener?.("change", onChange);
+  return () => media?.removeEventListener?.("change", onChange);
+}
+const compactNow = () => Boolean(window.matchMedia?.(COMPACT_QUERY)?.matches);
+const notCompact = () => false;
+
+/** True at phone width, where the map fits at a readable zoom instead of fitting the whole graph. */
+function useCompact() {
+  return useSyncExternalStore(subscribeCompact, compactNow, notCompact);
+}
 
 /**
  * React Flow puts node ids into CSS attribute selectors without escaping, and model ids are JSON with quotes.
@@ -231,7 +254,11 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
   // The latest cap notice from an action; the starting expansion has its own (startNotice below).
   const [notice, setNotice] = useState(/** @type {string | null} */ (null));
   const [fitRequest, setFitRequest] = useState(0);
-  const { fitView, getZoom } = useReactFlow();
+  const { fitView, getViewport, getZoom, setViewport } = useReactFlow();
+  const compact = useCompact();
+  const flowWidth = useStore((state) => state.width);
+  const flowHeight = useStore((state) => state.height);
+  const panZoomReady = useStore((state) => Boolean(state.panZoom));
   // React Flow ignores every non-Ctrl wheel while preventScrolling is false, ⌘ + wheel included, so the
   // map only claims the wheel while a zoom key is held.
   const zoomKeyHeld = useKeyPress(ZOOM_KEYS);
@@ -263,12 +290,27 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
   const layout = useMemo(() => layoutGraph(graph, stableMachines.length), [graph, stableMachines.length]);
   const savedPositions = perspective.positions[okey];
   const positions = useMemo(() => mergePositions(layout, savedPositions ?? {}), [layout, savedPositions]);
+  // At phone width the canvas takes the graph's height at a readable zoom, and fitting anchors on the first machine.
+  const bounds = useMemo(() => nodeBounds(positions.values()), [positions]);
+  const canvasHeight = compact ? compactHeight(bounds) : null;
+  const anchor = positions.get(hierarchy.roots[0]);
 
   // Handlers read the latest render through a ref so node data (and React Flow's node state) stays stable.
-  const latest = useRef({ selection, onSelect, onHierarchy, okey, expanded, hierarchy, graph, positions });
+  const now = { selection, onSelect, onHierarchy, okey, expanded, hierarchy, graph, positions };
+  const phone = { compact, bounds, anchor, canvasHeight, flowWidth };
+  const latest = useRef({ ...now, ...phone });
   useLayoutEffect(() => {
-    latest.current = { selection, onSelect, onHierarchy, okey, expanded, hierarchy, graph, positions };
+    latest.current = { ...now, ...phone };
   });
+  const canvasRef = useRef(/** @type {HTMLElement | null} */ (null));
+  // The phone canvas as drawn: React Flow's measured width, and the inner height now. A manual resize changes that
+  // height, and right after the map sets a new one it is ahead of React Flow's measurement.
+  const canvasSize = useCallback(() => {
+    const { flowWidth: width, canvasHeight: proposed } = latest.current;
+    return { width, height: canvasRef.current?.clientHeight || proposed || 0 };
+  }, []);
+  // A node toggled at phone width, with where it was, so it keeps its place on screen through the relayout.
+  const toggled = useRef(/** @type {Toggled | null} */ (null));
 
   const update = useCallback(
     (/** @type {(p: Perspective) => Perspective} */ change) =>
@@ -276,6 +318,15 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
     [],
   );
   const requestFit = useCallback(() => setFitRequest((n) => n + 1), []);
+  const fit = useCallback(() => {
+    const { compact: phone, bounds: box, anchor: root } = latest.current;
+    if (!phone) {
+      fitView(FIT);
+      return;
+    }
+    const { width, height } = canvasSize();
+    setViewport(compactViewport(box, root, width, height));
+  }, [fitView, setViewport, canvasSize]);
   /** @param {Set<string>} next */
   const setExpanded = useCallback(
     (next) => {
@@ -310,17 +361,51 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
         }
       }
       setNotice(null);
+      const before = latest.current.compact && latest.current.positions.get(id);
+      if (before) toggled.current = { id, before, viewport: getViewport(), height: canvasSize().height };
       setExpanded(next);
     },
-    [setExpanded],
+    [setExpanded, getViewport, canvasSize],
   );
 
   useEffect(() => {
     if (view.persist) savePerspective(browserStorage(), view.key, view.perspective);
   }, [view]);
   useEffect(() => {
-    if (fitRequest) fitView(FIT);
-  }, [fitRequest, fitView]);
+    if (fitRequest) fit();
+  }, [fitRequest, fit]);
+  // React Flow's own first fit is off at phone width; fit once the canvas has a width and can pan.
+  const firstCompactFit = useRef(compact);
+  useLayoutEffect(() => {
+    if (!compact || !firstCompactFit.current || !flowWidth || !panZoomReady) return;
+    firstCompactFit.current = false;
+    fit();
+  }, [compact, flowWidth, panZoomReady, fit]);
+  // The node an analyst expanded or collapsed stays where it was: the relayout can move it and the canvas height
+  // follows the graph, which would otherwise leave it, or every machine, off screen.
+  useLayoutEffect(() => {
+    const pending = toggled.current;
+    if (!pending) return;
+    toggled.current = null;
+    const after = positions.get(pending.id);
+    if (!after || !latest.current.compact) return;
+    const { width, height } = canvasSize();
+    setViewport(follow(pending.viewport, pending.before, after, width, pending.height, height));
+  }, [positions, canvasSize, setViewport]);
+  // Crossing the phone breakpoint (a phone turning sideways) changes the canvas: fit again once React Flow
+  // has measured its new size, so the desktop fit does not use the phone canvas height.
+  const lastCompact = useRef(compact);
+  const crossed = useRef(false);
+  useEffect(() => {
+    if (lastCompact.current === compact) return;
+    lastCompact.current = compact;
+    crossed.current = true;
+  }, [compact]);
+  useEffect(() => {
+    if (!crossed.current) return;
+    crossed.current = false;
+    requestFit();
+  }, [flowWidth, flowHeight, requestFit]);
   useEffect(() => {
     latest.current.onHierarchy?.(hierarchy, graph);
   }, [hierarchy, graph]);
@@ -526,7 +611,7 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
           <button type="button" className="process-graph-button" onClick={collapseAll}>
             <ArrowsInSimple size={15} aria-hidden /> Collapse all
           </button>
-          <button type="button" className="process-graph-button" onClick={() => fitView(FIT)}>
+          <button type="button" className="process-graph-button" onClick={fit}>
             <CornersOut size={15} aria-hidden /> Fit view
           </button>
           <button type="button" className="process-graph-button" onClick={resetLayout}>
@@ -538,7 +623,12 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
       <p role="status" className="process-graph-notice">
         {notice ?? startNotice}
       </p>
-      <section className="process-graph-canvas" aria-label="Process connection map">
+      <section
+        ref={canvasRef}
+        className={compact ? "process-graph-canvas is-compact" : "process-graph-canvas"}
+        style={canvasHeight ? { height: canvasHeight } : undefined}
+        aria-label="Process connection map"
+      >
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -561,13 +651,29 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
           preventScrolling={zoomKeyHeld}
           minZoom={MIN_ZOOM}
           maxZoom={2}
-          fitView
+          fitView={!compact}
           fitViewOptions={FIT}
           ariaLabelConfig={ARIA_LABELS}
           attributionPosition="top-right"
         >
           <Background gap={24} color="#d3dce6" />
-          <Controls showInteractive={false} fitViewOptions={FIT} />
+          <Controls
+            showInteractive={false}
+            showFitView={!compact}
+            fitViewOptions={FIT}
+            position={compact ? "bottom-right" : "bottom-left"}
+          >
+            {compact && (
+              <ControlButton
+                className="react-flow__controls-fitview"
+                onClick={fit}
+                title={FIT_VIEW_LABEL}
+                aria-label={FIT_VIEW_LABEL}
+              >
+                <CornersOut aria-hidden />
+              </ControlButton>
+            )}
+          </Controls>
           <MiniMap
             pannable
             zoomable

@@ -181,6 +181,11 @@
   border-radius: 8px;
   background: #fbfcfe;
 }
+/* Phone width: the map sets the inner height from the graph (viewport.js), so the border sits outside it. */
+.process-graph-canvas.is-compact {
+  box-sizing: content-box;
+  min-height: 160px;
+}
 .process-graph-canvas .react-flow {
   --xy-controls-button-border-color: #d8e1eb;
   --xy-controls-button-color: #253e53;

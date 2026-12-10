@@ -458,6 +458,44 @@ test.describe("workbench smokes", () => {
     }
   });
 
+  test("settings checkboxes and radios sit inline before their labels at desktop and 390 px", async ({ page }) => {
+    const failures = [];
+    for (const [width, viewport] of [["desktop 1440", DESKTOP], ["phone 390", PHONE]]) {
+      await page.setViewportSize(viewport);
+      for (const target of INLINE_CHOICE_PAGES) {
+        await page.goto(target.path);
+        await expect(page.getByRole("heading", { level: 1, name: target.title, exact: true })).toBeVisible();
+        await waitForSettledPage(page);
+        const main = page.getByRole("main");
+        await expect(main.getByRole(target.role).first()).toBeVisible();
+        const choices = [];
+        // A group may be empty (no saved cases yet); the page's minimum count below still applies.
+        for (const name of target.groups) {
+          choices.push(...await main.getByRole("group", { name, exact: true }).getByRole(target.role).evaluateAll(choiceGeometry));
+        }
+        expect(choices.length, `${width} ${target.path}: ${target.role} count`).toBeGreaterThanOrEqual(target.min);
+        for (const { text, box, line } of choices) {
+          const offset = (box.top + box.height / 2) - (line.top + line.height / 2);
+          const where = `${width} ${target.path} "${text}": ${target.role} ${JSON.stringify(box)}, first line ${JSON.stringify(line)}`;
+          if (box.right > line.left) failures.push(`${where}: the ${target.role} is not to the left of its label text`);
+          if (Math.abs(offset) > 3) failures.push(`${where}: the ${target.role} is ${offset.toFixed(1)} px off the centre of the label's first line`);
+        }
+        // A plain field on the same page still stacks its label above the input.
+        const field = main.locator("label").filter({ hasText: target.stacked }).getByRole(target.stackedRole);
+        const stacked = await field.evaluate((input) => {
+          const range = document.createRange();
+          range.selectNodeContents(input.closest("label").firstChild);
+          return { labelBottom: range.getBoundingClientRect().bottom, inputTop: input.getBoundingClientRect().top };
+        });
+        if (stacked.labelBottom > stacked.inputTop) {
+          failures.push(`${width} ${target.path} "${target.stacked}": the field no longer stacks its label above it ${JSON.stringify(stacked)}`);
+        }
+      }
+    }
+    await page.setViewportSize(DESKTOP);
+    expect(failures, failures.join("\n")).toEqual([]);
+  });
+
   test("additional traffic views open their pages and move focus there", async ({ page }) => {
     const failures = [];
     for (const tool of trafficViewTools) {
@@ -637,6 +675,46 @@ const PAGE_READY = {
     await expect(frame).toHaveAttribute("src", REPORT_DOCUMENT);
   },
 };
+
+/** Settings pages whose checkboxes or radios sit inline before their label text, each with a plain field that stacks. */
+const INLINE_CHOICE_PAGES = [
+  {
+    path: "/settings/agent-access",
+    title: "Agent access",
+    role: "checkbox",
+    groups: ["Cases this agent may access", "Allowed actions"],
+    min: 6,
+    stacked: "Agent name",
+    stackedRole: "textbox",
+  },
+  {
+    path: "/settings/threat-intelligence",
+    title: "Threat intelligence",
+    role: "radio",
+    groups: ["Default policy for new runs"],
+    min: 3,
+    stacked: "Top public IPs to enrich",
+    stackedRole: "spinbutton",
+  },
+];
+
+/**
+ * Each control's box beside the first line of its label's own text, in viewport px.
+ * Runs in the page, so it must not reference anything outside itself.
+ */
+function choiceGeometry(inputs) {
+  const rect = (r) => ({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height });
+  return inputs.map((input) => {
+    const label = input.closest("label");
+    const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => (node.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
+    });
+    const text = walker.nextNode();
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    return { text: text.textContent.trim(), box: rect(input.getBoundingClientRect()), line: rect(range.getClientRects()[0]) };
+  });
+}
 
 /** Wait out lazy chunks and data loads, so axe scans the settled page rather than a placeholder. */
 async function waitForSettledPage(page) {

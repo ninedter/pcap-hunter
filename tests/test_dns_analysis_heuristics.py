@@ -397,8 +397,147 @@ class TestMissingQueryTimes:
         assert result["query_velocity"] == []  # Only 2 timed records (< 10)
         flux_hit = {d["domain"]: d for d in result["fast_flux_detections"]}["flux.example"]
         assert flux_hit["unique_ips"] == 12
+        assert flux_hit["ip_changes"] == 11
         assert flux_hit["time_window"] == 10.0
         assert flux_hit["first_seen"] == 1700000000.0
+        assert "frequent IP changes (6.0/min)" in flux_hit["reason"]
+
+    def test_mixed_untimed_ips_do_not_inflate_fast_flux_change_rate(self):
+        # 2 timed A responses 60 s apart with the same IP, plus 10 untimed responses with new IPs.
+        records = [
+            DNSRecord(
+                ts=1700000000.0,
+                src="192.168.1.50",
+                dst="8.8.8.8",
+                query="flux.example",
+                qtype="A",
+                answers=["198.51.100.1"],
+                ttls=[300],
+            ),
+            DNSRecord(
+                ts=1700000060.0,
+                src="192.168.1.50",
+                dst="8.8.8.8",
+                query="flux.example",
+                qtype="A",
+                answers=["198.51.100.1"],
+                ttls=[300],
+            ),
+        ]
+        records.extend(
+            DNSRecord(
+                ts=0.0,
+                src="192.168.1.50",
+                dst="8.8.8.8",
+                query="flux.example",
+                qtype="A",
+                answers=[f"198.51.100.{i + 2}"],
+                ttls=[300],
+                timed=False,
+            )
+            for i in range(10)
+        )
+        ff = detect_fast_flux(records, "flux.example")
+        assert ff.unique_ips == 11
+        assert ff.ip_changes == 10
+        assert ff.time_window == 60.0
+        assert "frequent IP changes" not in ff.reason
+        assert ff.score == pytest.approx(0.3)
+        assert ff.is_fast_flux is False
+
+    def test_late_novelty_uses_timed_sets_when_enough_or_file_order_otherwise(self):
+        # 8 timed responses forming a stable pool + 4 untimed responses at the start with new IPs.
+        # Timed sets >= STABLE_POOL_MIN_RESPONSES -> late novelty sees only the stable timed pool (0.00).
+        untimed_early = [
+            DNSRecord(
+                ts=0.0,
+                src="192.168.1.50",
+                dst="8.8.8.8",
+                query="cdn.example",
+                qtype="A",
+                answers=[f"203.0.113.{i + 1}"],
+                ttls=[300],
+                timed=False,
+            )
+            for i in range(4)
+        ]
+        timed_stable = [
+            DNSRecord(
+                ts=1700000000.0 + i * 60.0,
+                src="192.168.1.50",
+                dst="8.8.8.8",
+                query="cdn.example",
+                qtype="A",
+                answers=[f"198.51.100.{(i % 2) + 1}"],
+                ttls=[300],
+            )
+            for i in range(8)
+        ]
+        ff_timed_pool = detect_fast_flux(untimed_early + timed_stable, "cdn.example")
+        assert "stable address pool (late novelty 0.00)" in ff_timed_pool.reason
+
+        # Fewer than 8 timed responses -> late novelty uses file order (untimed early + 4 timed stable).
+        ff_file_order = detect_fast_flux(timed_stable[:4] + untimed_early, "cdn.example")
+        assert "stable address pool" not in ff_file_order.reason
+
+    def test_verbatim_zeek_json_omitted_ts_and_mixed_tsv(self, tmp_path):
+        from app.pipeline.dns_analysis import parse_dns_log
+        from app.pipeline.zeek import load_zeek_any
+
+        # Real Zeek JSON omits unset fields rather than writing "ts": null.
+        raw_json_lines = [
+            '{"uid":"Cno01","id.orig_h":"192.168.1.50","id.orig_p":54321,"id.resp_h":"8.8.8.8","id.resp_p":53,"proto":"udp","query":"www.xkqjzvbnmwpl.com","qtype_name":"A","rcode_name":"NXDOMAIN"}',
+            '{"uid":"Cno02","id.orig_h":"192.168.1.50","id.orig_p":54322,"id.resp_h":"8.8.8.8","id.resp_p":53,"proto":"udp","query":"example.com","qtype_name":"A","rcode_name":"NOERROR","answers":["93.184.216.34"],"TTLs":[300.0]}',
+        ]
+        json_path = tmp_path / "dns_json.log"
+        json_path.write_text("\n".join(raw_json_lines) + "\n", encoding="utf-8")
+        json_df = load_zeek_any(str(json_path))
+        json_parsed = parse_dns_log(json_df)
+        assert len(json_parsed) == 2
+        assert all(not r.timed and r.ts == 0.0 for r in json_parsed)
+        json_result = analyze_dns({"dns.log": json_df})
+        assert json_result["first_record_ts"] is None
+        assert json_result["dga_detections"][0]["domain"] == "www.xkqjzvbnmwpl.com"
+        assert json_result["dga_detections"][0]["first_seen"] is None
+
+        # Verbatim Zeek TSV mixing "-" and numeric timestamps.
+        tsv_header = (
+            "#separator \\x09\n"
+            "#set_separator\t,\n"
+            "#empty_field\t(empty)\n"
+            "#unset_field\t-\n"
+            "#path\tdns\n"
+            "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\ttrans_id\trtt\t"
+            "query\tqclass\tqclass_name\tqtype\tqtype_name\trcode\trcode_name\tAA\tTC\tRD\tRA\tZ\t"
+            "answers\tTTLs\trejected\n"
+            "#types\ttime\tstring\taddr\tport\taddr\tport\tenum\tcount\tinterval\tstring\tcount\tstring\t"
+            "count\tstring\tcount\tstring\tbool\tbool\tbool\tbool\tcount\tvector[string]\tvector[interval]\tbool\n"
+        )
+        tsv_rows = [
+            "1700000000.000000\tCtsv01\t192.168.1.50\t54321\t8.8.8.8\t53\tudp\t1001\t-\tflux.example\t1\tC_INTERNET\t1\tA\t0\tNOERROR\tF\tF\tT\tT\t0\t198.51.100.1\t300.000000\tF",
+            "1700000060.000000\tCtsv02\t192.168.1.50\t54322\t8.8.8.8\t53\tudp\t1002\t-\tflux.example\t1\tC_INTERNET\t1\tA\t0\tNOERROR\tF\tF\tT\tT\t0\t198.51.100.1\t300.000000\tF",
+        ]
+        tsv_rows.extend(
+            f"-\tCtsvU{i:02d}\t192.168.1.50\t544{i:02d}\t8.8.8.8\t53\tudp\t{1100 + i}\t-\t"
+            f"flux.example\t1\tC_INTERNET\t1\tA\t0\tNOERROR\tF\tF\tT\tT\t0\t198.51.100.{i + 2}\t300.000000\tF"
+            for i in range(10)
+        )
+        tsv_path = tmp_path / "dns_tsv.log"
+        tsv_path.write_text(tsv_header + "\n".join(tsv_rows) + "\n", encoding="utf-8")
+        tsv_df = load_zeek_any(str(tsv_path))
+        tsv_parsed = parse_dns_log(tsv_df)
+        assert len(tsv_parsed) == 12
+        assert sum(1 for r in tsv_parsed if r.timed) == 2
+        tsv_result = analyze_dns({"dns.log": tsv_df})
+        assert tsv_result["first_record_ts"] == 1700000000.0
+        assert tsv_result["last_record_ts"] == 1700000060.0
+        flux_hit = {d["domain"]: d for d in tsv_result["fast_flux_detections"]}["flux.example"]
+        assert flux_hit["unique_ips"] == 11
+        assert flux_hit["ip_changes"] == 10
+        assert flux_hit["time_window"] == 60.0
+        assert "frequent IP changes" not in flux_hit["reason"]
+        assert flux_hit["score"] == pytest.approx(0.3)
+        assert flux_hit["is_fast_flux"] is False
 
 
 class TestTunnelingGrouping:

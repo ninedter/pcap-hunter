@@ -805,6 +805,17 @@ def detect_tunneling(
     )
 
 
+def _count_ip_changes(response_sets: list[frozenset[str]]) -> int:
+    """Count responses that introduce at least one IP not seen in earlier responses."""
+    changes = 0
+    seen_ips: set[str] = set()
+    for idx, ips in enumerate(response_sets):
+        if idx > 0 and not ips <= seen_ips:
+            changes += 1
+        seen_ips |= ips
+    return changes
+
+
 def _late_address_novelty(response_sets: list[frozenset[str]]) -> float | None:
     """Fraction of second-half responses that introduce an address not seen yet.
 
@@ -891,17 +902,21 @@ def detect_fast_flux(
             reason="no A/AAAA records",
         )
 
-    # Collect the address set of each response, in time order
+    # Collect the address set of each response, in time order (untimed after timed),
+    # while keeping a timed-only view for rate and late-novelty calculations.
     all_ips: set[str] = set()
     all_ttls: list[int] = []
     timestamps: list[float] = []
     response_sets: list[frozenset[str]] = []
+    timed_response_sets: list[frozenset[str]] = []
 
     for r in sorted(relevant, key=lambda rec: (not rec.timed, rec.ts)):
-        if r.timed:
-            timestamps.append(r.ts)
         # Filter for IP-like answers (A/AAAA records)
         ips = frozenset(a for a in r.answers if IP_LIKE_PATTERN.match(a) or ":" in a)
+        if r.timed:
+            timestamps.append(r.ts)
+            if ips:
+                timed_response_sets.append(ips)
         if ips:
             response_sets.append(ips)
             all_ips |= ips
@@ -909,16 +924,8 @@ def detect_fast_flux(
 
     unique_ips = len(all_ips)
     time_window = max(timestamps) - min(timestamps) if len(timestamps) > 1 else 0
-
-    # An IP change is a response that introduces at least one address no earlier
-    # response carried. Reordering inside a round-robin answer, or the same pool
-    # coming back again, is not a change.
-    ip_changes = 0
-    seen_ips: set[str] = set()
-    for idx, ips in enumerate(response_sets):
-        if idx > 0 and not ips <= seen_ips:
-            ip_changes += 1
-        seen_ips |= ips
+    ip_changes = _count_ip_changes(response_sets)
+    timed_ip_changes = _count_ip_changes(timed_response_sets)
 
     min_ttl = min(all_ttls) if all_ttls else 0
     avg_ttl = sum(all_ttls) / len(all_ttls) if all_ttls else 0
@@ -944,17 +951,24 @@ def detect_fast_flux(
     elif min_ttl > 0 and min_ttl < 300:
         score += 0.1
 
-    # Frequent IP changes
+    # Frequent IP changes (measured over timed responses only)
     if time_window > 0:
-        changes_per_minute = (ip_changes / time_window) * 60
+        changes_per_minute = (timed_ip_changes / time_window) * 60
         if changes_per_minute > 2:
             score += 0.25
             reasons.append(f"frequent IP changes ({changes_per_minute:.1f}/min)")
         elif changes_per_minute > 0.5:
             score += 0.1
 
-    late_novelty = _late_address_novelty(response_sets)
-    reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
+    if len(timed_response_sets) >= STABLE_POOL_MIN_RESPONSES:
+        novelty_sets = timed_response_sets
+    else:
+        novelty_sets = [
+            ips for r in relevant if (ips := frozenset(a for a in r.answers if IP_LIKE_PATTERN.match(a) or ":" in a))
+        ]
+    late_novelty = _late_address_novelty(novelty_sets)
+    novelty_unique_ips = len({ip for ips in novelty_sets for ip in ips})
+    reused = novelty_unique_ips <= len(novelty_sets) * STABLE_POOL_REUSE_RATIO
     if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
         reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
         if reused:

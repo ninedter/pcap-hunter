@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 
+import { PIPELINE_STAGE_KEYS, STAGE_SKIP_REASON_LABELS } from "../src/progress.js";
 import { NARRATIVE_REDACTED, isPrivacyMode, resetPrivacyRegistry, sanitizeWorkbenchPayload } from "../src/privacy.js";
 import {
   CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, identifiersShown,
@@ -14,6 +15,36 @@ test("privacy mode is explicit and opt-in", () => {
   assert.equal(isPrivacyMode("?privacy=1"), true);
   assert.equal(isPrivacyMode("?privacy=0"), false);
   assert.equal(isPrivacyMode(""), false);
+});
+
+test("pipeline vocabulary survives only in its declared fields", () => {
+  const keys = Object.values(PIPELINE_STAGE_KEYS);
+  const stages = keys.flatMap((key) => [key, `${key}_skipped`]);
+  const reasons = Object.keys(STAGE_SKIP_REASON_LABELS);
+  const skip_reasons = Object.fromEntries(keys.map((key, index) => [key, reasons[index % reasons.length]]));
+  const source = {
+    // Deliberate collisions with actual IDs in this session.
+    cases: ["failed", "dns_analysis", "medium", "partial"].map(id => ({ id })),
+    jobs: [{ status: "failed", stages, skip_reasons }],
+    dashboard: { stages, capture_summary: { byte_coverage: "partial" }, llm_report: { claims: [{ confidence: "medium" }] } },
+    coverage: { pipeline_stages: stages },
+    free_text: ["failed", "dns_analysis_skipped", "medium", "partial", "job_deadline"],
+    elsewhere: { stages: ["dns_analysis_skipped"], warnings: ["job_deadline"] },
+  };
+  const result = sanitizeWorkbenchPayload(source);
+  assert.deepEqual(result.jobs, source.jobs);
+  assert.deepEqual(result.dashboard, source.dashboard);
+  assert.deepEqual(result.coverage, source.coverage);
+  for (const text of [...result.free_text, ...result.elsewhere.stages, ...result.elsewhere.warnings]) assert.match(text, /\[ID \d+\]/);
+});
+
+test("unknown stage keys, skip reasons and warning strings cannot expose identifiers", () => {
+  const { jobs: [job], warnings } = sanitizeWorkbenchPayload({
+    jobs: [{ stages: ["case_customer"], skip_reasons: { "site.customer.example": "case_hidden", dns_analysis: "job_private" } }],
+    warnings: ["case_customer", "host.customer.example"],
+  });
+  for (const secret of ["customer", "hidden", "private"]) assert.ok(!JSON.stringify({ job, warnings }).includes(secret));
+  assert.equal(Object.keys(job.skip_reasons).length, 2);
 });
 
 test("privacy sanitizer removes capture-specific identifiers without mutating input", () => {

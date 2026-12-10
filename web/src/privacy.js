@@ -1,6 +1,6 @@
 import {
   COUNT_KEY, DISPOSITION_REDACTED, NOTE_REDACTED, PAYLOAD_SECTIONS, RULE_METADATA_REDACTED, SECTIONS, TECHNIQUE_DISPOSITIONS,
-  TEXT_PART_REDACTED, UNSTRUCTURED, UNSTRUCTURED_REDACTED, pointerFrom, pointerSegments, sectionNode, sectionRow,
+  TEXT_PART_REDACTED, UNSTRUCTURED, UNSTRUCTURED_REDACTED, WORKBENCH_FIELDS, pointerFrom, pointerSegments, sectionNode, sectionRow,
 } from "./privacySchema.js";
 
 /*
@@ -464,6 +464,8 @@ export function sanitizeWorkbenchPayload(payload) {
    */
   const applySchema = (node, value, path) => {
     switch (node.kind) {
+      case "overlay":
+        return visit(value, path, node.fields);
       case "withheld":
         return isEmpty(value) ? value : node.placeholder;
       case "choice":
@@ -491,6 +493,7 @@ export function sanitizeWorkbenchPayload(payload) {
       case "count":
         return typeof value === "number" ? value : applySchema(UNSTRUCTURED, value, path);
       default:
+        if (node.values?.has(value)) return value;
         // A structured scalar. An object or a list here is not what the schema saves.
         return value && typeof value === "object" ? UNSTRUCTURED_REDACTED : leaf(value, path);
     }
@@ -555,7 +558,7 @@ export function sanitizeWorkbenchPayload(payload) {
     return { value: tokenFor("KEY", key), context: isEmpty(context) ? context : UNSTRUCTURED_REDACTED };
   };
 
-  const visit = (value, path = []) => {
+  const visit = (value, path = [], fields = null) => {
     const key = path.at(-1) || "";
 
     if (inYaraMeta(path)) return isEmpty(value) ? value : RULE_METADATA_REDACTED;
@@ -571,15 +574,17 @@ export function sanitizeWorkbenchPayload(payload) {
       // A saved evidence record: its type and value say where its context sits in the saved schema.
       const placed = typeof value.type === "string" && "value" in value && "context" in value
         ? evidenceContext(value, [...path, "context"]) : null;
-      return Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => [
-        childKey,
-        placed && Object.hasOwn(placed, childKey) ? placed[childKey] : visit(childValue, [...path, childKey]),
-      ]));
+      return Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => {
+        if (placed && Object.hasOwn(placed, childKey)) return [childKey, placed[childKey]];
+        const childPath = [...path, childKey];
+        return [childKey, fields && Object.hasOwn(fields, childKey)
+          ? applySchema(fields[childKey], childValue, childPath) : visit(childValue, childPath)];
+      }));
     }
     return leaf(value, path);
   };
 
-  return visit(payload);
+  return visit(payload, [], WORKBENCH_FIELDS);
 }
 
 export function isPrivacyMode(search = "") {

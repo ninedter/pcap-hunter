@@ -189,6 +189,19 @@ it("says in privacy view which destinations are not plotted and that the home an
   expect(within(map).getByRole("button", { name: new RegExp(unknown.ip.replace(/[[\]]/g, "\\$&")) })).toBeVisible();
 });
 
+it("shows one packet and handles a missing packet count in unplotted rows", async () => {
+  const masked = maskedDashboard();
+  const unknown = masked.map_flows.find(item => item.continent === "Unknown");
+  unknown.packets = 1;
+  const missing = { ...unknown, ip: "[IP 99]", packets: undefined };
+  masked.map_flows.push(missing);
+  const { map } = await renderMap(masked, { privacy: true });
+  const row = ip => within(map).getByText(ip, { selector: ".flow-tree-endpoint strong" }).closest("button");
+  expect(within(row(unknown.ip)).getByText("1 packet", { exact: true })).toBeVisible();
+  expect(row(missing.ip)).not.toHaveTextContent("NaN");
+  expect(row(missing.ip)).toHaveTextContent("Packet count unavailable");
+});
+
 it("keeps the home anchor, arcs and zoom-detail copy outside privacy view", async () => {
   const { container, map } = await renderMap({ home: HOME, map_flows: FLOWS }, { privacy: false });
 

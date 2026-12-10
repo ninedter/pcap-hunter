@@ -4,6 +4,12 @@ import { CaretDown } from "@phosphor-icons/react";
 import { buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor } from "../../mapAggregation.js";
 import { groupedPlural } from "../../lib/plural.js";
 
+function packetCountLabel(value, withUnit = false) {
+  const count = Number(value ?? NaN);
+  if (!Number.isFinite(count)) return withUnit ? "Packet count unavailable" : "—";
+  return withUnit ? groupedPlural(count, "packet") : count.toLocaleString();
+}
+
 export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints = [], unplotted = [] }) {
   const hierarchy = useMemo(() => buildMapFlowHierarchy(flows), [flows]);
   const [expandedGroups, setExpandedGroups] = useState(() => /** @type {Set<string>} */ (new Set()));
@@ -80,7 +86,7 @@ export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints 
         <span className="flow-tree-spacer" />
         <span className="flow-tree-dot" style={{ background: getFlowAssessmentColor(flow) }} title={getFlowAssessment(flow)} />
         <div><strong>{label}</strong><small>{context}</small></div>
-        <b>{Number(flow.packets).toLocaleString()}</b>
+        <b>{packetCountLabel(flow.packets)}</b>
       </button>
     );
   };
@@ -125,7 +131,7 @@ export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints 
       {endpointSection("Other flow endpoints", otherEndpoints, otherLimit, setOtherLimit,
         row => `${row.flow_count} matching ${row.flow_count === 1 ? "flow" : "flows"}`)}
       {endpointSection("Not plotted · continent unknown", unplotted, unplottedLimit, setUnplottedLimit,
-        row => groupedPlural(Number(row.packets), "packet"))}
+        row => packetCountLabel(row.packets, true))}
     </div>
   );
 }

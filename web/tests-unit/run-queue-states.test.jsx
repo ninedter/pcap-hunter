@@ -72,3 +72,14 @@ describe("run queue state table", () => {
     expect(rendered).toEqual(Object.fromEntries(Object.entries(STATES).map(([state, { checklist }]) => [state, checklist])));
   });
 });
+
+it("renders a recorded DNS skip in a running job in privacy view", async () => {
+  window.history.replaceState(null, "", "/analyze/run-queue?privacy=1");
+  const job = {
+    id: "j_1234", case_id: "case-1", name: "tiny.pcap", status: "running",
+    stage: "TLS certificates", completed_stages: 5, total_stages: 10, stage_progress: 0,
+    stages: ["pcap_count", "pyshark_pass", "zeek", "dns_analysis_skipped"], skip_reasons: {},
+  };
+  await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [job] }));
+  expect(screen.getByRole("listitem", { name: "DNS analysis, skipped" })).toHaveClass("skipped");
+});

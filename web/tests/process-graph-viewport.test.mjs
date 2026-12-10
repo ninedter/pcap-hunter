@@ -115,12 +115,11 @@ test("node bounds cover every node box", () => {
   assert.deepEqual(nodeBounds([]), { x: 0, y: 0, width: 0, height: 0 });
 });
 
-test("the phone zoom renders node names and socket-pair counts at a readable size", () => {
-  // Names have their own size; the socket-pair count inherits the meta line's, the smallest text that must be read.
-  const name = fontSize(".map-node-label");
-  const count = fontSize(".map-node-meta");
-  assert.ok(name * COMPACT_ZOOM >= READABLE_PX, `names render at ${name * COMPACT_ZOOM} px`);
-  assert.ok(count * COMPACT_ZOOM >= READABLE_PX, `counts render at ${count * COMPACT_ZOOM} px`);
+test("the phone zoom keeps node names, socket-pair counts and level tags readable", () => {
+  for (const selector of [".map-node-label", ".map-node-meta", ".map-node-tag"]) {
+    const size = fontSize(selector) * COMPACT_ZOOM;
+    assert.ok(size >= READABLE_PX, `${selector} renders at ${size} px`);
+  }
 });
 
 test("a phone shows the default two-capture map from its first machine, with no empty bands", () => {

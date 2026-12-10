@@ -315,6 +315,7 @@ test.describe("workbench smokes", () => {
         parseFloat(getComputedStyle(text).fontSize) * text.getBoundingClientRect().height / text.offsetHeight);
       const labels = rendered(".map-node-label");
       const counts = rendered(".map-node-count");
+      const tags = rendered(".map-node-tag");
       const nodes = [...canvas.querySelectorAll(".react-flow__node")].map((node) => node.getBoundingClientRect());
       const inside = (rect) => rect.left >= inner.left - 0.5 && rect.right <= inner.right + 0.5
         && rect.top >= inner.top - 0.5 && rect.bottom <= inner.bottom + 0.5;
@@ -323,6 +324,8 @@ test.describe("workbench smokes", () => {
       return {
         labels: labels.length,
         counts: counts.length,
+        tags: tags.length,
+        smallestTag: Math.min(...tags),
         smallestLabel: Math.min(...labels),
         smallestCount: Math.min(...counts),
         firstInside: machineInside(names[0]),
@@ -335,11 +338,13 @@ test.describe("workbench smokes", () => {
         pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
       };
     }, [client, server]);
-    // Node names and socket-pair counts both render at 11 px or more, and there is at least one of each.
+    // Check the rendered size and presence of each kind of node text.
     const expectReadable = async () => {
       await expect.poll(async () => (await measure()).smallestLabel).toBeGreaterThanOrEqual(11);
       await expect.poll(async () => (await measure()).smallestCount).toBeGreaterThanOrEqual(11);
-      const { labels, counts } = await measure();
+      await expect.poll(async () => (await measure()).smallestTag).toBeGreaterThanOrEqual(11);
+      const { labels, counts, tags } = await measure();
+      expect(tags).toBeGreaterThan(0);
       expect(labels).toBeGreaterThan(0);
       expect(counts).toBeGreaterThan(0);
     };
@@ -408,12 +413,19 @@ test.describe("workbench smokes", () => {
       // The review's case: one process restored at a valid dragged position up and to the left of everything else.
       const process = await map.locator(`.react-flow__node[aria-label^="Process "][aria-label$=" on ${client}"]`)
         .first().getAttribute("data-id");
-      await page.evaluate((id) => {
-        const key = Object.keys(sessionStorage).find((name) => name.startsWith("pcap-hunter.process-map.v1."));
-        const positions = { "process>ip>port>pid": { [decodeURIComponent(id)]: { x: -360, y: -820 } } };
+      const savedPosition = { x: -360, y: -820 };
+      const keys = await page.evaluate(() => Object.keys(sessionStorage).filter((name) => name.startsWith("pcap-hunter.process-map.v1.")));
+      expect(keys).toHaveLength(1);
+      await page.evaluate(({ key, id, point }) => {
+        const positions = { "process>ip>port>pid": { [decodeURIComponent(id)]: point } };
         sessionStorage.setItem(key, JSON.stringify({ order: ["process", "ip", "port", "pid"], hidden: [], expanded: {}, positions }));
-      }, process);
+      }, { key: keys[0], id: process, point: savedPosition });
       await page.reload();
+      const restored = map.locator(`.react-flow__node[data-id="${process}"]`);
+      await expect.poll(() => restored.evaluate((node) => {
+        const transform = new DOMMatrixReadOnly(getComputedStyle(node).transform);
+        return { x: transform.e, y: transform.f };
+      })).toEqual(savedPosition);
       await expect(map.getByRole("group", { name: `Machine ${client}`, exact: true })).toBeVisible();
       await expect.poll(async () => (await measure()).firstInside).toBe(true);
       await expectReadable();
@@ -636,8 +648,14 @@ test.describe("workbench smokes", () => {
     await page.getByRole("button", { name: "Export dashboard" }).click();
     const exported = await (await download).path();
     const text = fs.readFileSync(exported, "utf8");
-    for (const value of GEO_TRUE_VALUES) expect(text.includes(value), `Dashboard JSON contains ${value}`).toBe(false);
-    expect(JSON.parse(text).dashboard.report).toBe(NARRATIVE_REDACTED);
+    for (const coordinate of GEO_COORDINATES) {
+      expect(text, `Dashboard JSON contains ${coordinate}`).not.toContain(String(coordinate));
+    }
+    const { dashboard } = JSON.parse(text);
+    expect(dashboard.home).toMatchObject({ lat: 0, lon: 0 });
+    expect(dashboard.map_flows.map((flow) => flow.coordinates)).toEqual(GEO_DESTINATIONS.map(() => [0, 0]));
+    expect(dashboard.report).toBe(NARRATIVE_REDACTED);
+    expect(dashboard.capture_summary.duration_seconds).toBe(2.35);
 
     // Every request is an app asset or an expected API call, with no coordinate in its URL or body.
     const origin = new URL(page.url()).origin;
@@ -685,6 +703,7 @@ test.describe("workbench smokes", () => {
     const privateDashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
     for (const fragment of NARRATIVE_FRAGMENTS) expect(privateDashboard.includes(fragment), `Dashboard JSON contains ${fragment}`).toBe(false);
     const { dashboard } = JSON.parse(privateDashboard);
+    expect(dashboard.capture_summary.duration_seconds).toBe(25.05);
     expect(dashboard.report).toBe(NARRATIVE_REDACTED);
     expect(dashboard.llm_report).toMatchObject({ outcome: "resolved", summary: NARRATIVE_REDACTED });
     expect(dashboard.llm_report.claims[0]).toMatchObject({ statement: NARRATIVE_REDACTED, severity: "high" });
@@ -762,8 +781,13 @@ test.describe("workbench smokes", () => {
       const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
       return { json, csv };
     };
+    // A lone decimal can be a legitimate measurement. The prose and coordinate pairs identify this fixture.
+    const freeTextCanaries = [
+      ...FREE_TEXT_FRAGMENTS.filter((fragment) => !/^\d+\.\d+$/.test(fragment)),
+      "24.75, 120.90", "43.60, 1.44", "25.05, 121.53", "48.8566, 2.3522",
+    ];
     const absent = (text, label) => {
-      for (const fragment of FREE_TEXT_FRAGMENTS) expect(text.includes(fragment), `${label} contains ${fragment}`).toBe(false);
+      for (const fragment of freeTextCanaries) expect(text.includes(fragment), `${label} contains ${fragment}`).toBe(false);
     };
 
     const privateValues = {};
@@ -1701,7 +1725,6 @@ test.describe("workbench smokes", () => {
         await page.goto("/visualizations/attack-timeline");
         await expectSubPage(page, "Visualizations", "Attack timeline");
         const chart = page.locator("#attack-timeline");
-        await expect(chart.locator(".recharts-scatter-symbol")).toHaveCount(3);
         const ticks = chart.locator(".recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value");
         await expect(ticks.first()).toHaveText("0 s");
         for (const text of await ticks.allTextContents()) expect(text, `${width} x tick`).toMatch(/^\d+ s$/);
@@ -1714,7 +1737,8 @@ test.describe("workbench smokes", () => {
           const labels = [...section.querySelectorAll(".recharts-cartesian-axis-tick-value")]
             .map((label) => ({ text: label.textContent, rect: box(label) }));
           const problems = [];
-          section.querySelectorAll(".recharts-scatter-symbol .recharts-symbols").forEach((marker, index) => {
+          const markers = section.querySelectorAll(".recharts-scatter-symbol .recharts-symbols");
+          markers.forEach((marker, index) => {
             const rect = box(marker);
             if (rect.left <= yLine.right) problems.push(`marker ${index} reaches the y-axis line`);
             if (rect.bottom >= xLine.top) problems.push(`marker ${index} reaches the x-axis line`);
@@ -1722,8 +1746,8 @@ test.describe("workbench smokes", () => {
               if (overlaps(rect, label.rect)) problems.push(`marker ${index} covers "${label.text}"`);
             }
           });
-          return problems;
-        }), { message: `${width}: markers clear the axes and their labels` }).toEqual([]);
+          return { measured: markers.length, problems };
+        }), { message: `${width}: all three markers clear the axes and their labels` }).toEqual({ measured: 3, problems: [] });
       }
     } finally {
       await page.unroute(bootstrap);
@@ -1836,9 +1860,9 @@ const GEO_DESTINATIONS = [
   ["198.51.100.40", "Sydney", "Australia", "Oceania", [151.2093, -33.8688], 16],
   ["192.0.2.80", "Unknown", "Unknown", "Unknown", [12.4964, 41.9028], 5],
 ];
-/** Every printed form of a true coordinate in the fixture: as sent, and rounded to two places. */
-const GEO_TRUE_VALUES = [GEO_HOME.lat, GEO_HOME.lon, ...GEO_DESTINATIONS.flatMap((row) => row[4])]
-  .flatMap((value) => [String(value), value.toFixed(2)]);
+const GEO_COORDINATES = [GEO_HOME.lat, GEO_HOME.lon, ...GEO_DESTINATIONS.flatMap((row) => row[4])];
+// Rounded coordinates are also suspicious in request headers, but can match ordinary durations in the export.
+const GEO_TRUE_VALUES = GEO_COORDINATES.flatMap((value) => [String(value), value.toFixed(2)]);
 // The map pages send no decimal numbers at all, so any one with two or more places is suspect.
 const COORDINATE_LIKE = /[-+]?\d{1,3}\.\d{2,}/;
 const TILE_LIKE = /\/\d+\/\d+\/\d+(?:@\dx)?(?:\.\w+)?(?:$|\?)|[?&](?:z|x|y|zoom|bbox|lat|lon|lng|center|ll)=|(?:^|[/.])tiles?(?:[/.]|$)/i;
@@ -1852,6 +1876,7 @@ function withGeolocatedCapture(bootstrap) {
     config: { ...bootstrap.config, cfg_home_lat: GEO_HOME.lat, cfg_home_lon: GEO_HOME.lon, cfg_home_city: GEO_HOME.city, cfg_home_country: GEO_HOME.country, cfg_home_continent: GEO_HOME.continent },
     dashboard: {
       ...bootstrap.dashboard,
+      capture_summary: { ...bootstrap.dashboard.capture_summary, duration_seconds: 2.35 },
       home: GEO_HOME,
       map_flows: GEO_DESTINATIONS.map(([ip, city, country, continent, coordinates, packets]) => ({
         ip, city, country, continent, coordinates, packets, bytes: "1.0 KB", byte_count: 1024, protocols: ["TCP", "TLS"],
@@ -1872,11 +1897,11 @@ const NARRATIVE_SENTENCES = [
   "From 25°02.87′N, 121°31.91′E packets reached the collector.",
 ];
 const SAVED_NARRATIVE = `## Summary\n\n${NARRATIVE_SENTENCES.join("\n\n")}\n`;
-const NARRATIVE_FRAGMENTS = ["25.0478", "121.5319", "25°02.87", "121°31.91", "reached the collector"];
+const NARRATIVE_FRAGMENTS = ["25.0478°N", "121.5319°E", "25°02.87", "121°31.91", "reached the collector"];
 // The re-review's synthetic analyst note on an ATT&CK hypothesis and a custom YARA rule's metadata.
 const TECHNIQUE_NOTE = "Private technique memo near 25.05, 121.53.";
 const SAVED_RULE_META = { description: "Local rule description near 48.8566, 2.3522.", site_contact_note: "Ask the Lyon office before sharing", severity: 3 };
-const RULE_TEXT_FRAGMENTS = ["Private technique memo", "25.05", "121.53", "Local rule description", "48.8566", "2.3522", "site_contact_note", "Lyon office"];
+const RULE_TEXT_FRAGMENTS = ["Private technique memo", "25.05, 121.53", "Local rule description", "48.8566, 2.3522", "site_contact_note", "Lyon office"];
 
 function withSavedNarrative(bootstrap) {
   return {
@@ -1885,6 +1910,7 @@ function withSavedNarrative(bootstrap) {
     jobs: [],
     dashboard: {
       ...bootstrap.dashboard,
+      capture_summary: { ...bootstrap.dashboard.capture_summary, duration_seconds: 25.05 },
       report: SAVED_NARRATIVE,
       llm_report: {
         schema_version: 1, snapshot_id: "snapshot-1", outcome: "resolved", prompted_evidence_count: 1, dropped_claims: 0,

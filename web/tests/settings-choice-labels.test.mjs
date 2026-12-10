@@ -158,7 +158,7 @@ const node = (tag, ...classes) => ({ tag, classes });
 // EgressControls.jsx, AnalyzeScreen.jsx and Toggle.jsx.
 const AGENT_CHOICE = [node("div", "settings-stack", "agent-settings"), node("form", "settings-card"), node("fieldset"), node("label", "agent-choice")];
 const SETTINGS_EGRESS_CHOICE = [node("div", "settings-stack"), node("section", "settings-card"), node("fieldset", "egress-choice"), node("label")];
-const ANALYZE_EGRESS_CHOICE = [node("div", "analysis-setup"), node("fieldset", "egress-choice"), node("label")];
+const ANALYZE_EGRESS_CHOICE = [node("aside", "analysis-setup"), node("section", "panel"), node("fieldset", "egress-choice"), node("label")];
 const AGENT_NAME_FIELD = [node("div", "settings-stack", "agent-settings"), node("form", "settings-card"), node("label")];
 const OSINT_TOP_IPS_FIELD = [node("div", "settings-stack"), node("section", "settings-card"), node("div", "form-grid", "two"), node("label")];
 const SETTINGS_TOGGLE = [node("div", "settings-stack"), node("section", "settings-card"), node("label", "toggle-row")];

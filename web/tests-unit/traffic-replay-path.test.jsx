@@ -43,7 +43,7 @@ it("draws the selected path 1:1 in stacked lanes on a phone-width card, labels o
   expect(y(sourceLabel, "y") + LABEL * 0.3).toBeLessThanOrEqual(y(source, "cy") - DOT_REACH);
   expect(y(destinationLabel, "y") - LABEL).toBeGreaterThanOrEqual(y(destination, "cy") + DOT_REACH);
   expect(svg.querySelectorAll(".traffic-replay__svg-lane")).toHaveLength(3);
-  expect(svg.querySelector(".traffic-replay__protocol-label")).toHaveTextContent("TCP · 1.0 KiB · 1 packet");
+  expect(svg.querySelector(".traffic-replay__protocol-label").textContent).toBe("TCP · 1.0\u00a0KiB · 1 packet");
 });
 
 it("keeps the 1000-unit desktop drawing and lifts each endpoint label off its dot", () => {

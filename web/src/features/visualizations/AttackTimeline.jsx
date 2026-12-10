@@ -2,6 +2,7 @@
 import { useId } from "react";
 import { CartesianGrid, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis, ZAxis } from "recharts";
 import { ChartEmptyState } from "../../components/ChartEmptyState.jsx";
+import { pluralNoun } from "../../lib/plural.js";
 import { timelineAxis } from "../../lib/timelineAxis.js";
 
 /** Marker areas in px², smallest to largest severity. @type {[number, number]} */
@@ -13,6 +14,7 @@ export function AttackTimeline({ data }) {
   const titleId = useId();
   const liveTimeline = data?.attack_timeline || [];
   const axis = timelineAxis(liveTimeline, data?.capture_summary?.duration_seconds);
+  const formatTime = (value) => `${value} ${axis.unit === "days" ? pluralNoun(value, "day") : axis.unit}`;
   return (
     <section className="panel visualization-panel dashboard-view-target" id="attack-timeline" tabIndex={-1} aria-labelledby={titleId}>
       <div className="chart-heading roomy">
@@ -28,7 +30,7 @@ export function AttackTimeline({ data }) {
                 type="number"
                 dataKey="x"
                 name="Time from capture start"
-                unit={` ${axis.unit}`}
+                tickFormatter={formatTime}
                 domain={axis.domain}
                 ticks={axis.ticks}
                 padding={{ left: AXIS_INSET, right: AXIS_INSET }}
@@ -46,7 +48,10 @@ export function AttackTimeline({ data }) {
                 tick={{ fontSize: 11, fill: "#748096" }}
               />
               <ZAxis type="number" dataKey="size" range={MARKER_AREA} />
-              <Tooltip cursor={{ strokeDasharray: "3 3" }} />
+              <Tooltip
+                cursor={{ strokeDasharray: "3 3" }}
+                formatter={(value, _name, entry) => entry.dataKey === "x" ? formatTime(value) : value}
+              />
               <Scatter data={axis.points} fill="#f3aa35" />
             </ScatterChart>
           </ResponsiveContainer>

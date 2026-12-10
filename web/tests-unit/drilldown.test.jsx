@@ -91,7 +91,7 @@ describe("full report", () => {
     const { user } = await renderWorkbench(completedAnalysis());
     await user.click(screen.getByRole("button", { name: "Reports" }));
 
-    expect(await screen.findByRole("tab", { name: "Full report", selected: true })).toBeVisible();
+    expect(await screen.findByRole("heading", { level: 1, name: "Full report" })).toBeVisible();
     const frame = screen.getByTitle("Full analysis report");
     expect(frame.getAttribute("src")).toBe("/api/ui/cases/case-1/report.html?analysis_id=analysis-1");
     expect(frame.getAttribute("sandbox")).toBe("");

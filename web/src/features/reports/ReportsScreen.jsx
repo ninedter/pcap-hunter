@@ -1,14 +1,12 @@
 // @ts-check
-import { lazy, Suspense, useEffect, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   ArrowClockwise,
   ArrowSquareOut,
-  Brain,
   CheckCircle,
   ClockCounterClockwise,
   DownloadSimple,
   FileArrowDown,
-  FileText,
   Sparkle,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -21,8 +19,8 @@ import {
 import { buildIocCsv } from "../../uiActions.js";
 import { getLlmFieldKeys } from "../../workbench.js";
 import { downloadText } from "../../lib/download.js";
+import { getSection } from "../../routes.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { EgressReceipt } from "../../components/EgressControls.jsx";
 
 import { isPrivacyMode } from "../../privacy.js";
@@ -84,11 +82,15 @@ function FullReportView({ reportUrl, hasAnalysis, privacyMode, onDownloadPdf }) 
   );
 }
 
-export function ReportsScreen({ workbench }) {
-  const tabsId = useId();
+/**
+ * @param {{ workbench: any, subPage?: string | null }} props
+ */
+export function ReportsScreen({ workbench, subPage = null }) {
+  // The route decides the page; a missing or unknown sub-page opens Full report.
+  const pages = getSection("reports")?.subPages || [];
+  const page = pages.find((item) => item.id === subPage) || pages[0];
   const [exportError, setExportError] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
-  const [tab, setTab] = useState("full");
 
   const exportSaved = async (format) => {
     setExportError("");
@@ -164,7 +166,8 @@ export function ReportsScreen({ workbench }) {
       {exportError && <div className="error-notice" role="alert">{exportError}</div>}
       {exportBusy && <div role="status">Preparing the complete saved evidence export…</div>}
       <PageHeading
-        title="Reports"
+        section="Reports"
+        title={page.label}
         description="Turn deterministic evidence into a narrative or machine-readable handoff."
         actions={(
           <span className="provider-summary">
@@ -172,19 +175,7 @@ export function ReportsScreen({ workbench }) {
           </span>
         )}
       />
-      <SegmentedTabs
-        items={[
-          { id: "full", label: "Full report", icon: FileText },
-          { id: "report", label: "AI threat report", icon: Brain },
-          { id: "exports", label: "Exports", icon: DownloadSimple },
-        ]}
-        active={tab}
-        onChange={setTab}
-        label="Report workspace"
-        idPrefix={tabsId}
-      />
-      <TabPanel idPrefix={tabsId} id={tab}>
-      {tab === "full" && (
+      {page.id === "full-report" && (
         <FullReportView
           reportUrl={reportUrl("html")}
           hasAnalysis={Boolean(workbench.analysis_complete || workbench.active_analysis_id)}
@@ -192,7 +183,7 @@ export function ReportsScreen({ workbench }) {
           onDownloadPdf={downloadPdf}
         />
       )}
-      {tab === "report" && (
+      {page.id === "ai-report" && (
         <div className="report-layout">
           <article className="panel report-document">
             <div className="report-head">
@@ -267,7 +258,7 @@ export function ReportsScreen({ workbench }) {
           </aside>
         </div>
       )}
-      {tab === "exports" && (
+      {page.id === "exports" && (
         <div className="export-grid">
           {exportItems.map(([title, copy, action]) => (
             <article className="panel export-card" key={title}>
@@ -278,7 +269,6 @@ export function ReportsScreen({ workbench }) {
           ))}
         </div>
       )}
-      </TabPanel>
     </div>
   );
 }

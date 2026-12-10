@@ -3,8 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { completedAnalysis } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { renderWorkbench, fileOf } from "./render.jsx";
+import { renderScreen, renderWorkbench, fileOf } from "./render.jsx";
 import { ThreatIntelWorkspace } from "../src/features/investigate/ThreatIntelWorkspace.jsx";
+import { ReportsScreen } from "../src/features/reports/ReportsScreen.jsx";
 import { deriveFindingsVerdict } from "../src/verdict.js";
 
 it("explains the active severity behind a reputation alert", () => {
@@ -38,7 +39,7 @@ it("joins coverage only to the observed indicator that was queried", async () =>
   expect(screen.getByRole("button", { name: /unqueried.example/ })).toHaveTextContent("Observed only");
 });
 
-it.each(["Findings", "Dashboard", "Reports"])("names the selected capture beside the %s metrics", async (name) => {
+it.each(["Findings", "Dashboard"])("names the selected capture beside the %s metrics", async (name) => {
   const hash = "ab".repeat(32);
   const data = completedAnalysis({
     capture_count: 2,
@@ -49,8 +50,7 @@ it.each(["Findings", "Dashboard", "Reports"])("names the selected capture beside
   const { user } = await renderWorkbench(data);
   await user.click(screen.getByRole("button", { name, exact: true }));
   await screen.findByRole("heading", { name, level: 1 }, { timeout: 8000 });
-  if (name === "Reports") await user.click(screen.getByRole("tab", { name: "AI threat report" }));
-  const scope = document.querySelector(name === "Reports" ? ".report-head p" : ".page-heading p");
+  const scope = document.querySelector(".page-heading p");
   expect(scope).toHaveTextContent("Office traffic.pcapng");
   expect(scope).not.toHaveTextContent("2 captures");
   if (name === "Dashboard") expect(scope).toHaveTextContent("Two-site investigation");
@@ -93,14 +93,12 @@ it("sends only edited private settings", async () => {
 
 it("blocks every raw document action in private reports", async () => {
   window.history.replaceState(null, "", "/?privacy=1");
-  const data = completedAnalysis();
-  const { user } = await renderWorkbench(data);
-  await user.click(screen.getByRole("button", { name: "Reports" }));
-  expect(await screen.findByRole("button", { name: /Download PDF/ })).toBeDisabled();
-  expect(screen.queryByTitle("Full analysis report")).toBeNull();
-  await user.click(screen.getByRole("tab", { name: "AI threat report" }));
+  const { rerender } = await renderScreen(ReportsScreen, { subPage: "full-report" }, completedAnalysis());
   expect(screen.getByRole("button", { name: /Download PDF/ })).toBeDisabled();
-  await user.click(screen.getByRole("tab", { name: "Exports" }));
+  expect(screen.queryByTitle("Full analysis report")).toBeNull();
+  rerender({ subPage: "ai-report" });
+  expect(screen.getByRole("button", { name: /Download PDF/ })).toBeDisabled();
+  rerender({ subPage: "exports" });
   const card = screen.getByRole("heading", { name: /PDF report/ }).closest("article");
   expect(within(card).getByRole("button", { name: "Download" })).toBeDisabled();
 });
@@ -150,7 +148,9 @@ it("replaces the empty domain table with a capture-scoped message", async () => 
 
 it("explains that the citation details are hidden while the narrative remains visible", async () => {
   window.history.replaceState(null, "", "/?privacy=1");
-  const { user } = await renderWorkbench(
+  await renderScreen(
+    ReportsScreen,
+    { subPage: "ai-report" },
     completedAnalysis({
       dashboard: {
         report: "Saved claim",
@@ -158,9 +158,7 @@ it("explains that the citation details are hidden while the narrative remains vi
       },
     }),
   );
-  await user.click(screen.getByRole("button", { name: "Reports" }));
-  await user.click(await screen.findByRole("tab", { name: "AI threat report" }));
-  expect(screen.getByText("Saved claim")).toBeVisible();
+  expect(await screen.findByText("Saved claim")).toBeVisible();
   expect(screen.getByText("Citation details are hidden in privacy view.")).toBeVisible();
 });
 
@@ -186,17 +184,16 @@ it("removes endpoint paths saved by older map versions while preserving other pr
   expect(localStorage.getItem("unrelated")).toBe("keep");
 });
 
-it("downloads the selected capture from all three report tabs", async () => {
+it("downloads the selected capture from all three report pages", async () => {
   const downloads = [];
   vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () {
     downloads.push(this.getAttribute("href"));
   });
-  const { user } = await renderWorkbench(completedAnalysis({ active_analysis_id: "first", capture_count: 2 }));
-  await user.click(screen.getByRole("button", { name: "Reports" }));
-  await user.click(await screen.findByRole("button", { name: "Download PDF" }));
-  await user.click(screen.getByRole("tab", { name: "AI threat report" }));
+  const { user, rerender } = await renderScreen(ReportsScreen, { subPage: "full-report" }, completedAnalysis({ active_analysis_id: "first", capture_count: 2 }));
   await user.click(screen.getByRole("button", { name: "Download PDF" }));
-  await user.click(screen.getByRole("tab", { name: "Exports" }));
+  rerender({ subPage: "ai-report" });
+  await user.click(screen.getByRole("button", { name: "Download PDF" }));
+  rerender({ subPage: "exports" });
   const card = screen.getByRole("heading", { name: /PDF report/ }).closest("article");
   await user.click(within(card).getByRole("button", { name: "Download" }));
   expect(downloads).toEqual(Array(3).fill("/api/ui/cases/case-1/report.pdf?analysis_id=first"));

@@ -1,9 +1,10 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { fileOf, renderWorkbench } from "./render.jsx";
+import { AnalyzeScreen } from "../src/features/analyze/AnalyzeScreen.jsx";
+import { fileOf, renderScreen } from "./render.jsx";
 
 describe("run setup", () => {
   it("shows stages skipped by Offline policy and submits the chosen egress and AI toggle", async () => {
@@ -14,7 +15,7 @@ describe("run setup", () => {
         cfg_openai_base_url: "https://api.openai.com/v1",
       },
     });
-    const { user, calls } = await renderWorkbench(bootstrap, (call) => {
+    const { user, calls, onNavigate } = await renderScreen(AnalyzeScreen, { subPage: "upload" }, bootstrap, (call) => {
       if (call.method === "POST" && call.url.startsWith("/api/ui/uploads")) {
         return jsonResponse({ case_id: "case-1", jobs: [{ job_id: "job-1", name: "sample.pcap" }] });
       }
@@ -48,7 +49,7 @@ describe("run setup", () => {
     await user.upload(input, fileOf("sample.pcap", 64));
     await user.click(screen.getByRole("button", { name: "Analyze capture" }));
 
-    await screen.findByRole("tab", { name: "Run queue", selected: true });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith("analyze/run-queue"));
     const upload = calls.find((call) => call.method === "POST" && call.url.startsWith("/api/ui/uploads"));
     expect(upload.url).toBe("/api/ui/uploads?include_llm=false&egress_policy=full");
     expect(upload.body).toBeInstanceOf(FormData);

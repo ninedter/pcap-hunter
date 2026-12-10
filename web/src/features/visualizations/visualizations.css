@@ -1,4 +1,4 @@
-/* Visualization pages: one chart per page at the full content width, taller than the old Dashboard tab panel. */
+/* Visualization pages: one chart per page at the full content width. Every canvas floor stays above the old Dashboard tab heights (network 355, timeline 350, Sankey 300, histograms 245 px); tests/visualization-heights.test.mjs pins it. */
 .visualization-panel { min-width: 0; }
 .visualization-panel .recharts-surface { overflow: visible; }
 .visualization-panel .recharts-cartesian-axis-tick-value { fill: var(--muted); }
@@ -31,14 +31,14 @@
 .heatmap-axis { display: flex; justify-content: space-between; margin-top: 8px; color: var(--subtle); font-size: 8px; }
 
 @media (max-width: 820px) {
-  .visualization-canvas { height: clamp(320px, 52vh, 460px); }
+  .visualization-canvas { height: clamp(360px, 52vh, 460px); }
   .network-layout { grid-template-columns: minmax(0, 1fr); }
   .network-key { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--soft-line); border-left: 0; padding: 12px 0 0; }
 }
 
 @media (max-width: 560px) {
   .visualization-panel { padding: 12px 8px; }
-  .visualization-canvas { height: 340px; }
+  .visualization-canvas { height: 380px; }
   .sankey-label-grid { grid-template-columns: 1fr; margin-inline: 12px; }
   .network-key { grid-template-columns: 1fr; padding-inline: 10px; }
   .traffic-heatmap { grid-template-columns: repeat(8, minmax(0, 1fr)); }

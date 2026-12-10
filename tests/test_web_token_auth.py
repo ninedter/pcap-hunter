@@ -228,9 +228,143 @@ def test_a_signed_in_upload_keeps_its_offline_policy_and_llm_opt_out_beside_a_to
     assert launch_token not in str(response.headers) + response.text + caplog.text
 
 
-# A second credential an integration might put beside the launch token. No
-# route reads it; it must still never reach the access log.
+# A second credential an integration might put beside the launch token. The
+# redirect carries it on like any other parameter; the access log must not.
 SECOND_CREDENTIAL = "fixture-api-key-placeholder"
+EXTRA_TOKEN = "synthetic-extra-token-value"
+TOKEN_CAPITALISATIONS = ["".join(chars) for chars in itertools.product(*((c, c.upper()) for c in "token"))]
+TOKEN_NAME_SPELLINGS = {
+    "as-typed": lambda name: name,
+    "capitals-encoded": lambda name: "".join(f"%{ord(c):02X}" if c.isupper() else c for c in name),
+    "every-byte-encoded": lambda name: "".join(f"%{ord(c):02x}" for c in name),
+}
+
+
+@pytest.mark.parametrize(
+    ("query", "location"),
+    [
+        ("token={token}&privacy=1", "/?privacy=1"),
+        ("privacy=1&token={token}", "/?privacy=1"),
+        (
+            "analysis_id=a1&token={token}&tag=x&tag=y&q=a%20b%26c+d&privacy=1",
+            "/?analysis_id=a1&tag=x&tag=y&q=a%20b%26c+d&privacy=1",
+        ),
+        ("token={token}&tokens=2&q=Token&privacy=1", "/?tokens=2&q=Token&privacy=1"),
+        # Starlette decodes the parameter name, so an encoded lowercase "token"
+        # signs in too and must still be stripped from Location.
+        ("tok%65n={token}&privacy=1", "/?privacy=1"),
+        ("%74%6f%6b%65%6e={token}&privacy=1", "/?privacy=1"),
+        ("token={token}", "/"),
+    ],
+)
+def test_sign_in_redirect_keeps_privacy_and_other_parameters_but_drops_the_token(
+    tmp_path, monkeypatch, caplog, query, location
+):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    client, seen = _recording_client(tmp_path, monkeypatch)
+
+    exchange = client.get("/?" + query.format(token=launch_token))
+
+    assert exchange.status_code == 303
+    assert exchange.headers["location"] == location
+    assert "pcap_hunter_ui_session=" in exchange.headers["set-cookie"]
+    assert exchange.headers["referrer-policy"] == "no-referrer"
+    assert exchange.headers["cache-control"] == "no-store"
+    assert seen["query_string"] == b""
+    assert launch_token not in str(exchange.headers) + exchange.text + caplog.text
+    assert client.get("/api/ui/bootstrap").status_code == 200
+
+
+def test_following_sign_in_redirect_lands_on_privacy_view_authenticated(tmp_path, monkeypatch, caplog):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    client = _client(tmp_path, monkeypatch)
+
+    response = client.get(f"/?token={launch_token}&privacy=1", follow_redirects=True)
+
+    assert response.status_code == 200
+    assert response.url.path == "/"
+    assert response.url.query == b"privacy=1"
+    assert [hop.status_code for hop in response.history] == [303]
+    assert launch_token not in str(response.headers) + response.text + caplog.text
+    assert client.get("/api/ui/bootstrap").status_code == 200
+
+
+@pytest.mark.parametrize("spell", TOKEN_NAME_SPELLINGS.values(), ids=TOKEN_NAME_SPELLINGS.keys())
+def test_sign_in_redirect_drops_extra_token_parameters_in_every_capitalisation_and_encoding(
+    tmp_path, monkeypatch, caplog, spell
+):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    client, seen = _recording_client(tmp_path, monkeypatch)
+    others = [name for name in TOKEN_CAPITALISATIONS if name != "token"]
+    assert len(others) == 31
+
+    for name in others:
+        extra = f"{spell(name)}={EXTRA_TOKEN}"
+        seen.clear()
+
+        exchange = client.get(f"/?privacy=1&token={launch_token}&{extra}&q=Token&tokens=2")
+
+        assert exchange.status_code == 303, extra
+        assert exchange.headers["location"] == "/?privacy=1&q=Token&tokens=2", extra
+        assert "pcap_hunter_ui_session=" in exchange.headers["set-cookie"], extra
+        assert seen["query_string"] == b"", extra
+        sent = str(exchange.headers) + exchange.text
+        assert launch_token not in sent, extra
+        assert EXTRA_TOKEN not in sent, extra
+    assert launch_token not in caplog.text
+    assert EXTRA_TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("duplicate", ["token", "tok%65n", "%74%6f%6b%65%6e"])
+def test_sign_in_rejects_duplicate_lowercase_token_even_when_encoded(tmp_path, monkeypatch, caplog, duplicate):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    client, seen = _recording_client(tmp_path, monkeypatch)
+
+    response = client.get(f"/?token={launch_token}&{duplicate}={EXTRA_TOKEN}&privacy=1")
+
+    assert response.status_code == 403
+    assert "location" not in response.headers
+    assert "set-cookie" not in response.headers
+    assert seen["query_string"] == b""
+    sent = str(response.headers) + response.text + caplog.text
+    assert launch_token not in sent
+    assert EXTRA_TOKEN not in sent
+
+
+def test_sign_in_redirect_percent_encodes_unsafe_query_characters(tmp_path, monkeypatch):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    app = _app(tmp_path, monkeypatch)
+    seen: dict = {}
+
+    async def inject_raw_query(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {
+                **scope,
+                "query_string": (f"token={launch_token}&privacy=1&note=a#b\\c\r\nX-Injected: 1").encode("latin-1"),
+            }
+        await app(scope, receive, send)
+        if scope["type"] == "http":
+            seen["query_string"] = scope["query_string"]
+
+    client = TestClient(inject_raw_query, base_url="http://localhost", follow_redirects=False)
+    exchange = client.get("/")
+
+    assert exchange.status_code == 303
+    location = exchange.headers["location"]
+    assert location == "/?privacy=1&note=a%23b%5Cc%0D%0AX-Injected:%201"
+    assert "x-injected" not in {k.lower() for k in exchange.headers}
+    assert launch_token not in str(exchange.headers) + exchange.text
+    assert seen["query_string"] == b""
 
 
 def test_uvicorn_logs_no_query_for_a_login_that_carries_a_second_credential(tmp_path, monkeypatch, caplog):
@@ -242,7 +376,7 @@ def test_uvicorn_logs_no_query_for_a_login_that_carries_a_second_credential(tmp_
         exchange = client.get(f"/?token={launch_token}&api_key={SECOND_CREDENTIAL}")
 
         assert exchange.status_code == 303
-        assert exchange.headers["location"] == "/"
+        assert exchange.headers["location"] == f"/?api_key={SECOND_CREDENTIAL}"
         assert "pcap_hunter_ui_session=" in exchange.headers["set-cookie"]
         assert client.get("/api/ui/bootstrap").status_code == 200
         session = client.cookies["pcap_hunter_ui_session"]
@@ -251,6 +385,34 @@ def test_uvicorn_logs_no_query_for_a_login_that_carries_a_second_credential(tmp_
     logged = "\n".join(access_log) + caplog.text
     assert SECOND_CREDENTIAL not in logged
     assert launch_token not in logged
+    assert session not in logged
+
+
+def test_uvicorn_logs_no_query_for_sign_in_redirects_that_keep_privacy_and_strip_token_variants(
+    tmp_path, monkeypatch, caplog
+):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+
+    with serving(_app(tmp_path, monkeypatch)) as (client, access_log):
+        first = client.get(f"/?token={launch_token}&privacy=1")
+        second = client.get(f"/?privacy=1&token={launch_token}&%54oKEN={EXTRA_TOKEN}&analysis_id=a1")
+        third = client.get(f"/?tok%65n={launch_token}&privacy=1")
+
+        assert first.status_code == 303
+        assert first.headers["location"] == "/?privacy=1"
+        assert second.status_code == 303
+        assert second.headers["location"] == "/?privacy=1&analysis_id=a1"
+        assert third.status_code == 303
+        assert third.headers["location"] == "/?privacy=1"
+        assert client.get("/api/ui/bootstrap").status_code == 200
+        session = client.cookies["pcap_hunter_ui_session"]
+
+    assert [request_target(line) for line in access_log] == ["/", "/", "/", "/api/ui/bootstrap"]
+    logged = "\n".join(access_log) + caplog.text
+    assert launch_token not in logged
+    assert EXTRA_TOKEN not in logged
     assert session not in logged
 
 

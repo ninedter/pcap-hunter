@@ -221,4 +221,37 @@ describe("settings in the app shell", () => {
     expect(within(menu()).getByRole("link", { name: "Analysis pipeline" })).toBeVisible();
     expect(within(menu()).queryByRole("img", { name: "Needs attention" })).toBeNull();
   });
+
+  it("at phone width a save error flags the affected pages in the sub-page picker", async () => {
+    // jsdom loads no stylesheet; at ≤ 820 px the CSS hides the menu's sub-lists and shows this
+    // picker instead, so the picker must carry the flags on its own.
+    const width = window.innerWidth;
+    window.innerWidth = 390;
+    try {
+      window.history.replaceState(null, "", "/settings/llm");
+      const { user } = await renderWorkbench(buildBootstrap(), async (call) => (
+        isSettingsPut(call) ? rejectWith(TOP_IPS_ERROR, PYSHARK_ERROR) : undefined
+      ));
+      const picker = () => screen.getByRole("navigation", { name: "Settings pages" });
+      const endpoint = await screen.findByRole("textbox", { name: "OpenAI-compatible base URL" });
+      await user.clear(endpoint);
+      await user.type(endpoint, NEW_ENDPOINT);
+      expect(within(picker()).queryByRole("img", { name: "Needs attention" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+      expect(await screen.findByRole("heading", { level: 1, name: "Threat intelligence" })).toBeVisible();
+      const flagged = within(picker()).getAllByRole("img", { name: "Needs attention" }).map((icon) => icon.closest("a").textContent.trim());
+      expect(flagged).toEqual(["Threat intelligence", "Analysis pipeline"]);
+      expect(within(picker()).getByRole("link", { name: "Threat intelligence Needs attention" })).toHaveAttribute("aria-current", "page");
+
+      // Leaving Settings clears them, as in the menu.
+      await user.click(within(menu()).getByRole("button", { name: "Findings", exact: true }));
+      await screen.findByRole("heading", { level: 1, name: "Findings" });
+      await user.click(screen.getByRole("button", { name: "Open settings" }));
+      await screen.findByRole("heading", { level: 1, name: "Threat intelligence" });
+      expect(within(picker()).queryByRole("img", { name: "Needs attention" })).toBeNull();
+    } finally {
+      window.innerWidth = width;
+    }
+  });
 });

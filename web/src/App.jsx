@@ -215,7 +215,12 @@ export function App() {
         version={workbench.version}
       />
       <main className="main-content" id="main-content" tabIndex={-1}>
-        <SubPageNav section={section} subPage={subPage} onNavigate={navigate} />
+        <SubPageNav
+          section={section}
+          subPage={subPage}
+          flags={section === "settings" ? settingsFlags : undefined}
+          onNavigate={navigate}
+        />
         {workbench.error && (
           <div className="global-error" role="alert">
             <WarningCircle size={19} aria-hidden="true" />

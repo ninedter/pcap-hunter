@@ -1,10 +1,14 @@
 // @ts-check
 // Phone-width sub-page picker. CSS shows it only at ≤ 820 px, where the menu becomes the top icon bar.
 import { useEffect, useRef } from "react";
+import { WarningCircle } from "@phosphor-icons/react";
 import { buildRoutePath, getSection } from "../routes.js";
 
-/** @param {{ section: string, subPage: string | null, onNavigate: (target: string) => void }} props */
-export function SubPageNav({ section, subPage, onNavigate }) {
+/**
+ * `flags` names the sub-pages that need attention (Settings while it is open), as on the menu's rows.
+ * @param {{ section: string, subPage: string | null, flags?: Set<string>, onNavigate: (target: string) => void }} props
+ */
+export function SubPageNav({ section, subPage, flags, onNavigate }) {
   const navRef = useRef(/** @type {HTMLElement | null} */ (null));
   const entry = getSection(section);
 
@@ -22,6 +26,7 @@ export function SubPageNav({ section, subPage, onNavigate }) {
     <nav className="subpage-nav" aria-label={`${entry.label} pages`} ref={navRef}>
       {entry.subPages.map((page) => {
         const current = page.id === subPage;
+        const flagged = Boolean(flags?.has(page.id));
         return (
           <a
             key={page.id}
@@ -35,7 +40,10 @@ export function SubPageNav({ section, subPage, onNavigate }) {
               onNavigate(`${entry.id}/${page.id}`);
             }}
           >
-            {page.label}
+            <span>{page.label}</span>
+            {/* The space keeps "Needs attention" a separate word in the link's name. */}
+            {flagged && " "}
+            {flagged && <WarningCircle className="nav-flag" size={16} weight="fill" role="img" aria-label="Needs attention" />}
           </a>
         );
       })}

@@ -1007,6 +1007,7 @@ summary:focus-visible,
     flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
+    gap: 6px;
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 0 14px;
@@ -1022,6 +1023,7 @@ summary:focus-visible,
     background: var(--navy);
     color: #ffffff;
   }
+  .subpage-nav a.active .nav-flag { color: #ffc24d; }
   .page-heading h1 { scroll-margin-top: 220px; }
   .metric-grid { grid-template-columns: 1fr 1fr; }
   .metric:nth-child(2)::after { display: none; }

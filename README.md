@@ -209,7 +209,7 @@ selections do not filter these pages.
   and the drill-down order is adjustable. Each capture is limited to 64 MiB and
   100,000 packets. Privacy view hides this page's process identities.
 - **Packet sizes** and **Inter-arrival times** are distributions of bytes per packet and seconds between packets.
-- **Traffic heatmap** shows sampled packet activity. Times are measured over the window the sampled packets cover: each row is labelled with its time span, and hovering over a cell shows that cell's span. A note under the chart states when the sampled window is shorter than the capture, and older analyses without a saved span show neutral bucket labels.
+- **Traffic heatmap** shows sampled packet activity. Times are measured over the window the sampled packets cover: each row is labelled with its time span, and hovering over a cell shows that cell's span. A note under the chart states when the sampled window is shorter than the capture. An older analysis without a saved span has it rebuilt from its saved samples when they allow, and shows neutral bucket labels only when they do not.
 - **Attack timeline** plots analytical observations by severity on a time axis sized to the capture, in seconds, minutes, hours or days. An empty timeline is not evidence that nothing happened.
 
 ![Visualizations, Sankey flow: masked client nodes flowing through DNS and TCP services to masked destinations](docs/images/workbench-v3/04-visualizations-sankey-flow.png)

@@ -1,4 +1,5 @@
 // @ts-check
+import { pluralNoun } from "./plural.js";
 
 /** Shortest axis span, so a lone event at the capture start still sits on a readable scale. */
 const MIN_SPAN_SECONDS = 10;
@@ -19,15 +20,6 @@ function unitFor(spanSeconds) {
 
 /** Drop binary floating-point noise (0.30000000000000004) from computed values. */
 const clean = (value) => Number(value.toPrecision(12));
-
-/**
- * An event's position in axis units, which the tooltip shows. Hours and days keep at most two
- * decimals ("1.04 days", "1.67 h"), and Number() trims trailing zeros; seconds and minutes keep
- * the cleaned value.
- * @param {number} value
- * @param {"s" | "min" | "h" | "days"} unit
- */
-const pointValue = (value, unit) => (unit === "h" || unit === "days" ? Number(value.toFixed(2)) : clean(value));
 
 /** The 1–2–5 step that splits `span` into at most about TARGET_INTERVALS intervals. */
 function niceStep(span) {
@@ -60,6 +52,20 @@ export function timelineAxis(rows, durationSeconds) {
     unit,
     domain: [0, ticks[ticks.length - 1]],
     ticks,
-    points: plotted.map((row) => ({ ...row, x: pointValue((Number(row.time) * 60) / seconds, unit) })),
+    points: plotted.map((row) => ({ ...row, x: clean((Number(row.time) * 60) / seconds) })),
   };
+}
+
+/**
+ * A position on the timeline axis as text, for tick labels and the tooltip. Hours and days show at
+ * most two decimals ("1.04 days", "1.67 h"), trailing zeros trimmed; only the text is rounded, so
+ * nearby events keep distinct plotted positions.
+ *
+ * @param {number} value Position in axis units.
+ * @param {"s" | "min" | "h" | "days"} unit
+ * @returns {string}
+ */
+export function formatTimelineTime(value, unit) {
+  const shown = unit === "h" || unit === "days" ? Number(Number(value).toFixed(2)) : value;
+  return `${shown} ${unit === "days" ? pluralNoun(shown, "day") : unit}`;
 }

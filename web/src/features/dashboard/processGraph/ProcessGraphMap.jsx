@@ -1,5 +1,5 @@
 // @ts-check
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowCounterClockwise, ArrowsInSimple, ArrowsOutSimple, CornersOut } from "@phosphor-icons/react";
 import {
   Background,
@@ -15,6 +15,7 @@ import {
   useStore,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import { useMediaQuery } from "../../../lib/useMediaQuery.js";
 import { LevelOrderControl } from "./LevelOrderControl.jsx";
 import { MapNode, socketPairs } from "./MapNode.jsx";
 import { NODE_HEIGHT, NODE_WIDTH, layoutGraph, mergePositions } from "./layout.js";
@@ -89,20 +90,6 @@ const ARIA_LABELS = {
 const NO_STORAGE = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 // React Flow's name for its own fit button, which the phone layout replaces.
 const FIT_VIEW_LABEL = "Fit View";
-
-/** @param {() => void} onChange */
-function subscribeCompact(onChange) {
-  const media = window.matchMedia?.(COMPACT_QUERY);
-  media?.addEventListener?.("change", onChange);
-  return () => media?.removeEventListener?.("change", onChange);
-}
-const compactNow = () => Boolean(window.matchMedia?.(COMPACT_QUERY)?.matches);
-const notCompact = () => false;
-
-/** True at phone width, where the map fits at a readable zoom instead of fitting the whole graph. */
-function useCompact() {
-  return useSyncExternalStore(subscribeCompact, compactNow, notCompact);
-}
 
 /**
  * React Flow puts node ids into CSS attribute selectors without escaping, and model ids are JSON with quotes.
@@ -255,7 +242,7 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
   const [notice, setNotice] = useState(/** @type {string | null} */ (null));
   const [fitRequest, setFitRequest] = useState(0);
   const { fitView, getViewport, getZoom, setViewport } = useReactFlow();
-  const compact = useCompact();
+  const compact = useMediaQuery(COMPACT_QUERY);
   const flowWidth = useStore((state) => state.width);
   const flowHeight = useStore((state) => state.height);
   const panZoomReady = useStore((state) => Boolean(state.panZoom));

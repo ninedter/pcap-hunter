@@ -5,11 +5,16 @@ const MIN_SPAN_SECONDS = 10;
 /** Aim for about five intervals: few enough to label at phone width. */
 const TARGET_INTERVALS = 5;
 
-/** Same thresholds as formatCaptureDuration, so the axis unit matches the heading's capture window. */
+/**
+ * Same thresholds as formatCaptureDuration, so the axis unit matches the heading's capture window.
+ * @param {number} spanSeconds
+ * @returns {{ unit: "s" | "min" | "h" | "days", seconds: number }}
+ */
 function unitFor(spanSeconds) {
   if (spanSeconds < 120) return { unit: "s", seconds: 1 };
   if (spanSeconds < 7200) return { unit: "min", seconds: 60 };
-  return { unit: "h", seconds: 3600 };
+  if (spanSeconds < 48 * 3600) return { unit: "h", seconds: 3600 };
+  return { unit: "days", seconds: 86400 };
 }
 
 /** Drop binary floating-point noise (0.30000000000000004) from computed values. */
@@ -26,11 +31,11 @@ function niceStep(span) {
 
 /**
  * The attack timeline's time axis: it starts at the capture start and covers the capture window,
- * or the events when they run later or no window is known, in seconds, minutes or hours.
+ * or the events when they run later or no window is known, in seconds, minutes, hours or days.
  *
  * @param {Array<{ time?: unknown }> | null | undefined} rows Timeline rows; `time` is minutes from capture start.
  * @param {number | null | undefined} durationSeconds `capture_summary.duration_seconds`.
- * @returns {{ unit: "s" | "min" | "h", domain: [number, number], ticks: number[], points: Array<Record<string, unknown> & { x: number }> }}
+ * @returns {{ unit: "s" | "min" | "h" | "days", domain: [number, number], ticks: number[], points: Array<Record<string, unknown> & { x: number }> }}
  */
 export function timelineAxis(rows, durationSeconds) {
   const plotted = (rows || []).filter((row) => Number.isFinite(row?.time));

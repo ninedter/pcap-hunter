@@ -31,6 +31,15 @@ test("a longer capture is measured in hours", () => {
   assert.equal(axis.points[0].x, 2.5);
 });
 
+test("the axis switches from hours to days at the 48-hour capture boundary", () => {
+  assert.equal(timelineAxis([], 48 * 3600 - 1).unit, "h");
+  const axis = timelineAxis([event(36 * 60)], 48 * 3600);
+  assert.equal(axis.unit, "days");
+  assert.deepEqual(axis.domain, [0, 2]);
+  assert.deepEqual(axis.ticks, [0, 0.5, 1, 1.5, 2]);
+  assert.equal(axis.points[0].x, 1.5);
+});
+
 test("events past the recorded capture window stay inside the axis", () => {
   const axis = timelineAxis([event(0.9)], 30);
   assert.equal(axis.unit, "s");

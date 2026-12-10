@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as Flow from "@xyflow/react";
 import { expect, it, vi } from "vitest";
@@ -568,6 +568,23 @@ const shown = (node) => {
   const top = view.y + at.y * view.zoom;
   return left >= 0 && top >= 0 && left + 184 * view.zoom <= PHONE_CANVAS && top + 40 * view.zoom <= map().clientHeight;
 };
+
+it("responds to phone width changes with legacy media query listeners", () => {
+  const media = { matches: false, addListener: vi.fn(), removeListener: vi.fn() };
+  const original = window.matchMedia.bind(window);
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => query === PHONE_QUERY ? media : original(query));
+  const { unmount } = renderMap();
+  expect(map()).not.toHaveClass("is-compact");
+  expect(media.addListener).toHaveBeenCalledTimes(1);
+  const [onChange] = media.addListener.mock.calls[0];
+  act(() => {
+    media.matches = true;
+    onChange();
+  });
+  expect(map()).toHaveClass("is-compact");
+  unmount();
+  expect(media.removeListener).toHaveBeenCalledWith(onChange);
+});
 
 it("fits a readable map on a phone-width canvas and refits to the same view", async () => {
   phoneWidth();

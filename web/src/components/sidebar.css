@@ -1,0 +1,214 @@
+/* Accordion left menu: sections, their sub-pages, and the ≤ 820 px top icon bar. */
+
+.sidebar {
+  position: fixed;
+  top: 78px;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  width: 218px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  /* An expanded section can make the menu taller than the window: scroll, never clip. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  /* Room around the current row when it is scrolled into view. */
+  scroll-padding: 12px 0;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  padding: 20px 8px 20px 0;
+}
+
+.sidebar-nav {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.nav-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Settings stays at the foot of the menu, above the system-health block. */
+.sidebar-foot {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.nav-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.nav-row {
+  position: relative;
+}
+
+.nav-item {
+  position: relative;
+  width: 100%;
+  min-height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border: 0;
+  border-radius: 0 12px 12px 0;
+  padding: 0 16px 0 20px;
+  background: transparent;
+  color: #14264a;
+  font-weight: 650;
+  font-size: 15px;
+  cursor: pointer;
+  text-align: left;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.nav-item > svg { flex: none; }
+.nav-item > span { min-width: 0; overflow-wrap: break-word; }
+.nav-row.has-pages > .nav-item { padding-right: 36px; }
+
+.nav-item:hover,
+.nav-subitem:hover {
+  background: #f5f7fa;
+}
+
+.nav-item.active,
+.nav-subitem.active {
+  color: var(--red-text);
+  background: #fff7f7;
+}
+
+/* The section that holds the current sub-page: the sub-page row carries the marker. */
+.nav-item.current-section { color: var(--red-text); }
+.nav-item.current-section > svg { color: var(--red); }
+
+.nav-item.active::before,
+.nav-subitem.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  border-radius: 0 5px 5px 0;
+  background: var(--red);
+}
+
+.nav-subitem.active::before { top: 7px; bottom: 7px; width: 4px; }
+
+.nav-toggle,
+.nav-caret {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  /* `translate` (not `transform`) so the caret's rotation does not turn the offset sideways. */
+  translate: 0 -50%;
+}
+
+.nav-toggle {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 8px;
+  padding: 0;
+  background: transparent;
+  color: #4d5b75;
+  cursor: pointer;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.nav-toggle:hover { background: #eef1f6; color: #14264a; }
+.nav-toggle svg { transition: rotate 150ms ease; }
+.nav-toggle[aria-expanded="true"] svg,
+.nav-caret { rotate: 90deg; }
+.nav-caret { right: 10px; color: var(--red); }
+
+.nav-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.nav-sublist[hidden] { display: none; }
+
+.nav-subitem {
+  position: relative;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border-radius: 0 10px 10px 0;
+  /* Sub-page labels line up with the section label above them. */
+  padding: 7px 10px 7px 54px;
+  color: #34466a;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-decoration: none;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.nav-subitem:hover { color: #14264a; }
+.nav-subitem.active:hover { color: var(--red-text); }
+.nav-flag { flex: none; color: #c27a00; }
+
+/* Inset focus rings: the scrolling sidebar would clip an outset ring at its left edge. */
+.sidebar :is(.nav-item, .nav-toggle, .nav-subitem):focus-visible { outline-offset: -2px; }
+
+.sidebar > .system-health { flex: none; }
+
+@media (max-width: 820px) {
+  .sidebar {
+    top: 70px;
+    bottom: auto;
+    right: 0;
+    width: auto;
+    height: 64px;
+    flex-direction: row;
+    gap: 0;
+    padding: 0 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-padding: 0 8px;
+  }
+  .sidebar-nav { flex: 1; flex-direction: row; gap: 0; }
+  .nav-sections { flex: 1; flex-direction: row; justify-content: space-around; gap: 2px; }
+  /* Settings sits behind the header gear, and the phone sub-page picker replaces the sub-lists. */
+  .sidebar-foot,
+  .sidebar > .system-health,
+  .nav-sublist,
+  .nav-toggle,
+  .nav-caret { display: none; }
+  .nav-item,
+  .nav-row.has-pages > .nav-item { min-width: 92px; min-height: 63px; flex-direction: column; justify-content: center; gap: 4px; border-radius: 8px; padding: 5px 9px; font-size: 11px; }
+  .nav-item svg { width: 21px; height: 21px; }
+  .nav-item.current-section { background: #fff7f7; }
+  .nav-item.active::before,
+  .nav-item.current-section::before {
+    content: "";
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    top: auto;
+    bottom: 0;
+    width: auto;
+    height: 4px;
+    border-radius: 4px 4px 0 0;
+    background: var(--red);
+  }
+}

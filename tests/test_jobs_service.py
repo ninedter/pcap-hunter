@@ -29,6 +29,8 @@ CAPTURE = Path(__file__).parent / "fixtures" / "tiny.pcap"
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    # A dispatcher remembers socket paths, including the temporary ones used by these tests.
+    monkeypatch.setattr("app.security.capture_guard._configured_sockets", set())
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
     monkeypatch.setattr(config_manager, "_config_manager", config_manager.ConfigManager(tmp_path / "settings.json"))
@@ -368,6 +370,7 @@ def test_container_configuration_failure_is_actionable(
 
 
 def test_external_startup_refuses_in_process_with_docker_socket_on_linux(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.security.capture_guard._configured_sockets", set())
     socket = tmp_path / "docker.sock"
     socket.touch()
     monkeypatch.setattr("app.security.capture_guard.sys", SimpleNamespace(platform="linux"))

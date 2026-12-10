@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import shutil
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import get_repo
+from app.api.deps import get_repo, get_settings
+from app.services.export_download import supporting_download
 from app.services.lineage import (
     LineageError,
     LineageFilterResponse,
     LineageQuery,
     build_lineage_filters,
-    export_supporting_zip,
 )
 
 router = APIRouter(prefix="/api/ui", tags=["lineage"])
@@ -46,18 +45,12 @@ def lineage_filters(
 
 
 @router.post("/analyses/{analysis_id}/supporting.zip")
-def supporting_capture(
-    analysis_id: str, query: LineageQuery, repo=Depends(get_repo), capture_sha256: CaptureHash = None
+async def supporting_capture(
+    request: Request, analysis_id: str, query: LineageQuery, repo=Depends(get_repo), capture_sha256: CaptureHash = None
 ) -> FileResponse:
     """Download the packets named by a validated filter, plus a manifest."""
-    analysis = _analysis_or_404(repo, analysis_id, capture_sha256)
+    analysis = await run_in_threadpool(_analysis_or_404, repo, analysis_id, capture_sha256)
     try:
-        zip_path = export_supporting_zip(analysis, query)
+        return await supporting_download(request, repo, analysis, query, "ui", lambda: "ui", get_settings().queue_depth)
     except LineageError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    return FileResponse(
-        zip_path,
-        media_type="application/zip",
-        filename="supporting.zip",
-        background=BackgroundTask(shutil.rmtree, zip_path.parent, ignore_errors=True),
-    )

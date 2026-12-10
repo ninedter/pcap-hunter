@@ -1799,7 +1799,31 @@ def test_workbench_rejects_free_text_filters_and_extra_fields(web_client, route)
     assert missing.status_code == 404
 
 
+@pytest.mark.parametrize("surface", ["ui", "v1"])
+def test_container_export_obeys_shared_queue_before_any_serving_parser(surface, request, monkeypatch):
+    client, repo, pcap = request.getfixturevalue("web_client" if surface == "ui" else "api_client")
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(pcap.parent))
+    analysis = repo.get_analysis("analysis1")
+    analysis.pcap_hash = _sha256(pcap.read_bytes())
+    repo.save_analysis(analysis)
+    calls, _ = _install_export_fake(monkeypatch)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    monkeypatch.setenv("PCAP_HUNTER_API_QUEUE_DEPTH", "0")
+    from app.api.deps import get_settings
+
+    get_settings.cache_clear()
+    response = client.post(
+        f"/api/{surface}/analyses/analysis1/supporting.zip",
+        json={"frames": [1]},
+        headers={"Authorization": "Bearer MAIN"} if surface == "v1" else {},
+    )
+    get_settings.cache_clear()
+    assert calls == []
+    assert response.status_code == 503
+
+
 def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_client, monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     client, repo, _pcap = web_client
     calls, _procs = _install_export_fake(monkeypatch)
     monkeypatch.setenv("PCAP_HUNTER_API_KEY", "supersecret")
@@ -1824,6 +1848,7 @@ def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_c
 
 
 def test_integrations_api_requires_full_scope_and_rejects_filter_injection(api_client, monkeypatch):
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
     client, repo, _pcap = api_client
     calls, _procs = _install_export_fake(monkeypatch)
     route = "/api/v1/analyses/analysis1/lineage-filters"
@@ -1849,3 +1874,60 @@ def test_review_saved_inverted_extent_can_use_explicit_frames():
     analysis = Analysis(pcap_path="sample.pcap", pcap_hash="ab" * 32)
     result = build_lineage_filters(analysis, LineageQuery(frames=[9, 7], t0=101, t1=99))
     assert result.filter == "frame.number in {7, 9}"
+
+
+@pytest.mark.parametrize(("change", "expected"), [("revoke", 401), ("downgrade", 403)])
+def test_api_rechecks_full_key_after_export_before_sending_bytes(api_client, monkeypatch, change, expected):
+    from app.api.auth import Scope
+    from app.api.deps import get_key_repo
+    from app.api.key_models import APIKey, generate_api_key
+    from app.database import export_store
+    from app.services.jobs import claim_job
+
+    client, repo, pcap = api_client
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(pcap.parent))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    get_key_repo.cache_clear()
+    keys = get_key_repo()
+    raw_key, digest, prefix = generate_api_key()
+    key_id = keys.create_key(APIKey(key_hash=digest, key_prefix=prefix, name="scope check", scope=Scope.FULL))
+    admit = export_store.admit
+
+    def finish_then_change(*args):
+        ticket = admit(*args)
+        lease = claim_job(repo, ticket.job_id, expected_owner=None)
+        assert lease is not None
+        leased = CaseRepository(str(repo._db_path), job_lease=lease)
+        assert export_store.publish_export(leased, ticket.job_id, b"private-test-archive", 100)
+        if change == "revoke":
+            keys.revoke_key(key_id)
+        else:
+            keys.update_key(key_id, scope=Scope.FEED)
+        return ticket
+
+    monkeypatch.setattr(export_store, "admit", finish_then_change)
+    try:
+        res = client.post(
+            "/api/v1/analyses/analysis1/supporting.zip",
+            json={"frames": [1]},
+            headers={"Authorization": "Bearer " + raw_key},
+        )
+        assert res.status_code == expected and b"private-test-archive" not in res.content
+        assert repo.list_jobs(case_id="case1") == []
+    finally:
+        get_key_repo.cache_clear()
+
+
+def test_export_reports_storage_exhaustion_during_filtering(web_client, monkeypatch):
+    import errno
+
+    client, _, _ = web_client
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+
+    def storage_full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr("app.services.lineage._write_supporting_capture", storage_full)
+    response = client.post("/api/ui/analyses/analysis1/supporting.zip", json={"frames": [1]})
+    assert response.status_code == 507
+    assert response.json()["detail"] == "supporting_capture_storage_unavailable"

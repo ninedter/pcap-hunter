@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 
+from app.database.export_store import expire_exports
 from app.database.job_store import LEASE_PREFIX, JobCapacityError, JobLease
 from app.database.models import Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
@@ -221,6 +222,7 @@ class JobsService:
                 if time.monotonic() >= self._next_sweep:
                     # Legacy in-flight rows already persisted by an older server.
                     recover_stale_running_jobs(self._repo, confirm_stale=True)
+                    expire_exports(self._repo)
                     _recover_capture_workers()
                     self._next_sweep = time.monotonic() + JOB_SWEEP_INTERVAL_SECONDS
                 interval = MIN_POLL_SECONDS if worked or self._active else min(interval * 2, MAX_POLL_SECONDS)

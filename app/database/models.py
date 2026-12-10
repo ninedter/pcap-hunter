@@ -34,6 +34,7 @@ class JobKind(str, Enum):  # noqa: UP042
     """Persisted job execution category; unknown legacy options cannot dispatch."""
 
     ANALYSIS = "analysis"
+    SUPPORTING_EXPORT = "supporting_export"
     LLM_REPORT = "llm_report"
     AGENT_ANALYSIS = "agent_analysis"
     UNKNOWN = "unknown"

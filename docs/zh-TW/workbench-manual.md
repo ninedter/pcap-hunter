@@ -156,6 +156,8 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 在支援的偵測項目或證據列開啟 **Packet lineage**，可複製篩選條件或下載支持證據的 PCAP ZIP。ZIP 內含 `supporting.pcapng` 與清單，記錄擷取檔雜湊、顯示篩選器、封包數及截斷或搜尋不完整的標記。原始擷取檔必須仍可存取，而且雜湊須與已儲存紀錄相符。[支持證據 PCAP 匯出](../API.md#supporting-pcap-export)
 
+在 Docker 環境中，共用的工作服務會在獨立且停用網路的容器內執行每次匯出。匯出佇列已滿時會傳回 HTTP 503，可稍後重試。
+
 可在主 **Findings** 畫面對偵測項目選取 **Mark benign**，並記錄理由與套用範圍。工作台會顯示抑制狀態並保留原始偵測紀錄。ATT&CK 技術處置與案件註記是個別功能。
 
 ## 案件與資料保留

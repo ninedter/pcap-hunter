@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from functools import lru_cache
@@ -858,43 +858,56 @@ def _hash_open_capture(fd: int, *, count_packets: bool) -> tuple[str, int | None
     return digest.hexdigest(), count
 
 
-def _require_stored_hash(analysis: Any, digest: str) -> None:
-    """Reject frame export when a stored digest does not match this snapshot."""
-    stored = str(getattr(analysis, "pcap_hash", "") or "")
-    if _SHA256_RE.fullmatch(stored) and stored.lower() != digest:
-        raise LineageError(422, "capture_hash_mismatch")
-
-
 def _capture_version(fd: int) -> tuple[int, int, int]:
     info = os.fstat(fd)
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 @contextmanager
-def _open_capture_snapshot(raw: str, workspace: Path) -> Iterator[int]:
-    """Copy at most the opened capture's initial size for hashing and TShark."""
-    path = workspace / "source.capture"
+def export_storage() -> Iterator[None]:
+    """Preserve the download contract when the snapshot or output volume fills."""
     try:
-        with os.fdopen(open_contained_capture(raw), "rb") as source:
-            version = _capture_version(source.fileno())
-            remaining = version[0]
-            with path.open("xb") as target:
-                while remaining:
-                    chunk = source.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        raise LineageError(422, "capture_changed_during_export")
-                    target.write(chunk)
-                    remaining -= len(chunk)
-            if _capture_version(source.fileno()) != version:
-                raise LineageError(422, "capture_changed_during_export")
-        path.chmod(stat.S_IRUSR)
-        with path.open("rb") as snapshot:
-            path.unlink()
-            yield snapshot.fileno()
+        yield
     except OSError as exc:
         if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
             raise LineageError(507, "supporting_capture_storage_unavailable") from exc
         raise
+
+
+@export_storage()
+def copy_export_snapshot(
+    raw: str, path: Path, *, expected_hash: str | None = None, check: Callable[[], None] | None = None
+) -> None:
+    """Copy the pinned version from an approved root into a private staging lease."""
+    with os.fdopen(open_contained_capture(raw), "rb") as source:
+        version = _capture_version(source.fileno())
+        digest = hashlib.sha256() if expected_hash is not None else None
+        remaining = version[0]
+        with path.open("xb") as target:
+            while remaining:
+                if check:
+                    check()
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise LineageError(422, "capture_changed_during_export")
+                if digest is not None:
+                    digest.update(chunk)
+                target.write(chunk)
+                remaining -= len(chunk)
+        if _capture_version(source.fileno()) != version:
+            raise LineageError(422, "capture_changed_during_export")
+        if digest is not None and digest.hexdigest() != expected_hash:
+            raise LineageError(422, "capture_hash_mismatch")
+
+
+@contextmanager
+def _open_capture_snapshot(raw: str, workspace: Path) -> Iterator[int]:
+    path = workspace / "source.capture"
+    copy_export_snapshot(raw, path)
+    path.chmod(stat.S_IRUSR)
+    with path.open("rb") as snapshot:
+        path.unlink()
+        yield snapshot.fileno()
 
 
 def _read_stream(stream: Any, size: int) -> bytes:
@@ -1183,44 +1196,54 @@ def export_supporting_zip(analysis: Any, query: LineageQuery) -> Path:
     workspace: Path | None = None
     try:
         workspace = Path(tempfile.mkdtemp(prefix="pcap-hunter-lineage-"))
-        output = workspace / "supporting.pcapng"
         with _open_capture_snapshot(str(getattr(analysis, "pcap_path", "") or ""), workspace) as capture_fd:
-            digest, input_packets = _hash_open_capture(capture_fd, count_packets=bool(MAX_EXPORT_SCAN_PACKETS))
-            _require_stored_hash(analysis, digest)
-            os.lseek(capture_fd, 0, os.SEEK_SET)
-            stats, incomplete = _write_supporting_capture(
-                capture_fd,
-                commands.filter,
-                output,
-                max_bytes=MAX_EXPORT_BYTES,
-                max_packets=MAX_EXPORT_PACKETS,
-                scan_limit=MAX_EXPORT_SCAN_PACKETS,
-                input_packets=input_packets,
-            )
-        if output.stat().st_size != stats.byte_count or stats.byte_count > MAX_EXPORT_BYTES:
-            raise LineageError(413, "supporting_pcap_too_large")
-        if stats.may_have_process_info:
-            _strip_process_info(output)
-        packet_count = _verified_packet_count(output, stats.packet_blocks)
-        manifest = {
-            "filter": commands.filter,
-            "capture_sha256": digest,
-            "packet_count": packet_count,
-            "byte_count": output.stat().st_size,
-            "process_metadata": "removed" if stats.may_have_process_info else "absent",
-            "truncated": stats.truncated,
-            "incomplete_search": incomplete,
-            "tshark": commands.tshark,
-            "jq": commands.jq,
-            "zeek_cut": commands.zeek_cut,
-        }
-        zip_path = workspace / "supporting.zip"
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-            bundle.write(output, "supporting.pcapng")
-            bundle.writestr("manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
-        output.unlink(missing_ok=True)
-        return zip_path
+            return export_snapshot_zip(capture_fd, getattr(analysis, "pcap_hash", ""), commands, workspace)
     except Exception:
         if workspace is not None:
             shutil.rmtree(workspace, ignore_errors=True)
         raise
+
+
+@export_storage()
+def export_snapshot_zip(capture_fd: int, expected_hash: str, commands: LineageFilterResponse, workspace: Path) -> Path:
+    """Filter, redact, recount and package a single already pinned capture."""
+    display_filter = commands.filter
+    if not display_filter:
+        raise LineageError(422, "display_filter_required")
+    output = workspace / "supporting.pcapng"
+    digest, input_packets = _hash_open_capture(capture_fd, count_packets=bool(MAX_EXPORT_SCAN_PACKETS))
+    if expected_hash and _SHA256_RE.fullmatch(expected_hash) and expected_hash.lower() != digest:
+        raise LineageError(422, "capture_hash_mismatch")
+    os.lseek(capture_fd, 0, os.SEEK_SET)
+    stats, incomplete = _write_supporting_capture(
+        capture_fd,
+        display_filter,
+        output,
+        max_bytes=MAX_EXPORT_BYTES,
+        max_packets=MAX_EXPORT_PACKETS,
+        scan_limit=MAX_EXPORT_SCAN_PACKETS,
+        input_packets=input_packets,
+    )
+    if output.stat().st_size != stats.byte_count or stats.byte_count > MAX_EXPORT_BYTES:
+        raise LineageError(413, "supporting_pcap_too_large")
+    if stats.may_have_process_info:
+        _strip_process_info(output)
+    packet_count = _verified_packet_count(output, stats.packet_blocks)
+    manifest = {
+        "filter": display_filter,
+        "capture_sha256": digest,
+        "packet_count": packet_count,
+        "byte_count": output.stat().st_size,
+        "process_metadata": "removed" if stats.may_have_process_info else "absent",
+        "truncated": stats.truncated,
+        "incomplete_search": incomplete,
+        "tshark": commands.tshark,
+        "jq": commands.jq,
+        "zeek_cut": commands.zeek_cut,
+    }
+    zip_path = workspace / "supporting.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.write(output, "supporting.pcapng")
+        bundle.writestr("manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
+    output.unlink(missing_ok=True)
+    return zip_path

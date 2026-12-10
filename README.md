@@ -746,8 +746,8 @@ environment and resource limits. By default the disposable analysis container
 has no network, regardless of the egress policy. Where allowed, PTR, OSINT and
 LLM requests run in the trusted jobs service. Agent capture jobs use their
 separate offline launcher and never perform enrichment or synthesis. Supporting
-PCAP export is a separate operator request that reads the saved capture from a
-verified snapshot. [Running the jobs service](#running-the-jobs-service) ·
+PCAP exports use the same jobs service. Each download gets a fresh network-disabled
+container for filtering, process redaction and packet recount on a read-only snapshot. [Running the jobs service](#running-the-jobs-service) ·
 [Supporting PCAP export](docs/API.md#supporting-pcap-export)
 
 ### LLM subscription mode

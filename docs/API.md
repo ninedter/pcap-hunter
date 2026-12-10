@@ -1562,8 +1562,16 @@ to receive `supporting.pcapng` and `manifest.json`. Export requires access to th
 original capture and a matching saved hash. Both hashing and extraction read
 the same private snapshot. The export is bounded to 10,000 packets and 32 MiB.
 Check `truncated` and `incomplete_search` in the manifest before using the
-result as evidence. Export is a separate operator action handled by the
-serving process, outside the queued analysis container.
+result as evidence.
+
+In container mode both download endpoints wait for the shared jobs service. Each
+export uses one network-disabled container to filter a read-only snapshot, remove
+process metadata when present, and recount packets. Up to four requests share
+the configured worker pool and queue. A full queue returns `503 supporting_export_busy`.
+The original request can collect its ZIP once, within 60 seconds of completion.
+Delivery checks the current case, capture identity and full-scope API credential.
+Disconnecting cancels the pending export. Host development with
+`PCAP_HUNTER_CAPTURE_EXECUTION=in-process` runs the same export locally.
 
 ## IOC Feed
 

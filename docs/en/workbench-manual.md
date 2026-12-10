@@ -155,6 +155,8 @@ In **Investigate**, choose **Saved analysis** to inspect an older completed run;
 
 Open **Packet lineage** on a supported detector finding or evidence row to copy filters or download a supporting PCAP ZIP. The ZIP contains `supporting.pcapng` and a manifest with the capture hash, display filter, packet count and any truncation or incomplete search flags. The source capture must still be available and match the saved hash. [Supporting PCAP export](../API.md#supporting-pcap-export)
 
+In Docker, the shared jobs service runs each export in a private, network-disabled container. A busy export queue returns HTTP 503. Retry when a worker is available.
+
 In the main **Findings** screen, use **Mark benign** on a detector finding and record your reason and scope. The workbench displays the suppression and retains the original finding. The ATT&CK view displays technique dispositions separately. Case notes remain available in **Cases → Notes**.
 
 ## Cases and retention

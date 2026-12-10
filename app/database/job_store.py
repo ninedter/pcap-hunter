@@ -375,7 +375,7 @@ class JobStore:
         finally:
             conn.close()
 
-    def _finish_job(self, conn, job_id: str, result_json: bytes) -> bool:
+    def _finish_job(self, conn, job_id: str, result_json: bytes | None) -> bool:
         """Mark an active job done on ``conn`` without committing; the caller owns the transaction."""
         now = datetime.now().isoformat()
         guard, lease_params = self._job_write_guard(job_id)

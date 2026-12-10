@@ -13,6 +13,13 @@ from app.contracts.blobs import findings_payload_budget, json_bytes, normalize_j
 from app.contracts.findings import EvidenceRef, Finding
 from app.contracts.osint import provider_payload
 from app.contracts.reputation import provider_number, provider_text
+from app.detectors.keys import (
+    beacon_finding_key,
+    dns_finding_key,
+    tls_finding_key,
+    yara_file_identity,
+    yara_rule_name,
+)
 from app.detectors.profiles import DetectionProfile, load_detection_profile
 from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 from app.pipeline.tls_certs import certificate_alerts_from_analysis
@@ -233,14 +240,15 @@ def _dns_rows(ctx: DetectionContext, source: str, flag: str, detector: str, titl
     rows = (ctx.dns or {}).get(source) or []
     result = []
     for row in rows:
-        if not isinstance(row, dict) or not row.get(flag) or not row.get("domain"):
+        key = dns_finding_key(row) if isinstance(row, dict) and row.get(flag) else None
+        if key is None:
             continue
-        domain = str(row["domain"]).lower().rstrip(".")
+        domain = key["domain"]
         score = float(row.get("score") or 0)
         result.append(
             _finding(
                 detector,
-                {"domain": domain},
+                key,
                 category="dns",
                 severity="high" if score >= 0.75 else "medium",
                 confidence=score,
@@ -260,13 +268,14 @@ def _beacon(ctx: DetectionContext) -> list[Finding]:
         score = float(row.get("score") or 0)
         if score <= ctx.profile.get("beacon_finding_score"):
             continue
-        src, dst, port = str(row.get("src") or ""), str(row.get("dst") or ""), str(row.get("dport") or "")
-        if not src or not dst:
+        key = beacon_finding_key(row)
+        if key is None:
             continue
+        src, dst, port = key["src"], key["dst"], key["port"]
         result.append(
             _finding(
                 "beacon",
-                {"src": src, "dst": dst, "port": port, "aggregation": row.get("aggregation")},
+                key,
                 category="beacon",
                 severity="high" if score >= 0.75 else "medium",
                 confidence=score,
@@ -285,16 +294,16 @@ def _beacon(ctx: DetectionContext) -> list[Finding]:
 def _tls(ctx: DetectionContext) -> list[Finding]:
     result: dict[str, Finding] = {}
     for row in certificate_alerts_from_analysis(ctx.tls or {}):
-        dst = str(row.get("dst_ip") or "")
-        kind = str(row.get("type") or "")
-        if not kind:
+        key = tls_finding_key(row)
+        if key is None:
             continue
+        dst, kind = key["dst"], key["type"]
         severity = row.get("severity")
         if severity not in ("low", "medium", "high", "critical"):
             severity = "high" if kind in {"expired", "self_signed"} else "medium"
         finding = _finding(
             "tls_cert_alerts",
-            {"dst": dst, "type": kind, "subject": row.get("subject")},
+            key,
             category="tls",
             severity=severity,
             confidence=0.8,
@@ -384,11 +393,11 @@ def _yara(ctx: DetectionContext) -> list[Finding]:
         filename = Path(str(row.get("file_path") or row.get("file") or row.get("filename") or "")).name
         digest = row.get("file_hash") or row.get("sha256")
         ips = [ip for ip in (row.get("src_ip"), row.get("dst_ip")) if ip]
+        identity = yara_file_identity(row)
         for match in row["matches"]:
-            rule = (match.get("rule_name") or match.get("rule")) if isinstance(match, dict) else match
-            if not isinstance(rule, str) or not rule:
+            rule = yara_rule_name(match)
+            if rule is None:
                 continue
-            identity = {"sha256": str(digest)} if digest else {"file": filename}
             result.append(
                 _finding(
                     "yara",

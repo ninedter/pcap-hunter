@@ -45,6 +45,16 @@ class EvidenceRef:
         )
 
 
+def finding_id(detector: str, key: dict[str, Any]) -> str:
+    """Content ID of the finding a detector reports for an observation key.
+
+    Consumers that hold the same stage row (the attack timeline) use it to find
+    the detector's verdict without re-deriving it.
+    """
+    canonical = json.dumps([detector, key], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return f"f_{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:24]}"
+
+
 @dataclass(frozen=True)
 class Finding:
     """One detector verdict; display text and detector version do not alter its ID."""
@@ -88,10 +98,8 @@ class Finding:
             raise ValueError("Invalid finding severity")
         if not 0 <= confidence <= 1:
             raise ValueError("Finding confidence must be between 0 and 1")
-        canonical = json.dumps([detector, key], sort_keys=True, separators=(",", ":"), allow_nan=False)
-        identity = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
         return cls(
-            id=f"f_{identity}",
+            id=finding_id(detector, key),
             detector=detector,
             detector_version=detector_version,
             category=category,

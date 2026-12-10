@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import json
 import shutil
+import sqlite3
 
 import pandas as pd
 import pytest
@@ -296,3 +297,10 @@ def test_backfill_keeps_valid_rows_from_partly_corrupt_historical_log(tmp_path):
     assert artifacts["ja3_coverage"] == "unavailable"
     assert [row["ja3"] for row in artifacts["ja3_records"]] == [fingerprint]
     assert "ja3_unavailable" in artifacts["pipeline_warnings"]
+    # The backfill writes only its own metadata, and republishes the evidence snapshot of the
+    # row as it now stands, as a save does: the newest snapshot carries the JA3 warning.
+    with sqlite3.connect(repo._db_path) as conn:
+        snapshots = conn.execute(
+            "SELECT manifest FROM evidence_snapshots WHERE analysis_id=? ORDER BY created_at, rowid", (analysis.id,)
+        ).fetchall()
+    assert [("ja3_unavailable" in json.loads(manifest)["warnings"]) for (manifest,) in snapshots] == [False, True]

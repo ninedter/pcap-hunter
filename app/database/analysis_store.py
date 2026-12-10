@@ -336,6 +336,52 @@ class AnalysisStore:
         finally:
             conn.close()
 
+    def save_ja3_backfill(
+        self,
+        analysis_id: str,
+        *,
+        records: list[dict],
+        summary: dict,
+        coverage: str,
+        warning: str | None = None,
+    ) -> bool:
+        """Add JA3 evidence derived from a retained log to a saved analysis, and change nothing else.
+
+        In one write transaction this re-reads the analysis's session artifacts, adds the
+        JA3 records, summary and coverage (and ``warning`` to its pipeline warnings), writes
+        only that column, and publishes the evidence snapshot of the row as it now stands,
+        as a save does. Every other column keeps what is stored, so a writer that committed
+        after the caller loaded the analysis (a re-finalization, an explicit save) is not
+        overwritten with the caller's stale copy.
+
+        Returns:
+            Whether the evidence was saved: False when the analysis no longer exists or
+            already records JA3 coverage (a newer writer recorded its own).
+        """
+        evidence = EvidenceStore(self)
+        conn = self._get_conn()
+        try:
+            self.assert_job_lease_for_analysis(conn)
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+            artifacts = cast(dict, decode_blob("session_artifacts", row["session_artifacts_json"]) or {}) if row else {}
+            if row is None or "ja3_coverage" in artifacts:
+                conn.rollback()
+                return False
+            if warning is not None:
+                warnings = artifacts.get("pipeline_warnings") or []
+                artifacts["pipeline_warnings"] = list(dict.fromkeys([*warnings, warning]))
+            artifacts.update(ja3_records=records, ja3_analysis=summary, ja3_coverage=coverage)
+            blob = encode_blob("session_artifacts", artifacts, gzip_bytes=True)
+            conn.execute("UPDATE analyses SET session_artifacts_json=? WHERE id=?", (blob, analysis_id))
+            saved = self._row_to_analysis(dict(row) | {"session_artifacts_json": blob}, conn)
+            evidence.persist(evidence.prepare(saved, provenance=artifacts.get("evidence_provenance")), connection=conn)
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
     def _prepare_evidence_for_save(self, conn, evidence, analysis):
         """Build the immutable snapshot without a write lock and fence its dispositions at publication."""
         findings = analysis.findings
@@ -515,6 +561,8 @@ class AnalysisStore:
         attack_mapping = decode_blob("attack_mapping", row.get("attack_mapping_json"))
         capture_metrics = decode_blob("capture_metrics", row.get("capture_metrics_json"))
         correlations = decode_blob("correlations", row.get("correlations_json"))
+        # As stored. Display paths show each event with its finding's severity through
+        # ``displayed_attack_timeline``; nothing that saves an analysis sees those values.
         attack_timeline = decode_blob("attack_timeline", row.get("attack_timeline_json"))
         session_artifacts = decode_blob("session_artifacts", row.get("session_artifacts_json"))
         findings = [Finding.from_dict(item) for item in (decode_blob("findings", row.get("findings_json")) or [])]

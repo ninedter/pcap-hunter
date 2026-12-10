@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from app.analysis.flow_aggregates import compute_flow_aggregates
+from app.analysis.narrator import displayed_attack_timeline
 from app.analysis.visibility import build_capture_metrics
 from app.contracts.ja3 import ja3_artifact_servers, with_ja3_artifacts
 from app.database import Analysis, Case, CaseRepository, CaseStatus, IOCType, Severity
@@ -106,7 +107,9 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
     st.session_state["carved"] = list(session_artifacts.get("carved") or [])
     # None means historical coverage is unknown; [] means the detector ran clean.
     st.session_state["correlations"] = analysis.correlations
-    st.session_state["attack_timeline"] = analysis.attack_timeline or []
+    # As displayed (each event with its finding's severity): [] is an empty timeline, None one
+    # the analysis does not have (the Dashboard says so).
+    st.session_state["attack_timeline"] = displayed_attack_timeline(analysis)
     st.session_state["flow_asymmetry"] = None
     st.session_state["port_anomalies"] = None
     st.session_state["rdns_map"] = dict(session_artifacts.get("rdns_map") or {})
@@ -166,12 +169,18 @@ def _merge_yara_results(analyses: list[Analysis]) -> dict | None:
     return {"matches": matches, "per_file": per_file}
 
 
-def _batch_saved_timeline(analyses: list[Analysis]) -> list[dict]:
-    """Combine saved events chronologically, with untimed events last."""
+def _batch_saved_timeline(analyses: list[Analysis]) -> list[dict] | None:
+    """Combine the displayed events chronologically, with untimed events last.
+
+    None (unavailable) when there are no events and some analysis has no saved timeline.
+    """
     from app.analysis.narrator import MAX_TIMELINE_EVENTS, parse_observed_time
 
     severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    events = [event for analysis in analyses for event in analysis.attack_timeline or [] if isinstance(event, dict)]
+    timelines = [displayed_attack_timeline(analysis) for analysis in analyses]
+    events = [event for timeline in timelines for event in timeline or [] if isinstance(event, dict)]
+    if not events and any(timeline is None for timeline in timelines):
+        return None
 
     def order(event: dict) -> tuple[bool, float, int]:
         observed = parse_observed_time(event.get("timestamp")) if event.get("time_observed") is not False else None
@@ -312,23 +321,21 @@ def backfill_saved_ja3(repo: CaseRepository, analysis_id: str) -> bool:
     analysis = repo.get_analysis(analysis_id)
     if analysis is None:
         return False
-    artifacts = dict(analysis.session_artifacts or {})
+    artifacts = analysis.session_artifacts or {}
     if "ja3_coverage" in artifacts:
         return False
     evidence = derive_ja3_evidence(artifacts.get("zeek_log_paths") or {})
     if evidence.coverage != "complete" and not evidence.records:
         return False
-    if evidence.coverage == "unavailable":
-        warnings = artifacts.get("pipeline_warnings") or []
-        artifacts["pipeline_warnings"] = list(dict.fromkeys([*warnings, WARNING_JA3_UNAVAILABLE]))
-    artifacts.update(
-        ja3_records=evidence.records,
-        ja3_analysis=evidence.summary,
-        ja3_coverage=evidence.coverage,
+    # Only the JA3 metadata is written, onto the row as it is now: an analysis finalized or
+    # saved while the log was read keeps its timeline and every other stored value.
+    return repo.save_ja3_backfill(
+        analysis_id,
+        records=evidence.records,
+        summary=evidence.summary,
+        coverage=evidence.coverage,
+        warning=WARNING_JA3_UNAVAILABLE if evidence.coverage == "unavailable" else None,
     )
-    analysis.session_artifacts = artifacts
-    repo.save_analysis(analysis)
-    return True
 
 
 def restore_analyses_to_session(analyses: list[Analysis]) -> None:

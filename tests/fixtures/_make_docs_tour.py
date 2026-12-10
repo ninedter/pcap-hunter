@@ -1,27 +1,40 @@
+# WARNING — OFFLINE EGRESS POLICY ONLY:
+# ``tests/fixtures/docs_tour.pcap`` uses real public anycast DNS resolver addresses
+# (such as 8.8.8.8, 1.1.1.1 and 9.9.9.9) so the Dashboard world map has destinations
+# to plot. It must ONLY be analysed with the ``offline`` egress policy (never with
+# OSINT enrichment or reverse DNS enabled), or real outbound lookups will be sent.
 """Generate ``tests/fixtures/docs_tour.pcap`` deterministically.
+
+WARNING — OFFLINE EGRESS POLICY ONLY: this capture uses real public resolver
+addresses (such as 8.8.8.8, 1.1.1.1 and 9.9.9.9) so the Dashboard world map has
+destinations to draw. It must only be analysed with the ``offline`` egress
+policy (no OSINT enrichment and no reverse DNS).
 
 Run once locally to regenerate the fixture if it's lost or needs to evolve:
 
     python tests/fixtures/_make_docs_tour.py
 
 The committed ``docs_tour.pcap`` is the capture for the README screenshots. It is
-fully synthetic and small enough to commit. Unlike ``e2e_small.pcap`` (whose
+fully synthetic and small enough to commit (168 packets, 56 flows, 3 RFC 1918
+clients and 9 public resolver endpoints). Unlike ``e2e_small.pcap`` (whose
 RFC 5737 documentation servers the bundled GeoIP data cannot place), every
 server here is a well-known public anycast DNS resolver, so the Dashboard world
 map has destinations to draw. Clients are RFC 1918 hosts, and the only names are
 RFC 2606 example domains.
 
-* plain DNS (UDP 53) A queries for example domains to four resolvers
-* encrypted-DNS-shaped TCP sessions (443 and 853) to seven resolver addresses,
-  with zero-filled payloads (no real TLS)
-* forty TXT queries with long hex labels under example.net, two seconds apart
-  (DNS-tunneling-shaped, so Findings, the Attack timeline and the ATT&CK
+* 9 plain DNS (UDP 53) A exchanges (18 packets) for example domains to four resolvers
+* 7 encrypted-DNS-shaped TCP sessions (70 packets) on ports 443 and 853 to seven
+  resolver addresses, with zero-filled payloads (no real TLS)
+* 40 TXT exchanges (80 packets) with long hex labels under example.net, two seconds
+  apart (DNS-tunneling-shaped, so Findings, the Attack timeline and the ATT&CK
   hypotheses have something to show)
 
 Every MAC, IP ID, DNS ID, TCP sequence number and timestamp is pinned, so
 regenerating produces byte-identical output wherever and whenever it runs.
 
-Tests must NOT import this module — they read the committed file directly.
+Pipeline and runtime tests must NOT import this module — they read the committed
+file directly. Only ``tests/test_docs_tour_fixture.py`` loads it to verify that
+the committed ``docs_tour.pcap`` has not drifted from this generator.
 """
 
 from __future__ import annotations

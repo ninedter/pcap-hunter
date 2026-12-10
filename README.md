@@ -174,7 +174,7 @@ closing the browser does not stop them.
 
 ![Analyze, Upload & configure: one masked capture ready to upload, with Run setup on the Offline policy, the Balanced profile and no AI report](docs/images/workbench-v3/01-analyze-upload.png)
 
-![Analyze, Run queue: a completed one-capture run at 100%, with every stage checked](docs/images/workbench-v3/02-analyze-run-queue.png)
+![Analyze, Run queue: a completed one-capture run at 100%, with completed stages checked and skipped stages shown as skipped with their reason](docs/images/workbench-v3/02-analyze-run-queue.png)
 
 ### Dashboard
 
@@ -218,7 +218,7 @@ selections do not filter these pages.
 
 ![Visualizations, Traffic heatmap: a grid of sampled packet activity from the start to the end of the capture](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
-![Visualizations, Attack timeline: one high-severity observation plotted by capture minute](docs/images/workbench-v3/07-visualizations-attack-timeline.png)
+![Visualizations, Attack timeline: one medium-severity observation matching its finding, plotted on a time axis sized to the capture](docs/images/workbench-v3/07-visualizations-attack-timeline.png)
 
 ### Findings
 
@@ -298,9 +298,11 @@ API's `GET /api/v1/cases/{case_id}/report.pdf` uses the case's latest analysis
 unless the request names one with `analysis_id`.
 
 <!-- ![Reports, AI threat report](docs/images/workbench-v3/14-reports-ai-report.png) -->
-<!-- SCREENSHOT: capture 14-reports-ai-report.png per README-screenshot-plan.md -->
+<!-- SCREENSHOT: capture 14-reports-ai-report.png following the "Regenerating doc screenshots" procedure below (requires a run with an AI threat report) -->
 
-![Reports, Exports: download cards for the PDF report, the Markdown report, the JSON evidence and the CSV IOC inventory](docs/images/workbench-v3/15-reports-exports.png)
+![Reports, Exports: download cards for the PDF report, the Markdown report, the JSON evidence and the CSV IOC inventory; in privacy view both report cards note their content is hidden and disable download, while JSON and CSV remain active](docs/images/workbench-v3/15-reports-exports.png)
+
+*In privacy view, the PDF card notes that the PDF is hidden and the Markdown card notes that the narrative is hidden with download disabled; the JSON evidence and CSV IOC downloads remain available.*
 
 ### Cases
 
@@ -553,10 +555,14 @@ share a label. A case ID or a file hash (MD5, SHA-1 or SHA-256) that the
 analysis holds in a field of its own gets the same label wherever else it
 appears: in a rule name or tag, a finding's title, a notice message, an
 indicator's context or a DNS name, in any letter case and whatever characters
-stand around it, underscores and letters included. Only the ID or hash is
-replaced and the rest of the text stays; a count name that holds one becomes
-one whole label. Identifiers are taken only from the application's own ID and
-hash fields, never from free text or rule metadata.
+stand around it, underscores and letters included — with known limits: only
+complete literal hex digests are matched (Base64, space-separated and partial
+digests stay visible), and an ID shorter than four characters is replaced only
+where no letter or digit stands beside it (so short IDs inside alphanumeric
+words stay visible). Only the ID or hash is replaced and the rest of the text
+stays; a count name that holds one becomes one whole label. Identifiers are
+taken only from the application's own ID and hash fields, never from free text
+or rule metadata.
 Privacy view is a display mode for screenshots and design handoffs;
 it does not change saved data, and edits made in it never save placeholders as
 settings.
@@ -581,10 +587,11 @@ Read [CHANGELOG.md](CHANGELOG.md) for the full list. Before any upgrade:
    The full order is under [Backups](#backups-and-restores).
 2. **Database migrations are automatic and one-way.** The case database is
    upgraded in place when the new services start. This release moves it to
-   schema version 8, which adds a short-lived table for isolated export
-   results. A build that only knows an older schema refuses to open a newer
-   database (`UnsupportedSchemaVersion`). To roll back, restore the backup you
-   took before upgrading.
+   schema version 9, which adds per-attempt `jobs.stage_outcomes` on top of
+   earlier schema changes (including the short-lived table for isolated export
+   results). A build that only knows an older schema (including schema version
+   8) refuses to open a newer database (`UnsupportedSchemaVersion`), so an
+   image-only rollback needs the pre-upgrade backup.
 3. **Run one broker version at a time.** Stop the old `pcap-hunter-jobs` and
    `pcap-hunter-api` services before starting the new ones. `docker compose up -d`
    does this when it recreates them. Deploy the UI, API and jobs service from the
@@ -1062,19 +1069,24 @@ and fails on any difference. Verify lock changes with `make docker-verify`.
 
 ### Regenerating doc screenshots
 
-The tour images come from the Docker-hosted workbench in privacy view. A
-separate data directory and Compose project keep local cases, saved settings,
-keys and caches out of the images. The docs stack uses port 8501, so stop any
-running instance first.
+The tour images come from the Docker-hosted workbench in privacy view using
+[`tests/fixtures/docs_tour.pcap`](tests/fixtures/docs_tour.pcap) (generated by
+[`tests/fixtures/_make_docs_tour.py`](tests/fixtures/_make_docs_tour.py)).
+Because `docs_tour.pcap` uses real public resolver addresses so the world map
+has destinations to draw, analyze it only with the default **Offline** egress
+policy. A separate data directory and Compose project keep local cases, saved
+settings, keys and caches out of the images. The docs stack uses port 8501, so
+stop any running instance first.
 
 ```bash
 DOCS_DATA="$(mktemp -d)"
-cp tests/fixtures/e2e_small.pcap "$DOCS_DATA/e2e_small.pcap"
+cp tests/fixtures/docs_tour.pcap "$DOCS_DATA/docs_tour.pcap"
 # Linux only: give container uid 1000 access to the private directory.
 #   sudo chown -R 1000:1000 "$DOCS_DATA"
 export COMPOSE_PROJECT_NAME=pcap-hunter-docs   # fresh settings and key volumes
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
-# Open each tour page with ?privacy=1 in a 1440 × 1000 viewport and capture it.
+# Analyze docs_tour.pcap under the default Offline egress policy, then open each
+# tour page with ?privacy=1 in a 1440 × 1000 viewport and capture it.
 DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v   # removes only the docs project's volumes
 ```
 

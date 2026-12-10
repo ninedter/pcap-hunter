@@ -269,7 +269,7 @@ def test_token_mode_still_hides_the_token_from_the_access_log(token_app):
     response = client.get(BASE + f"//cases?privacy=1&token={SYNTHETIC_TOKEN}")
 
     assert response.headers["location"] == "/cases?privacy=1"
-    assert seen["query_string"] == b""
+    assert seen["query_string"] == b"privacy=1"
 
 
 # Every ASCII capitalisation of the parameter name, "token" first.
@@ -299,7 +299,8 @@ def test_token_mode_redirect_drops_the_token_in_every_capitalisation(token_app, 
         # privacy, a value that reads "Token" and a longer name all survive.
         assert response.status_code == 307, field
         assert response.headers["location"] == "/cases?privacy=1&q=Token&tokens=2", field
-        assert seen["query_string"] == b"", field
+        # The access log keeps the same token-free query the redirect echoes.
+        assert seen["query_string"] == b"privacy=1&q=Token&tokens=2", field
         sent = str(response.headers) + response.text
         assert SYNTHETIC_TOKEN not in sent, field
         assert LAUNCH_TOKEN not in sent, field

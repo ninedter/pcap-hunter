@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.database.repository import CaseRepository
@@ -145,7 +146,78 @@ def test_a_differently_capitalised_token_never_signs_in_or_reaches_the_access_lo
 
             assert response.status_code == (401 if path.startswith("/api/") else 200), (path, field)
             assert "set-cookie" not in response.headers, (path, field)
-            assert seen["query_string"] == b"", (path, field)
+            # The access log keeps the rest of the query, never the token field.
+            assert seen["query_string"] == b"privacy=1", (path, field)
             assert launch_token not in str(response.headers) + response.text, (path, field)
         assert client.get("/api/ui/bootstrap").status_code == 401, field
     assert launch_token not in caplog.text
+
+
+# A pcap magic number and padding. The queue below never runs it.
+FIXTURE_CAPTURE = bytes.fromhex("d4c3b2a1") + bytes(20)
+
+
+class _RecordingQueue:
+    """Stands in for the job queue: keeps what the upload would enqueue and runs nothing."""
+
+    def __init__(self) -> None:
+        self.submissions: list = []
+
+    def enqueue_case(self, case, submissions):
+        self.submissions.extend(submissions)
+        return [f"job-{index}" for index in range(len(submissions))]
+
+
+def _signed_in_upload_client(tmp_path, monkeypatch, launch_token) -> tuple[TestClient, dict, _RecordingQueue]:
+    """A signed-in token-mode client whose saved policy is more permissive than offline.
+
+    The saved settings choose the full egress policy and leave the LLM on, so an
+    upload that lost its explicit offline policy or LLM opt-out would show it.
+    """
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_LLM_ENABLED", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    client, seen = _recording_client(tmp_path, monkeypatch)
+    web_app.get_config_manager().set("cfg_egress_policy", "full")
+    queue = _RecordingQueue()
+    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+    assert client.get("/", params={"token": launch_token}).status_code == 303
+    return client, seen, queue
+
+
+def test_a_signed_in_upload_without_options_takes_the_saved_policy_and_llm(tmp_path, monkeypatch):
+    # The control for the test below: without explicit options the fixture
+    # really does resolve to the permissive saved values.
+    client, _, queue = _signed_in_upload_client(tmp_path, monkeypatch, "test-launch-token-secret")
+
+    response = client.post("/api/ui/uploads", files={"files": ("fixture.pcap", FIXTURE_CAPTURE)})
+
+    assert response.status_code == 202
+    [submission] = queue.submissions
+    assert submission.options["egress_policy"] == "full"
+    assert submission.options["llm_enabled"] is True
+
+
+@pytest.mark.parametrize("field", ["Token", "token"], ids=["mixed-case", "lowercase"])
+def test_a_signed_in_upload_keeps_its_offline_policy_and_llm_opt_out_beside_a_token_field(
+    tmp_path, monkeypatch, caplog, field
+):
+    launch_token = "test-launch-token-secret"
+    client, seen, queue = _signed_in_upload_client(tmp_path, monkeypatch, launch_token)
+
+    response = client.post(
+        f"/api/ui/uploads?{field}={launch_token}&egress_policy=offline&include_llm=false",
+        files={"files": ("fixture.pcap", FIXTURE_CAPTURE)},
+    )
+
+    assert response.status_code == 202
+    [submission] = queue.submissions
+    assert submission.options["egress_policy"] == "offline"
+    assert submission.options["llm_enabled"] is False
+    assert submission.options["osint_enabled"] is False
+    # The handler saw every other parameter; the access log sees them too, but
+    # never the token field.
+    assert seen["query_string"] == b"egress_policy=offline&include_llm=false"
+    assert launch_token not in str(response.headers) + response.text + caplog.text

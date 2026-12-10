@@ -122,13 +122,12 @@ def _without_token_parameter(query_string: bytes) -> bytes:
 def query_without_token(request: Request) -> bytes:
     """Return the request's query string as sent, without the launch token.
 
-    In token mode the middleware empties ``scope["query_string"]`` whenever a
-    token parameter is present in any capitalisation, so the credential never
-    reaches a handler or the access log. A handler that passes the query on,
-    such as a redirect, reads the rest of it here.
+    In token mode the middleware removes every token parameter, in any
+    capitalisation, from ``scope["query_string"]`` and leaves the rest as sent,
+    so the credential never reaches a handler or the access log. A handler
+    that passes the query on, such as a redirect, reads it here.
     """
-    stripped = getattr(request.state, "query_without_token", None)
-    return request.scope.get("query_string", b"") if stripped is None else stripped
+    return request.scope.get("query_string", b"")
 
 
 def _origin(value: str) -> tuple[str, str, int] | None:
@@ -174,10 +173,11 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
         token_values = request.query_params.getlist(_TOKEN_PARAMETER) if self._launch_token else []
         if self._launch_token and _has_token_parameter(request.scope["query_string"]):
             # Uvicorn's access logger reads scope.query_string when it starts
-            # the response. Remove the credential before any response or log,
-            # and keep the other parameters for query_without_token().
-            request.state.query_without_token = _without_token_parameter(request.scope["query_string"])
-            request.scope["query_string"] = b""
+            # the response, and FastAPI binds endpoint arguments from it. Remove
+            # only the credential, before any response or log, so a handler
+            # still receives every other parameter (an upload's egress_policy
+            # and include_llm, a redirect's privacy flag) as sent.
+            request.scope["query_string"] = _without_token_parameter(request.scope["query_string"])
 
         def reject(detail: str, status_code: int) -> Response:
             return _harden(JSONResponse({"detail": detail}, status_code=status_code), api=api)

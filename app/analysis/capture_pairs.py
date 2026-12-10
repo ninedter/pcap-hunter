@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import struct
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 
+from app.pipeline.frame_numbering import MAX_FRAME_NUMBER, read_saved
 from app.services.lineage import LineageError, open_contained_capture
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -47,8 +49,48 @@ def _epb_direction(options: memoryview, endian: str) -> int:
     return flags if flags in (1, 2) else 0
 
 
+# Custom Blocks. TShark 4.2 and 4.6 number each one as a frame of its own. TShark 5.0 numbers
+# each one except Wireshark's process-information blocks, which it reads into its process table.
+CUSTOM_BLOCKS = (0xBAD, 0x40000BAD)
+CUSTOM_BLOCK = "custom"
+PROCESS_BLOCK = "process"
+WIRESHARK_PEN = 32622
+PROCESS_ENTRY = 3
+_TSHARK_RELEASE = re.compile(r"TShark \(Wireshark\) (\d{1,4})\.(\d{1,4})\.(\d{1,4})(?= |\.?$)")
+
+
+def _tshark_release(line) -> tuple[int, int, int] | None:
+    """The release named by the first line of ``tshark --version``, or ``None`` for any other build."""
+    found = _TSHARK_RELEASE.match(line) if isinstance(line, str) else None
+    return (int(found[1]), int(found[2]), int(found[3])) if found else None
+
+
 def _packets(data):
-    """Yield link type, wire length, captured bytes and direction in Wireshark frame order."""
+    """Yield link type, wire length, captured bytes and direction for each packet, in file order."""
+    for block in _blocks(data):
+        if isinstance(block, tuple):
+            yield block
+
+
+def _custom_block(body: memoryview, endian: str) -> str:
+    """Tell a Wireshark process-information block from any other Custom Block.
+
+    TShark 5.0 reads the first kind into its process table and gives it no frame number. That
+    holds for a block with the Wireshark Foundation's PEN whose entry is the process-information
+    type and fits a process ID within the block. The entry type and length are little-endian in
+    every section. TShark 5.0 numbers every other Custom Block as a frame, or stops reading at a
+    Wireshark block it cannot parse.
+    """
+    if len(body) < 12 or struct.unpack_from(endian + "I", body)[0] != WIRESHARK_PEN:
+        return CUSTOM_BLOCK
+    entry, length = struct.unpack_from("<II", body, 4)
+    if entry != PROCESS_ENTRY or length < 4 or ((length + 3) & ~3) > len(body) - 12:
+        return CUSTOM_BLOCK
+    return PROCESS_BLOCK
+
+
+def _blocks(data):
+    """Yield each packet as in :func:`_packets`, and each Custom Block's kind, in file order."""
     view = memoryview(data)
     offset = 0
     endian = ""
@@ -103,6 +145,8 @@ def _packets(data):
             if len(body) != 4 + ((cap + 3) & ~3):
                 raise ValueError
             yield link, wire, body[4 : 4 + cap], 0
+        elif kind in CUSTOM_BLOCKS:
+            yield _custom_block(body, endian)
         elif kind not in metadata:
             raise ValueError
 
@@ -247,7 +291,7 @@ def _observations(analysis):
         for n, ts, wire in zip(frames, times, lengths, strict=True):
             if (
                 not isinstance(n, int)
-                or not 0 < n <= MAX_FRAMES
+                or not 0 < n <= MAX_FRAME_NUMBER
                 or not isinstance(ts, (float, int))
                 or not math.isfinite(ts)
             ):
@@ -269,22 +313,95 @@ def _index(analysis):
     if hashlib.sha256(data).hexdigest() != (analysis.pcap_hash or "").lower():
         raise LineageError(409, "The retained capture does not match its saved analysis.")
     records, partial, ip_counts = _observations(analysis)
+    stats = (analysis.features or {}).get("parse_stats") or {}
     index = {}
+    attached = set()
     try:
-        for n, (link, wire, packet, direction) in enumerate(_packets(data), 1):
-            if n > MAX_FRAMES:
-                raise LineageError(413, "Compare captures up to 100,000 packets each.")
+        numbered, unproven, strict = _numbered_packets(data, stats, _read_process_blocks(analysis))
+        for n, (link, wire, packet, direction) in numbered:
             key = (link, wire, hashlib.sha256(packet).digest())
-            obs = records.get(n)
-            if obs:
-                if obs.wire != wire:
+            obs = records.get(n) if n is not None else None
+            if obs and obs.wire != wire:
+                if strict:
                     raise LineageError(409, "Saved frame lengths differ from the retained capture.")
+                obs = None
+            if obs:
                 obs.direction = direction
                 obs.source = _source_socket(link, packet)
+                attached.add(n)
             index[key] = None if key in index else obs
     except (ValueError, struct.error) as exc:
         raise LineageError(422, "Use a PCAPNG endpoint capture with supported packet blocks.") from exc
-    return index, partial, ip_counts
+    # A saved frame that names no packet here cannot be checked, so coverage is partial.
+    return index, partial or unproven or attached != records.keys(), ip_counts
+
+
+def _read_process_blocks(analysis) -> bool:
+    """Whether the saved analysis shows its TShark read process-information blocks without numbering them.
+
+    TShark 5.0 does. TShark 4.2 and 4.6 number them as frames. Two saved facts must agree. The
+    packet pass found TShark's own process fields, which arrived with that reader. And every
+    TShark version in the ingest receipt, at least one, is a 5.0 release. The receipt's version is
+    the job service's TShark, or the one an agent's parser named, so it alone does not prove which
+    TShark read the capture. Later TShark releases are not assumed to behave the same.
+    """
+    features = analysis.features or {}
+    if ((features.get("parse_stats") or {}).get("process_info") or {}).get("reader") != "available":
+        return False
+    receipt = (getattr(analysis, "session_artifacts", None) or {}).get("evidence_provenance")
+    receipt = receipt if isinstance(receipt, dict) else {}
+    lines = []
+    for source in (receipt, receipt.get("parser_asserted")):
+        versions = source.get("tool_versions") if isinstance(source, dict) else None
+        if isinstance(versions, dict) and versions.get("tshark") is not None:
+            lines.append(versions["tshark"])
+    releases = [_tshark_release(line) for line in lines]
+    return bool(releases) and all(release is not None and release[:2] == (5, 0) for release in releases)
+
+
+def _numbered_packets(data, stats, read_process_blocks=False):
+    """Pair each packet block with the frame number TShark gave it in the saved analysis.
+
+    Returns ``(numbered, unproven, strict)``. ``numbered`` lists ``(frame number or None, packet)``
+    in file order. ``None`` means no saved frame can be shown to refer to that packet. ``unproven``
+    marks coverage partial. ``strict`` says a saved frame with another wire length is a conflict,
+    not an unproven numbering.
+    """
+    packets: list[tuple[int, int, memoryview, int]] = []
+    proven = None  # How many leading packets have a frame number that needs no recorded numbering.
+    for block in _blocks(data):
+        if isinstance(block, tuple):
+            if len(packets) >= MAX_FRAMES:
+                raise LineageError(413, "Compare captures up to 100,000 packets each.")
+            packets.append(block)
+        elif proven is None and not (block == PROCESS_BLOCK and read_process_blocks):
+            # TShark may have numbered this Custom Block as a frame.
+            proven = len(packets)
+    if "frame_numbering" not in stats:
+        # No numbering was recorded: the analysis is older, or its TShark lacked the field. Packets
+        # count 1, 2, 3 until a Custom Block that TShark may have numbered. After it, a packet's
+        # frame number cannot be proven, so it carries no saved frame.
+        end = len(packets) if proven is None else proven
+        withheld = end < len(packets)
+        return [(n if n <= end else None, packet) for n, packet in enumerate(packets, 1)], withheld, not withheld
+    saved = read_saved(stats["frame_numbering"])
+    if saved is None:
+        return [(None, packet) for packet in packets], True, True
+    records, ranges = saved
+    numbered: list[tuple[int | None, tuple]] = []
+    number = 0
+    at = 0
+    for packet in packets:
+        number += 1
+        while at < len(ranges) and ranges[at][0] <= number:
+            number = max(number, ranges[at][1] + 1)
+            at += 1
+        # Beyond the last record TShark read (a packet-limited or stopped scan), no frame is known.
+        numbered.append((number if number <= records else None, packet))
+    if sum(n is not None for n, _ in numbered) != records - sum(last - first + 1 for first, last in ranges):
+        # TShark read a different number of packets from this file than its blocks hold.
+        return [(None, packet) for packet in packets], True, True
+    return numbered, False, True
 
 
 def _attribute_sockets(ends, pairs, left_counts, right_counts):

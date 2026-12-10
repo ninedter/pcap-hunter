@@ -1,0 +1,129 @@
+{
+ "features": {
+  "artifacts": {
+   "domains": [],
+   "hashes": [],
+   "ips": [
+    "192.0.2.1",
+    "192.0.2.2"
+   ],
+   "ja3": [],
+   "macs": [
+    "02:00:00:00:00:01",
+    "02:00:00:00:00:02"
+   ],
+   "urls": []
+  },
+  "flows": [
+   {
+    "bytes": 53,
+    "count": 1,
+    "dport": "43000",
+    "dst": "192.0.2.2",
+    "first_ts": 1700000000.0,
+    "frame_max": 1,
+    "frame_min": 1,
+    "frames": [
+     1
+    ],
+    "last_ts": 1700000000.0,
+    "mac_dst": "02:00:00:00:00:02",
+    "mac_src": "02:00:00:00:00:01",
+    "pkt_lens": [
+     53
+    ],
+    "pkt_times": [
+     1700000000.0
+    ],
+    "processes": [
+     {
+      "count": 1,
+      "frames": [
+       1
+      ],
+      "interface": 0,
+      "name": "sender",
+      "pid": 101,
+      "role": "native",
+      "section": 1,
+      "single_frames": [
+       1
+      ],
+      "start_time": null
+     }
+    ],
+    "proto": "data",
+    "sport": "42000",
+    "src": "192.0.2.1",
+    "transport": "udp"
+   },
+   {
+    "bytes": 53,
+    "count": 1,
+    "dport": "43001",
+    "dst": "192.0.2.2",
+    "first_ts": 1700000000.001,
+    "frame_max": 2,
+    "frame_min": 2,
+    "frames": [
+     2
+    ],
+    "last_ts": 1700000000.001,
+    "mac_dst": "02:00:00:00:00:02",
+    "mac_src": "02:00:00:00:00:01",
+    "pkt_lens": [
+     53
+    ],
+    "pkt_times": [
+     1700000000.001
+    ],
+    "processes": [
+     {
+      "count": 1,
+      "frames": [
+       2
+      ],
+      "interface": 0,
+      "name": "monitor",
+      "pid": 102,
+      "role": "native",
+      "section": 1,
+      "single_frames": [
+       2
+      ],
+      "start_time": null
+     }
+    ],
+    "proto": "data",
+    "sport": "42001",
+    "src": "192.0.2.1",
+    "transport": "udp"
+   }
+  ],
+  "parse_stats": {
+   "error": null,
+   "limit_reached": false,
+   "lines_read": 2,
+   "packet_limit": null,
+   "process_info": {
+    "examined": 2,
+    "identified_frames": 2,
+    "marked": 2,
+    "multiple_frames": 0,
+    "partial": false,
+    "reader": "available"
+   },
+   "scan_complete": true,
+   "skipped_lines": 0,
+   "timed_out": false
+  }
+ },
+ "tool_versions": {
+  "cryptography": "50.0.2",
+  "pyshark": "0.6",
+  "scapy": "2.8.0",
+  "tshark": "TShark (Wireshark) 5.0.0 (Git commit ee5c496dbbd8).",
+  "yara-python": "4.5.4",
+  "zeek": "/opt/homebrew/bin/zeek version 9.0.2"
+ }
+}

@@ -8,7 +8,8 @@ import time
 from typing import IO, Any, cast
 
 from app import config as C
-from app.pipeline.process_info import MAX_MARKED_FRAMES, process_markers, read_processes
+from app.pipeline.frame_numbering import FrameNumbering
+from app.pipeline.process_info import ENCAP, MAX_MARKED_FRAMES, frame_fields, process_markers, read_processes
 from app.pipeline.progress import PhaseHandle
 from app.security.parser_exec import parser_command
 from app.utils.common import find_bin, uniq_sorted
@@ -131,6 +132,11 @@ def parse_pcap_pyshark(
 
     for marker in markers:
         cmd.extend(["-e", marker])
+    # Last, and only when this TShark knows it: empty on numbered records that hold no packet.
+    numbering = FrameNumbering() if reader != "unannotated_format" and ENCAP in frame_fields(tshark_path) else None
+    encap_at = 14 + len(markers)
+    if numbering is not None:
+        cmd.extend(["-e", ENCAP])
 
     # Tell tshark to stop after N packets (avoids reading entire PCAP when limited)
     if limit_packets:
@@ -206,10 +212,19 @@ def parse_pcap_pyshark(
                 else:
                     phase.set(0, f"Parsing {n:,} packets…")
 
-            stripped = line.strip()
-            if not stripped:
+            # Strip only the line ending. TShark 4.2 prints each pcapng Custom Block as a record
+            # with no time or address, and its leading empty fields must keep their columns.
+            stripped = line.rstrip("\r\n")
+            if not stripped.strip():
                 continue
             parts = stripped.split("\t")
+            if numbering is not None:
+                if len(parts) != encap_at + 1:
+                    numbering.lose()
+                else:
+                    numbering.add(_frame_number(parts), bool(parts[encap_at]))
+                    if not parts[encap_at]:
+                        continue  # A numbered record with no packet: neither a flow nor a malformed line.
             if len(parts) < min_fields:
                 skipped += 1
                 continue
@@ -239,7 +254,7 @@ def parse_pcap_pyshark(
                 continue
             frame_number = _frame_number(parts)
 
-            marked = bool(markers and any(parts[14:]))
+            marked = bool(markers and any(parts[14:encap_at]))
             if marked:
                 process_summary["marked"] += 1
                 if frame_number is not None and len(targets) < MAX_MARKED_FRAMES:
@@ -405,6 +420,8 @@ def parse_pcap_pyshark(
         if unfinished_flow is not None:
             unfinished_flow["processes_truncated"] = True
     stats["process_info"] = process_summary
+    if numbering is not None:
+        stats["frame_numbering"] = numbering.saved()
 
     if skipped:
         log_runtime_error(f"Tshark parse skipped {skipped:,} malformed line(s) out of {n:,}.")

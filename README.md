@@ -556,8 +556,9 @@ rule file name or a free-form key becomes one whole label. This applies equally
 to a large record that was saved in parts. Privacy view never changes a number,
 a total or how many entries a list or a count map has: names the pipeline itself
 writes (alert and severity names) stay as saved, two different names never share
-a label, and a rule name or tag that repeats a case ID or a file hash gets the
-same label as that ID or hash.
+a label, and a case ID or a file hash inside a rule name or tag, even between
+underscores or other name characters, is replaced by the same label as that ID
+or hash while the rest of the name stays.
 Privacy view is a display mode for screenshots and design handoffs;
 it does not change saved data, and edits made in it never save placeholders as
 settings.

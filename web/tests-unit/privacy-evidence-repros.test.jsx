@@ -2,9 +2,10 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DashboardScreen } from "../src/features/dashboard/DashboardScreen.jsx";
 import { ReportsScreen } from "../src/features/reports/ReportsScreen.jsx";
-import { resetPrivacyRegistry } from "../src/privacy.js";
+import { privateCaseId, resetPrivacyRegistry } from "../src/privacy.js";
 import {
-  HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, isPart, numberDifferences, reassemble, savedEvidence, savedRepros, total,
+  HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, isPart, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble,
+  savedEvidence, savedRepros, savedYaraIds, total,
 } from "../tests/helpers/saved-evidence.mjs";
 import { completedAnalysis } from "./fixtures/bootstrap.js";
 import { evidencePage } from "./fixtures/evidence.js";
@@ -14,7 +15,10 @@ import { renderScreen } from "./render.jsx";
 // Records written by the real EvidenceStore.prepare (tests/test_privacy_evidence_fixture.py), whole and
 // split into parts: the round-5 re-review repros, and the earlier analyst and rule text fixture.
 const REPROS = savedRepros();
-const SAVED = { ...Object.fromEntries(Object.entries(savedEvidence()).map(([form, saved]) => [`text ${form}`, saved])), ...REPROS };
+// The follow-up repro: the case ID and the sample hash inside a longer rule name, tag and string identifier.
+const YARA_IDS = savedYaraIds();
+const labelled = (label, forms) => Object.fromEntries(Object.entries(forms).map(([form, saved]) => [`${label} ${form}`, saved]));
+const SAVED = { ...labelled("text", savedEvidence()), ...REPROS, ...labelled("yara ids", YARA_IDS) };
 const FORMS = /** @type {const} */ (["whole", "split"]);
 const SECTIONS = ["attack_mapping", "yara_results", "dns_analysis"];
 
@@ -146,6 +150,53 @@ describe.each(FORMS)("privacy view downloads of the re-review repros, records sa
     const { dashboard } = JSON.parse(await exportDashboard(saved, ""));
     expect(dashboard.yara_results).toEqual(saved.yara_results);
     expect(dashboard.dns_analysis).toEqual(saved.dns_analysis);
+  });
+});
+
+describe.each(FORMS)("privacy view downloads of a longer rule name and tag holding the case ID and hash, records saved %s", (form) => {
+  const saved = YARA_IDS[form];
+  const secrets = [saved.case_id, saved.sample_sha256];
+
+  it("keeps the case ID and the sample hash out of both evidence downloads, as the tokens their own fields get", async () => {
+    const { json, csv } = await exportEvidence(saved, "?privacy=1");
+    expectAbsent(json, secrets, "Evidence JSON");
+    expectAbsent(csv, secrets, "IOC CSV");
+    const [row] = reassemble(JSON.parse(json).items)["yara/results"];
+    // The token the active case's ID field got in this session, and the record's own file-hash field.
+    const caseToken = privateCaseId(saved.case_id);
+    expect(caseToken).toMatch(/^\[ID \d{2}\]$/);
+    expect(row.file_hash).toMatch(/^\[HASH \d{2}\]$/);
+    const [named, plain] = row.matches;
+    expect(named.rule_name).toBe(qualifiedName(caseToken));
+    expect(named.rule_tags).toEqual([qualifiedTag(row.file_hash), "local"]);
+    expect(named.strings[0].identifier).toBe(qualifiedString(caseToken));
+    // An ordinary rule name and its tag stay.
+    expect(plain).toMatchObject({ rule_name: "LocalRule", rule_tags: ["suspicious"] });
+    for (const text of [qualifiedName(caseToken), qualifiedTag(row.file_hash), "LocalRule"]) expect(csv).toContain(text);
+  });
+
+  it("keeps the same out of Export dashboard, as the tokens of its case-ID and file-hash fields", async () => {
+    const text = await exportDashboard(saved, "?privacy=1");
+    expectAbsent(text, secrets, "Dashboard JSON");
+    const { case_id: caseToken, dashboard } = JSON.parse(text);
+    const [row] = dashboard.yara_results.results;
+    expect(caseToken).toMatch(/^\[ID \d{2}\]$/);
+    expect(row.file_hash).toMatch(/^\[HASH \d{2}\]$/);
+    const [named, plain] = row.matches;
+    expect(named.rule_name).toBe(qualifiedName(caseToken));
+    expect(named.rule_tags).toEqual([qualifiedTag(row.file_hash), "local"]);
+    expect(named.strings[0].identifier).toBe(qualifiedString(caseToken));
+    expect(plain).toMatchObject({ rule_name: "LocalRule", rule_tags: ["suspicious"] });
+  });
+
+  it("downloads the longer names as saved outside privacy view", async () => {
+    const { json, csv } = await exportEvidence(saved, "");
+    expect(JSON.parse(json).items).toEqual(saved.evidence);
+    const originals = [qualifiedName(saved.case_id), qualifiedTag(saved.sample_sha256), qualifiedString(saved.case_id)];
+    for (const text of [json, csv]) for (const original of originals) expect(text).toContain(original);
+    const exported = JSON.parse(await exportDashboard(saved, ""));
+    expect(exported.case_id).toBe(saved.case_id);
+    expect(exported.dashboard.yara_results).toEqual(saved.yara_results);
   });
 });
 

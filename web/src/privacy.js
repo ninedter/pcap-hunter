@@ -65,7 +65,8 @@ const LABELS = {
 
 function createTokenRegistry() {
   const registries = new Map();
-  return (kind, rawValue) => {
+  /** @param {string} kind @param {unknown} rawValue */
+  const tokenFor = (kind, rawValue) => {
     // A key token stands for one exact key, so that two keys of a map never become one entry.
     const normalized = kind === "ID" || kind === "KEY" ? String(rawValue) : String(rawValue).toLowerCase();
     if (!registries.has(kind)) registries.set(kind, new Map());
@@ -73,7 +74,44 @@ function createTokenRegistry() {
     if (!registry.has(normalized)) registry.set(normalized, registry.size + 1);
     return `[${kind} ${String(registry.get(normalized)).padStart(2, "0")}]`;
   };
+  /** Every value given a token of `kind` so far, as the registry keys it (a hash in lower case). */
+  tokenFor.issued = (/** @type {string} */ kind) => [...(registries.get(kind)?.keys() ?? [])];
+  return tokenFor;
 }
+
+/** A field that holds a case, analysis, job or run ID, which is replaced whole by one `[ID nn]`. */
+const ID_FIELD = /^(?:active_)?(?:case|analysis|job|run)_id$/;
+
+/**
+ * Every ID that a field of its own holds anywhere in `payload`, in any form: the values `leaf` replaces
+ * whole by an `[ID nn]` token (an ID field, a case's `id`, a flow ID).
+ */
+function idFieldValues(payload) {
+  const found = new Set();
+  const walk = (value, key, inCases) => {
+    if (Array.isArray(value)) for (const item of value) walk(item, "", inCases);
+    else if (value && typeof value === "object") {
+      for (const [childKey, child] of Object.entries(value)) walk(child, childKey, inCases || childKey === "cases");
+    } else if (typeof value === "string" && value && (ID_FIELD.test(key) || key === "flow_id" || (inCases && key === "id"))) found.add(value);
+  };
+  walk(payload, "", false);
+  return found;
+}
+
+/*
+ * The ordinary patterns find an identifier only at a word boundary, and an underscore is a word
+ * character, so `x_case_review44_y` or `t_<sha256>` would keep a case ID or a hash whole inside a YARA
+ * name. A YARA name holds only letters, digits and underscores (and a string identifier's `$`): of the
+ * identifier classes the sanitizer tokenises, only a hash and a case-style ID can sit in one, since
+ * every other class needs a `.`, `:`, `-`, `/` or `@`. Inside a name these two are found between any
+ * other name characters.
+ */
+const NAME_HASH = /(?<![0-9a-f])[0-9a-f]{32,128}(?![0-9a-f])/gi;
+const NAME_CASE_ID = /(?<![A-Za-z0-9])(?:case|analysis|job|run)_[A-Za-z0-9_]+/gi;
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** A hash as registered (lower case) that matches in any letter case. */
+const anyCaseHex = (hash) => hash.replace(/[a-f]/g, (letter) => `[${letter}${letter.toUpperCase()}]`);
 
 export function privateCaptureName(name) {
   return sharedTokenFor("CAPTURE", name);
@@ -155,8 +193,6 @@ function savesText(node) {
     || (node.kind === "withheld" && node.text);
 }
 
-const WHOLE_TOKEN = /^\[[A-Z][A-Z ]* \d+\]$/;
-
 export function sanitizeWorkbenchPayload(payload) {
   const tokenFor = sharedTokenFor;
 
@@ -180,7 +216,7 @@ export function sanitizeWorkbenchPayload(payload) {
     if (typeof value === "string") {
       const inCases = path.includes("cases");
       if (isSecretKey(key) && value) return "[SECRET REDACTED]";
-      if (/^(?:active_)?(?:case|analysis|job|run)_id$/.test(key) || (inCases && key === "id")) return tokenFor("ID", value);
+      if (ID_FIELD.test(key) || (inCases && key === "id")) return tokenFor("ID", value);
       if (path.includes("notes") && key === "content") return NOTE_REDACTED;
       // An analyst's note on an ATT&CK hypothesis, wherever a payload carries one.
       if (path.includes("analyst_note")) return value ? NOTE_REDACTED : value;
@@ -211,14 +247,40 @@ export function sanitizeWorkbenchPayload(payload) {
    */
   const countKey = (node, key) => (node.labels.has(key) || (COUNT_KEY.test(key) && redactString(key) === key) ? key : tokenFor("KEY", key));
 
+  let payloadIds = null;
+  const maskedNames = new Map();
   /**
-   * Text that passed a grammar check (a rule name, a tag) is still text someone else chose: the ordinary
-   * identifier redaction runs on it. It is replaced whole, never in part.
+   * A YARA name with every protected identifier in it replaced by the token that identifier gets in a
+   * field of its own, wherever it sits between other name characters; the rest of the name stays.
+   * Known values come first, longest first: the IDs this payload's ID fields hold, whatever their form,
+   * and every ID and hash this session has already replaced. So a case ID keeps its own token though
+   * more name characters follow it. Then the two patterns find any other hash or case-style ID.
+   */
+  const maskName = (value) => {
+    if (maskedNames.has(value)) return maskedNames.get(value);
+    payloadIds ??= idFieldValues(payload);
+    const lower = value.toLowerCase();
+    const ids = new Set([...payloadIds, ...tokenFor.issued("ID")].filter((id) => id && value.includes(id)));
+    const hashes = tokenFor.issued("HASH").filter((hash) => hash && lower.includes(hash));
+    const known = [...ids, ...hashes].sort((a, b) => b.length - a.length)
+      .map((text) => (ids.has(text) ? escapeRegExp(text) : anyCaseHex(text)));
+    let masked = known.length
+      ? value.replace(new RegExp(known.join("|"), "g"), (match) => (ids.has(match) ? tokenFor("ID", match) : tokenFor("HASH", match)))
+      : value;
+    masked = masked.replace(NAME_HASH, (match) => tokenFor("HASH", match)).replace(NAME_CASE_ID, (match) => tokenFor("ID", match));
+    maskedNames.set(value, masked);
+    return masked;
+  };
+
+  /**
+   * Text that passed a grammar check (a rule name, a tag, a string identifier, a warning code) is still
+   * text someone else chose: each protected identifier in it is replaced in place by its own token. If
+   * the ordinary redaction would still change what is left (no class it knows fits in a name today),
+   * the whole text becomes one token.
    */
   const shapedText = (node, value) => {
-    const redacted = redactString(value);
-    if (redacted === value || WHOLE_TOKEN.test(redacted)) return redacted;
-    return tokenFor(node.label, value);
+    const masked = maskName(value);
+    return redactString(masked) === masked ? masked : tokenFor(node.label, value);
   };
 
   /**

@@ -28,6 +28,22 @@ export function savedRepros() {
 
 /** @typedef {SavedAnalysis & { case_id: string, sample_sha256: string, dns_analysis: any }} SavedRepro */
 
+const YARA_IDS_FIXTURE = join(dirname(FIXTURE), "saved-evidence-yara-ids.json.gz");
+
+/**
+ * The follow-up repro, written by the same pytest: a longer rule name, tag and string identifier that
+ * hold the case ID and the sample hash between other identifier characters, beside an ordinary rule.
+ * @returns {{ whole: SavedRepro, split: SavedRepro }}
+ */
+export function savedYaraIds() {
+  return JSON.parse(gunzipSync(readFileSync(YARA_IDS_FIXTURE)).toString("utf8"));
+}
+
+/** The qualified identifiers in that fixture, with the case ID or hash cut out. */
+export const qualifiedName = (caseId) => `Review_${caseId}_Beacon`;
+export const qualifiedTag = (hash) => `sample_${hash}`;
+export const qualifiedString = (caseId) => `$cfg_${caseId}`;
+
 export const REPRO_META_NUMBERS = ["314159", "628318"];
 export const REPRO_META_TEXT = "Rule author text";
 export const HTTP_ALERT_NAMES = ["ip_literal_host_count", "suspicious_ua_count", "periodic_post_count", "basic_auth_count"];

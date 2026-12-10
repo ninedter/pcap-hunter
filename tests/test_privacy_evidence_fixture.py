@@ -299,6 +299,99 @@ def test_repro_fixture_is_what_the_evidence_store_writes(tmp_path):
     _check_fixture(REPRO_FIXTURE, built)
 
 
+# Follow-up repro: a longer rule name and tag that hold the case ID and the sample hash between other
+# identifier characters, where the ordinary patterns' word boundary does not fall.
+YARA_IDS_FIXTURE = FIXTURE.with_name("saved-evidence-yara-ids.json.gz")
+QUALIFIED_RULE_NAME = f"Review_{REPRO_CASE_ID}_Beacon"
+QUALIFIED_TAG = f"sample_{REPRO_SAMPLE_SHA256}"
+QUALIFIED_STRING = f"$cfg_{REPRO_CASE_ID}"
+
+
+def _saved_yara_ids(tmp_path, name: str, *, oversized: bool) -> dict:
+    strings = [{"offset": 12, "identifier": QUALIFIED_STRING, "data": "6265616b6f6e"}]
+    if oversized:
+        # Matched bytes push the match past the part size, so its name and tags are saved as parts.
+        strings += [{"offset": 100 + index, "identifier": f"$pad{index}", "data": "00" * 30_000} for index in range(3)]
+    yara_results = {
+        "scanned": 1,
+        "matched": 1,
+        "errors": 0,
+        "rule_count": 2,
+        "yara_available": True,
+        "by_severity": {"high": 1},
+        "results": [
+            {
+                "severity": "high",
+                "has_matches": True,
+                "file_hash": REPRO_SAMPLE_SHA256,
+                "matches": [
+                    {
+                        "rule_name": QUALIFIED_RULE_NAME,
+                        "rule_tags": [QUALIFIED_TAG, "local"],
+                        "strings": strings,
+                        "meta": {},
+                    },
+                    {"rule_name": "LocalRule", "rule_tags": ["suspicious"], "strings": strings[:1], "meta": {}},
+                ],
+            }
+        ],
+    }
+    assert all(capture_schema._YARA_MATCH(row) for row in yara_results["results"][0]["matches"])
+    repo = CaseRepository(str(tmp_path / f"yara-ids-{name}.db"))
+    repo.create_case(Case(id=REPRO_CASE_ID, title="Case"))
+    repo.save_analysis(
+        Analysis(
+            id=f"analysis-yara-ids-{name}",
+            case_id=REPRO_CASE_ID,
+            pcap_path="sample.pcap",
+            pcap_hash=REPRO_SAMPLE_SHA256,
+            analyzed_at=datetime(2026, 12, 10, tzinfo=UTC),
+            yara_results=yara_results,
+        )
+    )
+    saved = repo.get_analysis(f"analysis-yara-ids-{name}")
+    assert saved.yara_results == yara_results
+    manifest, _, records = evidence_store.EvidenceStore(repo).prepare(saved)
+    evidence = [
+        EvidenceRecord.model_validate(json.loads(row[-1])).model_dump(mode="json")
+        for row in records
+        if row[2] == "evidence"
+    ]
+    return {
+        "case_id": REPRO_CASE_ID,
+        "sample_sha256": REPRO_SAMPLE_SHA256,
+        "yara_results": saved.yara_results,
+        "evidence": evidence,
+        "warnings": manifest["warnings"],
+    }
+
+
+def test_yara_ids_fixture_is_what_the_evidence_store_writes(tmp_path):
+    built = {
+        "whole": _saved_yara_ids(tmp_path, "whole", oversized=False),
+        "split": _saved_yara_ids(tmp_path, "split", oversized=True),
+    }
+    assert built["whole"]["warnings"] == []
+    whole = {(row["type"], row["value"]): row["context"] for row in built["whole"]["evidence"]}
+    first = whole[("yara", "results")][0]["matches"][0]
+    assert (first["rule_name"], first["rule_tags"][0], first["strings"][0]["identifier"]) == (
+        QUALIFIED_RULE_NAME,
+        QUALIFIED_TAG,
+        QUALIFIED_STRING,
+    )
+
+    assert "detector_evidence_chunked_with_locators" in built["split"]["warnings"]
+    parts = {
+        row["context"]["locator"]: row["context"]["data"]
+        for row in built["split"]["evidence"]
+        if row["type"] == "yara" and isinstance(row["context"], dict) and isinstance(row["context"].get("locator"), str)
+    }
+    # The rule name and tags are parts of their own.
+    assert parts["/0/matches/0/rule_name"] == QUALIFIED_RULE_NAME
+    assert parts["/0/matches/0/rule_tags"] == [QUALIFIED_TAG, "local"]
+    _check_fixture(YARA_IDS_FIXTURE, built)
+
+
 def build(tmp_path) -> dict:
     return {
         "whole": _saved(tmp_path, "whole", oversized=False),

@@ -4,7 +4,7 @@ import test, { beforeEach } from "node:test";
 import { NARRATIVE_REDACTED, isPrivacyMode, resetPrivacyRegistry, sanitizeWorkbenchPayload } from "../src/privacy.js";
 import {
   CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, isPart,
-  numberDifferences, reassemble, savedEvidence, savedRepros, total,
+  numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence, savedRepros, savedYaraIds, total,
 } from "./helpers/saved-evidence.mjs";
 
 beforeEach(() => resetPrivacyRegistry());
@@ -632,4 +632,64 @@ test("the fixed labels of the privacy schema are untouched by identifier redacti
   assert.ok(FIXED_LABELS.includes("job_deadline") && FIXED_LABELS.includes("basic_auth_count") && FIXED_LABELS.includes("confirmed"));
   const shown = sanitizeWorkbenchPayload({ notes_for_test: FIXED_LABELS.filter((label) => !/^(?:case|analysis|job|run)[-_]/.test(label)) }).notes_for_test;
   assert.deepEqual(shown, FIXED_LABELS.filter((label) => !/^(?:case|analysis|job|run)[-_]/.test(label)));
+});
+
+// Follow-up: a protected identifier inside a longer YARA name, where the ordinary patterns' word
+// boundary does not fall (an underscore is a word character).
+
+test("privacy sanitizer masks a case ID and a file hash inside a longer rule name, tag and string identifier with their fields' tokens", () => {
+  for (const [label, form] of Object.entries(savedYaraIds())) {
+    resetPrivacyRegistry();
+    const result = sanitizeWorkbenchPayload({ active_case_id: form.case_id, dashboard: { yara_results: form.yara_results }, items: form.evidence });
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes(form.case_id), false, `${label} shows the case ID`);
+    assert.equal(serialized.includes(form.sample_sha256), false, `${label} shows the sample hash`);
+    const caseToken = result.active_case_id;
+    const [row] = result.dashboard.yara_results.results;
+    assert.match(caseToken, /^\[ID \d{2}\]$/);
+    assert.match(row.file_hash, /^\[HASH \d{2}\]$/);
+    // Only the identifier is replaced, by the token its own field gets; the rest of the name stays.
+    const [named, plain] = row.matches;
+    assert.equal(named.rule_name, qualifiedName(caseToken));
+    assert.deepEqual(named.rule_tags, [qualifiedTag(row.file_hash), "local"]);
+    assert.equal(named.strings[0].identifier, qualifiedString(caseToken));
+    assert.deepEqual([plain.rule_name, plain.rule_tags], ["LocalRule", ["suspicious"]]);
+    // The evidence records, whole or in parts, show the same.
+    const [saved] = reassemble(result.items)["yara/results"];
+    assert.equal(saved.file_hash, row.file_hash);
+    assert.deepEqual(saved.matches.map((match) => [match.rule_name, match.rule_tags, match.strings[0].identifier]), row.matches.map((match) => [match.rule_name, match.rule_tags, match.strings[0].identifier]));
+  }
+});
+
+test("privacy sanitizer finds a protected identifier anywhere inside a YARA name, wherever its own field sits in the payload", () => {
+  // The form the case store gives a case ID, which no pattern recognises, listed after the rules.
+  const caseId = "3f2a9c1b";
+  const md5 = "e7d705a3286e19ea42f587b344ee6865";
+  const match = (rule_name, rule_tags, identifier) => ({ rule_name, rule_tags, strings: [{ offset: 1, identifier, data: "00" }], meta: {} });
+  const result = sanitizeWorkbenchPayload({
+    dashboard: { yara_results: { warnings: [`late_${caseId}_x`], results: [{ file_hash: md5, matches: [
+      match(`x${caseId}y`, [`Q${md5}`, `t_${md5}_u`, `_${caseId}`], `$a_${caseId}`),
+      match("Review_case_other9_Beacon", ["run_20261210_b", `run_${caseId}`], "$cfg"),
+      match("Showcase_Rerun_Jobs", ["Local_Beacon_Config", "suspicious"], "$cfg"),
+    ] }] } },
+    cases: [{ id: caseId, title: "Case" }],
+  });
+  const serialized = JSON.stringify(result);
+  for (const secret of [caseId, md5, "case_other9"]) assert.equal(serialized.includes(secret), false, secret);
+  const caseToken = result.cases[0].id;
+  const { warnings, results: [row] } = result.dashboard.yara_results;
+  assert.match(caseToken, /^\[ID \d{2}\]$/);
+  assert.deepEqual(warnings, [`late_${caseToken}_x`]);
+  const [glued, unknown, ordinary] = row.matches;
+  assert.equal(glued.rule_name, `x${caseToken}y`);
+  assert.deepEqual(glued.rule_tags, [`Q${row.file_hash}`, `t_${row.file_hash}_u`, `_${caseToken}`]);
+  assert.equal(glued.strings[0].identifier, `$a_${caseToken}`);
+  // A case ID the payload does not hold is found by its pattern, to the end of the name.
+  assert.match(unknown.rule_name, /^Review_\[ID \d{2}\]$/);
+  assert.notEqual(unknown.rule_name, `Review_${caseToken}`);
+  assert.match(unknown.rule_tags[0], /^\[ID \d{2}\]$/);
+  // A known ID keeps its own token, though the pattern would have taken the whole tag.
+  assert.equal(unknown.rule_tags[1], `run_${caseToken}`);
+  // Words that only contain "case", "run" or "job" are not identifiers.
+  assert.deepEqual([ordinary.rule_name, ordinary.rule_tags, ordinary.strings[0].identifier], ["Showcase_Rerun_Jobs", ["Local_Beacon_Config", "suspicious"], "$cfg"]);
 });

@@ -159,7 +159,7 @@ token 會維持不變，直到您修改變數並重建容器。兩種模式下�
 
 ![Analyze 的 Upload & configure 子頁面：一個已遮蔽、準備上傳的擷取檔，Run setup 設為 Offline 政策、Balanced 設定檔且不產生 AI 報告](../images/workbench-v3/01-analyze-upload.png)
 
-![Analyze 的 Run queue 子頁面：一次已完成、進度 100% 的單一擷取檔分析，每個階段都已打勾](../images/workbench-v3/02-analyze-run-queue.png)
+![Analyze 的 Run queue 子頁面：一次已完成、進度 100% 的單一擷取檔分析，已完成階段已打勾，略過的階段則顯示為略過並註明原因](../images/workbench-v3/02-analyze-run-queue.png)
 
 ### Dashboard — 地理概覽
 
@@ -188,16 +188,16 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
   逐層展開，展開順序可調整。每個擷取檔上限為 64 MiB 與 100,000 個封包。隱私檢視會
   隱藏此頁面的行程身分。
 - **Packet sizes** 與 **Inter-arrival times** 是每個封包位元組數與封包間隔秒數的分布。
-- **Traffic heatmap** 顯示從擷取開始到結束的取樣封包活動。
+- **Traffic heatmap** 顯示取樣封包的活動分布，每列與每格皆標示取樣封包涵蓋的時間範圍；若該範圍短於整份擷取檔，圖表下方會加上說明，而未保存時間範圍的舊版分析則顯示中性的區間標籤。
 - **Attack timeline** 依擷取分鐘與嚴重程度排列分析觀察結果。時間軸為空，不代表什麼事都沒發生。
 
 ![Visualizations 的 Sankey flow 子頁面：已遮蔽的用戶端節點經由 DNS 與 TCP 服務流向已遮蔽的目的地](../images/workbench-v3/04-visualizations-sankey-flow.png)
 
 ![Visualizations 的 Network graph 子頁面：12 台已遮蔽的主機以節點呈現，節點大小代表連線數，本機主機為紅色](../images/workbench-v3/05-visualizations-network-graph.png)
 
-![Visualizations 的 Traffic heatmap 子頁面：從擷取開始到結束的取樣封包活動方格圖](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
+![Visualizations 的 Traffic heatmap 子頁面：取樣封包活動方格圖，每列與每格標示取樣封包涵蓋的時間範圍](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
-![Visualizations 的 Attack timeline 子頁面：依擷取分鐘標示的一筆高嚴重程度觀察結果](../images/workbench-v3/07-visualizations-attack-timeline.png)
+![Visualizations 的 Attack timeline 子頁面：依對應發現判定的一筆中嚴重程度觀察結果，繪製在配合擷取時長縮放的時間軸上](../images/workbench-v3/07-visualizations-attack-timeline.png)
 
 ### Findings — 結論與後續行動
 
@@ -268,9 +268,11 @@ Full report 與 **Download PDF** 使用工作台中選取的分析：預設為�
 `analysis_id` 指定時則使用該分析。
 
 <!-- ![Reports 的 AI threat report 子頁面](../images/workbench-v3/14-reports-ai-report.png) -->
-<!-- SCREENSHOT: capture 14-reports-ai-report.png per README-screenshot-plan.md -->
+<!-- SCREENSHOT: 依下方「重新產生文件截圖」步驟擷取 14-reports-ai-report.png（需有含 AI 威脅報告的分析） -->
 
-![Reports 的 Exports 子頁面：PDF 報告、Markdown 報告、JSON 證據與 CSV IOC 清冊的下載卡片](../images/workbench-v3/15-reports-exports.png)
+![Reports 的 Exports 子頁面：PDF 報告、Markdown 報告、JSON 證據與 CSV IOC 清冊的下載卡片；在隱私檢視中，PDF 與 Markdown 卡片會說明內容已隱藏並停用下載，JSON 與 CSV 則維持可用](../images/workbench-v3/15-reports-exports.png)
+
+*在隱私檢視中，PDF 卡片會說明 PDF 已隱藏，Markdown 卡片會說明文字報告已隱藏並停用下載；JSON 證據與 CSV IOC 下載則維持可用。*
 
 ### Cases — 調查案件
 
@@ -478,9 +480,12 @@ ATT&CK 處置狀態若不是 `unreviewed`、`confirmed` 或 `dismissed`，會變
 項目數：分析流程自行寫入的名稱（警示與嚴重程度名稱）會原樣保留，兩個不同的名稱不會
 共用同一個標籤。分析在專屬欄位中保存的案件 ID 或檔案雜湊（MD5、SHA-1 或 SHA-256），
 出現在其他任何地方時都會換成同一個標籤：規則名稱或標籤、發現項目的標題、通知訊息、
-指標的說明文字或 DNS 名稱皆然，不分大小寫，也不論前後緊接的是底線、字母或其他字元。
-只有 ID 或雜湊本身會被取代，其餘文字保留；計數名稱若含有 ID 或雜湊，則整個換成一個
-標籤。這些識別碼只取自應用程式自己的 ID 與雜湊欄位，不會從自由文字或規則中繼資料取得。
+指標的說明文字或 DNS 名稱皆然，不分大小寫，也不論前後緊接的是底線、字母或其他字元，
+但有幾項已知限制：雜湊只比對完整的十六進位字面值（Base64 編碼、以空白分隔或部分
+截斷的雜湊仍會保持可見），而少於四個字元的短 ID 只在前後沒有緊接字母或數字時才會
+取代（因此夾在英數字詞彙內的短 ID 會保持可見）。只有 ID 或雜湊本身會被取代，其餘
+文字保留；計數名稱若含有 ID 或雜湊，則整個換成一個標籤。這些識別碼只取自應用程式
+自己的 ID 與雜湊欄位，不會從自由文字或規則中繼資料取得。
 隱私檢視是供截圖與設計交付使用的顯示模式，不會修改已儲存的資料；在此模式下編輯設定也
 不會把替代標籤存成設定值。
 
@@ -501,9 +506,10 @@ ATT&CK 處置狀態若不是 `unreviewed`、`confirmed` 或 `dismissed`，會變
    `pcap-hunter-config-keys` 兩個 volume 一起備份。完整順序請見
    [備份與還原](#備份與還原)。
 2. **資料庫遷移會自動進行，且無法回復。** 新服務啟動時會直接升級案件資料庫。此版本
-   會升到結構版本 8，新增一個暫存隔離匯出結果的資料表。只認得較舊結構版本的程式會
-   拒絕開啟較新的資料庫（`UnsupportedSchemaVersion`）。若要退回舊版，請還原升級前的
-   備份。
+   會升到結構版本 9，在先前結構變更（包括暫存隔離匯出結果的資料表）之上，新增記錄
+   每次嘗試各階段結果的 `jobs.stage_outcomes` 欄位。只認得較舊結構版本（包含結構
+   版本 8）的程式會拒絕開啟較新的資料庫（`UnsupportedSchemaVersion`），因此僅退回
+   舊映像檔時需要還原升級前的備份。
 3. **同一時間只執行一個版本的中介服務。** 先停止舊的 `pcap-hunter-jobs` 與
    `pcap-hunter-api`，再啟動新的服務；`docker compose up -d` 重建容器時就會這麼做。
    UI、API 與工作服務共用案件資料庫與工作協定，請從同一次建置部署。
@@ -941,18 +947,23 @@ SBOM 與元件清單。Wolfi 是滾動更新的發行版，每次發佈前都要
 
 ### 重新產生文件截圖
 
-導覽圖片取自 Docker 中執行的工作台，並使用隱私檢視。獨立的資料目錄與 Compose 專案可避免
-本機案件、已儲存設定、金鑰與快取出現在畫面中。文件用的服務同樣使用 8501 連接埠，請先停止
-正在執行的服務。
+導覽圖片取自 Docker 中執行的工作台（使用隱私檢視），分析的是合成擷取檔
+[`tests/fixtures/docs_tour.pcap`](../../tests/fixtures/docs_tour.pcap)
+（由 [`tests/fixtures/_make_docs_tour.py`](../../tests/fixtures/_make_docs_tour.py)
+產生）。由於 `docs_tour.pcap` 使用真實的公開 DNS 解析器位址，讓世界地圖有目的地可繪製，
+因此只能在預設的 **Offline** 對外連線政策下分析。獨立的資料目錄與 Compose 專案可
+避免本機案件、已儲存設定、金鑰與快取出現在畫面中。文件用的服務同樣使用 8501 連接埠，
+請先停止正在執行的服務。
 
 ```bash
 DOCS_DATA="$(mktemp -d)"
-cp tests/fixtures/e2e_small.pcap "$DOCS_DATA/e2e_small.pcap"
+cp tests/fixtures/docs_tour.pcap "$DOCS_DATA/docs_tour.pcap"
 # 僅限 Linux：授予容器 uid 1000 存取此私人目錄的權限。
 #   sudo chown -R 1000:1000 "$DOCS_DATA"
 export COMPOSE_PROJECT_NAME=pcap-hunter-docs   # 全新的設定與金鑰 volume
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
-# 以 1440 × 1000 的瀏覽器視窗開啟每個導覽頁面並加上 ?privacy=1 後截圖。
+# 請在預設的 Offline 對外連線政策下分析 docs_tour.pcap，再以 1440 × 1000 的瀏覽器視窗
+# 開啟每個導覽頁面並加上 ?privacy=1 後截圖。
 DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v   # 只移除文件專案的 volume
 ```
 

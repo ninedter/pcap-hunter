@@ -17,7 +17,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 - **資料目錄：** 主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。在 Linux 主機上，請確認實際綁定掛載目錄對容器內的 `uid 1000` 具備寫入權限（若您的主機 UID 不是 1000，請以提權方式變更擁有者，例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`，或授予 `uid 1000` 等效寫入權限）。
 - **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
-- 案件資料庫會從 v7 升級至 v8。舊版程式無法開啟 v8，升級前請備份 v7 資料庫，供回復舊版時使用。資料庫與預寫日誌（WAL）可能寫入最多四個暫存的佐證封包 ZIP，每個上限為 33 MiB。即使下載已到期，備份仍可能保留這些封包內容，請比照擷取檔保護備份。
+- **資料庫結構升級：** 案件資料庫會自動升級至結構版本 9，在先前遷移（包括結構版本 8 新增的暫存隔離匯出結果資料表）之上，新增記錄每次嘗試各階段結果的 `jobs.stage_outcomes` 欄位。較舊版本的程式（包含結構版本 8）無法開啟 v9 資料庫（`UnsupportedSchemaVersion`），因此僅退回舊映像檔時需要還原升級前的備份。資料庫與預寫日誌（WAL）可能寫入最多四個暫存的佐證封包 ZIP，每個上限為 33 MiB。即使下載已到期，備份仍可能保留這些封包內容，請比照擷取檔保護備份。
 - **Docker 存取權限：** Compose 需要 `DOCKER_GID`（Docker socket 的群組 ID）。`make docker-up` 會自動設定；直接執行 `docker compose` 前請自行設定。工作服務使用 socket 建立暫用的解析容器，並為每個執行中的擷取分析暫存一份快照。[工作服務設定](README.md#執行工作服務)
 - **停止服務：** `make docker-down`。
 
@@ -214,7 +214,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 **Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。若模型回傳通過驗證的引用式報告，可依引用項目查對已儲存的證據。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。由於文字可能以標籤替換無法辨識的方式描述地點或人物，隱私檢視會隱藏文字報告與各項主張的內容，僅保留主張的驗證結果、證據涵蓋範圍及對外連線資訊。
 
 - **Download PDF：** 會以**工作台中選取的分析**（即 Full report 顯示的分析）產生或取得快取的 PDF。整合 API 的 `GET /api/v1/cases/{case_id}/report.pdf` 預設使用該案件最新的一筆分析，請求帶有 `analysis_id` 時則使用指定的分析。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。PDF 產生器會直接嵌入 SVG 圖表。若有圖表轉換成 SVG 時失敗，**視覺化總覽（Visual Overview）** 會顯示省略的圖表數量，報告的其他內容仍可產生。
-- **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。在隱私檢視中無法下載 Markdown 與 PDF 報告；Dashboard 的 **Export dashboard** 則會以 `[NARRATIVE REDACTED]` 取代文字報告、AI 摘要與每一項主張的內容。隱私檢視下的下載檔也會以 `[NOTE REDACTED]` 取代 ATT&CK 分析人員註記，並以 `[RULE METADATA REDACTED]` 取代 YARA 比對結果的規則中繼資料（含自訂欄位）；規則名稱、標籤與比對數量則保留。已保存的 ATT&CK 處置狀態若不是工作台提供的三種之一，會寫成 `[DISPOSITION REDACTED]`。分段保存的大型證據紀錄與完整紀錄的處理方式相同，分段的定位字串也不會出現規則作者自訂的中繼資料鍵名。
+- **Reports → Exports：** 提供 PDF 報告（含儀表板）、Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）等下載卡片。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。在隱私檢視中無法下載 Markdown 與 PDF 報告；Dashboard 的 **Export dashboard** 則會以 `[NARRATIVE REDACTED]` 取代文字報告、AI 摘要與每一項主張的內容。隱私檢視下的下載檔也會以 `[NOTE REDACTED]` 取代 ATT&CK 分析人員註記，並以 `[RULE METADATA REDACTED]` 取代 YARA 比對結果的規則中繼資料（含自訂欄位）；規則名稱、標籤與比對數量則保留。已保存的 ATT&CK 處置狀態若不是工作台提供的三種之一，會寫成 `[DISPOSITION REDACTED]`。分段保存的大型證據紀錄與完整紀錄的處理方式相同，分段的定位字串也不會出現規則作者自訂的中繼資料鍵名。
 - **MITRE 與整合 API 匯出：** **Investigate → MITRE ATT&CK → Exports** 提供 ATT&CK Navigator 圖層與技術證據 JSON。獨立的[整合 API](../API.md#ioc-feed) 另提供 JSON、CSV 與 STIX 格式的 IOC feed（包含檔案雜湊）。
 
 ## 設定選用服務

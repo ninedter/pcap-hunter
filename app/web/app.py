@@ -40,7 +40,7 @@ from app.api.queue import (
     resolve_llm_api_key,
     url_origin,
 )
-from app.api.routers.cases import build_case_report_html, build_case_report_response
+from app.api.routers.cases import build_case_report_html, build_case_report_response, case_payload
 from app.api.routers.findings import SuppressionRequest, create_suppression, finding_payload
 from app.api.upload_stream import stream_capture_multipart
 from app.contracts.blobs import JsonValue as StoredJsonValue
@@ -602,7 +602,7 @@ def create_app() -> FastAPI:
         case = get_repo().get_case(case_id)
         if case is None:
             raise HTTPException(status_code=404, detail="case_not_found")
-        return case.to_dict()
+        return case_payload(case)
 
     @app.get(
         "/api/ui/analyses/{analysis_id}/findings",

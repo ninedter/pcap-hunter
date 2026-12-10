@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from app.agents.spool import quarantine_inputs, retire_case_inputs
+from app.analysis.narrator import displayed_attack_timeline
 from app.api.deps import get_repo, require_full_scope
 from app.database.case_store import CaseHasRunningJob
 from app.services.paths import DataPaths
@@ -31,12 +32,24 @@ def _reports_dir() -> pathlib.Path:
     return DataPaths.resolve().reports
 
 
+def case_payload(case) -> dict:
+    """A case as the case APIs show it: each analysis's attack timeline as displayed.
+
+    Events show their finding's severity (``displayed_attack_timeline``); the stored
+    timeline is not changed.
+    """
+    payload = case.to_dict()
+    for analysis, shown in zip(case.analyses, payload["analyses"], strict=True):
+        shown["attack_timeline"] = displayed_attack_timeline(analysis)
+    return payload
+
+
 @router.get("/{case_id}")
 def get_case(case_id: str, _scope=Depends(require_full_scope), repo=Depends(get_repo)):
     case = repo.get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail="case_not_found")
-    return JSONResponse(content=case.to_dict())
+    return JSONResponse(content=case_payload(case))
 
 
 @router.get("/{case_id}/report.pdf")
@@ -85,7 +98,8 @@ def _findings_cache_key(analysis) -> str | None:
         "findings": [finding.to_dict() for finding in analysis.findings],
         "beacons": beacons,
         "correlations": analysis.correlations,
-        "attack_timeline": analysis.attack_timeline,
+        # As the report draws it, so a PDF cached with other severities is rendered again.
+        "attack_timeline": displayed_attack_timeline(analysis),
         "geo_ips": public_ips,
         "llm_report": cited_report,
     }
@@ -138,7 +152,7 @@ def _report_inputs(case_id: str, latest) -> dict:
         "beacon_df": beacon_df,
         "correlations": latest.correlations or None,
         "geoip_data": geoip_data or None,
-        "attack_timeline": latest.attack_timeline or None,
+        "attack_timeline": displayed_attack_timeline(latest) or None,
     }
 
 

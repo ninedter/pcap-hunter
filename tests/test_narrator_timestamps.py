@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 from app.analysis.narrator import (
     NO_OBSERVED_TIME,
@@ -16,6 +16,7 @@ from app.ui.charts import plot_attack_timeline
 
 T0 = 1568538830.5  # 2019-09-15T09:13:50.5Z
 T0_UTC = datetime(2019, 9, 15, 9, 13, 50, 500000, tzinfo=UTC)
+PLUS_ONE = timezone(timedelta(hours=1))
 
 
 def _flow(start: float, sport: int, dst: str = "93.184.216.34") -> dict:
@@ -123,6 +124,13 @@ class TestParseObservedTime:
         assert parse_observed_time("-62135596800") == datetime(1, 1, 1, tzinfo=UTC)
         for outside in ("253402300800", "253402300800.000000", "-62135596800.000001", "1e400"):
             assert parse_observed_time(outside) is None, outside
+
+    def test_iso_times_whose_utc_instant_leaves_the_calendar_are_not_times(self):
+        # Valid ISO text on the first and last calendar day, but the offset moves UTC to year 0 or 10000.
+        for outside in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", datetime(1, 1, 1, tzinfo=PLUS_ONE)):
+            assert parse_observed_time(outside) is None, outside
+        assert parse_observed_time("0001-01-01T00:00:00-01:00") == datetime(1, 1, 1, 1, tzinfo=UTC)
+        assert parse_observed_time("9999-12-31T23:59:59+01:00") == datetime(9999, 12, 31, 22, 59, 59, tzinfo=UTC)
 
     def test_yara_times_accepted_by_transfer_are_dated_on_the_timeline(self):
         from app.services.capture_schema import _tshark_epoch

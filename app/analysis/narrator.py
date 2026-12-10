@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -64,11 +65,12 @@ def parse_observed_time(value: Any) -> datetime | None:
         value: Epoch seconds (number or numeric string), ISO-8601 string, or datetime.
 
     Returns:
-        Aware UTC datetime, or None when the value is empty, unparseable or outside
-        years 1 to 9999. Times before 1970 and epoch zero are observations, as transfer
-        validation accepts them: producers leave a missing time unset. Numeric text is
-        read exactly, including a sign and an exponent. Naive datetimes and offset-less
-        ISO strings are taken to be UTC (capture timestamps are epoch-based).
+        Aware UTC datetime, or None when the value is empty, unparseable or its UTC
+        instant is outside years 1 to 9999. Times before 1970 and epoch zero are
+        observations, as transfer validation accepts them: producers leave a missing time
+        unset. Numeric text is read exactly, including a sign and an exponent. Naive
+        datetimes and offset-less ISO strings are taken to be UTC (capture timestamps are
+        epoch-based).
     """
     if value is None or isinstance(value, bool) or value == "":
         return None
@@ -81,7 +83,13 @@ def parse_observed_time(value: Any) -> datetime | None:
             return None
     else:
         return epoch_datetime(value)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        # A valid time on the first or last calendar day whose offset takes UTC to year 0 or 10000.
+        return None
 
 
 # Prompt template for attack narrative
@@ -256,8 +264,10 @@ def _event_time_identity(event: Mapping[str, Any]) -> str | None:
     """When a saved event was observed, as a comparable instant; None when no time was observed.
 
     The instant is compared, not the text, so the same time written another way still
-    matches. Text that does not parse as a time is kept as is, so it matches no rebuilt
-    event (those always write a parseable time or none).
+    matches. A value that cannot be converted to a UTC instant (text that does not parse,
+    or a time on the first or last calendar day whose offset leaves the calendar in UTC)
+    is kept as is, so it matches no rebuilt event (those always write a UTC time or none)
+    and the event keeps its saved severity.
     """
     raw = event.get("timestamp")
     if event.get("time_observed") is False or raw in (None, NO_OBSERVED_TIME):
@@ -293,16 +303,21 @@ def reconcile_timeline_severities(
     """Saved timeline events with the severity of their matching saved findings.
 
     Analyses finalized before timeline events took their finding's severity keep the
-    narrator's own severity in storage. Every reader gets the saved timeline through
-    this function: it rebuilds the events from the saved stage outputs and findings.
-    A saved event takes a finding severity when every rebuilt event it matches (same
-    type, description, endpoints, IOCs and observed instant; see ``_event_identity``)
-    got that one severity from its findings. An event that matches none, or matches
-    rebuilt events that disagree or have no finding, keeps its saved severity rather
-    than a guess: a saved time that differs from the rebuilt one is no match, and a
-    saved event without an observed time matches only rebuilt events without one.
-    This is a read-only projection: the input list and stored rows are not modified,
-    and saving a loaded analysis writes back the stored timeline (``CaseRepository``).
+    narrator's own severity in storage. The paths that show or render a saved timeline
+    get it through ``displayed_attack_timeline``, which calls this function: it rebuilds
+    the events from the saved stage outputs and findings, and groups saved and rebuilt
+    events that observed the same thing (type, description, endpoints, IOCs and observed
+    instant; see ``_event_identity``). A group of saved events is regraded only when its
+    rebuilt events explain every one of them one to one (as many rebuilt events as saved
+    ones) and all got the same severity from their findings. Otherwise every saved event
+    in the group keeps its saved severity rather than a guess: a rebuilt event could
+    stand for any saved event of its group, so a group whose stage rows are not all
+    retained, or whose rows disagree, cannot say which event is which. A saved time that
+    differs from the rebuilt one is no match, and a saved event without an observed time
+    matches only rebuilt events without one.
+
+    This is a display projection only: the input list, its events and the stored row are
+    not modified, and nothing that saves an analysis sees its values.
     """
     if not timeline or not findings:
         return timeline
@@ -317,16 +332,24 @@ def reconcile_timeline_severities(
     except Exception:
         logger.exception("Could not match saved timeline events to their findings")
         return timeline
-    severities: dict[str, set[str | None]] = {}
-    for event in rebuilt:
-        severities.setdefault(_event_identity(event.to_dict()), set()).add(event.finding_severity)
+    rebuilt_groups: dict[str, list[str | None]] = {}
+    for rebuilt_event in rebuilt:
+        rebuilt_groups.setdefault(_event_identity(rebuilt_event.to_dict()), []).append(rebuilt_event.finding_severity)
+    identities = [_event_identity(event) if isinstance(event, dict) else None for event in timeline]
+    saved_counts = Counter(identity for identity in identities if identity is not None)
+
+    def group_severity(identity: str) -> str | None:
+        """The one finding severity for every saved event of this group, or None to keep them as saved."""
+        matched = rebuilt_groups.get(identity, [])
+        if len(matched) != saved_counts[identity] or len(set(matched)) != 1:
+            return None
+        return matched[0]
 
     reconciled: list[dict] = []
     changed = False
-    for event in timeline:
-        if isinstance(event, dict):
-            matched = severities.get(_event_identity(event), set())
-            severity = next(iter(matched)) if len(matched) == 1 else None
+    for event, identity in zip(timeline, identities, strict=True):
+        if identity is not None:
+            severity = group_severity(identity)
             if severity is not None and severity != event.get("severity"):
                 event = {**event, "severity": severity}
                 changed = True
@@ -335,6 +358,31 @@ def reconcile_timeline_severities(
         # Keep the saved order (most severe first); events of equal severity keep their order.
         reconciled.sort(key=lambda e: SEVERITY_ORDER.get(str(e.get("severity")), 5) if isinstance(e, dict) else 5)
     return reconciled
+
+
+def displayed_attack_timeline(analysis: Any) -> list[dict] | None:
+    """A saved ``Analysis``'s attack timeline as the paths that show or render it display it.
+
+    Each event shows its matching saved finding's severity (``reconcile_timeline_severities``),
+    so a timeline saved before events took their finding's severity agrees with Findings.
+    Only display paths call this: the web Attack timeline, the case APIs, the PDF/HTML
+    report's chart input and cache key, and the legacy Streamlit restore. The repository
+    returns the stored timeline untouched, so nothing that saves an analysis, or rebuilds
+    one from storage, ever sees these values.
+
+    Returns:
+        The displayed events, ``[]`` for an empty saved timeline, or None when the
+        analysis has no saved timeline.
+    """
+    session_artifacts = analysis.session_artifacts or {}
+    return reconcile_timeline_severities(
+        analysis.attack_timeline,
+        analysis.findings,
+        beacon_records=session_artifacts.get("beacon_records") or (analysis.features or {}).get("beacon_records"),
+        dns_analysis=analysis.dns_analysis,
+        tls_analysis=analysis.tls_analysis,
+        yara_results=analysis.yara_results,
+    )
 
 
 class AttackNarrator:

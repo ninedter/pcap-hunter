@@ -19,6 +19,7 @@ from time import monotonic
 from typing import Any
 
 from app import __version__
+from app.analysis.narrator import displayed_attack_timeline
 from app.contracts.bootstrap import as_number as _as_number
 from app.contracts.bootstrap import read_packet_sample_charts
 from app.contracts.bootstrap import sample_sequence as _sample_sequence
@@ -978,7 +979,9 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "heatmap": charts["heatmap"],
         "sankey": _sankey(flows),
         "network": _network(flows),
-        "attack_timeline": _attack_timeline_chart_rows(analysis.attack_timeline or [], capture_summary["first_seen"]),
+        "attack_timeline": _attack_timeline_chart_rows(
+            displayed_attack_timeline(analysis) or [], capture_summary["first_seen"]
+        ),
         "report": analysis.report or "",
         "llm_report": artifacts.get("llm_report"),
         "egress": (analysis.capture_metrics or {}).get("egress")

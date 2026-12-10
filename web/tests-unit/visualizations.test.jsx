@@ -242,6 +242,17 @@ describe("attack timeline time axis", () => {
     expect(xTicks).toEqual(["0 h", "1 h", "2 h", "3 h", "4 h", "5 h"]);
   });
 
+  it.each([
+    [48, ["0 days", "0.5 days", "1 day", "1.5 days", "2 days"]],
+    [120, ["0 days", "1 day", "2 days", "3 days", "4 days", "5 days"]],
+  ])("renders singular and plural day ticks for a %i-hour capture", async (hours, expected) => {
+    const { xTicks, region } = renderTimeline([event(24 * 60, 2)], { duration_seconds: hours * 3600 });
+    expect(xTicks).toEqual(expected);
+    await userEvent.setup().hover(region.querySelector(".recharts-scatter-symbol"));
+    const tooltipTime = await within(region).findByText("Time from capture start");
+    expect(tooltipTime.closest("li")).toHaveTextContent(/^Time from capture start\s*:\s*1 day$/);
+  });
+
   it("keeps the empty state when the capture window is known but nothing was observed", () => {
     renderPage("attack-timeline", workbenchWith({ ...chartData, attack_timeline: [], capture_summary: shortCapture }));
     const region = screen.getByRole("region", { name: "Attack timeline" });

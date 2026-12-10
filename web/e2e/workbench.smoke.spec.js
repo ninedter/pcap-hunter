@@ -648,6 +648,9 @@ test.describe("workbench smokes", () => {
     await page.getByRole("button", { name: "Export dashboard" }).click();
     const exported = await (await download).path();
     const text = fs.readFileSync(exported, "utf8");
+    for (const coordinate of GEO_COORDINATES) {
+      expect(text, `Dashboard JSON contains ${coordinate}`).not.toContain(String(coordinate));
+    }
     const { dashboard } = JSON.parse(text);
     expect(dashboard.home).toMatchObject({ lat: 0, lon: 0 });
     expect(dashboard.map_flows.map((flow) => flow.coordinates)).toEqual(GEO_DESTINATIONS.map(() => [0, 0]));
@@ -1857,9 +1860,9 @@ const GEO_DESTINATIONS = [
   ["198.51.100.40", "Sydney", "Australia", "Oceania", [151.2093, -33.8688], 16],
   ["192.0.2.80", "Unknown", "Unknown", "Unknown", [12.4964, 41.9028], 5],
 ];
-/** Every printed form of a true coordinate in the fixture: as sent, and rounded to two places. */
-const GEO_TRUE_VALUES = [GEO_HOME.lat, GEO_HOME.lon, ...GEO_DESTINATIONS.flatMap((row) => row[4])]
-  .flatMap((value) => [String(value), value.toFixed(2)]);
+const GEO_COORDINATES = [GEO_HOME.lat, GEO_HOME.lon, ...GEO_DESTINATIONS.flatMap((row) => row[4])];
+// Rounded coordinates are also suspicious in request headers, but can match ordinary durations in the export.
+const GEO_TRUE_VALUES = GEO_COORDINATES.flatMap((value) => [String(value), value.toFixed(2)]);
 // The map pages send no decimal numbers at all, so any one with two or more places is suspect.
 const COORDINATE_LIKE = /[-+]?\d{1,3}\.\d{2,}/;
 const TILE_LIKE = /\/\d+\/\d+\/\d+(?:@\dx)?(?:\.\w+)?(?:$|\?)|[?&](?:z|x|y|zoom|bbox|lat|lon|lng|center|ll)=|(?:^|[/.])tiles?(?:[/.]|$)/i;

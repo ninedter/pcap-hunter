@@ -328,9 +328,12 @@ class UiJob(UiModel):
         description=(
             "Stage keys the run recorded. A `<key>_skipped` entry means the stage did not run. "
             "A finished job has its result's list, the same as the dashboard's `stages`. "
-            "A running, failed or cancelled job has the outcomes its current attempt recorded as it completed "
-            "each stage, written with the stage's completion; claiming or reclaiming the job empties that "
-            "record, so an expired attempt's outcomes never carry over. Null until the attempt records a stage, "
+            "A running, failed or cancelled job has the outcomes its current attempt recorded. "
+            "YARA, OSINT and the AI report write each outcome with that stage's completion. "
+            "The seven pipeline stages get theirs together when the pipeline returns, so while they "
+            "run, and if the job fails before that write, a poll can see them counted complete with "
+            "no outcome recorded yet. Claiming or reclaiming the job empties the record, so an "
+            "expired attempt's outcomes never carry over. Null until the attempt records an outcome, "
             "while queued, or when nothing readable records them."
         ),
     )

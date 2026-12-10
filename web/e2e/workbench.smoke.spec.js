@@ -848,6 +848,59 @@ test.describe("workbench smokes", () => {
     }
   });
 
+  test("replay timeline dots and their glow stay clear of the lane titles at desktop and 390 px", async ({ page }) => {
+    const failures = [];
+    try {
+      for (const [width, viewport] of [["desktop 1440", DESKTOP], ["phone 390", PHONE]]) {
+        await page.setViewportSize(viewport);
+        await page.goto(`/investigate/traffic?analysis_id=${encodeURIComponent(uploadedAnalysisId)}`);
+        await expect(page.getByRole("heading", { name: "Communication replay", exact: true })).toBeVisible();
+        await expect(page.locator(".traffic-replay__event").first()).toBeVisible();
+        const lanes = await page.locator(".traffic-replay__lane").evaluateAll((elements) => elements.map((lane) => {
+          const title = lane.querySelector(":scope > strong");
+          const track = lane.querySelector(".traffic-replay__track");
+          const titleBox = title.getBoundingClientRect();
+          const trackBox = track.getBoundingClientRect();
+          const line = trackBox.top + parseFloat(getComputedStyle(track).borderTopWidth) / 2;
+          const dots = [...track.querySelectorAll(".traffic-replay__event")].map((dot) => {
+            const box = dot.getBoundingClientRect();
+            // A box-shadow paints blur + spread past the box, moved by its offsets.
+            const shadows = getComputedStyle(dot).boxShadow.split(/,(?![^(]*\))/).filter((shadow) => shadow.trim() !== "none");
+            const glow = Math.max(0, ...shadows.map((shadow) => {
+              const [x = 0, y = 0, blur = 0, spread = 0] = (shadow.replace(/rgba?\([^)]*\)/g, "").match(/-?\d+(?:\.\d+)?px/g) || []).map(parseFloat);
+              return blur + spread + Math.max(Math.abs(x), Math.abs(y));
+            }));
+            const ink = { left: box.left - glow, right: box.right + glow, top: box.top - glow, bottom: box.bottom + glow };
+            return {
+              label: dot.getAttribute("aria-label"),
+              selected: dot.classList.contains("is-selected"),
+              glow,
+              underTitle: box.left < titleBox.right && box.right > titleBox.left,
+              overlapsTitle: ink.left < titleBox.right && ink.right > titleBox.left && ink.top < titleBox.bottom && ink.bottom > titleBox.top,
+              centreFromLine: Math.round((box.top + box.height / 2 - line) * 10) / 10,
+              onTrack: box.left + box.width / 2 >= trackBox.left - 0.5 && box.left + box.width / 2 <= trackBox.right + 0.5,
+            };
+          });
+          return { title: title.textContent, dots };
+        }));
+        const dots = lanes.flatMap((lane) => lane.dots);
+        // tiny.pcap puts its 20 events in the internal lane; the first, selected one sits under the title.
+        if (!dots.some((dot) => dot.underTitle)) failures.push(`${width}: no dot sits under a lane title, so the check proves nothing`);
+        if (!dots.some((dot) => dot.selected)) failures.push(`${width}: no selected dot was measured`);
+        for (const lane of lanes) {
+          for (const dot of lane.dots) {
+            if (dot.overlapsTitle) failures.push(`${width}: "${lane.title}" is covered by ${dot.selected ? "the selected dot" : "a dot"} or its ${dot.glow} px glow (${dot.label})`);
+            if (Math.abs(dot.centreFromLine) > 3) failures.push(`${width}: a dot in "${lane.title}" is ${dot.centreFromLine} px off its track line (${dot.label})`);
+            if (!dot.onTrack) failures.push(`${width}: a dot in "${lane.title}" is outside its track (${dot.label})`);
+          }
+        }
+      }
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+    expect(failures, failures.join("\n")).toEqual([]);
+  });
+
   test("every page has no serious accessibility violations at desktop and 390 px", async ({ page }) => {
     // 29 pages × 2 widths, each loaded fresh and scanned.
     test.setTimeout(900_000);

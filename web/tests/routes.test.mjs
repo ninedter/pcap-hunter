@@ -153,3 +153,24 @@ test("legacy view=runs on the root and bare analyze maps to the run queue and th
   );
   assert.equal(parseRoute("/nope", "?view=runs").redirect, "/analyze/upload");
 });
+
+test("a legacy view param on any other URL is redirected away and other params are kept", () => {
+  assert.deepEqual(parseRoute("/analyze/upload", "?view=runs"), {
+    section: "analyze",
+    subPage: "upload",
+    redirect: "/analyze/upload",
+  });
+  assert.equal(parseRoute("/analyze/upload", "?view=runs&privacy=1").redirect, "/analyze/upload?privacy=1");
+  assert.equal(parseRoute("/analyze/run-queue", "?privacy=1&view=upload").redirect, "/analyze/run-queue?privacy=1");
+  assert.equal(parseRoute("/investigate/traffic", "?view=runs&privacy=1").redirect, "/investigate/traffic?privacy=1");
+  assert.equal(parseRoute("/analyze", "?view=upload").redirect, "/analyze/upload");
+  assert.deepEqual(parseRoute("/findings", "?view=runs"), { section: "findings", subPage: null, redirect: "/findings" });
+  assert.deepEqual(parseRoute("/dashboard", "?view=runs&privacy=1", "#world-flow-map"), {
+    section: "dashboard",
+    subPage: null,
+    redirect: "/dashboard?privacy=1#world-flow-map",
+  });
+  assert.equal(parseRoute("/dashboard", "?view=runs", "#unknown").redirect, "/dashboard");
+  // Without the param a valid URL is left alone.
+  assert.equal(parseRoute("/analyze/upload", "?privacy=1").redirect, null);
+});

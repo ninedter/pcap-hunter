@@ -140,7 +140,8 @@ export function splitTarget(target) {
 export function parseRoute(pathname, search = "", hash = "", state = null) {
   const rawParams = new URLSearchParams(String(search || "").replace(/^\?/, ""));
   const legacyView = rawParams.get("view");
-  if (rawParams.has("view")) {
+  const hasLegacyView = rawParams.has("view");
+  if (hasLegacyView) {
     // The legacy `view` param never survives a redirect; other params are kept.
     rawParams.delete("view");
     search = rawParams.toString();
@@ -153,6 +154,9 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
     subPage: sub,
     redirect: `${buildRoutePath(id, sub, query)}${keepHash}`,
   });
+  // A valid URL is served as it is, unless it still carries the legacy `view` param.
+  const valid = (/** @type {string} */ id, /** @type {string | null} */ sub, keepHash = "") =>
+    hasLegacyView ? canonical(id, sub, search, keepHash) : { section: id, subPage: sub, redirect: null };
 
   if (!section) {
     const sub = !requested && legacyView === "runs" ? "run-queue" : defaultSubPage(DEFAULT_SECTION);
@@ -163,10 +167,9 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
   if (section.id === "dashboard") {
     const legacy = Object.hasOwn(LEGACY_DASHBOARD_HASHES, hashId) ? LEGACY_DASHBOARD_HASHES[hashId] : null;
     if (legacy) return canonical("visualizations", legacy);
-    if (segments.length > 1) {
-      return canonical("dashboard", null, search, DASHBOARD_HASHES.has(hashId) ? `#${hashId}` : "");
-    }
-    return { section: "dashboard", subPage: null, redirect: null };
+    const anchor = DASHBOARD_HASHES.has(hashId) ? `#${hashId}` : "";
+    if (segments.length > 1) return canonical("dashboard", null, search, anchor);
+    return valid("dashboard", null, anchor);
   }
 
   if (section.id === "analyze" && segments.length === 1) {
@@ -175,12 +178,12 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
 
   if (!section.subPages.length) {
     if (segments.length > 1) return canonical(section.id, null);
-    return { section: section.id, subPage: null, redirect: null };
+    return valid(section.id, null);
   }
 
   const requestedSub = segments[1] || "";
   if (segments.length === 2 && section.subPages.some((page) => page.id === requestedSub)) {
-    return { section: section.id, subPage: requestedSub, redirect: null };
+    return valid(section.id, requestedSub);
   }
 
   let target = defaultSubPage(section.id);

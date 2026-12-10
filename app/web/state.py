@@ -1070,6 +1070,15 @@ def _dashboard_home() -> dict[str, Any]:
     }
 
 
+def _heatmap_window(charts: dict[str, Any], capture_start: float | None) -> dict[str, float] | None:
+    """Where the heatmap buckets sit in the capture, as an offset from capture start and a span."""
+    start = _finite_timestamp(charts.get("heatmap_start"))
+    span = _finite_timestamp(charts.get("heatmap_span_seconds"))
+    if not charts.get("heatmap") or start is None or span is None or span <= 0 or capture_start is None:
+        return None
+    return {"start_offset_seconds": round(max(0.0, start - capture_start), 3), "span_seconds": round(span, 3)}
+
+
 def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
     if analysis is None:
         return {
@@ -1092,6 +1101,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
             "packet_sizes": [],
             "inter_arrivals": [],
             "heatmap": [],
+            "heatmap_window": None,
             "sankey": {"nodes": [], "links": []},
             "network": [],
             "attack_timeline": [],
@@ -1190,6 +1200,7 @@ def _dashboard_state(analysis: Analysis | None) -> dict[str, Any]:
         "packet_sizes": charts["packet_sizes"],
         "inter_arrivals": charts["inter_arrivals"],
         "heatmap": charts["heatmap"],
+        "heatmap_window": _heatmap_window(charts, capture_summary["first_seen"]),
         "sankey": _sankey(flows),
         "network": _network(flows),
         "attack_timeline": _attack_timeline_chart_rows(

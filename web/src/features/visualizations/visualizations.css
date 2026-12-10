@@ -33,6 +33,7 @@
 .traffic-heatmap .heatmap-cell[data-level="3"] { background: #6bb6e3; }
 .traffic-heatmap .heatmap-cell[data-level="4"] { background: #ee9a5d; }
 .traffic-heatmap .heatmap-cell[data-level="5"] { background: #e65c4f; }
+.visualization-panel .heatmap-coverage { margin: 8px 0 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 @media (max-width: 820px) {
   .visualization-canvas { height: clamp(360px, 52vh, 460px); }

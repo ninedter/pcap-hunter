@@ -1340,6 +1340,7 @@ export interface components {
             flows: number;
             /** Heatmap */
             heatmap: number[];
+            heatmap_window: components["schemas"]["UiHeatmapWindow"] | null;
             home: components["schemas"]["UiHome"];
             /** Inter Arrivals */
             inter_arrivals: components["schemas"]["UiHistogramRow"][];
@@ -1570,6 +1571,16 @@ export interface components {
             latitude: number;
             /** Longitude */
             longitude: number;
+        };
+        /**
+         * UiHeatmapWindow
+         * @description The time the heatmap buckets cover: the sampled packets, which can stop before the capture ends.
+         */
+        UiHeatmapWindow: {
+            /** Span Seconds */
+            span_seconds: number;
+            /** Start Offset Seconds */
+            start_offset_seconds: number;
         };
         /** UiHistogramRow */
         UiHistogramRow: {

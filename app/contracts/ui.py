@@ -418,6 +418,13 @@ class UiUploadLimits(UiModel):
     maxTotalBytes: int
 
 
+class UiHeatmapWindow(UiModel):
+    """The time the heatmap buckets cover: the sampled packets, which can stop before the capture ends."""
+
+    start_offset_seconds: float
+    span_seconds: float
+
+
 class UiDashboard(UiModel):
     finding_counts: dict[str, int] | None
     risk: str
@@ -438,6 +445,7 @@ class UiDashboard(UiModel):
     packet_sizes: list[UiHistogramRow]
     inter_arrivals: list[UiHistogramRow]
     heatmap: list[int]
+    heatmap_window: UiHeatmapWindow | None
     sankey: UiSankey
     network: list[UiNetworkNode]
     attack_timeline: list[UiTimelineChartRow]

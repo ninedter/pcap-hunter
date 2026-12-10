@@ -174,3 +174,21 @@ test("a legacy view param on any other URL is redirected away and other params a
   // Without the param a valid URL is left alone.
   assert.equal(parseRoute("/analyze/upload", "?privacy=1").redirect, null);
 });
+
+test("trailing and doubled slashes redirect to the canonical path", () => {
+  assert.deepEqual(parseRoute("/investigate/traffic/"), {
+    section: "investigate",
+    subPage: "traffic",
+    redirect: "/investigate/traffic",
+  });
+  assert.equal(parseRoute("//investigate//traffic").redirect, "/investigate/traffic");
+  assert.equal(parseRoute("/investigate/traffic/", "?privacy=1").redirect, "/investigate/traffic?privacy=1");
+  assert.equal(parseRoute("/findings/").redirect, "/findings");
+  assert.deepEqual(parseRoute("/dashboard/", "?privacy=1", "#world-flow-map"), {
+    section: "dashboard",
+    subPage: null,
+    redirect: "/dashboard?privacy=1#world-flow-map",
+  });
+  assert.equal(parseRoute("//dashboard").redirect, "/dashboard");
+  assert.equal(parseRoute("/investigate/traffic").redirect, null);
+});

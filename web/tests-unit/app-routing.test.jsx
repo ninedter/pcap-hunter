@@ -309,6 +309,20 @@ describe("app shell routing", () => {
     await screenProps("findings");
   });
 
+  it("a trailing slash is replaced once, so the current page's menu link adds no entry", async () => {
+    window.history.replaceState(null, "", "/findings");
+    const entries = window.history.length;
+    renderAt("/investigate/traffic/?privacy=1");
+    expect(fullPath()).toBe("/investigate/traffic?privacy=1");
+    expect(window.history.length).toBe(entries);
+    await screenProps("investigate", "traffic");
+
+    const menu = screen.getByRole("navigation", { name: "Primary navigation" });
+    fireEvent.click(within(menu).getByRole("link", { name: "Traffic" }));
+    expect(fullPath()).toBe("/investigate/traffic?privacy=1");
+    expect(window.history.length).toBe(entries);
+  });
+
   it("a legacy view param is dropped once and never carried to later URLs", async () => {
     renderAt("/?view=runs&privacy=1");
     expect(fullPath()).toBe("/analyze/run-queue?privacy=1");

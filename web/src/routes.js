@@ -147,6 +147,8 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
     search = rawParams.toString();
   }
   const segments = String(pathname || "").split("/").filter(Boolean);
+  // Trailing or doubled slashes name the same page; they are redirected to the canonical path.
+  const tidy = pathname === `/${segments.join("/")}`;
   const requested = segments[0] || "";
   const section = getSection(requested);
   const canonical = (/** @type {string} */ id, /** @type {string | null} */ sub, query = search, keepHash = "") => ({
@@ -154,9 +156,9 @@ export function parseRoute(pathname, search = "", hash = "", state = null) {
     subPage: sub,
     redirect: `${buildRoutePath(id, sub, query)}${keepHash}`,
   });
-  // A valid URL is served as it is, unless it still carries the legacy `view` param.
+  // A valid URL is served as it is, unless its path is untidy or it still carries the legacy `view` param.
   const valid = (/** @type {string} */ id, /** @type {string | null} */ sub, keepHash = "") =>
-    hasLegacyView ? canonical(id, sub, search, keepHash) : { section: id, subPage: sub, redirect: null };
+    hasLegacyView || !tidy ? canonical(id, sub, search, keepHash) : { section: id, subPage: sub, redirect: null };
 
   if (!section) {
     const sub = !requested && legacyView === "runs" ? "run-queue" : defaultSubPage(DEFAULT_SECTION);

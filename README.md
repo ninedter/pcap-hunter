@@ -65,6 +65,10 @@ cd pcap-hunter
 make docker-up        # build the image, then start the workbench and its jobs service
 ```
 
+On Linux, run `mkdir -p ./data && sudo chown -R 1000:1000 ./data` before
+`make docker-up`: the containers run as uid 1000 and need a writable `./data`
+(see [Option A — Docker](#option-a--docker-recommended)).
+
 Open <http://localhost:8501>. The first build compiles Zeek and TShark from
 source and can take tens of minutes. To skip that, pull a signed multi-arch
 release image instead: see **[Install the prebuilt image](docs/install-prebuilt-image.md)**.
@@ -855,14 +859,19 @@ Check each provider's terms:
 
 ### Key thresholds
 
+Detector thresholds come from the `default` detection profile,
+`config/detection-profiles/default.yaml`. The detection constants that
+`app/config.py` lists in `INFORMATIONAL_ONLY_CONSTANTS` are read by no code, so
+editing them changes nothing.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| DGA entropy | 4.0 bits | DGA threshold |
-| Fast flux | 10+ IPs | Distinct addresses per domain |
-| Flow asymmetry | 10:1 and ≥ 1 MB | Exfiltration candidate |
+| DGA | Finding at score ≥ 0.5; candidate above 0.3 | Each label is scored on letter pairs, vowel balance, consonant runs, digits, hex form and length; labels of 10+ characters also score when their entropy exceeds 0.9 of the maximum. Labels under 6 characters are not scored |
+| Fast flux | Finding at score ≥ 0.5; candidate above 0.2 | More than 10 unique IPs adds 0.30 (more than 5: 0.20; more than 3: 0.10); a TTL under 60 s and more than 2 address changes a minute add 0.25 each. IP count alone cannot reach 0.5 |
+| Flow asymmetry | ≥ 1 MB outbound; flagged at score ≥ 0.4 | Exfiltration candidate. A 5:1, 10:1 or 100:1 ratio scores 0.15, 0.30 or 0.50; more than 10 MB or 100 MB outbound adds 0.15 or 0.30 |
 | C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly list |
 | TShark field parsing | 200,000 packets | Default parse cap (`0` = unlimited) |
-| Zeek analysis rows | 200,000 per log | `dns`, `ssl`, `http`, `notice`, `files` |
+| Zeek analysis rows | 200,000 per log | `dns`, `ssl`, `x509`, `http`, `notice` and `files`; `conn` is read to the same cap to link flows to Zeek connections |
 | Flow samples | 5,000 per flow | True totals stay exact |
 | Job deadline | 1,800 s | Partial results kept |
 | Subprocess timeouts | Zeek 600 s; parsing 900 s; counting 120 s; carving and TLS 300 s | Bounded tool calls |

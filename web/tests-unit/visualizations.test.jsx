@@ -174,6 +174,79 @@ describe("visualization pages", () => {
   });
 });
 
+describe("attack timeline time axis", () => {
+  // The real-data walk's captures: ~92 s long, one beacon 4 s in (time is minutes from capture start).
+  const shortCapture = { first_seen: 1784016962, last_seen: 1784017054.4, duration_seconds: 92.4 };
+  const event = (time, severity) => ({
+    timestamp: "2026-07-14 08:16:06+00:00", time_observed: true, event_type: "c2_beacon",
+    description: "C2 beaconing to 192.0.2.5:443", severity, severity_label: ["info", "low", "medium", "high", "critical"][severity],
+    source_ip: "10.0.0.8", dest_ip: "192.0.2.5", time, size: severity + 1,
+  });
+
+  function renderTimeline(attackTimeline, captureSummary = shortCapture) {
+    renderPage("attack-timeline", workbenchWith({ ...chartData, attack_timeline: attackTimeline, capture_summary: captureSummary }));
+    const region = screen.getByRole("region", { name: "Attack timeline" });
+    const xLine = region.querySelector(".recharts-xAxis .recharts-cartesian-axis-line");
+    const yLine = region.querySelector(".recharts-yAxis .recharts-cartesian-axis-line");
+    const markers = [...region.querySelectorAll(".recharts-scatter-symbol .recharts-symbols")].map((path) => {
+      const [x, y, width, height] = ["x", "y", "width", "height"].map((name) => Number(path.getAttribute(name)));
+      return { left: x, right: x + width, top: y, bottom: y + height };
+    });
+    const ticks = (axis) => [...region.querySelectorAll(`.recharts-${axis}Axis-tick-labels .recharts-cartesian-axis-tick-value`)]
+      .map((tick) => tick.textContent);
+    return {
+      region,
+      markers,
+      xTicks: ticks("x"),
+      plot: {
+        left: Number(yLine.getAttribute("x1")),
+        top: Number(yLine.getAttribute("y1")),
+        right: Number(xLine.getAttribute("x2")),
+        bottom: Number(xLine.getAttribute("y1")),
+      },
+    };
+  }
+
+  it("sizes the axis to a short capture, in seconds", () => {
+    const { region, xTicks, markers } = renderTimeline([event(0.07, 3)]);
+    expect(markers).toHaveLength(1);
+    expect(xTicks).toEqual(["0 s", "20 s", "40 s", "60 s", "80 s", "100 s"]);
+    expect(within(region).queryByText(/capture minute/i)).toBeNull();
+  });
+
+  it("keeps every marker off the axis lines, so none covers a severity or time label", () => {
+    // Corners of the plot: Info at the capture start, Critical at its end, and the walk's High beacon.
+    const { markers, plot } = renderTimeline([event(0, 0), event(0.07, 3), event(1.54, 4)]);
+    expect(markers).toHaveLength(3);
+    for (const marker of markers) {
+      // Severity labels sit left of the y-axis line and time labels below the x-axis line.
+      expect(marker.left).toBeGreaterThan(plot.left + 2);
+      expect(marker.bottom).toBeLessThan(plot.bottom - 2);
+      expect(marker.right).toBeLessThanOrEqual(plot.right);
+      expect(marker.top).toBeGreaterThanOrEqual(plot.top);
+    }
+  });
+
+  it("gives a single event with no capture window a readable axis", () => {
+    const { markers, xTicks, plot } = renderTimeline([event(0, 3)], { first_seen: null, last_seen: null, duration_seconds: null });
+    expect(xTicks).toEqual(["0 s", "2 s", "4 s", "6 s", "8 s", "10 s"]);
+    expect(markers).toHaveLength(1);
+    expect(markers[0].left).toBeGreaterThan(plot.left + 2);
+  });
+
+  it("measures a long capture in hours", () => {
+    const { xTicks } = renderTimeline([event(150, 2)], { first_seen: 1784000000, last_seen: 1784018000, duration_seconds: 18000 });
+    expect(xTicks).toEqual(["0 h", "1 h", "2 h", "3 h", "4 h", "5 h"]);
+  });
+
+  it("keeps the empty state when the capture window is known but nothing was observed", () => {
+    renderPage("attack-timeline", workbenchWith({ ...chartData, attack_timeline: [], capture_summary: shortCapture }));
+    const region = screen.getByRole("region", { name: "Attack timeline" });
+    expect(within(region).getByText("Attack timeline is not available for this analysis.")).toBeVisible();
+    expect(region.querySelector(".recharts-surface")).toBeNull();
+  });
+});
+
 it("dashboard no longer renders the deep-dive block", async () => {
   installWorkbenchFetch();
   render(<DashboardScreen workbench={workbenchWith()} onNavigate={vi.fn()} />);

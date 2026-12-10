@@ -164,4 +164,42 @@ describe("run queue stage checklist", () => {
     expect(items.filter((item) => item.classList.contains("done"))).toHaveLength(0);
     expect(within(stageList()).getByRole("listitem", { name: "OSINT enrichment, not recorded" })).toBeVisible();
   });
+
+  it("reads a recorded outcome over a reason, the same on a finished job and a failed one", async () => {
+    const both = { stages: [...RECORDED, "osint"], skip_reasons: { osint: "deadline" } };
+    const jobs = [
+      doneJob({ ...both, id: "job-done", name: "done.pcap" }),
+      doneJob({ ...both, id: "job-failed", name: "failed.pcap", status: "failed", stage: "LLM report", completed_stages: 9, stage_progress: 0, error: "Analysis failed" }),
+    ];
+    await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs }));
+
+    for (const name of ["done.pcap", "failed.pcap"]) {
+      const list = screen.getByRole("list", { name: `Pipeline stages for ${name}` });
+      const osint = within(list).getByRole("listitem", { name: "OSINT enrichment, done: time limit reached" });
+      expect(osint).toHaveClass("done");
+      expect(osint).not.toHaveClass("skipped");
+      expect(osint).toHaveTextContent("time limit reached");
+      expect(osint).not.toHaveTextContent("Skipped");
+    }
+  });
+
+  it("renders a queued job's checklist with no ticks", async () => {
+    const job = doneJob({
+      status: "queued",
+      stage: null,
+      progress: 0,
+      completed_stages: 10,
+      stage_progress: 100,
+      stage_message: null,
+      stages: [...RECORDED, "osint"],
+      skip_reasons: { osint: "deadline", llm: "disabled" },
+    });
+    await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [job] }));
+
+    const items = within(stageList()).getAllByRole("listitem");
+    expect(items.filter((item) => item.classList.contains("done"))).toHaveLength(0);
+    expect(within(stageList()).getByRole("listitem", { name: "Packet counting, not started" })).not.toHaveClass("done");
+    expect(within(stageList()).getByRole("listitem", { name: "OSINT enrichment, not started: time limit reached" })).not.toHaveClass("done");
+    expect(within(stageList()).getByRole("listitem", { name: "LLM report, skipped: off for this run" })).toHaveClass("skipped");
+  });
 });

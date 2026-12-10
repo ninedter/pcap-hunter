@@ -340,3 +340,62 @@ test("a stage is in progress only until the worker publishes its completion", ()
   const uncounted = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: null, skip_reasons: {} });
   assert.equal(uncounted["YARA scanning"].state, "active");
 });
+
+// OSINT is listed as run and also carries a deadline reason. The recorded outcome wins on every
+// status that has left the queue, and the reason is the note. A recorded skip keeps that outcome.
+const RAN_WITH_REASON = [...FULL_RUN.slice(0, 8), "osint"];
+
+test("a recorded outcome wins over a reason on every status that has left the queue, and the reason is its note", () => {
+  for (const status of ["done", "running", "failed", "cancelled"]) {
+    const byLabel = stateByLabel({
+      status,
+      stage: "LLM report",
+      completed_stages: 9,
+      total_stages: 10,
+      stage_progress: 5,
+      stages: RAN_WITH_REASON,
+      skip_reasons: { osint: "deadline" },
+    });
+    assert.equal(byLabel["OSINT enrichment"].state, "done", status);
+    assert.equal(byLabel["OSINT enrichment"].reason, "time limit reached", status);
+    assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, done: time limit reached", status);
+    assert.equal(byLabel["HTTP carving"].name, "HTTP carving, done", status);
+  }
+  for (const status of ["done", "running", "failed", "cancelled"]) {
+    const skipped = stateByLabel({
+      status,
+      stage: "LLM report",
+      completed_stages: 9,
+      total_stages: 10,
+      stages: [...FULL_RUN.slice(0, 8), "osint_skipped"],
+      skip_reasons: { osint: "deadline" },
+    });
+    assert.equal(skipped["OSINT enrichment"].state, "skipped", status);
+    assert.equal(skipped["OSINT enrichment"].name, "OSINT enrichment, skipped: time limit reached", status);
+  }
+});
+
+test("a queued job shows no ticks, including when the counter or a recorded run is still on the row", () => {
+  const carried = {
+    status: "queued",
+    completed_stages: 10,
+    total_stages: 10,
+    stage_progress: 100,
+    stages: RAN_WITH_REASON,
+    skip_reasons: { osint: "deadline", llm: "disabled" },
+  };
+  const stages = describeJobStages(carried);
+  assert.ok(stages.every((item) => item.state !== "done" && item.state !== "active"));
+  const byLabel = stateByLabel(carried);
+  assert.equal(byLabel["Packet counting"].state, "pending");
+  assert.equal(byLabel["Packet counting"].name, "Packet counting, not started");
+  // A recorded run is not a tick while queued. Its reason stays the note.
+  assert.equal(byLabel["OSINT enrichment"].state, "pending");
+  assert.equal(byLabel["OSINT enrichment"].reason, "time limit reached");
+  assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, not started: time limit reached");
+  // A reason with no recorded run is still a skip the settings prove.
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  // The counter alone, with no record, ticks nothing either.
+  const counterOnly = describeJobStages({ status: "queued", completed_stages: 8, total_stages: 10, stages: null, skip_reasons: {} });
+  assert.ok(counterOnly.every((item) => item.state === "pending"));
+});

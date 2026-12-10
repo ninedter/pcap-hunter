@@ -1294,6 +1294,9 @@ summary:focus-visible,
 .egress-choice label { display: flex; align-items: flex-start; gap: 9px; padding: 9px 10px; border: 1px solid var(--soft-line); border-radius: 8px; cursor: pointer; }
 .egress-choice label:has(input:checked) { border-color: #78aeda; background: #f4f9fe; }
 .egress-choice input { margin-top: 3px; accent-color: var(--blue); }
+/* In a settings card, outrank .settings-card label and input, which stack fields and size text boxes. */
+.settings-card .egress-choice label { flex-direction: row; }
+.settings-card .egress-choice input { min-height: 0; padding: 0; }
 .egress-choice span { display: grid; gap: 3px; }
 .egress-choice strong { color: #263b5e; font-size: 12px; }
 .egress-choice small { color: var(--muted); font-size: 11px; line-height: 1.35; }
@@ -2211,6 +2214,9 @@ button.table-row:hover { background: #f8fafc; }
 .agent-settings legend { padding: 0 6px; font-weight: 650; }
 .agent-choice { display: flex !important; align-items: flex-start; gap: 10px; margin: 9px 0; overflow-wrap: anywhere; }
 .agent-choice input { width: 18px !important; height: 18px; flex: 0 0 auto; }
+/* Outrank .settings-card label and input, which stack fields and size text boxes. */
+.settings-card label.agent-choice { flex-direction: row; }
+.settings-card .agent-choice input { min-height: 0; margin: 0; padding: 0; }
 .agent-entry { display: flex; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid #e5eaf1; }
 .agent-entry p, .agent-key { overflow-wrap: anywhere; }
 .agent-key { display: block; padding: 14px; background: #f3f6fa; border-radius: 8px; user-select: all; }

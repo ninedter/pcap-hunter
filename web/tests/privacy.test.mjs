@@ -223,3 +223,120 @@ test("privacy sanitizer withholds an analyst's suppression reason", () => {
   assert.equal(result.findings[1].suppression_reason, null);
   assert.equal(result.findings[0].suppressed, true);
 });
+
+// The re-review's synthetic analyst note and custom YARA rule description.
+const TECHNIQUE_NOTE = "Private technique memo near 25.05, 121.53.";
+const RULE_DESCRIPTION = "Local rule description near 48.8566, 2.3522.";
+const RULE_TEXT_FRAGMENTS = ["Private technique memo", "25.05", "121.53", "Local rule description", "48.8566", "2.3522"];
+
+function savedTechnique(overrides = {}) {
+  return {
+    technique_id: "T1071.001", technique_name: "Web Protocols", tactic: "command-and-control", confidence: 0.7,
+    evidence: ["Beaconing detected with score 0.91 to 203.0.113.10 over TLS"], analytic_id: null,
+    data_components: ["Network Traffic Flow"], limitations: ["Network evidence only."], references: [],
+    disposition: "confirmed", analyst_note: TECHNIQUE_NOTE, ...overrides,
+  };
+}
+
+function savedYaraMatch(meta = { description: RULE_DESCRIPTION, author: "Site analyst", site_contact_note: "Call the Paris office", severity: 3, active: true }) {
+  return {
+    rule_name: "Local_Beacon_Config", rule_tags: ["suspicious", "local"], meta,
+    strings: [{ offset: 12, identifier: "$cfg", data: "6265616b6f6e" }], file_path: "/srv/carved/payload.bin", file_hash: "",
+  };
+}
+
+function expectNoRuleText(value, label) {
+  const serialized = JSON.stringify(value);
+  for (const fragment of [...RULE_TEXT_FRAGMENTS, "Site analyst", "site_contact_note", "Paris office"]) {
+    assert.equal(serialized.includes(fragment), false, `${label} contains ${fragment}`);
+  }
+}
+
+test("privacy sanitizer withholds an ATT&CK analyst note but keeps the technique's ID, disposition and confidence", () => {
+  const source = { dashboard: { attack_mapping: { overall_severity: "high", techniques: [savedTechnique(), savedTechnique({ technique_id: "T1041", analyst_note: "" })] } } };
+  const result = sanitizeWorkbenchPayload(source);
+  expectNoRuleText(result, "sanitised mapping");
+  const [noted, blank] = result.dashboard.attack_mapping.techniques;
+  assert.equal(noted.analyst_note, "[NOTE REDACTED]");
+  assert.equal(blank.analyst_note, "", "an empty note stays empty");
+  assert.deepEqual(
+    { id: noted.technique_id, name: noted.technique_name, tactic: noted.tactic, disposition: noted.disposition, confidence: noted.confidence },
+    { id: "T1071.001", name: "Web Protocols", tactic: "command-and-control", disposition: "confirmed", confidence: 0.7 },
+  );
+  assert.equal(source.dashboard.attack_mapping.techniques[0].analyst_note, TECHNIQUE_NOTE, "the input is not changed");
+});
+
+test("privacy sanitizer keeps only the three analyst dispositions the workbench offers", () => {
+  const result = sanitizeWorkbenchPayload({ attack_mapping: { techniques: [
+    savedTechnique({ disposition: "unreviewed" }), savedTechnique({ disposition: "dismissed" }),
+    savedTechnique({ disposition: "Confirmed by April near 25.05, 121.53" }),
+  ] } });
+  assert.deepEqual(result.attack_mapping.techniques.map((item) => item.disposition), ["unreviewed", "dismissed", "[DISPOSITION REDACTED]"]);
+  // The same hypothesis saved as an evidence record, where no `techniques` key names it.
+  const evidence = sanitizeWorkbenchPayload({ items: [{ type: "attack_mapping", value: "techniques", context: [savedTechnique({ disposition: "Seen by April" })] }] });
+  assert.equal(evidence.items[0].context[0].disposition, "[DISPOSITION REDACTED]");
+});
+
+test("privacy sanitizer withholds YARA rule metadata, custom keys included, but keeps the rule name, tags and match counts", () => {
+  const source = { dashboard: { yara_issues: 1, yara_results: {
+    scanned: 2, matched: 1, rule_count: 4, by_severity: { high: 1, clean: 1 },
+    results: [
+      { file_path: "/srv/carved/payload.bin", severity: "high", has_matches: true, matches: [savedYaraMatch(), savedYaraMatch({})] },
+      { file_path: "/srv/carved/clean.bin", severity: "clean", has_matches: false, matches: [] },
+    ],
+  } } };
+  const result = sanitizeWorkbenchPayload(source);
+  expectNoRuleText(result, "sanitised YARA results");
+  const yara = result.dashboard.yara_results;
+  const [withMeta, withoutMeta] = yara.results[0].matches;
+  assert.equal(withMeta.meta, "[RULE METADATA REDACTED]");
+  assert.deepEqual(withoutMeta.meta, {}, "a rule without metadata stays without metadata");
+  assert.equal(withMeta.rule_name, "Local_Beacon_Config");
+  assert.deepEqual(withMeta.rule_tags, ["suspicious", "local"]);
+  assert.equal(withMeta.strings[0].identifier, "$cfg");
+  assert.deepEqual(
+    { scanned: yara.scanned, matched: yara.matched, rules: yara.rule_count, matches: yara.results[0].matches.length, by_severity: yara.by_severity },
+    { scanned: 2, matched: 1, rules: 4, matches: 2, by_severity: { high: 1, clean: 1 } },
+  );
+  assert.equal(result.dashboard.yara_issues, 1);
+  assert.equal(source.dashboard.yara_results.results[0].matches[0].meta.description, RULE_DESCRIPTION, "the input is not changed");
+});
+
+test("privacy sanitizer withholds the note and rule metadata in saved evidence records, whole or split into parts", () => {
+  const record = (type, value, context) => ({ schema_version: 1, id: `${type}-${value}`, type, value, context, severity: "observed" });
+  const yaraResult = { file_path: "/srv/carved/payload.bin", severity: "high", matches: [savedYaraMatch()] };
+  const longNote = `${TECHNIQUE_NOTE} ${"More detail. ".repeat(4)}`;
+  const page = { items: [
+    record("attack_mapping", "techniques", [savedTechnique()]),
+    record("yara", "results", [yaraResult]),
+    // Oversized detector data is saved as parts, each addressed by a JSON Pointer locator.
+    record("attack_mapping", "techniques", { locator: "/0/analyst_note", data: { text_fragment: longNote, part: 1, parts: 2 } }),
+    record("attack_mapping", "techniques", { locator: "/0", data: savedTechnique() }),
+    record("yara", "results", { locator: "/0/matches/0/meta/description", data: RULE_DESCRIPTION }),
+    record("yara", "results", { locator: "/0/matches/0/meta", data: savedYaraMatch().meta }),
+    record("yara", "results", { locator: "/0/matches", data: [savedYaraMatch()] }),
+    record("yara", "results", { locator: "/0/matches/0/meta/site_contact_note", data: "Call the Paris office" }),
+  ] };
+  const result = sanitizeWorkbenchPayload(page);
+  expectNoRuleText(result, "sanitised evidence page");
+  const contexts = result.items.map((item) => item.context);
+  assert.equal(contexts[0][0].analyst_note, "[NOTE REDACTED]");
+  assert.equal(contexts[1][0].matches[0].meta, "[RULE METADATA REDACTED]");
+  assert.equal(contexts[1][0].matches[0].rule_name, "Local_Beacon_Config");
+  assert.deepEqual(contexts[2].data, { text_fragment: "[NOTE REDACTED]", part: 1, parts: 2 });
+  assert.equal(contexts[3].data.analyst_note, "[NOTE REDACTED]");
+  assert.equal(contexts[3].data.technique_id, "T1071.001");
+  assert.equal(contexts[4].data, "[RULE METADATA REDACTED]");
+  assert.equal(contexts[5].data, "[RULE METADATA REDACTED]");
+  assert.equal(contexts[6].data[0].meta, "[RULE METADATA REDACTED]");
+  assert.deepEqual(contexts[6].data[0].rule_tags, ["suspicious", "local"]);
+  // A locator into the metadata names the rule author's key, so it is tokenised like any path.
+  assert.equal(contexts[7].data, "[RULE METADATA REDACTED]");
+  assert.match(contexts[7].locator, /^\[PATH \d{2}\]$/);
+});
+
+test("privacy sanitizer leaves other metadata, such as the traffic replay's, untouched", () => {
+  const meta = { coverage: "sampled", returned_event_count: 40, truncated: false };
+  const result = sanitizeWorkbenchPayload({ dashboard: { traffic_replay: { events: [], meta } } });
+  assert.deepEqual(result.dashboard.traffic_replay.meta, meta);
+});

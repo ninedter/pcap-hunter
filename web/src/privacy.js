@@ -103,6 +103,31 @@ function isNarrative(key, path) {
   return key === "report" || (path.includes("llm_report") && (key === "summary" || key === "statement"));
 }
 
+/**
+ * A YARA rule's `meta` block is free text its author wrote, under any key they chose (a description,
+ * an author, a contact, a site note). Privacy view keeps the rule name, tags and match counts and
+ * withholds the whole block, keys included.
+ */
+export const RULE_METADATA_REDACTED = "[RULE METADATA REDACTED]";
+
+/** True at a match's `meta` block (`…matches/<n>/meta`) and anywhere inside it. */
+function inYaraMeta(path) {
+  return path.some((segment, index) => segment === "meta" && path[index - 2] === "matches" && /^\d+$/.test(path[index - 1]));
+}
+
+// The only dispositions an analyst can give an ATT&CK hypothesis (app/threat_intel/attack_mapping.py).
+const TECHNIQUE_DISPOSITIONS = new Set(["unreviewed", "confirmed", "dismissed"]);
+
+/**
+ * Oversized detector evidence is saved in parts, `{ locator, data }`, where the JSON Pointer locator
+ * says where `data` sat in the original value. Read it as part of the path, so a part of a note or of
+ * rule metadata is withheld like the whole.
+ */
+function locatorPath(value) {
+  if (typeof value?.locator !== "string" || !("data" in value)) return null;
+  return value.locator.split("/").slice(1).map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"));
+}
+
 export function sanitizeWorkbenchPayload(payload) {
   const tokenFor = sharedTokenFor;
 
@@ -123,6 +148,10 @@ export function sanitizeWorkbenchPayload(payload) {
   const visit = (value, path = []) => {
     const key = path.at(-1) || "";
 
+    if (inYaraMeta(path)) {
+      const empty = value === "" || value == null || (typeof value === "object" && !Array.isArray(value) && !Object.keys(value).length);
+      return empty ? value : RULE_METADATA_REDACTED;
+    }
     if (key === "processes" && Array.isArray(value)) return [];
     if (Array.isArray(value)) {
       // GeoJSON-style [lon, lat] pairs would otherwise plot markers at true positions.
@@ -130,7 +159,16 @@ export function sanitizeWorkbenchPayload(payload) {
       return value.map((item, index) => visit(item, [...path, String(index)]));
     }
     if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => [childKey, visit(childValue, [...path, childKey])]));
+      const located = key === "context" ? locatorPath(value) : null;
+      const visited = Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => [
+        childKey,
+        visit(childValue, located && childKey === "data" ? [...path, childKey, ...located] : [...path, childKey]),
+      ]));
+      // An ATT&CK hypothesis keeps its disposition only when it is one the workbench offers.
+      if ("technique_id" in visited && typeof value.disposition === "string" && !TECHNIQUE_DISPOSITIONS.has(value.disposition)) {
+        visited.disposition = "[DISPOSITION REDACTED]";
+      }
+      return visited;
     }
 
     if (typeof value === "string") {
@@ -138,6 +176,8 @@ export function sanitizeWorkbenchPayload(payload) {
       if (isSecretKey(key) && value) return "[SECRET REDACTED]";
       if (/^(?:active_)?(?:case|analysis|job|run)_id$/.test(key) || (inCases && key === "id")) return tokenFor("ID", value);
       if (path.includes("notes") && key === "content") return "[NOTE REDACTED]";
+      // An analyst's note on an ATT&CK hypothesis, or a saved part of one (`…/analyst_note/text_fragment`).
+      if (path.includes("analyst_note")) return value ? "[NOTE REDACTED]" : value;
       if (isNarrative(key, path)) return value ? NARRATIVE_REDACTED : value;
       if (key === "suppression_reason") return value ? "[REASON REDACTED]" : value;
       // Capture filenames are free text ("ACME Corp breach.pcap"): replace the whole name.

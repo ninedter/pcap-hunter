@@ -339,13 +339,15 @@ test.describe("workbench smokes", () => {
     expect(problems, problems.join("\n")).toEqual([]);
   });
 
-  test("privacy view withholds a saved narrative from the AI report page and both downloads", async ({ page }) => {
+  test("privacy view withholds a saved narrative, an ATT&CK analyst note and YARA rule metadata from the pages and downloads", async ({ page }) => {
     await page.route("**/api/ui/bootstrap*", async (route) => {
       const response = await route.fetch();
       await route.fulfill({ response, json: withSavedNarrative(await response.json()) });
     });
     const report = page.locator(".report-document");
     const markdownDownload = page.locator("article.export-card", { has: page.getByRole("heading", { name: "Markdown investigation report" }) })
+      .getByRole("button", { name: /Download/ });
+    const techniqueEvidenceDownload = page.locator("article.export-card", { has: page.getByRole("heading", { name: "Technique evidence JSON" }) })
       .getByRole("button", { name: /Download/ });
 
     // Privacy view: the page says the narrative is hidden, and neither download carries it.
@@ -362,6 +364,19 @@ test.describe("workbench smokes", () => {
     expect(dashboard.report).toBe(NARRATIVE_REDACTED);
     expect(dashboard.llm_report).toMatchObject({ outcome: "resolved", summary: NARRATIVE_REDACTED });
     expect(dashboard.llm_report.claims[0]).toMatchObject({ statement: NARRATIVE_REDACTED, severity: "high" });
+    // The analyst's note on the hypothesis and the custom rule's metadata are withheld; the rest stays.
+    for (const fragment of RULE_TEXT_FRAGMENTS) expect(privateDashboard.includes(fragment), `Dashboard JSON contains ${fragment}`).toBe(false);
+    expect(dashboard.attack_mapping.techniques[0]).toMatchObject({ technique_id: "T1071.001", disposition: "confirmed", confidence: 0.7, analyst_note: "[NOTE REDACTED]" });
+    const [yaraRow] = dashboard.yara_results.results;
+    expect(yaraRow.matches).toHaveLength(1);
+    expect(yaraRow.matches[0]).toMatchObject({ rule_name: "Local_Beacon_Config", rule_tags: ["suspicious", "local"], meta: "[RULE METADATA REDACTED]" });
+    expect(dashboard.yara_results).toMatchObject({ scanned: 1, matched: 1 });
+
+    await page.goto("/investigate/mitre-attack?privacy=1");
+    await page.getByRole("tab", { name: "Exports" }).click();
+    const privateTechniques = await downloadedText(page, techniqueEvidenceDownload);
+    for (const fragment of RULE_TEXT_FRAGMENTS) expect(privateTechniques.includes(fragment), `Technique evidence JSON contains ${fragment}`).toBe(false);
+    expect(JSON.parse(privateTechniques).techniques[0]).toMatchObject({ technique_id: "T1071.001", disposition: "confirmed", analyst_note: "[NOTE REDACTED]" });
 
     await page.goto("/reports/exports?privacy=1");
     await expect(page.getByText("The saved narrative is hidden in privacy view.")).toBeVisible();
@@ -376,6 +391,12 @@ test.describe("workbench smokes", () => {
     const ordinaryDashboard = JSON.parse(await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }))).dashboard;
     expect(ordinaryDashboard.report).toBe(SAVED_NARRATIVE);
     expect(ordinaryDashboard.llm_report.claims[0].statement).toBe(NARRATIVE_SENTENCES[1]);
+    expect(ordinaryDashboard.attack_mapping.techniques[0].analyst_note).toBe(TECHNIQUE_NOTE);
+    expect(ordinaryDashboard.yara_results.results[0].matches[0].meta).toEqual(SAVED_RULE_META);
+
+    await page.goto("/investigate/mitre-attack");
+    await page.getByRole("tab", { name: "Exports" }).click();
+    expect(JSON.parse(await downloadedText(page, techniqueEvidenceDownload)).techniques[0].analyst_note).toBe(TECHNIQUE_NOTE);
 
     await page.goto("/reports/exports");
     expect(await downloadedText(page, markdownDownload)).toBe(SAVED_NARRATIVE);
@@ -692,6 +713,10 @@ const NARRATIVE_SENTENCES = [
 ];
 const SAVED_NARRATIVE = `## Summary\n\n${NARRATIVE_SENTENCES.join("\n\n")}\n`;
 const NARRATIVE_FRAGMENTS = ["25.0478", "121.5319", "25°02.87", "121°31.91", "reached the collector"];
+// The re-review's synthetic analyst note on an ATT&CK hypothesis and a custom YARA rule's metadata.
+const TECHNIQUE_NOTE = "Private technique memo near 25.05, 121.53.";
+const SAVED_RULE_META = { description: "Local rule description near 48.8566, 2.3522.", site_contact_note: "Ask the Lyon office before sharing", severity: 3 };
+const RULE_TEXT_FRAGMENTS = ["Private technique memo", "25.05", "121.53", "Local rule description", "48.8566", "2.3522", "site_contact_note", "Lyon office"];
 
 function withSavedNarrative(bootstrap) {
   return {
@@ -705,6 +730,25 @@ function withSavedNarrative(bootstrap) {
         schema_version: 1, snapshot_id: "snapshot-1", outcome: "resolved", prompted_evidence_count: 1, dropped_claims: 0,
         summary: NARRATIVE_SENTENCES[0],
         claims: [{ statement: NARRATIVE_SENTENCES[1], severity: "high", confidence: "medium", techniques: ["T1071"], evidence_ids: [], evidence: [] }],
+      },
+      attack_mapping: {
+        attack_version: "16.1", mapping_schema_version: 2, kill_chain_phase: "command-and-control", overall_severity: "high",
+        tactics_summary: { "command-and-control": 1 },
+        techniques: [{
+          technique_id: "T1071.001", technique_name: "Web Protocols", tactic: "command-and-control", confidence: 0.7,
+          evidence: ["Beaconing detected with score 0.91"], analytic_id: null, data_components: ["Network Traffic Flow"],
+          limitations: ["Network evidence only."], references: [], disposition: "confirmed", analyst_note: TECHNIQUE_NOTE,
+        }],
+      },
+      yara_results: {
+        scanned: 1, matched: 1, errors: 0, rule_count: 1, yara_available: true, by_severity: { high: 1 }, warnings: [],
+        results: [{
+          file_path: "/srv/carved/payload.bin", file_hash: "", file_size: 6, severity: "high", has_matches: true, scan_time: 0.01, error: null,
+          matches: [{
+            rule_name: "Local_Beacon_Config", rule_tags: ["suspicious", "local"], meta: SAVED_RULE_META,
+            strings: [{ offset: 0, identifier: "$cfg", data: "6265616b6f6e" }], file_path: "/srv/carved/payload.bin", file_hash: "",
+          }],
+        }],
       },
     },
   };

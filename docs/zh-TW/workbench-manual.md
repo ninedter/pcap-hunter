@@ -174,7 +174,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ### ATT&CK 假設與案件註記
 
-**Investigate → MITRE ATT&CK** 開啟時顯示 **Findings** 分頁，列出從網路證據推得的技術假設、信心分數及已有的處置狀態。開啟一列可查看支持證據與限制；在 **Coverage & gaps** 分頁檢查缺少哪些輸入資料或因政策略過的階段。目前工作台**只顯示**處置狀態，沒有編輯控制項。請到 **Cases → Notes** 記下驗證、誤報判斷及處理決定。單憑網路證據不能證明端點執行了某項技術。
+**Investigate → MITRE ATT&CK** 開啟時顯示 **Findings** 分頁，列出從網路證據推得的技術假設、信心分數及已有的處置狀態。開啟一列可查看支持證據與限制；在 **Coverage & gaps** 分頁檢查缺少哪些輸入資料或因政策略過的階段。目前工作台**只顯示**處置狀態，沒有編輯控制項。請到 **Cases → Notes** 記下驗證、誤報判斷及處理決定。單憑網路證據不能證明端點執行了某項技術。在隱私檢視中，**Technique evidence JSON** 下載檔會以 `[NOTE REDACTED]` 取代與假設一同保存的分析人員註記，技術 ID、處置狀態與信心分數則保留。
 
 ### 封包溯源與偵測處置
 
@@ -214,7 +214,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 **Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。若模型回傳通過驗證的引用式報告，可依引用項目查對已儲存的證據。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。由於文字可能以標籤替換無法辨識的方式描述地點或人物，隱私檢視會隱藏文字報告與各項主張的內容，僅保留主張的驗證結果、證據涵蓋範圍及對外連線資訊。
 
 - **Download PDF：** 會以**工作台中選取的分析**（即 Full report 顯示的分析）產生或取得快取的 PDF。整合 API 的 `GET /api/v1/cases/{case_id}/report.pdf` 預設使用該案件最新的一筆分析，請求帶有 `analysis_id` 時則使用指定的分析。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。PDF 產生器會直接嵌入 SVG 圖表。若有圖表轉換成 SVG 時失敗，**視覺化總覽（Visual Overview）** 會顯示省略的圖表數量，報告的其他內容仍可產生。
-- **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。在隱私檢視中無法下載 Markdown 與 PDF 報告；Dashboard 的 **Export dashboard** 則會以 `[NARRATIVE REDACTED]` 取代文字報告、AI 摘要與每一項主張的內容。
+- **Reports → Exports：** 可下載 Markdown 文字報告、完整的已保存證據及流量 JSON，以及目前分析的證據 CSV 清單（包含提取檔與 Zeek `files.log` 的檔案雜湊）。瀏覽器匯出超過 20 MiB 時會停止，請縮小查詢範圍或改用 API 分頁取得。在隱私檢視中無法下載 Markdown 與 PDF 報告；Dashboard 的 **Export dashboard** 則會以 `[NARRATIVE REDACTED]` 取代文字報告、AI 摘要與每一項主張的內容。隱私檢視下的下載檔也會以 `[NOTE REDACTED]` 取代 ATT&CK 分析人員註記，並以 `[RULE METADATA REDACTED]` 取代 YARA 比對結果的規則中繼資料（含自訂欄位）；規則名稱、標籤與比對數量則保留。
 - **MITRE 與整合 API 匯出：** **Investigate → MITRE ATT&CK → Exports** 提供 ATT&CK Navigator 圖層與技術證據 JSON。獨立的[整合 API](../API.md#ioc-feed) 另提供 JSON、CSV 與 STIX 格式的 IOC feed（包含檔案雜湊）。
 
 ## 設定選用服務

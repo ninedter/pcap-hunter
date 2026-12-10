@@ -475,6 +475,9 @@ CLI。每次執行都使用 `-p` 搭配 `--tools ""`、`--restricted`、`--safe-
 Full report 與 PDF、AI threat report 的文字報告與主張內容、Markdown 報告下載、行程身分、
 報告引用細節，以及代理程式憑證的建立。由模型或分析人員撰寫的文字會整段隱藏，而非
 依樣式比對遮蔽，因此 **Export dashboard** 會以 `[NARRATIVE REDACTED]` 取代這些內容。
+分析人員或規則作者隨分析保存的文字也一樣：ATT&CK 假設的分析人員註記會變成
+`[NOTE REDACTED]`，YARA 比對結果的規則中繼資料（說明、作者及任何自訂欄位）會變成
+`[RULE METADATA REDACTED]`，規則名稱、標籤與比對數量則保留。
 隱私檢視是供截圖與設計交付使用的顯示模式，不會修改已儲存的資料；在此模式下編輯設定也
 不會把替代標籤存成設定值。
 

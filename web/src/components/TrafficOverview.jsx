@@ -12,12 +12,36 @@ import {
   PieChart,
   ReferenceLine,
   ResponsiveContainer,
+  Text,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
 import { formatTimelineTick, isMultiDayTimeline } from "../dashboardFilters.js";
+import { fitLabel, labelAxisWidth } from "../lib/chartLabels.js";
 import { ChartEmptyState } from "./ChartEmptyState.jsx";
+
+const TALKER_FONT_SIZE = 11;
+// Fits every IPv4 address; longer labels widen the axis up to half the chart.
+const TALKER_AXIS_MIN = 104;
+// Recharts ends a left axis label tickSize (6) + tickMargin (2) px short of the plot.
+const TALKER_LABEL_GAP = 8;
+
+/**
+ * A Top talkers label. One too long for the axis is shortened around a middle ellipsis; its full
+ * value stays the hover title and, with the shortened text hidden, the name screen readers announce.
+ */
+function TalkerTick({ room = TALKER_AXIS_MIN - TALKER_LABEL_GAP, ...tickProps }) {
+  const name = String(tickProps.payload?.value ?? "");
+  const shown = fitLabel(name, room, TALKER_FONT_SIZE);
+  if (shown === name) return <Text {...tickProps}>{name}</Text>;
+  return (
+    <g role="group">
+      <title>{name}</title>
+      <Text {...tickProps} aria-hidden="true">{shown}</Text>
+    </g>
+  );
+}
 
 function ChartTooltip({ active = false, payload = [], label = "" } = {}) {
   if (!active || !payload?.length) return null;
@@ -41,9 +65,15 @@ export function TrafficOverview({
   contextMode = "linked",
 }) {
   const [showAllProtocols, setShowAllProtocols] = useState(false);
+  const [talkerChartWidth, setTalkerChartWidth] = useState(0);
   const protocols = data?.protocols ?? [];
   const talkers = data?.top_talkers ?? [];
   const timeline = data?.traffic ?? [];
+  const talkerAxisWidth = labelAxisWidth(talkers.map((row) => String(row.name)), talkerChartWidth, {
+    min: TALKER_AXIS_MIN,
+    fontSize: TALKER_FONT_SIZE,
+    gap: TALKER_LABEL_GAP,
+  });
   const totalFlows = data?.flows ?? protocols.reduce((sum, row) => sum + row.value, 0);
   const selectedProtocol = protocols.find((item) => item.name === activeProtocol);
   const hasLinkedFilter = Boolean(selectedProtocol || activeTime);
@@ -184,10 +214,17 @@ export function TrafficOverview({
             <strong>Top talkers</strong>
             <span>By total bytes</span>
           </div>
-          <ResponsiveContainer width="100%" height={expanded ? 190 : 126}>
+          <ResponsiveContainer width="100%" height={expanded ? 190 : 126} onResize={(width) => setTalkerChartWidth(Math.round(width))}>
             <BarChart data={talkers} layout="vertical" margin={{ left: 8, right: 28, top: 4, bottom: 4 }}>
               <XAxis type="number" hide />
-              <YAxis type="category" dataKey="name" width={104} tick={{ fill: "#66728a", fontSize: 11 }} axisLine={false} tickLine={false} />
+              <YAxis
+                type="category"
+                dataKey="name"
+                width={talkerAxisWidth}
+                tick={<TalkerTick room={talkerAxisWidth - TALKER_LABEL_GAP} fill="#66728a" fontSize={TALKER_FONT_SIZE} />}
+                axisLine={false}
+                tickLine={false}
+              />
               <Tooltip />
               <Bar dataKey="bytes" fill="#3d9bea" radius={[0, 5, 5, 0]} barSize={7} />
             </BarChart>

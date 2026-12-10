@@ -417,3 +417,14 @@ def test_job_read_and_cancel_use_same_error_for_missing_and_ungranted(environmen
         path = "/api/v1/agent/jobs/" + job_id
         for response in (client.get(path, headers=headers(key)), client.post(path + "/cancel", headers=headers(key))):
             assert (response.status_code, response.json()["code"]) == (404, "job_not_found")
+
+
+def test_case_authorized_agent_cannot_read_or_cancel_export_job(environment):
+    from app.database.models import Job, JobKind
+
+    client, repo, registry, _ = environment
+    agent = registry.create("Operator", ["jobs:read", "captures:submit"], ["case-a"])
+    job_id = repo.create_job(Job(case_id="case-a", kind=JobKind.SUPPORTING_EXPORT))
+    url = "/api/v1/agent/jobs/" + job_id
+    for response in (client.get(url, headers=headers(agent)), client.post(url + "/cancel", headers=headers(agent))):
+        assert response.status_code == 404 and response.json()["detail"] == "job_not_found"

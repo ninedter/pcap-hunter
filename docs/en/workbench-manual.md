@@ -17,6 +17,7 @@ Docker Compose binds the workbench to local port 8501. `make docker-up` starts t
 
 - **Data directory:** `./data` is mounted at `/app/data`; set `PCAP_HUNTER_DATA_BIND` before starting if you use another host data directory. On Linux hosts, ensure the actual bind directory is writable by container `uid 1000` (if your host UID is not 1000, run a privileged ownership change such as `mkdir -p ./data && sudo chown -R 1000:1000 ./data`, or grant equivalent write access for `uid 1000`).
 - **Saved configuration and key volume:** Saved settings live in `pcap-hunter-home`; their random Fernet encryption key lives in the separate `pcap-hunter-config-keys` volume (`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`). On the first start after upgrading from an older release, PCAP Hunter copies any existing key from the home volume, verifies it can decrypt stored credentials, and removes the old copy. Before backing up or restoring, suspend submissions. Keep the API broker (`pcap-hunter-api`) and agent launcher (`pcap-hunter-agent-worker`) running until all queued and running agent jobs reach `done`, `failed`, or `cancelled` so the broker can save successful results. Then stop the UI, API, launcher, and any other writers. Let `pcap-hunter-jobs` drain and stop. Keep both volumes together with the database and captures on the data bind (`./data` by default). Restore them before restarting services so saved credentials can be decrypted with their matching key.
+- The cases database upgrades from v7 to v8. Older builds refuse v8, so keep a pre-upgrade v7 backup for rollback. Up to four transient supporting ZIPs (33 MiB each) can be written to the database and its WAL. Backups can retain those packet bytes after the downloads expire. Protect backups as capture evidence.
 - **Docker access:** Compose requires `DOCKER_GID`, the Docker socket’s group. `make docker-up` sets it; set it yourself before running `docker compose` directly. The jobs service uses the socket to create disposable parsers and needs disk space for one staged copy per active capture. [Jobs service configuration](../../README.md#running-the-jobs-service)
 - **Stop services:** `make docker-down`.
 
@@ -154,6 +155,8 @@ In **Investigate**, choose **Saved analysis** to inspect an older completed run;
 ### Packet lineage and detector dispositions
 
 Open **Packet lineage** on a supported detector finding or evidence row to copy filters or download a supporting PCAP ZIP. The ZIP contains `supporting.pcapng` and a manifest with the capture hash, display filter, packet count and any truncation or incomplete search flags. The source capture must still be available and match the saved hash. [Supporting PCAP export](../API.md#supporting-pcap-export)
+
+In Docker, the shared jobs service runs each export in a private, network-disabled container. One worker is reserved for exports. Each key or the workbench can hold two requests, with up to four per database. A full export queue or a 10-second wait for the export worker returns HTTP 503. Retry later.
 
 In the main **Findings** screen, use **Mark benign** on a detector finding and record your reason and scope. The workbench displays the suppression and retains the original finding. The ATT&CK view displays technique dispositions separately. Case notes remain available in **Cases → Notes**.
 

@@ -17,6 +17,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 - **資料目錄：** 主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。在 Linux 主機上，請確認實際綁定掛載目錄對容器內的 `uid 1000` 具備寫入權限（若您的主機 UID 不是 1000，請以提權方式變更擁有者，例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`，或授予 `uid 1000` 等效寫入權限）。
 - **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
+- 案件資料庫會從 v7 升級至 v8。舊版程式無法開啟 v8，升級前請備份 v7 資料庫，供回復舊版時使用。資料庫與預寫日誌（WAL）可能寫入最多四個暫存的佐證封包 ZIP，每個上限為 33 MiB。即使下載已到期，備份仍可能保留這些封包內容，請比照擷取檔保護備份。
 - **Docker 存取權限：** Compose 需要 `DOCKER_GID`（Docker socket 的群組 ID）。`make docker-up` 會自動設定；直接執行 `docker compose` 前請自行設定。工作服務使用 socket 建立暫用的解析容器，並為每個執行中的擷取分析暫存一份快照。[工作服務設定](README.md#執行工作服務)
 - **停止服務：** `make docker-down`。
 
@@ -155,6 +156,8 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 ### 封包溯源與偵測處置
 
 在支援的偵測項目或證據列開啟 **Packet lineage**，可複製篩選條件或下載支持證據的 PCAP ZIP。ZIP 內含 `supporting.pcapng` 與清單，記錄擷取檔雜湊、顯示篩選器、封包數及截斷或搜尋不完整的標記。原始擷取檔必須仍可存取，而且雜湊須與已儲存紀錄相符。[支持證據 PCAP 匯出](../API.md#supporting-pcap-export)
+
+在 Docker 環境中，共用的工作服務會在獨立且停用網路的容器內執行每次匯出。工作服務為匯出保留一個專用執行程序。每把 API 金鑰或本機工作台最多可保留兩個匯出請求，每個資料庫合計最多四個。匯出佇列已滿，或等待匯出執行程序達 10 秒時，服務會傳回 HTTP 503，可稍後重試。
 
 可在主 **Findings** 畫面對偵測項目選取 **Mark benign**，並記錄理由與套用範圍。工作台會顯示抑制狀態並保留原始偵測紀錄。ATT&CK 技術處置與案件註記是個別功能。
 

@@ -13,7 +13,7 @@ from collections.abc import Callable
 
 from app.database.ioc_severity import ioc_lookup_alias
 
-LATEST_CASES_VERSION = 7
+LATEST_CASES_VERSION = 8
 LATEST_KEYS_VERSION = 1
 
 
@@ -98,6 +98,7 @@ def _profile(conn: sqlite3.Connection, component: str) -> str:
             "evidence_snapshots",
             "evidence_records",
             "finding_suppressions",
+            "supporting_exports",
             "finding_suppression_audit",
         }
         if names - known:
@@ -219,6 +220,19 @@ def _core_cases(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _supporting_exports(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS supporting_exports (job_id TEXT PRIMARY KEY, "
+        "ticket_hash TEXT NOT NULL UNIQUE, principal TEXT NOT NULL, analysis_id TEXT NOT NULL, "
+        "stored_hash TEXT NOT NULL, expires REAL NOT NULL, payload BLOB)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_export_expiry ON supporting_exports(expires)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS clear_supporting_export AFTER DELETE ON jobs "
+        "WHEN OLD.kind='supporting_export' BEGIN DELETE FROM supporting_exports WHERE job_id=OLD.id; END"
+    )
+
+
 def _cases_current(conn: sqlite3.Connection) -> bool:
     """Read-only fast path for already migrated databases under active writers."""
     if _version(conn) != LATEST_CASES_VERSION:
@@ -234,8 +248,10 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
             "evidence_snapshots",
             "evidence_records",
             "agent_cancelled_job_no_analysis",
+            "clear_supporting_export",
             "agent_capture_inputs",
             "finding_suppressions",
+            "supporting_exports",
             "finding_suppression_audit",
             "finding_suppressions_no_update",
             "finding_suppressions_no_delete",
@@ -269,6 +285,7 @@ def prepare_cases_db(conn: sqlite3.Connection) -> int:
         if _version(conn) == LATEST_CASES_VERSION:
             _evidence_schema(conn)
             _capture_accounting(conn)
+            _supporting_exports(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -496,6 +513,7 @@ def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], No
         (5, _immutable_suppression_schema),
         (6, _capture_accounting),
         (7, _ioc_lookup_aliases),
+        (8, _supporting_exports),
     ):
         if _version(conn) >= target:
             continue
@@ -593,6 +611,8 @@ def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[],
             _capture_accounting(conn)
         if _version(conn) < 7:
             _ioc_lookup_aliases(conn)
+        if _version(conn) < 8:
+            _supporting_exports(conn)
         conn.execute(f"PRAGMA user_version={LATEST_CASES_VERSION}")
         conn.commit()
     except Exception:

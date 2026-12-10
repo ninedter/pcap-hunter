@@ -18,7 +18,14 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 
 from app.pipeline.state import PhaseHandle
+from app.pipeline.zeek import parse_zeek_timestamp
 from app.services.lineage import clean_uid, dns_observation_evidence
+from app.utils.string_utils import (
+    COMMON_BIGRAMS as COMMON_BIGRAMS,
+)
+from app.utils.string_utils import (
+    common_bigram_ratio as _common_bigram_ratio,
+)
 
 if TYPE_CHECKING:
     from app.detectors.profiles import DetectionProfile
@@ -142,134 +149,6 @@ MULTI_PART_SUFFIXES = frozenset(
     }
 )
 # fmt: on
-
-# Most frequent English letter pairs. Pronounceable names (dictionary words and
-# brand names alike) are built largely from these; uniformly random strings hit
-# them only ~18% of the time (the set covers 120 of the 676 possible pairs).
-COMMON_BIGRAMS = frozenset(
-    [
-        "th",
-        "he",
-        "in",
-        "er",
-        "an",
-        "re",
-        "on",
-        "at",
-        "en",
-        "nd",
-        "ti",
-        "es",
-        "or",
-        "te",
-        "of",
-        "ed",
-        "is",
-        "it",
-        "al",
-        "ar",
-        "st",
-        "to",
-        "nt",
-        "ng",
-        "se",
-        "ha",
-        "as",
-        "ou",
-        "io",
-        "le",
-        "ve",
-        "co",
-        "me",
-        "de",
-        "hi",
-        "ri",
-        "ro",
-        "ic",
-        "ne",
-        "ea",
-        "ra",
-        "ce",
-        "li",
-        "ch",
-        "ll",
-        "be",
-        "ma",
-        "si",
-        "om",
-        "ur",
-        "ca",
-        "el",
-        "ta",
-        "la",
-        "ns",
-        "di",
-        "fo",
-        "ho",
-        "pe",
-        "ec",
-        "pr",
-        "no",
-        "ct",
-        "us",
-        "ac",
-        "ot",
-        "il",
-        "tr",
-        "ly",
-        "nc",
-        "et",
-        "ut",
-        "ss",
-        "so",
-        "rs",
-        "un",
-        "lo",
-        "wa",
-        "ge",
-        "ie",
-        "wh",
-        "ee",
-        "wi",
-        "em",
-        "ad",
-        "ol",
-        "rt",
-        "po",
-        "we",
-        "na",
-        "ul",
-        "ni",
-        "ts",
-        "mo",
-        "ow",
-        "pa",
-        "im",
-        "mi",
-        "ai",
-        "sh",
-        "ir",
-        "su",
-        "id",
-        "os",
-        "iv",
-        "ia",
-        "am",
-        "fi",
-        "ci",
-        "vi",
-        "pl",
-        "ig",
-        "tu",
-        "ev",
-        "ld",
-        "ry",
-        "mp",
-        "fe",
-        "bl",
-        "ab",
-    ]
-)
 
 # Common benign long domain patterns (pre-compiled for performance)
 BENIGN_PATTERNS = [
@@ -491,27 +370,7 @@ def is_whitelisted_domain(domain: str) -> bool:
 
 
 _VOWELS = frozenset("aeiou")
-_ALPHA_RUN_PATTERN = re.compile(r"[a-z]+")
 _HEX_LABEL_PATTERN = re.compile(r"^[0-9a-f]+$")
-
-
-def _common_bigram_ratio(label: str) -> float | None:
-    """Fraction of adjacent letter pairs that are common English bigrams.
-
-    Returns:
-        Ratio in ``[0, 1]``, or None when the label has fewer than four letter
-        pairs (too little evidence either way).
-    """
-    pairs = 0
-    common = 0
-    for run in _ALPHA_RUN_PATTERN.findall(label.lower()):
-        for i in range(len(run) - 1):
-            pairs += 1
-            if run[i : i + 2] in COMMON_BIGRAMS:
-                common += 1
-    if pairs < 4:
-        return None
-    return common / pairs
 
 
 def _max_consonant_run(label: str) -> int:
@@ -804,6 +663,17 @@ def detect_tunneling(
     )
 
 
+def _count_ip_changes(response_sets: list[frozenset[str]]) -> int:
+    """Count responses that introduce at least one IP not seen in earlier responses."""
+    changes = 0
+    seen_ips: set[str] = set()
+    for idx, ips in enumerate(response_sets):
+        if idx > 0 and not ips <= seen_ips:
+            changes += 1
+        seen_ips |= ips
+    return changes
+
+
 def _late_address_novelty(response_sets: list[frozenset[str]]) -> float | None:
     """Fraction of second-half responses that introduce an address not seen yet.
 
@@ -890,16 +760,21 @@ def detect_fast_flux(
             reason="no A/AAAA records",
         )
 
-    # Collect the address set of each response, in time order
+    # Collect the address set of each response, in time order (untimed after timed),
+    # while keeping a timed-only view for rate and late-novelty calculations.
     all_ips: set[str] = set()
     all_ttls: list[int] = []
     timestamps: list[float] = []
     response_sets: list[frozenset[str]] = []
+    timed_response_sets: list[frozenset[str]] = []
 
-    for r in sorted(relevant, key=lambda rec: rec.ts):
-        timestamps.append(r.ts)
+    for r in sorted(relevant, key=lambda rec: (not rec.timed, rec.ts)):
         # Filter for IP-like answers (A/AAAA records)
         ips = frozenset(a for a in r.answers if IP_LIKE_PATTERN.match(a) or ":" in a)
+        if r.timed:
+            timestamps.append(r.ts)
+            if ips:
+                timed_response_sets.append(ips)
         if ips:
             response_sets.append(ips)
             all_ips |= ips
@@ -907,16 +782,8 @@ def detect_fast_flux(
 
     unique_ips = len(all_ips)
     time_window = max(timestamps) - min(timestamps) if len(timestamps) > 1 else 0
-
-    # An IP change is a response that introduces at least one address no earlier
-    # response carried. Reordering inside a round-robin answer, or the same pool
-    # coming back again, is not a change.
-    ip_changes = 0
-    seen_ips: set[str] = set()
-    for idx, ips in enumerate(response_sets):
-        if idx > 0 and not ips <= seen_ips:
-            ip_changes += 1
-        seen_ips |= ips
+    ip_changes = _count_ip_changes(response_sets)
+    timed_ip_changes = _count_ip_changes(timed_response_sets)
 
     min_ttl = min(all_ttls) if all_ttls else 0
     avg_ttl = sum(all_ttls) / len(all_ttls) if all_ttls else 0
@@ -942,17 +809,24 @@ def detect_fast_flux(
     elif min_ttl > 0 and min_ttl < 300:
         score += 0.1
 
-    # Frequent IP changes
+    # Frequent IP changes (measured over timed responses only)
     if time_window > 0:
-        changes_per_minute = (ip_changes / time_window) * 60
+        changes_per_minute = (timed_ip_changes / time_window) * 60
         if changes_per_minute > 2:
             score += 0.25
             reasons.append(f"frequent IP changes ({changes_per_minute:.1f}/min)")
         elif changes_per_minute > 0.5:
             score += 0.1
 
-    late_novelty = _late_address_novelty(response_sets)
-    reused = unique_ips <= len(response_sets) * STABLE_POOL_REUSE_RATIO
+    if len(timed_response_sets) >= STABLE_POOL_MIN_RESPONSES:
+        novelty_sets = timed_response_sets
+    else:
+        novelty_sets = [
+            ips for r in relevant if (ips := frozenset(a for a in r.answers if IP_LIKE_PATTERN.match(a) or ":" in a))
+        ]
+    late_novelty = _late_address_novelty(novelty_sets)
+    novelty_unique_ips = len({ip for ips in novelty_sets for ip in ips})
+    reused = novelty_unique_ips <= len(novelty_sets) * STABLE_POOL_REUSE_RATIO
     if late_novelty is not None and late_novelty < STABLE_POOL_LATE_NOVELTY:
         reasons.append(f"stable address pool (late novelty {late_novelty:.2f})")
         if reused:
@@ -1062,7 +936,8 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
 
     results = []
     for src, queries in src_records.items():
-        timestamps = [record.ts for record in queries]
+        timed_queries = [record for record in queries if record.timed]
+        timestamps = [record.ts for record in timed_queries]
         if len(timestamps) < 10:
             continue
 
@@ -1096,7 +971,7 @@ def analyze_query_velocity(records: list[DNSRecord]) -> list[dict[str, Any]]:
                 "qps": round(qps, 1),
                 "score": score,
                 "is_suspicious": qps > QUERY_VELOCITY_THRESHOLD,
-                **dns_observation_evidence(queries),
+                **dns_observation_evidence(timed_queries),
             }
         )
 
@@ -1124,12 +999,12 @@ def parse_dns_log(df: pd.DataFrame) -> list[DNSRecord]:
 
     for row in df.to_dict(orient="records"):
         try:
-            # Handle different column naming conventions
-            if "ts" in row:
-                ts = float(row["ts"])
-                timed = math.isfinite(ts)
-            else:
+            # Handle different column naming conventions; unset or non-finite ts stays untimed.
+            parsed_ts = parse_zeek_timestamp(row.get("ts"))
+            if parsed_ts is None:
                 ts, timed = 0.0, False
+            else:
+                ts, timed = parsed_ts, True
             src = str(row.get("id.orig_h", row.get("id_orig_h", "")))
             dst = str(row.get("id.resp_h", row.get("id_resp_h", "")))
             query = str(row.get("query", ""))

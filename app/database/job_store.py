@@ -55,6 +55,13 @@ def _lease_cutoff() -> str:
     return (datetime.now() - timedelta(seconds=JOB_LEASE_SECONDS)).isoformat()
 
 
+def count_active_public_jobs(conn) -> int:
+    """Count jobs that use ordinary queue capacity, including offline agent jobs."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE kind!='supporting_export' AND status IN ('queued','running')"
+    ).fetchone()[0]
+
+
 class JobStore:
     """Job Store methods mixed into CaseRepository."""
 
@@ -122,7 +129,7 @@ class JobStore:
 
     @staticmethod
     def _check_capacity(conn, count: int, depth: int) -> None:
-        active = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+        active = count_active_public_jobs(conn)
         if active + count > depth:
             raise JobCapacityError(f"queue full ({active}/{depth})")
 
@@ -176,6 +183,11 @@ class JobStore:
         finally:
             conn.close()
 
+    def get_public_job(self, job_id: str) -> Job | None:
+        """Resolve a user-facing job without exposing private download requests."""
+        job = self.get_job(job_id)
+        return job if job and job.kind != JobKind.SUPPORTING_EXPORT else None
+
     def list_jobs(
         self,
         *,
@@ -183,8 +195,8 @@ class JobStore:
         statuses: list[JobStatus] | None = None,
         limit: int = 100,
     ) -> list[Job]:
-        """List recent jobs, optionally scoped to a case and lifecycle states."""
-        clauses: list[str] = []
+        """List recent user-facing jobs, optionally scoped to a case and lifecycle states."""
+        clauses = ["kind != 'supporting_export'"]
         params: list[Any] = []
         if case_id:
             clauses.append("case_id = ?")
@@ -194,7 +206,7 @@ class JobStore:
             clauses.append(f"status IN ({placeholders})")  # noqa: S608 - placeholders only
             params.extend(status.value for status in statuses)
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         params.append(max(1, min(int(limit), 1000)))
         conn = self._get_conn()
         try:
@@ -306,12 +318,13 @@ class JobStore:
         finally:
             conn.close()
 
-    def list_dispatchable_jobs(self, limit: int) -> list[Job]:
-        """Read oldest queued or expired jobs without acquiring a write lock."""
+    def list_dispatchable_jobs(self, limit: int, *, exports_only: bool = False) -> list[Job]:
+        """Select waiting or expired jobs FIFO within the requested worker pool."""
+        kind_filter = "kind='supporting_export'" if exports_only else "kind!='supporting_export'"
         with closing(self._get_conn()) as conn:
             rows = conn.execute(
                 "SELECT id,case_id,pcap_path,options_json,kind,status,submitted_at,heartbeat_at,owner_token "
-                f"FROM jobs WHERE {_DISPATCHABLE} ORDER BY submitted_at,id LIMIT ?",
+                f"FROM jobs WHERE {kind_filter} AND {_DISPATCHABLE} ORDER BY submitted_at,id LIMIT ?",
                 (_lease_cutoff(), limit),
             ).fetchall()
             return [Job.from_dict(dict(row)) for row in rows]
@@ -375,7 +388,7 @@ class JobStore:
         finally:
             conn.close()
 
-    def _finish_job(self, conn, job_id: str, result_json: bytes) -> bool:
+    def _finish_job(self, conn, job_id: str, result_json: bytes | None) -> bool:
         """Mark an active job done on ``conn`` without committing; the caller owns the transaction."""
         now = datetime.now().isoformat()
         guard, lease_params = self._job_write_guard(job_id)
@@ -568,9 +581,5 @@ class JobStore:
             conn.close()
 
     def count_active_jobs(self) -> int:
-        conn = self._get_conn()
-        try:
-            row = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')").fetchone()
-            return int(row[0])
-        finally:
-            conn.close()
+        with closing(self._get_conn()) as conn:
+            return count_active_public_jobs(conn)

@@ -9,7 +9,7 @@ from app import config as C
 from app.database.repository import CaseRepository
 from app.detectors.profiles import load_detection_profile
 from app.llm import providers as llm_providers
-from app.llm.client import fetch_models
+from app.llm.client import REPORT_LANGUAGES, fetch_models, normalize_language
 from app.pipeline.osint import (
     PROBE_RESULT_INVALID_KEY,
     PROBE_RESULT_OK,
@@ -478,18 +478,8 @@ def _render_llm_integration():
             st.error(f"❌ {msg}")
 
     # ---- Language Selection (shared across providers) ----
-    current_lang = st.session_state.get("cfg_lm_language", "US English")
-    languages = [
-        "US English",
-        "Traditional Chinese (zh-tw)",
-        "Simplified Chinese (zh-cn)",
-        "Japanese",
-        "Korean",
-        "Italian",
-        "Spanish",
-        "French",
-        "German",
-    ]
+    current_lang = normalize_language(st.session_state.get("cfg_lm_language", C.LM_LANGUAGE))
+    languages = list(REPORT_LANGUAGES)
 
     def _update_lang():
         st.session_state["cfg_lm_language"] = st.session_state["widget_lm_language"]

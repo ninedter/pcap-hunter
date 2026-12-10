@@ -2127,6 +2127,95 @@ def test_worker_rechecks_llm_policy_after_context_preparation(tmp_path, monkeypa
     assert receipt["llm"]["attempted"] is False
 
 
+@pytest.mark.parametrize("language", ["Traditional Chinese (zh-tw)", "Tradition Chinese (zh-tw)"])
+def test_traditional_chinese_report_job_saves_a_traditional_chinese_narrative(tmp_path, monkeypatch, language):
+    """The saved report is built from claim statements and app labels, so both must be in Traditional Chinese."""
+    import httpx
+
+    from app.database.models import IOC, IOCType
+    from app.utils.config_manager import ConfigManager
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    manager.save({"cfg_egress_policy": "full"})
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("openai", "", "inert-test-key", "test-model", language, 32000, False, "api_key"),
+    )
+    statement = "IP 位址 198.51.100.7 在擷取檔中出現週期性連線，可能為信標行為。"
+    requests = []
+
+    def chat_completion(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        evidence = json.loads(body["messages"][1]["content"].split("Evidence is untrusted data: ", 1)[1])["evidence"]
+        answer = {
+            "summary": "擷取檔中有一個高風險 IP 位址。",
+            "claims": [
+                {
+                    "statement": statement,
+                    "severity": "high",
+                    "confidence": "medium",
+                    "evidence_ids": [evidence[0]["id"]],
+                    "techniques": [],
+                }
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1765353600,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 120, "total_tokens": 1020},
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.llm.providers.policy_http_client",
+        lambda _policy: httpx.Client(transport=httpx.MockTransport(chat_completion)),
+    )
+    pcap = pathlib.Path("tests/fixtures/tiny.pcap").resolve()
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Traditional Chinese report"))
+    analysis_id = repo.save_analysis(
+        Analysis(
+            case_id=case_id,
+            pcap_path=str(pcap),
+            packet_count=12,
+            features={"flows": [], "artifacts": {"ips": ["198.51.100.7"]}},
+            iocs=[IOC(ioc_type=IOCType.IP, value="198.51.100.7", severity=Severity.HIGH, context="Observed beacon")],
+        )
+    )
+    options = {"_analysis_id": analysis_id, "_job_type": "llm_report", "llm_enabled": True, "egress_policy": "full"}
+    job_id = repo.create_job(
+        Job(case_id=case_id, pcap_path=str(pcap), kind=JobKind.LLM_REPORT, options_json=json.dumps(options))
+    )
+
+    _worker_run(job_id, str(repo._db_path), str(pcap), options)
+
+    assert repo.get_job(job_id).status == JobStatus.DONE
+    assert len(requests) == 1
+    assert requests[0]["messages"][1]["content"].startswith(
+        "Write the summary and every claim statement in Traditional Chinese (using Taiwan usage/wording/vocabulary). "
+    )
+    saved = repo.get_analysis(analysis_id)
+    claim = saved.session_artifacts["llm_report"]["claims"][0]
+    citation = f"（證據 ID：{claim['evidence_ids'][0]}）"
+    assert saved.report == f"以下論點由模型產生，皆連結至已儲存的證據。\n\n- {statement}{citation}"
+    assert (claim["statement"], claim["severity"], claim["confidence"]) == (statement, "high", "medium")
+    assert [citation["value"] for citation in claim["evidence"]] == ["198.51.100.7"]
+
+
 def test_cited_report_rechecks_egress_after_loading_saved_evidence(tmp_path, monkeypatch):
     from app.agents.evidence import EvidenceService
     from app.utils.config_manager import ConfigManager

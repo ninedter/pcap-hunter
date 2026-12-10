@@ -145,7 +145,7 @@ def test_legacy_redaction_commits_bounded_batches_and_resumes(tmp_path):
 
     CaseRepository(db_path=str(db_path))
     with repo._get_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert conn.execute("SELECT last_rowid FROM osint_redaction_progress").fetchone()[0] == 450
         rows = conn.execute("SELECT osint_json FROM analyses").fetchall()
     assert len(rows) == 450
@@ -269,6 +269,6 @@ def test_migration_cannot_leave_new_osint_behind_its_rowid_cursor(tmp_path, monk
         blob = conn.execute("SELECT osint_json FROM analyses WHERE id='early-null'").fetchone()[0]
         version = conn.execute("PRAGMA user_version").fetchone()[0]
     assert interleaved
-    assert version == 7
+    assert version == 8
     assert blob is not None
     assert "SECRET" not in repo._decompress_json(blob)["_error"]

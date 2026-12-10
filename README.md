@@ -448,6 +448,11 @@ Compose notes:
   `pcap-hunter-jobs` drain and stop. Keep the two named volumes together with
   the database and captures on the data bind (`./data` by default). Restore
   all of them before restarting services.
+- This release upgrades the cases database from schema v7 to v8. Older builds
+  refuse to open v8. Take a backup before upgrading and restore the v7 backup
+  to roll back. The v8 database temporarily holds up to four supporting ZIPs
+  of up to 33 MiB each. Backups of the database or its WAL can include those
+  packet bytes, even after results expire. Protect backups as capture evidence.
 - LM Studio running on the host is reachable from the container —
   `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
 - Subscription mode reaches a helper on the host at `http://host.docker.internal:28765`;
@@ -746,8 +751,8 @@ environment and resource limits. By default the disposable analysis container
 has no network, regardless of the egress policy. Where allowed, PTR, OSINT and
 LLM requests run in the trusted jobs service. Agent capture jobs use their
 separate offline launcher and never perform enrichment or synthesis. Supporting
-PCAP export is a separate operator request that reads the saved capture from a
-verified snapshot. [Running the jobs service](#running-the-jobs-service) ·
+PCAP exports use the same jobs service. Each download gets a fresh network-disabled
+container for filtering, process redaction and packet recount on a read-only snapshot. [Running the jobs service](#running-the-jobs-service) ·
 [Supporting PCAP export](docs/API.md#supporting-pcap-export)
 
 ### LLM subscription mode

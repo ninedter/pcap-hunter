@@ -1562,8 +1562,24 @@ to receive `supporting.pcapng` and `manifest.json`. Export requires access to th
 original capture and a matching saved hash. Both hashing and extraction read
 the same private snapshot. The export is bounded to 10,000 packets and 32 MiB.
 Check `truncated` and `incomplete_search` in the manifest before using the
-result as evidence. Export is a separate operator action handled by the
-serving process, outside the queued analysis container.
+result as evidence.
+
+In container mode both download endpoints wait for the shared jobs service. Each
+export uses one network-disabled container to filter a read-only snapshot, remove
+process metadata when present, and recount packets. The service reserves one worker
+exclusively for exports. Analysis workers continue to serve the normal queue. Each
+database admits up to four outstanding exports, or fewer if the configured queue
+depth is lower. Each API key and the local workbench can hold up to two, including
+completed downloads awaiting collection. An admission limit or a wait of 10 seconds
+for the export worker returns `503 supporting_export_busy`. The same code applies
+if the overall 10-minute response wait expires. Retry a busy request later.
+
+The original request can collect its ZIP once, within 60 seconds of completion.
+Delivery rechecks the case, capture identity and full-scope API credential or
+configured workbench session. Private exports are omitted from job lists and job
+status and result routes. An unsupported execution setting returns
+`503 capture_execution_unavailable`. Disconnecting cancels the pending export. Host development with
+`PCAP_HUNTER_CAPTURE_EXECUTION=in-process` runs the same export locally.
 
 ## IOC Feed
 
@@ -2411,7 +2427,7 @@ API-submitted PCAPs create regular Cases that appear in the workbench's Cases vi
 
 ### Background Processing
 
-Compose runs one `pcap-hunter-jobs` service for workbench and Integrations API analyses. Both frontends use `PCAP_HUNTER_JOBS_MODE=external` and submit jobs to the shared SQLite database. A standalone server defaults to `in-process` and runs the same jobs service internally. The jobs service owns the `ProcessPoolExecutor`. Set `PCAP_HUNTER_API_WORKERS` on `pcap-hunter-jobs` in Compose to size that pool. Each worker:
+Compose runs one `pcap-hunter-jobs` service for workbench and Integrations API analyses. Both frontends use `PCAP_HUNTER_JOBS_MODE=external` and submit jobs to the shared SQLite database. A standalone server defaults to `in-process` and runs the same jobs service internally. Set `PCAP_HUNTER_API_WORKERS` on `pcap-hunter-jobs` in Compose to size the analysis process pool. The jobs service also reserves one worker for supporting exports. Each analysis worker:
 
 1. Claims the job and snapshots the approved PCAP path into a private staging directory.
 2. Starts the default network-disabled job container. It receives only the job's own read-only input and temporary scratch or result mounts. The Docker socket is on `pcap-hunter-jobs` and the separate agent launcher.

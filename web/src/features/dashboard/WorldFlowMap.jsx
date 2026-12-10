@@ -21,6 +21,7 @@ import {
 import { getScrollBehavior } from "../../lib/motion.js";
 import { DestinationProcesses } from "./DestinationProcesses.jsx";
 import { FlowDestinationTree } from "./FlowDestinationTree.jsx";
+import { groupedPlural, pluralNoun } from "../../lib/plural.js";
 
 export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, onOpenFinding, analysisId = "", protocol = "", initialIp = "", autoFocus = false, otherEndpoints = [], processScope = null, processMap = null, onClearProcess = undefined }) {
   const sectionRef = useRef(/** @type {HTMLElement | null} */ (null));
@@ -75,7 +76,7 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
       <div className="world-map-layout">
         <div
           className="world-map-canvas"
-          aria-label={`World map showing network flow paths from ${home.city || "the home location"} to ${flows.length} public destinations, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}`}
+          aria-label={`World map showing network flow paths from ${home.city || "the home location"} to ${flows.length} ${pluralNoun(flows.length, "public destination")}, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}`}
         >
           <ComposableMap projection="geoEqualEarth" projectionConfig={{ scale: 180, center: createCoordinates(0, 1) }} width={960} height={560}>
             <ZoomableGroup center={position.coordinates} zoom={position.zoom} minZoom={1} maxZoom={4} onMoveEnd={setPosition}>
@@ -128,7 +129,7 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                     }}
                     role="button"
                     tabIndex={0}
-                    aria-label={`${item.label}, ${item.endpointCount} ${item.endpointCount === 1 ? "endpoint" : "endpoints"}, ${item.packets.toLocaleString()} packets, ${item.assessment}`}
+                    aria-label={`${item.label}, ${item.endpointCount} ${item.endpointCount === 1 ? "endpoint" : "endpoints"}, ${groupedPlural(item.packets, "packet")}, ${item.assessment}`}
                     className={isActive ? "map-marker selected" : "map-marker"}
                   >
                     <circle r={(isActive ? baseRadius + 1.5 : baseRadius) / position.zoom} fill={item.color} stroke="#ffffff" strokeWidth={2 / position.zoom} />

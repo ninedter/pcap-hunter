@@ -15,6 +15,7 @@ import { ChunkErrorBoundary } from "../../components/ChunkErrorBoundary.jsx";
 import { CaptureMetricCards } from "../../components/CaptureMetrics.jsx";
 import { describeCaptureWindow } from "../../dashboardGlance.js";
 import { TrafficGlance } from "./TrafficGlance.jsx";
+import { pluralNoun } from "../../lib/plural.js";
 
 const loadWorldFlowMap = () => import("./WorldFlowMap.jsx");
 
@@ -127,7 +128,7 @@ export function DashboardScreen({ workbench, onNavigate }) {
         <span className="public-only-note"><ShieldCheck size={15} /> {processScope ? "Selected process instance" : "Public destinations only"}</span>
         <button type="button" className="text-button" onClick={clearDashboardFilters}>Clear filters</button>
         <span className="filter-count">
-          {processScope ? `${mapFlows.length} mapped · ${otherEndpoints.length} other flow endpoints`
+          {processScope ? `${mapFlows.length} mapped · ${otherEndpoints.length} other flow ${pluralNoun(otherEndpoints.length, "endpoint")}`
             : describeMappedDestinations(mapFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total) + " · home anchor included"}
         </span>
       </div>
@@ -161,9 +162,9 @@ export function DashboardScreen({ workbench, onNavigate }) {
       <CaptureMetricCards summary={captureSummary} fallback={dashboard} />
       <section className="detection-status" aria-label="Detection status">
         <span><ShieldCheck size={16} /> Risk {dashboard.risk}</span>
-        <span><Bell size={16} /> {dashboard.alerts} alerts</span>
-        <span><Pulse size={16} /> {dashboard.beacons} beacons</span>
-        <span><CheckCircle size={16} /> {issueCount} YARA / certificate issues</span>
+        <span><Bell size={16} /> {dashboard.alerts} {pluralNoun(dashboard.alerts, "alert")}</span>
+        <span><Pulse size={16} /> {dashboard.beacons} {pluralNoun(dashboard.beacons, "beacon")}</span>
+        <span><CheckCircle size={16} /> {issueCount} {pluralNoun(issueCount, "YARA / certificate issue")}</span>
       </section>
       <TrafficGlance
         dashboard={dashboard}

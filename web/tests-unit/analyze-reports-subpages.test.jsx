@@ -37,7 +37,7 @@ describe("analyze sub-pages", () => {
     window.history.replaceState(null, "", "/analyze/upload?privacy=1");
     const { user } = await renderWorkbench(buildBootstrap({ jobs: [DONE_JOB] }));
     await user.upload(document.querySelector("input[type=file]"), fileOf("sample.pcap", 64));
-    expect(screen.getByText("1 files")).toBeVisible();
+    expect(screen.getByText("1 file")).toBeVisible();
     expect(screen.getByRole("button", { name: /^Remove / })).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Run queue" }));
@@ -48,7 +48,7 @@ describe("analyze sub-pages", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
     expect(`${window.location.pathname}${window.location.search}`).toBe("/analyze/upload?privacy=1");
     // Section-level state: the screen was not remounted, so the queue is intact.
-    expect(screen.getByText("1 files")).toBeVisible();
+    expect(screen.getByText("1 file")).toBeVisible();
     expect(screen.getByRole("button", { name: /^Remove / })).toBeVisible();
   });
 

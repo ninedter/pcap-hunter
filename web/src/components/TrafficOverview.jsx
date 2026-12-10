@@ -20,6 +20,7 @@ import {
 import { formatTimelineTick, isMultiDayTimeline } from "../dashboardFilters.js";
 import { fitLabel, labelAxisWidth } from "../lib/chartLabels.js";
 import { ChartEmptyState } from "./ChartEmptyState.jsx";
+import { pluralNoun } from "../lib/plural.js";
 
 const TALKER_FONT_SIZE = 11;
 // Fits every IPv4 address; longer labels widen the axis up to half the chart.
@@ -43,12 +44,12 @@ function TalkerTick({ room = TALKER_AXIS_MIN - TALKER_LABEL_GAP, ...tickProps })
   );
 }
 
-function ChartTooltip({ active = false, payload = [], label = "" } = {}) {
+export function ChartTooltip({ active = false, payload = [], label = "" } = {}) {
   if (!active || !payload?.length) return null;
   return (
     <div className="chart-tooltip">
       <strong>{label}</strong>
-      <span>{payload[0].value} flows</span>
+      <span>{payload[0].value} {pluralNoun(payload[0].value, "flow")}</span>
     </div>
   );
 }
@@ -184,7 +185,7 @@ export function TrafficOverview({
                         <b>{item.value}</b>
                       </button>
                     ) : (
-                      <div key={item.name} title={`${item.name}: ${item.value} flows`}>
+                      <div key={item.name} title={`${item.name}: ${item.value} ${pluralNoun(item.value, "flow")}`}>
                         <span className="legend-dot" style={{ background: item.color }} />
                         <span className="legend-name">{item.name}</span>
                         <b>{item.value}</b>

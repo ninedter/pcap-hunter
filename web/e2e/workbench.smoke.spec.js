@@ -1313,7 +1313,7 @@ async function expectSavedEvidence(page, response) {
   expect(body.total_matching, "tiny.pcap must have saved evidence").toBeGreaterThan(0);
   expect(body.items.length, "tiny.pcap must return a nonempty evidence page").toBeGreaterThan(0);
   const label = await page.evaluate(({ total, count }) => {
-    return `${total.toLocaleString()} matching records · ${count} on this page`;
+    return `${total.toLocaleString()} matching ${total === 1 ? "record" : "records"} · ${count} on this page`;
   }, { total: body.total_matching, count: body.items.length });
   await expect(page.getByText(label)).toBeVisible();
   const value = String(body.items[0].value);

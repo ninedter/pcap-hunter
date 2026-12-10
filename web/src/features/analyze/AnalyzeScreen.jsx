@@ -11,6 +11,7 @@ import { PageHeading } from "../../components/PageHeading.jsx";
 import { Toggle } from "../../components/Toggle.jsx";
 import { EgressPolicyControl } from "../../components/EgressControls.jsx";
 import { RunQueue } from "./RunQueue.jsx";
+import { pluralNoun } from "../../lib/plural.js";
 
 const PAGE_DESCRIPTIONS = {
   upload: "Load one capture or a batch and choose what should run.",
@@ -106,13 +107,13 @@ export function AnalyzeScreen({ onNavigate, workbench, subPage = null }) {
                 <h2>Add PCAP files</h2>
                 <p>Batch mode turns on automatically when more than one capture is added.</p>
               </div>
-              <span className="count-pill">{queueCount} files</span>
+              <span className="count-pill">{queueCount} {pluralNoun(queueCount, "file")}</span>
             </div>
             <button type="button" className={`drop-zone ${dragActive ? "drag-active" : ""}`} onClick={() => inputRef.current?.click()}>
               <span className="upload-icon"><UploadSimple size={31} weight="duotone" /></span>
               <strong>{dragActive ? "Release to add these captures" : "Drop PCAP or PCAPNG files here"}</strong>
               <span>or choose multiple files from your computer</span>
-              <small>Up to {uploadLimits.maxFiles} files · {formatFileSize(uploadLimits.maxFileBytes)} each · {formatFileSize(uploadLimits.maxTotalBytes)} total</small>
+              <small>Up to {uploadLimits.maxFiles} {pluralNoun(uploadLimits.maxFiles, "file")} · {formatFileSize(uploadLimits.maxFileBytes)} each · {formatFileSize(uploadLimits.maxTotalBytes)} total</small>
             </button>
             <input
               className="visually-hidden"

@@ -8,6 +8,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { FlowDrilldown, IndicatorDrilldown } from "./features/investigate/IndicatorDrilldown.jsx";
 import { FlowSupportingFrames } from "./features/investigate/FlowSupportingFrames.jsx";
 import { inferIndicatorType } from "./lib/indicators.js";
+import { groupedPlural, pluralNoun } from "./lib/plural.js";
 import { isPrivacyMode, sanitizeWorkbenchPayload } from "./privacy.js";
 
 export function AnalysisScope({ workbench }) {
@@ -133,7 +134,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
   const hostnameFor = (row) => (privateView || kind === "flows" ? "" : hostnames.get(String(row.value ?? "").toLowerCase()) || "");
 
   return <div className={`evidence-explorer${focus ? " has-focus" : ""}`}>
-    <section className="panel evidence-inventory"><header className="panel-title"><div><h2>{kind === "flows" ? "Complete saved flow inventory" : "Complete saved evidence inventory"}</h2><p>{page?.total_matching?.toLocaleString() || 0} matching records · {rows.length} on this page</p></div></header>
+    <section className="panel evidence-inventory"><header className="panel-title"><div><h2>{kind === "flows" ? "Complete saved flow inventory" : "Complete saved evidence inventory"}</h2><p>{page?.total_matching?.toLocaleString() || 0} {pluralNoun(page?.total_matching, "matching record")} · {rows.length} on this page</p></div></header>
       {scope && <p className="evidence-coverage">{scope.instanceKey ? "Flow endpoint" : "Destination"} {scope.endpoint}
         {scope.name && ` · ${scope.name}`}{scope.startTime && ` · started ${scope.startTime} · section ${scope.section} · interface ${scope.interface}`}
         {scope.protocol && ` · ${scope.protocol}`}</p>}
@@ -145,7 +146,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
       {kind === "flows" && page && <p className="evidence-coverage">{!processInfo ? "Process metadata was not examined."
         : processInfo.reader === "unsupported" ? "Process metadata unavailable with this reader."
         : processInfo.reader === "unannotated_format" ? "Classic PCAP has no PCAPNG process annotations."
-        : `Process metadata on ${processInfo.marked.toLocaleString()} of ${processInfo.examined.toLocaleString()} examined frames.${processInfo.reader === "darwin_only" ? " Reader supports Darwin annotations only." : ""}${processInfo.partial ? " Coverage is partial." : ""}`}</p>}
+        : `Process metadata on ${processInfo.marked.toLocaleString()} of ${groupedPlural(processInfo.examined, "examined frame")}.${processInfo.reader === "darwin_only" ? " Reader supports Darwin annotations only." : ""}${processInfo.partial ? " Coverage is partial." : ""}`}</p>}
       <p className="evidence-coverage">Saved inventory: complete · Packet parse: {page?.coverage?.packet_parse || "unknown"}. Select a record to drill into it. No match does not establish that a threat is absent.</p>
       {error && <div className="error-notice" role="alert">{error}</div>}
       <div className="evidence-records" aria-busy={busy}>{rows.map((row, index) => {
@@ -156,7 +157,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
         const processNames = [...new Set((row.processes || []).map((proc) => proc.name || `PID ${proc.pid}`))];
         return <Fragment key={`${row.snapshot_id}-${row.id}`}><button id={recordId} type="button" className={`evidence-record${isSelected(row) ? " selected" : ""}`} aria-pressed={isSelected(row)} onClick={() => openRow(index)}>
           <strong>{kind === "flows" ? `${row.src || "Unknown"} → ${row.dst || "Unknown"}` : hostname || row.value}{hostname && <em className="mono">{row.value}</em>}</strong>
-          <span>{kind === "flows" ? `${row.proto || "Unknown"} · ${row.count || 0} packets` : `${row.type} · ${row.severity}`}</span>
+          <span>{kind === "flows" ? `${row.proto || "Unknown"} · ${row.count || 0} ${pluralNoun(row.count, "packet")}` : `${row.type} · ${row.severity}`}</span>
           <small>{processNames.length > 0
             ? `Capture host · ${processNames.slice(0, 3).join(", ")}${processNames.length > 3 ? ` (+${processNames.length - 3})` : ""}`
             : typeof row.context === "string" ? row.context : kind === "flows" ? "Open for ports, timing and both endpoints" : "Structured detector evidence · open for details"}</small>

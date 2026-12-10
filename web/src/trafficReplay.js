@@ -1,3 +1,5 @@
+import { groupedPlural } from "./lib/plural.js";
+
 export const getReplayLane = (scope) => {
   const value = String(scope || "").toLowerCase();
   if (/(multicast|broadcast|special|group)/.test(value)) return "special";
@@ -226,15 +228,15 @@ export function getTrafficReplayCoverage(replay = {}, eventCount = null) {
   const totalPackets = numericOrNull(meta.total_packet_count);
   const sampledFlows = numericOrNull(meta.sampled_flow_count);
   const totalFlows = numericOrNull(meta.total_flow_count);
-  const packetEvidence = representedPackets !== null || totalPackets !== null ? totalPackets !== null && representedPackets !== null ? `; ${representedPackets.toLocaleString()} of ${totalPackets.toLocaleString()} parsed packets belong to sampled flows` : representedPackets !== null ? `; ${representedPackets.toLocaleString()} parsed packets belong to sampled flows` : `; ${totalPackets.toLocaleString()} parsed packets total` : "";
-  const flowEvidence = sampledFlows !== null || totalFlows !== null ? sampledFlows !== null && totalFlows !== null ? `; ${sampledFlows.toLocaleString()} of ${totalFlows.toLocaleString()} flows sampled` : sampledFlows !== null ? `; ${sampledFlows.toLocaleString()} sampled flows` : `; ${totalFlows.toLocaleString()} total flows` : "";
-  const filterEvidence = eventCount !== null && eventCount !== returned ? `${eventCount.toLocaleString()} match active filters; ` : "";
-  if (meta.truncated) return `${filterEvidence}${returned.toLocaleString()} returned replay events from ${sampled.toLocaleString()} sampled events; results are truncated${packetEvidence}${flowEvidence}`;
-  if (String(meta.coverage || "").toLowerCase() === "sampled") return `${filterEvidence}Sampled replay coverage: ${returned.toLocaleString()} returned events from ${sampled.toLocaleString()} sampled events${packetEvidence}${flowEvidence}`;
-  if (String(meta.coverage || "").toLowerCase() === "complete") return `${filterEvidence}Complete replay coverage: ${returned.toLocaleString()} replay events${packetEvidence}${flowEvidence.replace(" flows sampled", " flows represented")}`;
-  if (String(meta.coverage || "").toLowerCase() === "unavailable") return `${filterEvidence}Replay coverage unavailable; ${returned.toLocaleString()} replay events shown${packetEvidence}${flowEvidence}`;
-  if (representedPackets !== null || totalPackets !== null) return `${filterEvidence}${returned.toLocaleString()} replay events shown; ${representedPackets !== null ? `${representedPackets.toLocaleString()}${totalPackets !== null ? ` of ${totalPackets.toLocaleString()}` : ""} parsed packets belong to sampled flows` : `${totalPackets.toLocaleString()} parsed packets total`}`;
-  return `${filterEvidence}${returned.toLocaleString()} replay event${returned === 1 ? "" : "s"} shown`;
+  const packetsBelong = (count) => `${count === 1 ? "belongs" : "belong"} to sampled flows`;
+  const packetEvidence = representedPackets !== null || totalPackets !== null ? totalPackets !== null && representedPackets !== null ? `; ${representedPackets.toLocaleString()} of ${groupedPlural(totalPackets, "parsed packet")} ${packetsBelong(representedPackets)}` : representedPackets !== null ? `; ${groupedPlural(representedPackets, "parsed packet")} ${packetsBelong(representedPackets)}` : `; ${groupedPlural(totalPackets, "parsed packet")} total` : "";
+  const flowEvidence = (state) => sampledFlows !== null || totalFlows !== null ? sampledFlows !== null && totalFlows !== null ? `; ${sampledFlows.toLocaleString()} of ${groupedPlural(totalFlows, "flow")} ${state}` : sampledFlows !== null ? `; ${groupedPlural(sampledFlows, "sampled flow")}` : `; ${groupedPlural(totalFlows, "total flow")}` : "";
+  const filterEvidence = eventCount !== null && eventCount !== returned ? `${eventCount.toLocaleString()} ${eventCount === 1 ? "matches" : "match"} active filters; ` : "";
+  if (meta.truncated) return `${filterEvidence}${groupedPlural(returned, "returned replay event")} from ${groupedPlural(sampled, "sampled event")}; results are truncated${packetEvidence}${flowEvidence("sampled")}`;
+  if (String(meta.coverage || "").toLowerCase() === "sampled") return `${filterEvidence}Sampled replay coverage: ${groupedPlural(returned, "returned event")} from ${groupedPlural(sampled, "sampled event")}${packetEvidence}${flowEvidence("sampled")}`;
+  if (String(meta.coverage || "").toLowerCase() === "complete") return `${filterEvidence}Complete replay coverage: ${groupedPlural(returned, "replay event")}${packetEvidence}${flowEvidence("represented")}`;
+  if (String(meta.coverage || "").toLowerCase() === "unavailable") return `${filterEvidence}Replay coverage unavailable; ${groupedPlural(returned, "replay event")} shown${packetEvidence}${flowEvidence("sampled")}`;
+  return `${filterEvidence}${groupedPlural(returned, "replay event")} shown${packetEvidence}`;
 }
 
 export function formatReplayTime(event) {

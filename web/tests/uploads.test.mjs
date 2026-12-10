@@ -71,3 +71,8 @@ test("private submission errors explain safe causes without echoing paths", () =
   assert.match(captureSubmissionError(oversized, true), /size limit/);
   assert.doesNotMatch(captureSubmissionError(new Error("Denied: /data/private-case.pcap"), true), /private-case/);
 });
+
+test("a one-file batch limit names one file", () => {
+  const result = validateCaptureFiles([file("a.pcap"), file("b.pcap")], [], { maxFiles: 1 });
+  assert.match(result.message, /^1 file was not added: b\.pcap \(the batch already holds 1 file\)\.$/);
+});

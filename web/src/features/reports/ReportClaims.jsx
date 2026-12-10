@@ -4,6 +4,7 @@ import { X } from "@phosphor-icons/react";
 import { ModalDialog } from "../../components/ModalDialog.jsx";
 import { defangReportText } from "../../defangReport.js";
 import { loadCitedEvidence } from "./citedEvidence.js";
+import { pluralNoun } from "../../lib/plural.js";
 import "./reportClaims.css";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["CitedReport"]} CitedReport */
@@ -58,7 +59,7 @@ export function ReportClaims({ report, analysisId, privacyMode }) {
   return (
     <section className="report-claims" aria-labelledby={titleId}>
       <h3 id={titleId}>AI claims</h3>
-      <p>{outcome}{report.dropped_claims > 0 ? ` · ${report.dropped_claims} claims omitted due to unknown citations` : ""}</p>
+      <p>{outcome}{report.dropped_claims > 0 ? ` · ${report.dropped_claims} ${pluralNoun(report.dropped_claims, "claim")} omitted due to unknown citations` : ""}</p>
       {privacyMode && report.claims.length > 0 && <p>Citation details are hidden in privacy view.</p>}
       {!privacyMode && report.claims.length > 0 && (
         <ol className="report-claim-list">

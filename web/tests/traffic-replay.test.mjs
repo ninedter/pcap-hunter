@@ -108,6 +108,16 @@ test("coverage labels retain sampled, complete, and unavailable evidence", () =>
   assert.equal(getTrafficReplayCoverage({ coverage: "sampled", returned_event_count: 18, sampled_event_count: 30 }, 14), "14 match active filters; Sampled replay coverage: 18 returned events from 30 sampled events");
 });
 
+test("coverage labels read a count of one in the singular", () => {
+  assert.equal(getTrafficReplayCoverage({ coverage: "sampled", returned_event_count: 1, sampled_event_count: 1, represented_packet_count: 1, total_packet_count: 1, sampled_flow_count: 1, total_flow_count: 1 }), "Sampled replay coverage: 1 returned event from 1 sampled event; 1 of 1 parsed packet belongs to sampled flows; 1 of 1 flow sampled");
+  assert.equal(getTrafficReplayCoverage({ coverage: "complete", returned_event_count: 1, represented_packet_count: 1, total_packet_count: 5, sampled_flow_count: 1, total_flow_count: 1 }), "Complete replay coverage: 1 replay event; 1 of 5 parsed packets belongs to sampled flows; 1 of 1 flow represented");
+  assert.equal(getTrafficReplayCoverage({ coverage: "unavailable", returned_event_count: 1, sampled_flow_count: 1 }), "Replay coverage unavailable; 1 replay event shown; 1 sampled flow");
+  assert.equal(getTrafficReplayCoverage({ truncated: true, returned_event_count: 1, sampled_event_count: 1, total_flow_count: 1 }), "1 returned replay event from 1 sampled event; results are truncated; 1 total flow");
+  assert.equal(getTrafficReplayCoverage({ returned_event_count: 2, represented_packet_count: 1 }), "2 replay events shown; 1 parsed packet belongs to sampled flows");
+  assert.equal(getTrafficReplayCoverage({ returned_event_count: 1, total_packet_count: 1 }), "1 replay event shown; 1 parsed packet total");
+  assert.equal(getTrafficReplayCoverage({ coverage: "sampled", returned_event_count: 18, sampled_event_count: 30 }, 1), "1 matches active filters; Sampled replay coverage: 18 returned events from 30 sampled events");
+});
+
 test("numeric epoch timestamps preserve chronological ordering and render a precise derived ISO timestamp", () => {
   const events = normalizeTrafficReplayEvents([{ timestamp: 1760310001.25, flow_id: "later" }, { timestamp: 1760310000.5, flow_id: "first" }]);
   assert.equal(events[0].flow_id, "first");

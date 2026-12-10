@@ -2,13 +2,14 @@
 // report evidence coverage. Everything here is derived from the bootstrap
 // payload so the UI never asserts a result the analysis did not produce.
 
+// verdict.js always grouped its counts ("1,234 packets"), so it keeps the grouped form.
+import { groupedPlural as plural } from "./lib/plural.js";
 import { getLlmFieldKeys } from "./llmSettings.js";
 
 const RISK_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
 const BEACON_ELEVATED_THRESHOLD = 3;
 
 const count = (value) => Math.max(0, Math.floor(Number(value) || 0));
-const plural = (value, singular, pluralForm = `${singular}s`) => `${value.toLocaleString()} ${value === 1 ? singular : pluralForm}`;
 
 function normalizeRisk(value) {
   const risk = String(value || "").trim().toUpperCase();
@@ -74,7 +75,7 @@ export function deriveFindingsVerdict({ loading = false, loaded = true, error = 
   if (beacons) signals.push(plural(beacons, "beacon candidate"));
   if (certs) signals.push(plural(certs, "certificate issue"));
 
-  const scope = `${count(dashboard.packets).toLocaleString()} packets and ${count(dashboard.flows).toLocaleString()} flows were analyzed.`;
+  const scope = `${plural(count(dashboard.packets), "packet")} and ${plural(count(dashboard.flows), "flow")} were analyzed.`;
   const caveats = [];
   if (warnings) caveats.push(`${plural(warnings, "pipeline warning")} recorded, so coverage is incomplete.`);
   if (error) caveats.push("The latest refresh failed; this is the last loaded result.");
@@ -257,7 +258,7 @@ export function describeRunSetup(config = {}, { includeLlm = true, totalStages =
   if (config.cfg_pyshark_limit !== undefined && config.cfg_pyshark_limit !== null && config.cfg_pyshark_limit !== "") {
     const limit = count(config.cfg_pyshark_limit);
     const profile = limit === 0 ? "Deep inspection" : limit <= 50000 ? "Fast triage" : "Balanced";
-    rows.push({ label: "Profile", value: `${profile} · ${limit === 0 ? "no packet limit" : `first ${limit.toLocaleString()} packets`}` });
+    rows.push({ label: "Profile", value: `${profile} · ${limit === 0 ? "no packet limit" : `first ${plural(limit, "packet")}`}` });
   }
   rows.push({ label: "Network policy", value: policyLabel });
   const activeStages = totalStages - (osintAllowed ? 0 : 1) - (llmAllowed ? 0 : 1);
@@ -266,7 +267,7 @@ export function describeRunSetup(config = {}, { includeLlm = true, totalStages =
     rows.push({ label: "OSINT", value: `Skipped by ${policyLabel} policy` });
   } else if (config.cfg_osint_top_ips !== undefined && config.cfg_osint_top_ips !== null && config.cfg_osint_top_ips !== "") {
     const top = count(config.cfg_osint_top_ips);
-    rows.push({ label: "OSINT", value: top === 0 ? "All public IPs" : `Top ${top.toLocaleString()} public IPs` });
+    rows.push({ label: "OSINT", value: top === 0 ? "All public IPs" : `Top ${plural(top, "public IP")}` });
   } else {
     rows.push({ label: "OSINT", value: "Enabled" });
   }

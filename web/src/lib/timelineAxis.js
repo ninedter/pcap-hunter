@@ -20,6 +20,15 @@ function unitFor(spanSeconds) {
 /** Drop binary floating-point noise (0.30000000000000004) from computed values. */
 const clean = (value) => Number(value.toPrecision(12));
 
+/**
+ * An event's position in axis units, which the tooltip shows. Hours and days keep at most two
+ * decimals ("1.04 days", "1.67 h"), and Number() trims trailing zeros; seconds and minutes keep
+ * the cleaned value.
+ * @param {number} value
+ * @param {"s" | "min" | "h" | "days"} unit
+ */
+const pointValue = (value, unit) => (unit === "h" || unit === "days" ? Number(value.toFixed(2)) : clean(value));
+
 /** The 1–2–5 step that splits `span` into at most about TARGET_INTERVALS intervals. */
 function niceStep(span) {
   const raw = span / TARGET_INTERVALS;
@@ -51,6 +60,6 @@ export function timelineAxis(rows, durationSeconds) {
     unit,
     domain: [0, ticks[ticks.length - 1]],
     ticks,
-    points: plotted.map((row) => ({ ...row, x: clean((Number(row.time) * 60) / seconds) })),
+    points: plotted.map((row) => ({ ...row, x: pointValue((Number(row.time) * 60) / seconds, unit) })),
   };
 }

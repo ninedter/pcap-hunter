@@ -229,7 +229,11 @@ def test_a_signed_in_upload_keeps_its_offline_policy_and_llm_opt_out_beside_a_to
 
 
 # A second credential an integration might put beside the launch token. The
-# redirect carries it on like any other parameter; the access log must not.
+# sign-in redirect carries it into Location like any other parameter. These
+# tests prove only that the access-log line of the request carrying the token
+# leaves it out; the followed hop to that Location has no token field, so it is
+# logged with its query as sent, credential included. Launch links should not
+# carry one.
 SECOND_CREDENTIAL = "fixture-api-key-placeholder"
 EXTRA_TOKEN = "synthetic-extra-token-value"
 TOKEN_CAPITALISATIONS = ["".join(chars) for chars in itertools.product(*((c, c.upper()) for c in "token"))]

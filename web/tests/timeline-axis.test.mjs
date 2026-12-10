@@ -89,3 +89,17 @@ test("rows without a plottable time are left out, and the input rows are not cha
   assert.equal(axis.points[0].severity_label, "high");
   assert.deepEqual(rows, before);
 });
+
+test("hours-axis values keep at most two decimals, trailing zeros trimmed", () => {
+  // 100 minutes into a 5-hour capture is 1.666… h; the tooltip shows the plotted value.
+  const axis = timelineAxis([event(100), event(90)], 5 * 3600);
+  assert.equal(axis.unit, "h");
+  assert.deepEqual(axis.points.map((point) => point.x), [1.67, 1.5]);
+});
+
+test("days-axis values keep at most two decimals, trailing zeros trimmed", () => {
+  // 25 hours into a 3-day capture is 1.041666… days; 36 hours is exactly 1.5 days.
+  const axis = timelineAxis([event(25 * 60), event(36 * 60)], 3 * 86400);
+  assert.equal(axis.unit, "days");
+  assert.deepEqual(axis.points.map((point) => point.x), [1.04, 1.5]);
+});

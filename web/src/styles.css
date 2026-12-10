@@ -181,7 +181,7 @@ summary:focus-visible,
   display: none;
 }
 
-:where(.nav-item.active, .queue-item.active, .dataset-nav button.active, .settings-nav button.active) > svg {
+:where(.nav-item.active, .queue-item.active, .dataset-nav button.active) > svg {
   color: var(--red);
 }
 

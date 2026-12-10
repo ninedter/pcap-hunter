@@ -201,10 +201,13 @@ test.describe("workbench smokes", () => {
       }
       try {
         failures.push(await scanPreparedView(page, "settings", "Settings · Runtime logs", async () => {
-          // Settings sits below the primary navigation landmark in the sidebar.
-          await page.getByRole("button", { name: "Settings", exact: true }).click();
-          await page.getByRole("complementary", { name: "Settings sections" }).getByRole("button", { name: /Runtime logs/ }).click();
-          await expect(page.getByRole("heading", { name: "Runtime logs", exact: true })).toBeVisible();
+          // Settings sits in the menu foot inside Primary navigation; its sections are sub-page links.
+          const menu = page.getByRole("navigation", { name: "Primary navigation" });
+          await menu.getByRole("button", { name: "Settings", exact: true }).click();
+          await expect(page).toHaveURL(/\/settings\/[a-z-]+$/);
+          await menu.getByRole("link", { name: "Runtime logs" }).click();
+          await expect(page).toHaveURL(/\/settings\/runtime-logs$/);
+          await expect(page.getByRole("heading", { level: 1, name: "Runtime logs" })).toBeVisible();
           await page.setViewportSize({ width: 390, height: viewport.height });
           const log = page.locator(".logs-card pre");
           await expect.poll(() => log.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);

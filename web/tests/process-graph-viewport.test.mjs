@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   LEVELS,
@@ -7,20 +8,34 @@ import {
   defaultExpanded,
   visibleGraph,
 } from "../src/features/dashboard/processGraph/model.js";
-import { NODE_HEIGHT, NODE_WIDTH, layoutGraph } from "../src/features/dashboard/processGraph/layout.js";
+import { NODE_HEIGHT, NODE_WIDTH, layoutGraph, mergePositions } from "../src/features/dashboard/processGraph/layout.js";
 import {
   COMPACT_MAX_HEIGHT,
   COMPACT_MIN_HEIGHT,
   COMPACT_PADDING,
-  compactView,
+  COMPACT_ZOOM,
+  compactHeight,
+  compactViewport,
+  follow,
   nodeBounds,
+  reveal,
 } from "../src/features/dashboard/processGraph/viewport.js";
 
-// Node labels are 13 px in processGraph.css; on a phone they must render at 11 px or more.
-const LABEL_PX = 13;
+// On a phone, map text must render at 11 px or more.
 const READABLE_PX = 11;
 // A 390 px phone leaves the map canvas about 290 px wide.
 const PHONE_CANVAS = 290;
+
+const css = readFileSync(new URL("../src/features/dashboard/processGraph/processGraph.css", import.meta.url), "utf8");
+/** The font size a rule sets, in px. */
+function fontSize(selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const rule = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+  assert.ok(rule, `${selector} is in processGraph.css`);
+  const size = /font-size:\s*([\d.]+)px/.exec(rule[1]);
+  assert.ok(size, `${selector} sets a px font size`);
+  return Number(size[1]);
+}
 
 const machines = [
   { id: "client", name: "client.pcapng" },
@@ -50,8 +65,8 @@ const row = (i) => ({
   examples_total: 1,
 });
 
-/** Default view of a two-capture map with `processes` processes on each side. */
-function defaultLayout(processes) {
+/** A two-capture map with `processes` processes on each side, laid out for an expansion (default: the map's). */
+function twoCaptures(processes) {
   const rows = Array.from({ length: processes }, (_, i) => row(i));
   const result = {
     rows,
@@ -71,8 +86,24 @@ function defaultLayout(processes) {
     (r) => JSON.stringify([r.transport, ...r.endpoints.map(address).sort()]),
   );
   const hierarchy = buildHierarchy(machines, links, LEVELS);
-  const graph = visibleGraph(hierarchy, links, defaultExpanded(hierarchy));
-  return { graph, layout: layoutGraph(graph, machines.length) };
+  const [first, second] = hierarchy.roots;
+  const laidOut = (expanded = defaultExpanded(hierarchy)) => {
+    const graph = visibleGraph(hierarchy, links, expanded);
+    return { graph, layout: layoutGraph(graph, machines.length) };
+  };
+  return { first, second, ...laidOut(), laidOut };
+}
+
+/** The node's box on screen, in canvas pixels. */
+function onScreen(viewport, at) {
+  const left = viewport.x + at.x * viewport.zoom;
+  const top = viewport.y + at.y * viewport.zoom;
+  return { left, top, right: left + NODE_WIDTH * viewport.zoom, bottom: top + NODE_HEIGHT * viewport.zoom };
+}
+/** True when the node's whole box is inside a canvas of this size. */
+function inside(viewport, at, width, height) {
+  const box = onScreen(viewport, at);
+  return box.left >= 0 && box.top >= 0 && box.right <= width && box.bottom <= height;
 }
 
 test("node bounds cover every node box", () => {
@@ -84,17 +115,25 @@ test("node bounds cover every node box", () => {
   assert.deepEqual(nodeBounds([]), { x: 0, y: 0, width: 0, height: 0 });
 });
 
-test("a phone shows the default two-capture map at a readable size", () => {
+test("the phone zoom renders node names and socket-pair counts at a readable size", () => {
+  // Names have their own size; the socket-pair count inherits the meta line's, the smallest text that must be read.
+  const name = fontSize(".map-node-label");
+  const count = fontSize(".map-node-meta");
+  assert.ok(name * COMPACT_ZOOM >= READABLE_PX, `names render at ${name * COMPACT_ZOOM} px`);
+  assert.ok(count * COMPACT_ZOOM >= READABLE_PX, `counts render at ${count * COMPACT_ZOOM} px`);
+});
+
+test("a phone shows the default two-capture map from its first machine, with no empty bands", () => {
   // The walk's capture pair: 14 nodes, six processes per machine.
-  const { graph, layout } = defaultLayout(6);
+  const { graph, layout, first } = twoCaptures(6);
   assert.equal(graph.nodes.length, 14);
   const bounds = nodeBounds(layout.values());
-  const { height, viewport } = compactView(bounds, PHONE_CANVAS);
+  const height = compactHeight(bounds);
+  const viewport = compactViewport(bounds, layout.get(first), PHONE_CANVAS, height);
 
-  assert.ok(LABEL_PX * viewport.zoom >= READABLE_PX, `labels render at ${LABEL_PX * viewport.zoom} px`);
+  assert.equal(viewport.zoom, COMPACT_ZOOM);
   // The map is wider than the phone, so it starts at the first machine and pans from there.
-  const first = layout.get(graph.nodes.find((node) => node.machineIndex === 0 && node.depth === 0).id);
-  assert.equal(viewport.x + first.x * viewport.zoom, COMPACT_PADDING);
+  assert.equal(onScreen(viewport, layout.get(first)).left, COMPACT_PADDING);
   // The canvas is as tall as the graph plus padding, and the graph sits in the middle.
   const graphHeight = bounds.height * viewport.zoom;
   assert.equal(height, Math.ceil(graphHeight + 2 * COMPACT_PADDING));
@@ -104,37 +143,96 @@ test("a phone shows the default two-capture map at a readable size", () => {
   assert.ok(top <= COMPACT_PADDING + 1);
 });
 
-test("a graph that fits the phone width is centred at no more than its natural size", () => {
+test("a graph that fits the phone width is centred", () => {
   const bounds = nodeBounds([{ x: 0, y: 0 }]);
-  const { height, viewport } = compactView(bounds, PHONE_CANVAS);
-  assert.equal(viewport.zoom, 1);
-  assert.equal(viewport.x, (PHONE_CANVAS - NODE_WIDTH) / 2);
+  const height = compactHeight(bounds);
   assert.equal(height, COMPACT_MIN_HEIGHT);
-  assert.equal(viewport.y, (COMPACT_MIN_HEIGHT - NODE_HEIGHT) / 2);
+  const viewport = compactViewport(bounds, { x: 0, y: 0 }, PHONE_CANVAS, height);
+  assert.equal(viewport.zoom, COMPACT_ZOOM);
+  assert.equal(viewport.x, (PHONE_CANVAS - NODE_WIDTH * COMPACT_ZOOM) / 2);
+  assert.equal(viewport.y, (COMPACT_MIN_HEIGHT - NODE_HEIGHT * COMPACT_ZOOM) / 2);
 });
 
-test("a wide-enough canvas fits the width without passing the natural size", () => {
-  const bounds = { x: 0, y: 0, width: 450, height: 100 };
-  const { viewport } = compactView(bounds, 440);
-  assert.equal(viewport.zoom, (440 - 2 * COMPACT_PADDING) / 450);
-  assert.ok(viewport.zoom < 1 && LABEL_PX * viewport.zoom >= READABLE_PX);
-  assert.equal(viewport.x, COMPACT_PADDING);
-});
-
-test("a tall graph stops at the maximum height and centres on the machine roots", () => {
-  const { graph, layout } = defaultLayout(40);
+test("a tall graph stops at the maximum height and centres on the first machine", () => {
+  const { layout, first } = twoCaptures(40);
   const bounds = nodeBounds(layout.values());
-  const { height, viewport } = compactView(bounds, PHONE_CANVAS);
+  const height = compactHeight(bounds);
   assert.equal(height, COMPACT_MAX_HEIGHT);
-  const root = layout.get(graph.nodes.find((node) => node.depth === 0).id);
-  const rootMiddle = viewport.y + (root.y + NODE_HEIGHT / 2) * viewport.zoom;
-  assert.ok(Math.abs(rootMiddle - height / 2) < 1, `root middle at ${rootMiddle} of ${height}`);
+  const viewport = compactViewport(bounds, layout.get(first), PHONE_CANVAS, height);
+  const root = onScreen(viewport, layout.get(first));
+  assert.equal((root.top + root.bottom) / 2, height / 2);
+  assert.equal(root.left, COMPACT_PADDING);
 });
 
-test("an unknown canvas width still gives a readable zoom and a height", () => {
-  const { graph, layout } = defaultLayout(2);
-  assert.equal(graph.nodes.length, 6);
-  const { height, viewport } = compactView(nodeBounds(layout.values()), 0);
-  assert.ok(LABEL_PX * viewport.zoom >= READABLE_PX);
-  assert.ok(height >= COMPACT_MIN_HEIGHT && height <= COMPACT_MAX_HEIGHT);
+test("a saved position far from the machines still opens and fits on the first machine", () => {
+  // The review's case: one process restored at a valid dragged position up and to the left of everything else.
+  const { graph, layout, first } = twoCaptures(6);
+  const process = graph.nodes.find((node) => node.machineIndex === 0 && node.depth === 1).id;
+  const positions = mergePositions(layout, { [process]: { x: -360, y: -820 } });
+  const bounds = nodeBounds(positions.values());
+  const height = compactHeight(bounds);
+  const viewport = compactViewport(bounds, positions.get(first), PHONE_CANVAS, height);
+  assert.ok(inside(viewport, positions.get(first), PHONE_CANVAS, height), JSON.stringify(onScreen(viewport, positions.get(first))));
+});
+
+test("fitting a manually resized canvas uses its measured height", () => {
+  // The review's case: the analyst drags the phone canvas from 560 down to 162 px and presses Fit view.
+  const { layout, first } = twoCaptures(40);
+  const bounds = nodeBounds(layout.values());
+  assert.equal(compactHeight(bounds), COMPACT_MAX_HEIGHT);
+  const viewport = compactViewport(bounds, layout.get(first), PHONE_CANVAS, 162);
+  const root = onScreen(viewport, layout.get(first));
+  assert.ok(inside(viewport, layout.get(first), PHONE_CANVAS, 162), JSON.stringify(root));
+  assert.equal((root.top + root.bottom) / 2, 81);
+});
+
+test("a toggled machine keeps its place on screen when the canvas shrinks under it", () => {
+  // The review's case: 40 processes per machine, the second machine panned into view, then both collapsed.
+  const { layout: tall, first, second, laidOut } = twoCaptures(40);
+  const tallHeight = compactHeight(nodeBounds(tall.values()));
+  const start = compactViewport(nodeBounds(tall.values()), tall.get(first), PHONE_CANVAS, tallHeight);
+  // Pan so the second machine sits where the first did.
+  const panned = { ...start, x: start.x - (tall.get(second).x - tall.get(first).x) * start.zoom };
+  assert.ok(inside(panned, tall.get(second), PHONE_CANVAS, tallHeight));
+
+  const { layout: collapsed } = laidOut(new Set());
+  const shortHeight = compactHeight(nodeBounds(collapsed.values()));
+  assert.equal(shortHeight, COMPACT_MIN_HEIGHT);
+  const kept = follow(panned, tall.get(second), collapsed.get(second), PHONE_CANVAS, tallHeight, shortHeight);
+  assert.equal(kept.zoom, panned.zoom);
+  assert.ok(inside(kept, collapsed.get(second), PHONE_CANVAS, shortHeight), JSON.stringify(onScreen(kept, collapsed.get(second))));
+  // Its distance from the canvas middle and its left edge do not change.
+  const before = onScreen(panned, tall.get(second));
+  const after = onScreen(kept, collapsed.get(second));
+  assert.equal(after.left, before.left);
+  assert.equal(after.top - shortHeight / 2, before.top - tallHeight / 2);
+});
+
+test("a toggled machine that the relayout moves stays where it was on screen", () => {
+  // Collapsing the second machine narrows the map, so the layout moves that machine 2 columns to the left.
+  const { layout: open, first, second, laidOut } = twoCaptures(2);
+  const height = compactHeight(nodeBounds(open.values()));
+  const start = compactViewport(nodeBounds(open.values()), open.get(first), PHONE_CANVAS, height);
+  const panned = { ...start, x: start.x - (open.get(second).x - open.get(first).x) * start.zoom };
+  const { layout: shut } = laidOut(new Set([first]));
+  assert.ok(shut.get(second).x < open.get(second).x);
+  const kept = follow(panned, open.get(second), shut.get(second), PHONE_CANVAS, height, compactHeight(nodeBounds(shut.values())));
+  assert.equal(onScreen(kept, shut.get(second)).left, onScreen(panned, open.get(second)).left);
+});
+
+test("reveal moves a viewport only as far as it takes to show a node", () => {
+  const viewport = { x: 0, y: 0, zoom: 1 };
+  // Already inside the padding: unchanged.
+  assert.deepEqual(reveal(viewport, { x: 40, y: 40 }, PHONE_CANVAS, 200), viewport);
+  // Off to the right and below: its far edges move to the padding.
+  const right = reveal(viewport, { x: 900, y: 600 }, PHONE_CANVAS, 200);
+  assert.equal(onScreen(right, { x: 900, y: 600 }).right, PHONE_CANVAS - COMPACT_PADDING);
+  assert.equal(onScreen(right, { x: 900, y: 600 }).bottom, 200 - COMPACT_PADDING);
+  // Off to the left and above: its near edges move to the padding.
+  const left = reveal(viewport, { x: -900, y: -600 }, PHONE_CANVAS, 200);
+  assert.equal(onScreen(left, { x: -900, y: -600 }).left, COMPACT_PADDING);
+  assert.equal(onScreen(left, { x: -900, y: -600 }).top, COMPACT_PADDING);
+  // A canvas too narrow for the node and its padding centres it.
+  const narrow = reveal(viewport, { x: 0, y: 0 }, NODE_WIDTH + 10, 200);
+  assert.equal(onScreen(narrow, { x: 0, y: 0 }).left, 5);
 });

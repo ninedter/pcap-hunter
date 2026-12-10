@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { filterTrafficReplayEvents, formatExactReplayTimestamp, formatReplayBytes, formatReplayTime, getReplayMarkerIndexes, getReplayPlaybackPlan, getReplayTimelinePositions, getTrafficReplayCoverage, getTrafficReplayControlState, normalizeTrafficReplayEvents } from "./trafficReplay.js";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { filterTrafficReplayEvents, formatExactReplayTimestamp, formatReplayBytes, formatReplayTime, getReplayMarkerIndexes, getReplayPathLayout, getReplayPlaybackPlan, getReplayTimelinePositions, getTrafficReplayCoverage, getTrafficReplayControlState, normalizeTrafficReplayEvents } from "./trafficReplay.js";
 import "./trafficReplay.css";
 
 const speeds = [0.5, 1, 2, 4];
@@ -20,8 +20,46 @@ export function TrafficReplay({ replay, communications = [], filters = {}, onFil
   const timelinePositions = useMemo(() => getReplayTimelinePositions(visibleEvents), [visibleEvents]);
   const playbackPlan = useMemo(() => getReplayPlaybackPlan(visibleEvents.length, speed), [visibleEvents.length, speed]);
   const controls = getTrafficReplayControlState({ visibleEventCount: visibleEvents.length, protocolCount: protocols.length, cursor, playing, speed, zoom, grid });
+  const [pathSvg, setPathSvg] = useState(null);
+  const [pathWidth, setPathWidth] = useState(0);
+  const sourceLabelRef = useRef(null);
+  const destinationLabelRef = useRef(null);
+  const [labelLengths, setLabelLengths] = useState({ source: null, destination: null });
+  const sourceLane = selected?.sourceLane;
+  const destinationLane = selected?.destinationLane;
+  const path = useMemo(() => getReplayPathLayout(sourceLane, destinationLane, pathWidth, labelLengths), [sourceLane, destinationLane, pathWidth, labelLengths]);
+  const sourceText = selected ? `${selected.source_address}:${selected.source_port ?? "—"}` : "";
+  const destinationText = selected ? `${selected.destination_address}:${selected.destination_port ?? "—"}` : "";
 
   useEffect(() => { setCursor((value) => Math.min(value, Math.max(visibleEvents.length - 1, 0))); }, [visibleEvents.length]);
+  // The path drawing picks its layout from the card's measured width (see getReplayPathLayout).
+  useLayoutEffect(() => {
+    if (!pathSvg) return undefined;
+    const measure = (width) => setPathWidth(Math.round(width || 0));
+    measure(pathSvg.getBoundingClientRect().width);
+    if (typeof ResizeObserver !== "function") {
+      const onResize = () => measure(pathSvg.getBoundingClientRect().width);
+      window.addEventListener("resize", onResize);
+      return () => window.removeEventListener("resize", onResize);
+    }
+    const observer = new ResizeObserver(([entry]) => measure(entry?.contentRect?.width ?? pathSvg.getBoundingClientRect().width));
+    observer.observe(pathSvg);
+    return () => observer.disconnect();
+  }, [pathSvg]);
+  // The compact drawing places each address label from its natural text length (user units, so the
+  // same in both layouts): centred on its dot inside the card, or fitted to the card when longer.
+  useLayoutEffect(() => {
+    const measure = (node) => {
+      if (typeof node?.getComputedTextLength !== "function") return null;
+      const fitted = node.getAttribute("textLength");
+      node.removeAttribute("textLength");
+      const length = node.getComputedTextLength();
+      if (fitted !== null) node.setAttribute("textLength", fitted);
+      return length > 0 ? length : null;
+    };
+    const next = { source: measure(sourceLabelRef.current), destination: measure(destinationLabelRef.current) };
+    setLabelLengths((current) => (current.source === next.source && current.destination === next.destination ? current : next));
+  }, [pathSvg, sourceText, destinationText]);
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const update = () => { const nextReducedMotion = Boolean(media?.matches); setReducedMotion(nextReducedMotion); if (nextReducedMotion) setPlaying(false); };
@@ -58,14 +96,14 @@ export function TrafficReplay({ replay, communications = [], filters = {}, onFil
     {!visibleEvents.length ? <div className="traffic-replay__empty" role="status">No replay events match the active filters.</div> : <>
       <div className={`traffic-replay__flow ${grid ? "is-grid" : ""}`} aria-label={`Selected communication path from ${selected.source_address} to ${selected.destination_address}`}>
         <div className="traffic-replay__flow-kicker">Selected sampled communication · parser-supplied scope lanes</div>
-        <svg viewBox="0 0 1000 250" role="img" aria-label={`${selected.source_address} port ${selected.source_port ?? "unknown"} to ${selected.destination_address} port ${selected.destination_port ?? "unknown"}, ${selected.protocol}`}>
+        <svg ref={setPathSvg} viewBox={path.viewBox} role="img" aria-label={`${selected.source_address} port ${selected.source_port ?? "unknown"} to ${selected.destination_address} port ${selected.destination_port ?? "unknown"}, ${selected.protocol}`}>
           <defs><marker id="traffic-replay-arrow" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" /></marker></defs>
-          {["internal", "external", "special"].map((lane, index) => <g key={lane}><text x="35" y={45 + index * 82} className="traffic-replay__svg-lane">{lane}</text><line x1="155" y1={40 + index * 82} x2="960" y2={40 + index * 82} className="traffic-replay__svg-lane-line" /></g>)}
-          <path d={`M220 ${40 + ["internal", "external", "special"].indexOf(selected.sourceLane) * 82} C 450 ${40 + ["internal", "external", "special"].indexOf(selected.sourceLane) * 82}, 590 ${40 + ["internal", "external", "special"].indexOf(selected.destinationLane) * 82}, 820 ${40 + ["internal", "external", "special"].indexOf(selected.destinationLane) * 82}`} className="traffic-replay__connector" markerEnd="url(#traffic-replay-arrow)" />
-          <circle cx="220" cy={40 + ["internal", "external", "special"].indexOf(selected.sourceLane) * 82} r="15" className="traffic-replay__endpoint source" /><circle cx="820" cy={40 + ["internal", "external", "special"].indexOf(selected.destinationLane) * 82} r="15" className="traffic-replay__endpoint destination" />
-          <circle cx="220" cy={40 + ["internal", "external", "special"].indexOf(selected.sourceLane) * 82} r="7" className={`traffic-replay__pulse ${playing && !reducedMotion ? "is-playing" : ""}`}><animateMotion dur={`${1 / speed}s`} repeatCount={playing && !reducedMotion ? "indefinite" : "0"} path={`M0 0 C 230 0, 370 ${["internal", "external", "special"].indexOf(selected.destinationLane) * 82 - ["internal", "external", "special"].indexOf(selected.sourceLane) * 82}, 600 ${["internal", "external", "special"].indexOf(selected.destinationLane) * 82 - ["internal", "external", "special"].indexOf(selected.sourceLane) * 82}`} /></circle>
-          <text x="220" y={30 + ["internal", "external", "special"].indexOf(selected.sourceLane) * 82} textAnchor="middle" className="traffic-replay__endpoint-label">{selected.source_address}:{selected.source_port ?? "—"}</text><text x="820" y={30 + ["internal", "external", "special"].indexOf(selected.destinationLane) * 82} textAnchor="middle" className="traffic-replay__endpoint-label">{selected.destination_address}:{selected.destination_port ?? "—"}</text>
-          <text x="520" y="232" textAnchor="middle" className="traffic-replay__protocol-label">{selected.protocol} · {formatReplayBytes(selected.bytes)} · {selected.packets.toLocaleString()} packet{selected.packets === 1 ? "" : "s"}</text>
+          {path.lanes.map(({ lane, x, y, anchor, line }) => <g key={lane}><text x={x} y={y} textAnchor={anchor} className="traffic-replay__svg-lane">{lane}</text><line {...line} className="traffic-replay__svg-lane-line" /></g>)}
+          <path d={path.connector} className="traffic-replay__connector" markerEnd="url(#traffic-replay-arrow)" />
+          <circle cx={path.source.x} cy={path.source.y} r={path.radius} className="traffic-replay__endpoint source" /><circle cx={path.destination.x} cy={path.destination.y} r={path.radius} className="traffic-replay__endpoint destination" />
+          <circle cx={path.source.x} cy={path.source.y} r="7" className={`traffic-replay__pulse ${playing && !reducedMotion ? "is-playing" : ""}`}><animateMotion dur={`${1 / speed}s`} repeatCount={playing && !reducedMotion ? "indefinite" : "0"} path={path.motion} /></circle>
+          <text ref={sourceLabelRef} x={path.source.label.x} y={path.source.label.y} textAnchor={path.source.label.anchor} textLength={path.source.label.fit} lengthAdjust={path.source.label.fit ? "spacingAndGlyphs" : undefined} className="traffic-replay__endpoint-label">{sourceText}</text><text ref={destinationLabelRef} x={path.destination.label.x} y={path.destination.label.y} textAnchor={path.destination.label.anchor} textLength={path.destination.label.fit} lengthAdjust={path.destination.label.fit ? "spacingAndGlyphs" : undefined} className="traffic-replay__endpoint-label">{destinationText}</text>
+          <text x={path.protocol.x} y={path.protocol.y} textAnchor="middle" className="traffic-replay__protocol-label">{selected.protocol} · {formatReplayBytes(selected.bytes)} · {selected.packets.toLocaleString()} packet{selected.packets === 1 ? "" : "s"}</text>
         </svg>
       </div>
       <div className="traffic-replay__timeline-label">Compressed chronological timeline · select a dot to seek</div>

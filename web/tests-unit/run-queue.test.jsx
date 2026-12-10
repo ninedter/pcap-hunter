@@ -178,6 +178,8 @@ describe("run queue stage checklist", () => {
       const osint = within(list).getByRole("listitem", { name: "OSINT enrichment, done: time limit reached" });
       expect(osint).toHaveClass("done");
       expect(osint).not.toHaveClass("skipped");
+      expect(osint).toHaveTextContent("time limit reached");
+      expect(osint).not.toHaveTextContent("Skipped");
     }
   });
 

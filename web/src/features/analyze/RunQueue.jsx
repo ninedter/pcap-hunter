@@ -87,6 +87,7 @@ export function RunQueue({ jobs, onNavigate, onRefresh }) {
                     <em>
                       {stage.label}
                       {stage.state === "skipped" && <small>Skipped{stage.reason ? ` · ${stage.reason}` : ""}</small>}
+                      {stage.state === "done" && stage.reason && <small>{stage.reason}</small>}
                     </em>
                   </span>
                 ))}

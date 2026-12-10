@@ -106,7 +106,8 @@ def _restore_analysis_to_session(analysis: Analysis) -> None:
     st.session_state["carved"] = list(session_artifacts.get("carved") or [])
     # None means historical coverage is unknown; [] means the detector ran clean.
     st.session_state["correlations"] = analysis.correlations
-    st.session_state["attack_timeline"] = analysis.attack_timeline or []
+    # As saved: [] is an empty timeline, None one the analysis does not have (the Dashboard says so).
+    st.session_state["attack_timeline"] = analysis.attack_timeline
     st.session_state["flow_asymmetry"] = None
     st.session_state["port_anomalies"] = None
     st.session_state["rdns_map"] = dict(session_artifacts.get("rdns_map") or {})
@@ -166,12 +167,17 @@ def _merge_yara_results(analyses: list[Analysis]) -> dict | None:
     return {"matches": matches, "per_file": per_file}
 
 
-def _batch_saved_timeline(analyses: list[Analysis]) -> list[dict]:
-    """Combine saved events chronologically, with untimed events last."""
+def _batch_saved_timeline(analyses: list[Analysis]) -> list[dict] | None:
+    """Combine saved events chronologically, with untimed events last.
+
+    None (unavailable) when there are no events and some analysis has no saved timeline.
+    """
     from app.analysis.narrator import MAX_TIMELINE_EVENTS, parse_observed_time
 
     severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
     events = [event for analysis in analyses for event in analysis.attack_timeline or [] if isinstance(event, dict)]
+    if not events and any(analysis.attack_timeline is None for analysis in analyses):
+        return None
 
     def order(event: dict) -> tuple[bool, float, int]:
         observed = parse_observed_time(event.get("timestamp")) if event.get("time_observed") is not False else None

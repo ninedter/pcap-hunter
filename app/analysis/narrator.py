@@ -252,10 +252,31 @@ def _matched_severity(ids: Iterable[str], finding_severities: dict[str, str]) ->
     return min(matched, key=SEVERITY_ORDER.__getitem__) if matched else None
 
 
+def _event_time_identity(event: Mapping[str, Any]) -> str | None:
+    """When a saved event was observed, as a comparable instant; None when no time was observed.
+
+    The instant is compared, not the text, so the same time written another way still
+    matches. Text that does not parse as a time is kept as is, so it matches no rebuilt
+    event (those always write a parseable time or none).
+    """
+    raw = event.get("timestamp")
+    if event.get("time_observed") is False or raw in (None, NO_OBSERVED_TIME):
+        return None
+    observed = parse_observed_time(raw)
+    return observed.isoformat() if observed is not None else f"unparsed:{raw}"
+
+
 def _event_identity(event: Mapping[str, Any]) -> str:
-    """What a saved event observed, apart from its severity and time: the reconciliation match key."""
+    """Everything a saved event observed apart from its severity: the reconciliation match key.
+
+    That is its type, description, endpoints, IOCs and observed time. Two beacons on the
+    same endpoints and port whose scores print alike differ only in their time.
+    """
     return json.dumps(
-        [event.get(name) for name in ("event_type", "description", "source_ip", "dest_ip", "iocs")],
+        [
+            *(event.get(name) for name in ("event_type", "description", "source_ip", "dest_ip", "iocs")),
+            _event_time_identity(event),
+        ],
         default=str,
     )
 
@@ -275,9 +296,13 @@ def reconcile_timeline_severities(
     narrator's own severity in storage. Every reader gets the saved timeline through
     this function: it rebuilds the events from the saved stage outputs and findings.
     A saved event takes a finding severity when every rebuilt event it matches (same
-    type, description, endpoints and IOCs) got that one severity from its findings.
-    An event that matches none, or matches rebuilt events that disagree or have no
-    finding, keeps its saved severity. The input list and stored rows are not modified.
+    type, description, endpoints, IOCs and observed instant; see ``_event_identity``)
+    got that one severity from its findings. An event that matches none, or matches
+    rebuilt events that disagree or have no finding, keeps its saved severity rather
+    than a guess: a saved time that differs from the rebuilt one is no match, and a
+    saved event without an observed time matches only rebuilt events without one.
+    This is a read-only projection: the input list and stored rows are not modified,
+    and saving a loaded analysis writes back the stored timeline (``CaseRepository``).
     """
     if not timeline or not findings:
         return timeline

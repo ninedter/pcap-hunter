@@ -166,6 +166,19 @@ class Note:
         )
 
 
+@dataclass(frozen=True)
+class StoredTimeline:
+    """An analysis row's attack timeline as stored, beside the view a load gave its readers.
+
+    ``Analysis.attack_timeline`` on a loaded analysis is a read-only projection (events
+    take their findings' severities). Saving that analysis unchanged writes ``blob``
+    back byte for byte, so a load-modify-save never turns the projection into evidence.
+    """
+
+    blob: bytes | str | None  # the stored ``attack_timeline_json`` column, as read
+    shown: list | None  # a copy of the projection the load put on ``attack_timeline``
+
+
 @dataclass
 class Analysis:
     """PCAP analysis linked to a case."""
@@ -200,6 +213,8 @@ class Analysis:
     # re-save that left ``analyzed_at`` untouched. ``None`` on legacy rows.
     report_updated_at: datetime | None = None
     bootstrap_charts: dict | None = field(default=None, compare=False, repr=False)
+    # Set by the repository on load; None for an analysis that was never saved.
+    stored_attack_timeline: StoredTimeline | None = field(default=None, compare=False, repr=False)
 
     @property
     def sort_timestamp(self) -> float:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gzip
 import json
 import logging
@@ -34,6 +35,7 @@ from app.database.models import (
     IOCType,
     JobKind,
     Severity,
+    StoredTimeline,
 )
 from app.utils.ioc_export import file_hash_contexts
 
@@ -133,11 +135,7 @@ class AnalysisStore:
                 if analysis.correlations is not None
                 else None
             )
-            attack_timeline_json = (
-                encode_blob("attack_timeline", analysis.attack_timeline, gzip_bytes=True)
-                if analysis.attack_timeline is not None
-                else None
-            )
+            attack_timeline_json = self._attack_timeline_column(analysis)
             session_artifacts_json = (
                 encode_blob("session_artifacts", analysis.session_artifacts, gzip_bytes=True)
                 if analysis.session_artifacts is not None
@@ -271,6 +269,22 @@ class AnalysisStore:
             return analysis.id
         finally:
             conn.close()
+
+    @staticmethod
+    def _attack_timeline_column(analysis: Analysis) -> bytes | str | None:
+        """The ``attack_timeline_json`` value to save for ``analysis``.
+
+        A loaded analysis's ``attack_timeline`` is the severity-reconciled view its readers
+        get, not stored evidence. While that view is unchanged (a metadata-only re-save,
+        such as the legacy JA3 backfill), the stored column is written back byte for byte.
+        A timeline the caller replaced or edited, or one never loaded, is encoded as usual.
+        """
+        stored = analysis.stored_attack_timeline
+        if stored is not None and analysis.attack_timeline == stored.shown:
+            return stored.blob
+        if analysis.attack_timeline is None:
+            return None
+        return encode_blob("attack_timeline", analysis.attack_timeline, gzip_bytes=True)
 
     @staticmethod
     def _completion_saved(conn: sqlite3.Connection, analysis: Analysis, job_id: str, result_json: bytes) -> bool:
@@ -521,9 +535,12 @@ class AnalysisStore:
         findings = self._apply_finding_suppressions(findings, self._finding_rules(conn, row["id"], findings, at=at))
         # Every reader (web state, case API, PDF/HTML report and its cache key, legacy
         # restore) loads here, so events saved before they took their finding's severity
-        # show it. The stored row keeps the severity it was saved with.
+        # show it. This is a read-only projection: the stored row keeps the severity it
+        # was saved with, and saving this analysis back writes the stored column
+        # (``stored_attack_timeline``, ``_attack_timeline_column``).
+        stored_timeline = row.get("attack_timeline_json")
         attack_timeline = reconcile_timeline_severities(
-            decode_blob("attack_timeline", row.get("attack_timeline_json")),
+            decode_blob("attack_timeline", stored_timeline),
             findings,
             beacon_records=(session_artifacts or {}).get("beacon_records") or features.get("beacon_records"),
             dns_analysis=dns_analysis,
@@ -560,6 +577,7 @@ class AnalysisStore:
             detection_profile_hash=row.get("detection_profile_hash"),
             iocs=iocs,
             report_updated_at=report_updated_at if isinstance(report_updated_at, datetime) else None,
+            stored_attack_timeline=StoredTimeline(blob=stored_timeline, shown=copy.deepcopy(attack_timeline)),
         )
 
     @staticmethod

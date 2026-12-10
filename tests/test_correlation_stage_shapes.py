@@ -872,6 +872,221 @@ class TestTimelinesSavedBeforeTheFix:
 
         assert [_by_type(events) for events in drawn] == [FINDING_SEVERITIES]
 
+    def test_ja3_backfill_keeps_the_stored_timeline_bytes(self, saved_before_fix, tmp_path):
+        """Reading shows the findings' severities; a metadata-only re-save writes back the stored evidence."""
+        import json
+        import sqlite3
+
+        from app.contracts.blobs import decode_blob, encode_blob
+        from app.ui.cases_tab import backfill_saved_ja3
+
+        repo, _case_id, analysis_id = saved_before_fix
+        ssl_log = tmp_path / "zeek" / "ssl.log"
+        ssl_log.parent.mkdir()
+        ssl_log.write_text(
+            json.dumps(
+                {
+                    "uid": "Cbackfill1",
+                    "id.orig_h": CLIENT,
+                    "id.resp_h": C2_IP,
+                    "id.orig_p": 49153,
+                    "id.resp_p": 443,
+                    "ja3": "51c64c77e60f3980eea90869b68c58a8",
+                    "ja3s": "efgh5678efgh5678efgh5678efgh5678",
+                    "server_name": "c2.example",
+                    "version": "TLSv12",
+                    "cipher": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                }
+            )
+            + "\n"
+        )
+        # A historical row the backfill accepts: no JA3 coverage marker, and its ssl.log retained.
+        with sqlite3.connect(repo._db_path) as conn:
+            (blob,) = conn.execute("SELECT session_artifacts_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+            artifacts = decode_blob("session_artifacts", blob)
+            for key in ("ja3_coverage", "ja3_records", "ja3_analysis"):
+                artifacts.pop(key)
+            artifacts["zeek_log_paths"] = {"ssl.log": str(ssl_log)}
+            conn.execute(
+                "UPDATE analyses SET session_artifacts_json=? WHERE id=?",
+                (encode_blob("session_artifacts", artifacts, gzip_bytes=True), analysis_id),
+            )
+
+        def stored_blob():
+            with sqlite3.connect(repo._db_path) as conn:
+                return conn.execute("SELECT attack_timeline_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()[
+                    0
+                ]
+
+        before = stored_blob()
+        assert _by_type(repo.get_analysis(analysis_id).attack_timeline) == FINDING_SEVERITIES
+
+        assert backfill_saved_ja3(repo, analysis_id) is True
+
+        assert stored_blob() == before
+        assert _by_type(self._stored_timeline(repo, analysis_id)) == PARENT_SEVERITIES
+        saved = repo.get_analysis(analysis_id)
+        assert saved.session_artifacts["ja3_coverage"] == "complete"
+        assert _by_type(saved.attack_timeline) == FINDING_SEVERITIES
+
+    def test_a_timeline_the_caller_changed_is_saved(self, saved_before_fix):
+        """Only the unchanged projection is swapped for the stored evidence; a real edit is written."""
+        repo, _case_id, analysis_id = saved_before_fix
+        analysis = repo.get_analysis(analysis_id)
+        analysis.attack_timeline[0]["severity"] = "low"
+        repo.save_analysis(analysis)
+        assert self._stored_timeline(repo, analysis_id)[0]["severity"] == "low"
+
+        analysis = repo.get_analysis(analysis_id)
+        analysis.attack_timeline = []
+        repo.save_analysis(analysis)
+        assert self._stored_timeline(repo, analysis_id) == []
+
+
+def _beacon_source(case_id: str, flows: list[dict], beacons: list[dict]):
+    """``finalize_analysis`` input for a capture whose only detections are its ``rank_beaconing`` rows."""
+    from app.contracts.analysis import FinalizationInput, Ja3Evidence
+
+    return FinalizationInput(
+        case_id=case_id,
+        pcap_path="capture.pcap",
+        pcap_hash="b" * 64,
+        packet_count=sum(flow["count"] for flow in flows),
+        features={"flows": flows, "artifacts": {"ips": [CLIENT, C2_IP], "domains": []}},
+        osint={},
+        yara_results=None,
+        dns_analysis=None,
+        tls_analysis=None,
+        beacon_records=beacons,
+        zeek_tables={},
+        zeek_log_paths={},
+        ja3=Ja3Evidence(records=[], summary={}, coverage="not_run"),
+        carved_items=[],
+        stages_run=["pyshark_pass", "beacon"],
+        warnings=[],
+        duration_seconds=1.0,
+        report="",
+        provenance=None,
+        rdns_map={},
+    )
+
+
+def _twin_beacon_capture() -> tuple[list[dict], dict, dict]:
+    """Flows, and the connection-series and flow rows ``rank_beaconing`` scores either side of the high cut.
+
+    The client checks in with C2_IP:443 every 60 s, every other check-in 4 s late, and its
+    second connection stays open with a 10 s heartbeat. Both rows have the same endpoints
+    and port, and both scores print as 0.75, so their timeline events differ only in when
+    they were observed (64 s apart). The detector grades the series medium, the flow high.
+    """
+    flows = []
+    for i in range(20):
+        start = T0 + i * 60.0 + (4.0 if i % 2 else 0.0)
+        flow = _flow(CLIENT, C2_IP, 49152 + i, 443, start)
+        if i == 1:
+            heartbeat = [start + k * 10.0 + (0.6 if k % 2 else 0.0) for k in range(20)]
+            flow |= {
+                "count": 20,
+                "first_ts": heartbeat[0],
+                "last_ts": heartbeat[-1],
+                "pkt_times": heartbeat,
+                "pkt_lens": [121] * 20,
+            }
+        flows.append(flow)
+    rows = [row for row in rank_beaconing(flows, top_n=20).to_dict("records") if row["score"] >= 0.5]
+    (series,) = [row for row in rows if row["aggregation"] == "connection"]
+    (heartbeat,) = [row for row in rows if row["aggregation"] == "flow"]
+    return flows, series, heartbeat
+
+
+class TestTwinBeaconsAreToldApartByTime:
+    """Two beacon events that read alike are matched to their findings by when they were observed."""
+
+    @pytest.fixture
+    def twins(self):
+        from app.analysis.narrator import parse_observed_time
+        from app.detectors.registry import DetectionContext, run_detectors
+
+        flows, series, heartbeat = _twin_beacon_capture()
+        assert (series["src"], series["dst"], series["dport"]) == (heartbeat["src"], heartbeat["dst"], "443")
+        assert f"{series['score']:.2f}" == f"{heartbeat['score']:.2f}" == "0.75"
+        assert series["score"] < 0.75 <= heartbeat["score"]
+        assert heartbeat["first_ts"] - series["first_ts"] == 64.0
+        findings, _ = run_detectors(DetectionContext(features={"flows": flows}, beacons=[series, heartbeat]))
+        assert sorted(f.severity for f in findings if f.detector == "beacon") == ["high", "medium"]
+        # The series is medium at its first check-in; the heartbeat flow is high 64 s later.
+        expected = {
+            parse_observed_time(series["first_ts"]): "medium",
+            parse_observed_time(heartbeat["first_ts"]): "high",
+        }
+        return flows, series, heartbeat, findings, expected
+
+    @staticmethod
+    def _grades(timeline) -> dict:
+        from app.analysis.narrator import parse_observed_time
+
+        beacons = [event for event in timeline if event["event_type"] == "c2_beacon"]
+        assert len({event["description"] for event in beacons}) == 1, "the two events read alike"
+        return {parse_observed_time(event["timestamp"]): event["severity"] for event in beacons}
+
+    def test_saved_before_the_fix_each_reads_back_with_its_own_finding(self, twins, tmp_path):
+        import sqlite3
+
+        from app.contracts.blobs import decode_blob
+        from app.database.models import Case
+        from app.database.repository import CaseRepository
+        from app.services.analysis import finalize_analysis
+
+        flows, series, heartbeat, _findings, expected = twins
+        repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+        case_id = repo.create_case(Case(title="twin beacons"))
+        with patch("app.services.analysis.AttackNarrator", _ParentNarrator):
+            analysis_id = finalize_analysis(_beacon_source(case_id, flows, [series, heartbeat]), repo=repo).id
+        with sqlite3.connect(repo._db_path) as conn:
+            (blob,) = conn.execute("SELECT attack_timeline_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
+        assert set(self._grades(decode_blob("attack_timeline", blob)).values()) == {"high"}, "the parent's grades"
+
+        assert self._grades(repo.get_analysis(analysis_id).attack_timeline) == expected
+
+    def test_a_stage_row_missing_from_storage_does_not_regrade_its_twin(self, twins):
+        from app.analysis.narrator import reconcile_timeline_severities
+
+        _flows, series, heartbeat, findings, expected = twins
+        saved_findings = [f.to_dict() for f in findings]
+        current = [
+            e.to_dict() for e in AttackNarrator().create_timeline(beacon_results=[series, heartbeat], findings=findings)
+        ]
+        parent = [e.to_dict() for e in _ParentNarrator().create_timeline(beacon_results=[series, heartbeat])]
+        assert self._grades(current) == expected
+        series_time, heartbeat_time = expected
+
+        def reconcile(timeline, rows):
+            return self._grades(reconcile_timeline_severities(timeline, saved_findings, beacon_records=rows))
+
+        # With one row left, only the event observed at that row's time can match it.
+        assert reconcile(current, [series]) == expected
+        assert reconcile(current, [heartbeat]) == expected
+        assert reconcile(parent, [series]) == {series_time: "medium", heartbeat_time: "high"}
+        assert reconcile(parent, [heartbeat]) == {series_time: "high", heartbeat_time: "high"}
+
+    def test_times_match_as_instants(self, twins):
+        from datetime import timezone
+
+        from app.analysis.narrator import parse_observed_time, reconcile_timeline_severities
+
+        _flows, series, heartbeat, findings, expected = twins
+        parent = [e.to_dict() for e in _ParentNarrator().create_timeline(beacon_results=[series, heartbeat])]
+        taipei = timezone(timedelta(hours=8))
+        # The same instants written another way still match.
+        rewritten = [
+            e | {"timestamp": parse_observed_time(e["timestamp"]).astimezone(taipei).isoformat()} for e in parent
+        ]
+        reconciled = reconcile_timeline_severities(rewritten, findings, beacon_records=[series, heartbeat])
+        assert self._grades(reconciled) == expected
+        # An event saved without an observed time is not one of these observed events: it keeps its grade.
+        untimed = [parent[0] | {"timestamp": "", "time_observed": False}]
+        assert reconcile_timeline_severities(untimed, findings, beacon_records=[series, heartbeat]) == untimed
+
 
 def test_saved_events_without_one_clear_finding_keep_their_severity():
     from app.analysis.narrator import reconcile_timeline_severities
@@ -932,6 +1147,110 @@ def test_legacy_dashboard_draws_the_session_timeline():
     assert calls.count("render_dashboard_attack_timeline") == 1
     assert "plot_attack_timeline" not in calls
     assert calls.count("create_timeline") == 1  # the live run's own timeline
+
+
+class _FailingNarrator(AttackNarrator):
+    """The timeline stage failing during finalization."""
+
+    def create_timeline(self, *args, **kwargs):
+        raise RuntimeError("timeline stage failed")
+
+
+class _EmptyNarrator(AttackNarrator):
+    """A timeline stage that found no events."""
+
+    def create_timeline(self, *args, **kwargs):
+        return []
+
+
+class TestRestoredLegacyDashboardKeepsTheSavedTimeline:
+    """A restored analysis's empty or missing timeline is not redrawn from beacon rows without findings."""
+
+    @staticmethod
+    def _finalized(tmp_path, narrator, *, title="medium beacon"):
+        """The real 0.64 beacon finalized with ``narrator`` building its timeline."""
+        from app.database.models import Case
+        from app.database.repository import CaseRepository
+        from app.services.analysis import finalize_analysis
+
+        flows, beacons = _medium_beacon_capture()
+        repo = CaseRepository(db_path=str(tmp_path / f"{title}.db"))
+        case_id = repo.create_case(Case(title=title))
+        with patch("app.services.analysis.AttackNarrator", narrator):
+            analysis_id = finalize_analysis(_beacon_source(case_id, flows, beacons), repo=repo).id
+        return repo, analysis_id
+
+    @staticmethod
+    def _dashboard_after_restore(monkeypatch, analyses):
+        """What the Dashboard tab draws after restoring ``analyses``, its captions, and the session timeline."""
+        import streamlit as st
+
+        from app.ui import attack_timeline as dashboard
+        from app.ui.cases_tab import restore_analyses_to_session
+
+        drawn, captions = [], []
+        monkeypatch.setattr(dashboard, "plot_attack_timeline", lambda events: drawn.append(events) or object())
+        monkeypatch.setattr(st, "plotly_chart", lambda *args, **kwargs: None)
+        monkeypatch.setattr(st, "caption", lambda text, *args, **kwargs: captions.append(text))
+        st.session_state.clear()
+        try:
+            restore_analyses_to_session(analyses)
+            dashboard.render_dashboard_attack_timeline(st.session_state["beacon_df"].to_dict("records"))
+            timeline = st.session_state["attack_timeline"]
+        finally:
+            st.session_state.clear()
+        return drawn, captions, timeline
+
+    def test_unavailable_timeline_stays_unavailable(self, tmp_path, monkeypatch):
+        from app.services.analysis import WARNING_TIMELINE_UNAVAILABLE
+
+        repo, analysis_id = self._finalized(tmp_path, _FailingNarrator)
+        saved = repo.get_analysis(analysis_id)
+        assert saved.attack_timeline is None
+        assert WARNING_TIMELINE_UNAVAILABLE in saved.session_artifacts["pipeline_warnings"]
+        assert [f.severity for f in saved.findings if f.detector == "beacon"] == ["medium"]
+
+        drawn, captions, timeline = self._dashboard_after_restore(monkeypatch, [saved])
+
+        assert drawn == [], "no score-graded beacon is drawn in its place"
+        assert timeline is None
+        assert any("Attack timeline unavailable" in text for text in captions)
+
+    def test_timeline_missing_from_the_saved_row_stays_unavailable(self, tmp_path, monkeypatch):
+        import sqlite3
+
+        repo, analysis_id = self._finalized(tmp_path, AttackNarrator)
+        # A row saved before analyses kept their timeline.
+        with sqlite3.connect(repo._db_path) as conn:
+            conn.execute("UPDATE analyses SET attack_timeline_json=NULL WHERE id=?", (analysis_id,))
+
+        drawn, captions, timeline = self._dashboard_after_restore(monkeypatch, [repo.get_analysis(analysis_id)])
+
+        assert drawn == []
+        assert timeline is None
+        assert any("Attack timeline unavailable" in text for text in captions)
+
+    def test_saved_empty_timeline_stays_empty(self, tmp_path, monkeypatch):
+        repo, analysis_id = self._finalized(tmp_path, _EmptyNarrator)
+        saved = repo.get_analysis(analysis_id)
+        assert saved.attack_timeline == []
+
+        drawn, captions, timeline = self._dashboard_after_restore(monkeypatch, [saved])
+
+        assert drawn == []
+        assert timeline == []
+        assert not any("Attack timeline" in text for text in captions)
+
+    def test_batch_of_unavailable_timelines_stays_unavailable(self, tmp_path, monkeypatch):
+        first = self._finalized(tmp_path, _FailingNarrator, title="first")
+        second = self._finalized(tmp_path, _FailingNarrator, title="second")
+        analyses = [repo.get_analysis(analysis_id) for repo, analysis_id in (first, second)]
+
+        drawn, captions, timeline = self._dashboard_after_restore(monkeypatch, analyses)
+
+        assert drawn == []
+        assert timeline is None
+        assert any("Attack timeline unavailable" in text for text in captions)
 
 
 class TestAttackMapping:

@@ -68,6 +68,64 @@ export function summarizeStageCoverage(stages) {
   };
 }
 
+/** Short text for a job's `skip_reasons` codes, read after "Skipped ·" or "skipped:". */
+export const STAGE_SKIP_REASON_LABELS = {
+  disabled: "off for this run",
+  offline: "Offline policy",
+  egress_policy: "egress policy",
+  not_configured: "no provider configured",
+  no_model: "no model configured",
+  failed: "stage failed",
+  deadline: "time limit reached",
+  nothing_to_scan: "nothing to scan",
+};
+
+const STAGE_STATE_TEXT = {
+  done: "done",
+  active: "in progress",
+  pending: "not started",
+  skipped: "skipped",
+  unrecorded: "not recorded",
+};
+
+/**
+ * Checklist state of each pipeline stage for one run-queue job.
+ *
+ * A finished job ticks a stage only when its recorded stages (`job.stages`,
+ * the same list the Dashboard counts) say the stage ran. Every other stage is
+ * skipped, with the reason from `job.skip_reasons` when the run recorded one.
+ * A finished job with no recorded stages claims none of them. Active and
+ * stopped jobs keep the progress checklist.
+ *
+ * @param {{status?: string, stage?: string|null, completed_stages?: number, total_stages?: number, stage_progress?: number, stages?: string[]|null, skip_reasons?: Record<string, string>}} job
+ * @returns {Array<{label: string, key: string, state: "done"|"active"|"pending"|"skipped"|"unrecorded", reason: string, name: string}>}
+ */
+export function describeJobStages(job) {
+  const named = (item) => ({
+    ...item,
+    name: `${item.label}, ${STAGE_STATE_TEXT[item.state]}${item.reason ? `: ${item.reason}` : ""}`,
+  });
+  if (job?.status === "done") {
+    if (!Array.isArray(job.stages)) {
+      return PIPELINE_STAGES.map((label) => named({ label, key: PIPELINE_STAGE_KEYS[label], state: "unrecorded", reason: "" }));
+    }
+    const reasons = job.skip_reasons || {};
+    return buildStageCoverage(job.stages).map(({ label, key, status }) => named(
+      status === "available"
+        ? { label, key, state: "done", reason: "" }
+        : { label, key, state: "skipped", reason: STAGE_SKIP_REASON_LABELS[reasons[key]] || "" },
+    ));
+  }
+  const { activeStageIndex, completedStages } = normalizeJobProgress(job || {});
+  const activeIndex = job?.status === "running" ? (activeStageIndex >= 0 ? activeStageIndex : completedStages) : -1;
+  return PIPELINE_STAGES.map((label, index) => named({
+    label,
+    key: PIPELINE_STAGE_KEYS[label],
+    state: index < completedStages ? "done" : index === activeIndex ? "active" : "pending",
+    reason: "",
+  }));
+}
+
 const STAGE_PATTERNS = [
   /packet count/i,
   /parsing packets|packet parsing|pyshark/i,

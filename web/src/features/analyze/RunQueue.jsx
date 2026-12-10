@@ -1,6 +1,6 @@
 // @ts-check
-import { ArrowRight, Check, File, WarningCircle } from "@phosphor-icons/react";
-import { PIPELINE_STAGES as pipelineStages, jobOutcomeMessage, normalizeJobProgress, summarizeRunQueue } from "../../progress.js";
+import { ArrowRight, Check, File, Minus, WarningCircle } from "@phosphor-icons/react";
+import { describeJobStages, jobOutcomeMessage, normalizeJobProgress, summarizeRunQueue } from "../../progress.js";
 import { Notice } from "../../components/Notice.jsx";
 
 export function RunQueue({ jobs, onNavigate, onRefresh }) {
@@ -41,7 +41,7 @@ export function RunQueue({ jobs, onNavigate, onRefresh }) {
         </div>
       </section>
       <div className="run-files">
-        {progressRows.map(({ job: file, activeStageIndex, completedStages, displayStage, overallProgress, stageProgress }, index) => {
+        {progressRows.map(({ job: file, displayStage, overallProgress, stageProgress }, index) => {
           const outcome = jobOutcomeMessage(file);
           return (
             <section className={`panel run-file ${outcome ? file.status : ""}`} key={file.id}>
@@ -77,17 +77,19 @@ export function RunQueue({ jobs, onNavigate, onRefresh }) {
                   <div className="stage-progress-track"><span style={{ width: `${stageProgress}%` }} /></div>
                 </div>
               )}
-              <div className="mini-stage-list">
-                {pipelineStages.map((stage, stageIndex) => {
-                  const isDone = file.status === "done" || stageIndex < completedStages;
-                  const isActive = file.status === "running" && stageIndex === (activeStageIndex >= 0 ? activeStageIndex : completedStages);
-                  return (
-                    <span className={isDone ? "done" : isActive ? "active" : ""} key={stage}>
-                      <i>{isDone ? <Check size={12} /> : stageIndex + 1}</i>
-                      <em>{stage}</em>
-                    </span>
-                  );
-                })}
+              {/* A finished job ticks only the stages its run recorded: a skipped stage is never shown as done. */}
+              <div className="mini-stage-list" role="list" aria-label={`Pipeline stages for ${file.name}`}>
+                {describeJobStages(file).map((stage, stageIndex) => (
+                  <span className={stage.state} key={stage.key} role="listitem" aria-label={stage.name}>
+                    <i aria-hidden="true">
+                      {stage.state === "done" ? <Check size={12} /> : stage.state === "skipped" ? <Minus size={12} weight="bold" /> : stageIndex + 1}
+                    </i>
+                    <em>
+                      {stage.label}
+                      {stage.state === "skipped" && <small>Skipped{stage.reason ? ` · ${stage.reason}` : ""}</small>}
+                    </em>
+                  </span>
+                ))}
               </div>
             </section>
           );

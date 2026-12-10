@@ -3492,6 +3492,24 @@
             "title": "Progress",
             "type": "integer"
           },
+          "skip_reasons": {
+            "additionalProperties": {
+              "enum": [
+                "disabled",
+                "offline",
+                "egress_policy",
+                "not_configured",
+                "no_model",
+                "failed",
+                "deadline",
+                "nothing_to_scan"
+              ],
+              "type": "string"
+            },
+            "description": "Why a stage of the finished run did not run, by stage key, where the run's record says so.",
+            "title": "Skip Reasons",
+            "type": "object"
+          },
           "stage": {
             "anyOf": [
               {
@@ -3517,6 +3535,21 @@
           "stage_progress": {
             "title": "Stage Progress",
             "type": "integer"
+          },
+          "stages": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stage keys the finished run recorded, the same list as the dashboard's `stages`. A `<key>_skipped` entry means the stage was reached but did not run. Null while the job is active, or when its result does not record them.",
+            "title": "Stages"
           },
           "started_at": {
             "anyOf": [
@@ -3563,7 +3596,9 @@
           "submitted_at",
           "started_at",
           "finished_at",
-          "error"
+          "error",
+          "stages",
+          "skip_reasons"
         ],
         "title": "UiJob",
         "type": "object"

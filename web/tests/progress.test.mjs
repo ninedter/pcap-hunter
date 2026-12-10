@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { PIPELINE_STAGES, PIPELINE_STAGE_KEYS, buildStageCoverage, isActiveJob, jobOutcomeMessage, normalizeJobProgress, pipelineStageIndex, summarizeRunQueue, summarizeStageCoverage } from "../src/progress.js";
+import { PIPELINE_STAGES, PIPELINE_STAGE_KEYS, buildStageCoverage, describeJobStages, isActiveJob, jobOutcomeMessage, normalizeJobProgress, pipelineStageIndex, summarizeRunQueue, summarizeStageCoverage } from "../src/progress.js";
 
 test("maps worker stage names to the ten visible pipeline stages", () => {
   assert.equal(pipelineStageIndex("Packet counting (tshark)"), 0);
@@ -133,4 +133,47 @@ test("visibility gaps count missing and skipped detector stages, not list length
   assert.deepEqual(summarizeStageCoverage([]), { total: 10, available: 0, gaps: 9 });
   assert.deepEqual(summarizeStageCoverage(undefined), { total: 10, available: 0, gaps: 9 });
   assert.equal(coverageByLabel([" DNS_Analysis ", null])["DNS analysis"], "available");
+});
+
+// The walk's case: Offline policy and no AI report. The job reports 10/10 progress steps.
+const OFFLINE_RUN = FULL_RUN.slice(0, 8);
+const stateByLabel = (job) => Object.fromEntries(describeJobStages(job).map((item) => [item.label, item]));
+
+test("a finished run ticks only the stages it recorded and says why the others were skipped", () => {
+  const job = { status: "done", completed_stages: 10, total_stages: 10, stages: OFFLINE_RUN, skip_reasons: { osint: "offline", llm: "disabled" } };
+  const stages = describeJobStages(job);
+  const byLabel = stateByLabel(job);
+
+  assert.deepEqual(stages.map((item) => item.label), PIPELINE_STAGES);
+  assert.equal(byLabel["OSINT enrichment"].state, "skipped");
+  assert.equal(byLabel["OSINT enrichment"].reason, "Offline policy");
+  assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, skipped: Offline policy");
+  assert.equal(byLabel["LLM report"].state, "skipped");
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  assert.equal(byLabel["Packet counting"].name, "Packet counting, done");
+  // Same source and count as the Dashboard's "N/10 stages recorded".
+  assert.equal(stages.filter((item) => item.state === "done").length, summarizeStageCoverage(OFFLINE_RUN).available);
+});
+
+test("a skipped stage with no recorded cause still never shows as done", () => {
+  const byLabel = stateByLabel({ status: "done", stages: [...FULL_RUN.slice(0, 7), "yara_scan_skipped"], skip_reasons: {} });
+  assert.equal(byLabel["YARA scanning"].state, "skipped");
+  assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
+  assert.equal(byLabel["OSINT enrichment"].state, "skipped");
+  assert.equal(byLabel["HTTP carving"].state, "done");
+});
+
+test("a finished job without recorded stages claims none of them", () => {
+  const stages = describeJobStages({ status: "done", completed_stages: 10, total_stages: 10, stages: null, skip_reasons: {} });
+  assert.ok(stages.every((item) => item.state === "unrecorded"));
+  assert.equal(stages[0].name, "Packet counting, not recorded");
+});
+
+test("an active job keeps its progress checklist", () => {
+  const byLabel = stateByLabel({ status: "running", stage: "Zeek processing", completed_stages: 2, total_stages: 10, stages: null, skip_reasons: {} });
+  assert.equal(byLabel["Packet parsing"].state, "done");
+  assert.equal(byLabel["Zeek processing"].state, "active");
+  assert.equal(byLabel["Zeek processing"].name, "Zeek processing, in progress");
+  assert.equal(byLabel["DNS analysis"].state, "pending");
+  assert.equal(byLabel["DNS analysis"].name, "DNS analysis, not started");
 });

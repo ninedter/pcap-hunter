@@ -1,3 +1,4 @@
+import json
 from datetime import UTC
 
 import pytest
@@ -217,6 +218,107 @@ def test_workbench_serializes_live_stage_progress(tmp_path):
     assert job["completed_stages"] == 2
     assert job["stage_progress"] == 45
     assert job["stage_message"] == "Reading packet 450 of 1000"
+    # A running job has no recorded stages yet, so the run queue cannot mark any stage skipped.
+    assert job["stages"] is None
+    assert job["skip_reasons"] == {}
+
+
+_DETECTOR_STAGES = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve"]
+
+
+def _finished_job(repo, job_id, options, *, stages, warnings=(), policy="offline"):
+    repo.create_job(
+        Job(id=job_id, case_id="case-001", pcap_path=f"/data/{job_id}.pcap", options_json=json.dumps(options))
+    )
+    repo.update_job_status(job_id, JobStatus.RUNNING)
+    result = {
+        "schema_version": 1,
+        "kind": "analysis",
+        "stages_run": list(stages),
+        "warnings": list(warnings),
+        "capture_metrics": {"egress": {"policy": policy}},
+        "dns_analysis": {"queries": [{"name": f"host{index}.example"} for index in range(50)]},
+    }
+    assert repo.complete_job(job_id, json.dumps(result).encode("utf-8"))
+
+
+def test_finished_jobs_carry_the_recorded_stages_and_why_the_rest_were_skipped(tmp_path):
+    from app.contracts.ui import UiJob
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Skipped stages"))
+    # The walk's case: Offline policy, no AI report requested. The job still reports 10/10 progress steps.
+    # The upload route stores osint_enabled as "requested and allowed by the policy", so Offline writes False.
+    _finished_job(
+        repo,
+        "job-offline",
+        {"egress_policy": "offline", "osint_enabled": False, "llm_enabled": False},
+        stages=[*_DETECTOR_STAGES, "yara_scan"],
+    )
+    _finished_job(
+        repo,
+        "job-unconfigured",
+        {"egress_policy": "full", "osint_enabled": True, "llm_enabled": True},
+        stages=[*_DETECTOR_STAGES, "yara_scan_skipped"],
+        warnings=["osint_not_configured", "llm_not_configured"],
+        policy="full",
+    )
+    _finished_job(
+        repo,
+        "job-blocked",
+        {"egress_policy": "intel-only", "osint_enabled": False, "llm_enabled": True, "do_yara": False},
+        stages=[*_DETECTOR_STAGES, "yara_scan_skipped"],
+        warnings=["cloud_llm_blocked_by_egress_policy", "beacon_failed"],
+        policy="intel-only",
+    )
+    _finished_job(
+        repo,
+        "job-complete",
+        {"egress_policy": "full", "osint_enabled": True, "llm_enabled": True},
+        stages=[*_DETECTOR_STAGES, "yara_scan", "osint", "llm"],
+        policy="full",
+    )
+
+    jobs = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    offline = jobs["job-offline"]
+    assert offline["completed_stages"] == offline["total_stages"] == 10
+    assert offline["stages"] == [*_DETECTOR_STAGES, "yara_scan"]
+    assert offline["skip_reasons"] == {"osint": "offline", "llm": "disabled"}
+    assert jobs["job-unconfigured"]["skip_reasons"] == {
+        "yara_scan": "nothing_to_scan",
+        "osint": "not_configured",
+        "llm": "no_model",
+    }
+    blocked = jobs["job-blocked"]
+    assert blocked["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    # A failure warning names no reason for a stage that still recorded a result.
+    assert blocked["skip_reasons"] == {"yara_scan": "disabled", "osint": "disabled", "llm": "egress_policy"}
+    assert jobs["job-complete"]["skip_reasons"] == {}
+    for job in jobs.values():
+        UiJob.model_validate(job)
+
+
+def test_job_stage_records_skip_results_that_are_not_plain_json(tmp_path):
+    import gzip
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Legacy results"))
+    _finished_job(repo, "job-legacy", {}, stages=_DETECTOR_STAGES)
+    _finished_job(repo, "job-current", {}, stages=_DETECTOR_STAGES)
+    conn = repo._get_conn()
+    try:
+        legacy = gzip.compress(json.dumps({"stages_run": ["zeek"]}).encode("utf-8"))
+        conn.execute("UPDATE jobs SET result_json=? WHERE id='job-legacy'", (legacy,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    jobs = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    assert jobs["job-legacy"]["stages"] is None
+    assert jobs["job-legacy"]["skip_reasons"] == {}
+    assert jobs["job-current"]["stages"] == _DETECTOR_STAGES
 
 
 def test_sankey_keeps_bidirectional_endpoints_in_separate_layers():

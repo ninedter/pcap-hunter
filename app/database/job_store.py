@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from contextlib import closing
@@ -220,6 +221,44 @@ class JobStore:
             return [Job.from_dict(dict(row)) for row in rows]
         finally:
             conn.close()
+
+    def job_stage_records(self, job_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Stage keys, warnings and egress policy recorded in finished jobs' results.
+
+        SQLite extracts the three fields, so a result payload, which can be
+        large, is never decoded in Python. A result that is not plain JSON
+        (older gzip bytes) or records no stage list is left out.
+
+        Returns:
+            ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``.
+        """
+        records: dict[str, dict[str, Any]] = {}
+        ids = list(dict.fromkeys(job_ids))
+        conn = self._get_conn()
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = conn.execute(
+                    "SELECT id, json_extract(result, '$.stages_run', '$.warnings', "
+                    "'$.capture_metrics.egress.policy') AS fields FROM "
+                    "(SELECT id, CAST(result_json AS TEXT) AS result FROM jobs "
+                    f"WHERE status='done' AND result_json IS NOT NULL AND id IN ({placeholders})) "  # noqa: S608 - placeholders only
+                    "WHERE json_valid(result) AND json_type(result, '$.stages_run')='array'",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    stages, warnings, policy = json.loads(row["fields"])
+                    records[row["id"]] = {
+                        "stages": [stage for stage in stages if isinstance(stage, str)],
+                        "warnings": [item for item in warnings or [] if isinstance(item, str)]
+                        if isinstance(warnings, list)
+                        else [],
+                        "egress_policy": policy if isinstance(policy, str) else None,
+                    }
+        finally:
+            conn.close()
+        return records
 
     def update_job_status(
         self,

@@ -313,6 +313,7 @@ def test_inspecting_a_legacy_database_closes_it(tmp_path):
         conn.execute("INSERT INTO cases VALUES ('case-001')")
     conn.close()
     # An unclosed connection sits in a reference cycle; with collection paused it keeps its descriptor.
+    was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
@@ -321,5 +322,6 @@ def test_inspecting_a_legacy_database_closes_it(tmp_path):
             assert _has_rows(database, ("cases",))
         after = len(os.listdir("/dev/fd"))
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
     assert after == before

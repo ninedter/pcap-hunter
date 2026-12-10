@@ -142,6 +142,17 @@ describe("landmark names", () => {
     expect(screen.getByRole("complementary", { name: "Run setup" })).toHaveTextContent("Run setup");
     expect(screen.getAllByRole("complementary", { name: "" })).toHaveLength(1);
   });
+
+  it("the AI threat report names its details aside apart from the app menu", async () => {
+    window.history.replaceState(null, "", "/reports/ai-report");
+    await renderWorkbench(completedAnalysis());
+    expect(await screen.findByRole("heading", { level: 1, name: "AI threat report" })).toBeVisible();
+
+    const details = screen.getByRole("complementary", { name: "Report details" });
+    expect(details).toHaveTextContent("Evidence coverage");
+    expect(details).toHaveTextContent("Report configuration");
+    expect(screen.getAllByRole("complementary", { name: "" })).toHaveLength(1);
+  });
 });
 
 describe("no in-page tab bars", () => {

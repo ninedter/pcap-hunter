@@ -391,15 +391,16 @@ def serialize_jobs(repo: CaseRepository) -> list[dict[str, Any]]:
     return _serialize_jobs(repo, {case.id: case.title for case in repo.list_cases(limit=100)})
 
 
-# Run options that turn a stage off, by stage key. The AI report is opt-in
-# instead, so it is handled on its own below.
+# Run options that turn stages off. DNS and TLS analysis read Zeek's logs, so the
+# runner skips them with Zeek. The AI report is opt-in instead, so it is handled
+# on its own below.
 _STAGE_OPTIONS = {
-    "pcap_count": "pre_count",
-    "pyshark_pass": "do_pyshark",
-    "zeek": "do_zeek",
-    "carve": "do_carve",
-    "yara_scan": "do_yara",
-    "osint": "osint_enabled",
+    "pre_count": ("pcap_count",),
+    "do_pyshark": ("pyshark_pass",),
+    "do_zeek": ("zeek", "dns_analysis", "tls_certs"),
+    "do_carve": ("carve",),
+    "do_yara": ("yara_scan",),
+    "osint_enabled": ("osint",),
 }
 # Warnings that say why a stage recorded no result: (stage key, reason).
 _STAGE_WARNINGS = {
@@ -414,18 +415,23 @@ _STAGE_WARNINGS = {
     _worker.WARNING_OSINT_NOT_CONFIGURED: ("osint", "not_configured"),
     _worker.WARNING_OSINT_FAILED: ("osint", "failed"),
     _worker.WARNING_CLOUD_LLM_BLOCKED: ("llm", "egress_policy"),
-    _worker.WARNING_LLM_NOT_CONFIGURED: ("llm", "no_model"),
-    _worker.WARNING_LLM_SNAPSHOT_MISMATCH: ("llm", "no_model"),
+    # A missing model, a missing API key or a missing LM Studio endpoint: the worker does not say which.
+    _worker.WARNING_LLM_NOT_CONFIGURED: ("llm", "not_configured"),
+    # The queued settings snapshot is missing or incomplete, or the trusted endpoint changed after queueing.
+    _worker.WARNING_LLM_SNAPSHOT_MISMATCH: ("llm", "settings_unavailable"),
     _worker.WARNING_LLM_FAILED: ("llm", "failed"),
 }
 
 
-def _stage_skip_reasons(record: dict[str, Any], options: dict[str, Any]) -> dict[str, str]:
-    """Why each stage of a finished run did not run, where the run's own record proves it.
+def _stage_skip_reasons(record: dict[str, Any] | None, options: dict[str, Any]) -> dict[str, str]:
+    """Why each stage did not run, or will not run, where the run settings or the run's record prove it.
 
-    ``record`` is one entry of ``CaseRepository.job_stage_records``. A stage the
-    run recorded never gets a reason; a stage with no proven cause is left out.
+    ``record`` is one entry of ``CaseRepository.job_stage_records``, or None when
+    the job has not finished or its record is unreadable: then only the run
+    settings count. A stage the run recorded never gets a reason; a stage with
+    no proven cause is left out.
     """
+    record = record or {"stages": [], "warnings": [], "egress_policy": None}
     recorded = {stage.strip().lower() for stage in record["stages"]}
     warnings = set(record["warnings"])
     # The run's egress receipt holds the effective policy. A submitted policy
@@ -441,9 +447,10 @@ def _stage_skip_reasons(record: dict[str, Any], options: dict[str, Any]) -> dict
     # and allowed by the policy", so a blocked run also reads osint_enabled=False.
     if not osint_allowed:
         reasons["osint"] = "offline" if offline else "egress_policy"
-    for stage, option in _STAGE_OPTIONS.items():
+    for option, stages in _STAGE_OPTIONS.items():
         if options.get(option) is False:
-            reasons.setdefault(stage, "disabled")
+            for stage in stages:
+                reasons.setdefault(stage, "disabled")
     # The worker writes an AI report only when the run asked for one.
     if not options.get("llm_enabled"):
         reasons["llm"] = "disabled"
@@ -467,10 +474,12 @@ _JOB_STAGE_CACHE_LOCK = Lock()
 
 
 def _job_stage_outcomes(repo: CaseRepository, jobs: list, options: dict[str, dict]) -> dict[str, tuple]:
-    """``(stages, skip_reasons)`` for each finished job, read once per job.
+    """``(stages, skip_reasons)`` for each job.
 
-    A finished job's result never changes, so the cache spares the job poll
-    from reading every finished result again.
+    A finished job's outcome is read once: its result never changes, so the
+    cache spares the job poll from reading every finished result again. An
+    active or stopped job has no recorded stages yet; only skips its run
+    settings prove are given.
     """
     db_path = str(repo._db_path)
     outcomes: dict[str, tuple] = {}
@@ -478,6 +487,7 @@ def _job_stage_outcomes(repo: CaseRepository, jobs: list, options: dict[str, dic
     with _JOB_STAGE_CACHE_LOCK:
         for job in jobs:
             if job.status.value != "done":
+                outcomes[job.id] = (None, _stage_skip_reasons(None, options[job.id]))
                 continue
             cached = _JOB_STAGE_CACHE.get((db_path, job.id))
             if cached is None:
@@ -491,7 +501,7 @@ def _job_stage_outcomes(repo: CaseRepository, jobs: list, options: dict[str, dic
     with _JOB_STAGE_CACHE_LOCK:
         for job_id in missing:
             record = records.get(job_id)
-            outcome = (record["stages"], _stage_skip_reasons(record, options[job_id])) if record else (None, {})
+            outcome = (record["stages"] if record else None, _stage_skip_reasons(record, options[job_id]))
             outcomes[job_id] = outcome
             _JOB_STAGE_CACHE[(db_path, job_id)] = outcome
         while len(_JOB_STAGE_CACHE) > _JOB_STAGE_CACHE_SIZE:

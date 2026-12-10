@@ -56,6 +56,38 @@ def _lease_cutoff() -> str:
     return (datetime.now() - timedelta(seconds=JOB_LEASE_SECONDS)).isoformat()
 
 
+def _stage_record(stages: Any, warnings: Any, policy: Any) -> dict[str, Any]:
+    """One job's recorded stage keys, warnings and egress policy, keeping only well-formed values."""
+    return {
+        "stages": [stage for stage in stages if isinstance(stage, str)] if isinstance(stages, list) else [],
+        "warnings": [item for item in warnings if isinstance(item, str)] if isinstance(warnings, list) else [],
+        "egress_policy": policy if isinstance(policy, str) else None,
+    }
+
+
+def _legacy_result_fields(raw: bytes | str | None) -> list[Any] | None:
+    """The stage fields of a result that is not plain JSON, such as an older gzip result.
+
+    Uses the bounded job-result decoder. Returns None when the result cannot be read.
+    """
+    try:
+        payload = decode_blob("job_result", raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    metrics = payload.get("capture_metrics")
+    egress = metrics.get("egress") if isinstance(metrics, dict) else None
+    return [
+        payload.get("stages_run"),
+        payload.get("warnings"),
+        egress.get("policy") if isinstance(egress, dict) else None,
+        payload.get("analysis_id"),
+        payload.get("kind"),
+        "array" if isinstance(payload.get("analysis_stages_run"), list) else None,
+    ]
+
+
 def count_active_public_jobs(conn) -> int:
     """Count jobs that use ordinary queue capacity, including offline agent jobs."""
     return conn.execute(
@@ -223,16 +255,21 @@ class JobStore:
             conn.close()
 
     def job_stage_records(self, job_ids: list[str]) -> dict[str, dict[str, Any]]:
-        """Stage keys, warnings and egress policy recorded in finished jobs' results.
+        """Stage keys, warnings and egress policy recorded for finished jobs.
 
-        SQLite extracts the three fields, so a result payload, which can be
-        large, is never decoded in Python. A result that is not plain JSON
-        (older gzip bytes) or records no stage list is left out.
+        SQLite extracts these fields from a plain JSON result, so a result
+        payload, which can be large, is not decoded in Python. An older gzip
+        result goes through the bounded job-result decoder. A receipt without a
+        stage list that names its analysis (an agent job's) is read from that
+        analysis's evidence snapshot, which records the same pipeline stages,
+        warnings and egress receipt as the saved analysis. A job whose record
+        cannot be read, or proves nothing, is left out.
 
         Returns:
             ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``.
         """
         records: dict[str, dict[str, Any]] = {}
+        linked: dict[str, tuple[str, str]] = {}  # job id -> (analysis id, case id)
         ids = list(dict.fromkeys(job_ids))
         conn = self._get_conn()
         try:
@@ -240,25 +277,59 @@ class JobStore:
                 chunk = ids[start : start + 500]
                 placeholders = ", ".join("?" for _ in chunk)
                 rows = conn.execute(
-                    "SELECT id, json_extract(result, '$.stages_run', '$.warnings', "
-                    "'$.capture_metrics.egress.policy') AS fields FROM "
-                    "(SELECT id, CAST(result_json AS TEXT) AS result FROM jobs "
-                    f"WHERE status='done' AND result_json IS NOT NULL AND id IN ({placeholders})) "  # noqa: S608 - placeholders only
-                    "WHERE json_valid(result) AND json_type(result, '$.stages_run')='array'",
+                    "SELECT id, case_id, kind, CASE WHEN json_valid(result) THEN json_array("
+                    "json_extract(result, '$.stages_run'), json_extract(result, '$.warnings'), "
+                    "json_extract(result, '$.capture_metrics.egress.policy'), json_extract(result, '$.analysis_id'), "
+                    "json_extract(result, '$.kind'), json_type(result, '$.analysis_stages_run')) END AS fields, "
+                    "CASE WHEN json_valid(result) THEN NULL ELSE result_json END AS raw FROM "
+                    "(SELECT id, case_id, kind, result_json, CAST(result_json AS TEXT) AS result FROM jobs "
+                    f"WHERE status='done' AND result_json IS NOT NULL AND id IN ({placeholders}))",  # noqa: S608 - placeholders only
                     chunk,
                 ).fetchall()
                 for row in rows:
-                    stages, warnings, policy = json.loads(row["fields"])
-                    records[row["id"]] = {
-                        "stages": [stage for stage in stages if isinstance(stage, str)],
-                        "warnings": [item for item in warnings or [] if isinstance(item, str)]
-                        if isinstance(warnings, list)
-                        else [],
-                        "egress_policy": policy if isinstance(policy, str) else None,
-                    }
+                    fields = (
+                        json.loads(row["fields"]) if row["fields"] is not None else _legacy_result_fields(row["raw"])
+                    )
+                    if fields is None:
+                        continue
+                    stages, warnings, policy, analysis_id, kind, analysis_stages_type = fields
+                    if (kind or row["kind"]) == JobKind.LLM_REPORT.value and analysis_stages_type != "array":
+                        # A report-only retry from before it tracked its own LLM outcome copied the
+                        # analysis's stage list, so its LLM stage says nothing about this job.
+                        continue
+                    if isinstance(stages, list):
+                        records[row["id"]] = _stage_record(stages, warnings, policy)
+                    elif isinstance(analysis_id, str) and analysis_id:
+                        linked[row["id"]] = (analysis_id, row["case_id"])
+            snapshots = self._analysis_stage_fields(conn, sorted({analysis_id for analysis_id, _ in linked.values()}))
         finally:
             conn.close()
+        for job_id, key in linked.items():
+            if key in snapshots:
+                records[job_id] = _stage_record(*snapshots[key])
         return records
+
+    @staticmethod
+    def _analysis_stage_fields(conn, analysis_ids: list[str]) -> dict[tuple[str, str], tuple[Any, Any, Any]]:
+        """Stages, warnings and egress policy of each analysis, from its first evidence snapshot.
+
+        The first snapshot is the one saved with the analysis, in the same transaction that
+        completed an agent job. The manifest is plain JSON, so SQLite extracts the fields.
+        """
+        fields: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
+        for start in range(0, len(analysis_ids), 500):
+            chunk = analysis_ids[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = conn.execute(
+                "SELECT analysis_id, case_id, json_array(json_extract(manifest, '$.coverage.pipeline_stages'), "
+                "json_extract(manifest, '$.warnings'), json_extract(manifest, '$.provenance.egress.policy')) AS fields "
+                f"FROM evidence_snapshots WHERE analysis_id IN ({placeholders}) AND json_valid(manifest) "  # noqa: S608 - placeholders only
+                "AND json_type(manifest, '$.coverage.pipeline_stages')='array' ORDER BY created_at, rowid",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                fields.setdefault((row["analysis_id"], row["case_id"]), tuple(json.loads(row["fields"])))
+        return fields
 
     def update_job_status(
         self,

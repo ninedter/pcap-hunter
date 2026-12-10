@@ -216,6 +216,27 @@ def test_bootstrap_and_poll_jobs_validate_against_the_same_job_model(monkeypatch
     assert bootstrap.json()["dashboard"]["evidence_total"] == 0
 
 
+def test_jobs_without_the_stage_fields_still_validate_through_the_jobs_and_bootstrap_contracts(monkeypatch, tmp_path):
+    from app.contracts.ui import UiBootstrapResponse, UiJobsResponse
+
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    repo.create_case(Case(id="case-ui", title="capture.pcap"))
+    repo.create_job(Job(id="job-ui", case_id="case-ui", pcap_path="/data/capture.pcap"))
+    bootstrap = client.get("/api/ui/bootstrap").json()
+    polled = client.get("/api/ui/jobs").json()
+    # The job wire shape from before the run queue learned about skipped stages.
+    for payload in (bootstrap, polled):
+        for job in payload["jobs"]:
+            del job["stages"]
+            del job["skip_reasons"]
+
+    jobs = [*UiBootstrapResponse.model_validate(bootstrap).jobs, *UiJobsResponse.model_validate(polled).jobs]
+
+    assert [(job.id, job.stages, job.skip_reasons) for job in jobs] == [("job-ui", None, {})] * 2
+    schema = web_app.create_app().openapi()["components"]["schemas"]["UiJob"]
+    assert {"stages", "skip_reasons"}.isdisjoint(schema["required"])
+
+
 def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tmp_path):
     from app.contracts.ui import UiCaseDetail, UiEvidencePage
 

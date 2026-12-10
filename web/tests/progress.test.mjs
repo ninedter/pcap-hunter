@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { PIPELINE_STAGES, PIPELINE_STAGE_KEYS, buildStageCoverage, describeJobStages, isActiveJob, jobOutcomeMessage, normalizeJobProgress, pipelineStageIndex, summarizeRunQueue, summarizeStageCoverage } from "../src/progress.js";
+import { readFileSync } from "node:fs";
+
+import { PIPELINE_STAGES, PIPELINE_STAGE_KEYS, STAGE_SKIP_REASON_LABELS, buildStageCoverage, describeJobStages, isActiveJob, jobOutcomeMessage, normalizeJobProgress, pipelineStageIndex, summarizeRunQueue, summarizeStageCoverage } from "../src/progress.js";
 
 test("maps worker stage names to the ten visible pipeline stages", () => {
   assert.equal(pipelineStageIndex("Packet counting (tshark)"), 0);
@@ -176,4 +178,37 @@ test("an active job keeps its progress checklist", () => {
   assert.equal(byLabel["Zeek processing"].name, "Zeek processing, in progress");
   assert.equal(byLabel["DNS analysis"].state, "pending");
   assert.equal(byLabel["DNS analysis"].name, "DNS analysis, not started");
+});
+
+// The walk's review fixture: YARA off and Offline OSINT, advanced to the LLM stage. The progress
+// counter alone would tick both, and the ticks used to stay after the worker failed.
+const PROVEN_SKIPS = { yara_scan: "disabled", osint: "offline" };
+
+test("a running or failed job shows the skips its run settings prove instead of ticking them", () => {
+  for (const status of ["running", "failed", "cancelled"]) {
+    const byLabel = stateByLabel({ status, stage: "LLM report", completed_stages: 9, total_stages: 10, stage_progress: 5, stages: null, skip_reasons: PROVEN_SKIPS });
+    assert.equal(byLabel["YARA scanning"].state, "skipped", status);
+    assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped: off for this run");
+    assert.equal(byLabel["OSINT enrichment"].state, "skipped", status);
+    assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, skipped: Offline policy");
+    // A stage whose outcome is unknown keeps the progress checklist.
+    assert.equal(byLabel["HTTP carving"].state, "done", status);
+  }
+  const running = stateByLabel({ status: "running", stage: "LLM report", completed_stages: 9, total_stages: 10, skip_reasons: PROVEN_SKIPS });
+  assert.equal(running["LLM report"].state, "active");
+});
+
+test("a finished job without recorded stages still shows the skips its settings prove", () => {
+  const byLabel = stateByLabel({ status: "done", stages: null, skip_reasons: { llm: "disabled" } });
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  assert.equal(byLabel["Zeek processing"].state, "unrecorded");
+});
+
+test("every skip reason the jobs contract can send has a fixed label", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../docs/api/ui-openapi.json", import.meta.url), "utf8"));
+  const codes = schema.components.schemas.UiJob.properties.skip_reasons.additionalProperties.enum;
+  assert.deepEqual(Object.keys(STAGE_SKIP_REASON_LABELS).sort(), [...codes].sort());
+  // A missing API key is not a missing model, and changed queued settings need a different remedy.
+  assert.equal(STAGE_SKIP_REASON_LABELS.not_configured, "not configured");
+  assert.equal(STAGE_SKIP_REASON_LABELS.settings_unavailable, "queued settings unavailable");
 });

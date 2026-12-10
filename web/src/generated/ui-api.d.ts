@@ -1632,10 +1632,10 @@ export interface components {
             progress: number;
             /**
              * Skip Reasons
-             * @description Why a stage of the finished run did not run, by stage key, where the run's record says so.
+             * @description Why a stage did not run, or will not run, by stage key: only where the run settings or the finished run's record prove it.
              */
-            skip_reasons: {
-                [key: string]: "disabled" | "offline" | "egress_policy" | "not_configured" | "no_model" | "failed" | "deadline" | "nothing_to_scan";
+            skip_reasons?: {
+                [key: string]: "disabled" | "offline" | "egress_policy" | "not_configured" | "settings_unavailable" | "failed" | "deadline" | "nothing_to_scan";
             };
             /** Stage */
             stage: string | null;
@@ -1645,9 +1645,9 @@ export interface components {
             stage_progress: number;
             /**
              * Stages
-             * @description Stage keys the finished run recorded, the same list as the dashboard's `stages`. A `<key>_skipped` entry means the stage was reached but did not run. Null while the job is active, or when its result does not record them.
+             * @description Stage keys the finished run recorded, the same list as the dashboard's `stages`. A `<key>_skipped` entry means the stage was reached but did not run. Null while the job is active or stopped, or when nothing readable records them.
              */
-            stages: string[] | null;
+            stages?: string[] | null;
             /** Started At */
             started_at: string | null;
             /**

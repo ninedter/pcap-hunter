@@ -66,6 +66,18 @@ WARNING_RDNS_COVERAGE_LIMITED = "rdns_coverage_limited"
 # An environment-supplied provider key was not sent because the configured base URL
 # points at a different origin than the one that key was provisioned for.
 WARNING_LLM_ENV_KEY_WITHHELD = "llm_env_key_withheld_base_url_changed"
+# The LLM stage's own outcome markers, which a report-only retry replaces with its own.
+_LLM_STAGE_KEYS = frozenset({"llm", "llm_skipped"})
+_LLM_OUTCOME_WARNINGS = frozenset(
+    {
+        WARNING_LLM_NOT_CONFIGURED,
+        WARNING_LLM_FAILED,
+        WARNING_LLM_SNAPSHOT_MISMATCH,
+        WARNING_LLM_LEGACY_LIVE_SETTINGS,
+        WARNING_CLOUD_LLM_BLOCKED,
+        WARNING_LLM_ENV_KEY_WITHHELD,
+    }
+)
 
 # A timed-out libc PTR lookup cannot be cancelled. Keep one bounded pool for
 # this worker process and retain its slot until the resolver really exits.
@@ -1162,12 +1174,15 @@ def _run_llm_report_job(
         raise RuntimeError("The persisted analysis for this report job could not be found.")
 
     artifacts = analysis.session_artifacts or {}
+    analysis_stages = list(artifacts.get("pipeline_stages") or [])
+    # The retry's LLM outcome is its own: it starts from the analysis's coverage without the
+    # earlier report's stage and warnings, so its receipt never claims a saved report as this attempt.
     result = PipelineResult(
         case_id=analysis.case_id,
         analysis_id=analysis.id,
         packet_count=analysis.packet_count,
-        stages_run=list(artifacts.get("pipeline_stages") or []),
-        warnings=list(artifacts.get("pipeline_warnings") or []),
+        stages_run=[stage for stage in analysis_stages if stage not in _LLM_STAGE_KEYS],
+        warnings=[item for item in artifacts.get("pipeline_warnings") or [] if item not in _LLM_OUTCOME_WARNINGS],
         dns_analysis=analysis.dns_analysis or {},
         tls_analysis=analysis.tls_analysis or {},
         beacon_df_records=list(artifacts.get("beacon_records") or []),
@@ -1221,7 +1236,13 @@ def _run_llm_report_job(
         repo=repo,
         cited_report=cited_report,
     )
-    report_result = {"schema_version": 1, "kind": JobKind.LLM_REPORT.value, **result.to_dict()}
+    # The analysis's own coverage stays separate from this retry's record.
+    report_result = {
+        "schema_version": 1,
+        "kind": JobKind.LLM_REPORT.value,
+        **result.to_dict(),
+        "analysis_stages_run": analysis_stages,
+    }
     if not repo.complete_job(job.id, json.dumps(report_result).encode("utf-8")):
         logger.warning("Report job %s finished after it was already closed; keeping the earlier outcome", job.id)
 

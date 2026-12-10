@@ -299,7 +299,7 @@ UiStageSkipReason = Literal[
     "offline",
     "egress_policy",
     "not_configured",
-    "no_model",
+    "settings_unavailable",
     "failed",
     "deadline",
     "nothing_to_scan",
@@ -322,15 +322,21 @@ class UiJob(UiModel):
     started_at: str | None
     finished_at: str | None
     error: str | None
+    # Both stage fields are optional on the wire, so a job object without them still validates.
     stages: list[str] | None = Field(
+        default=None,
         description=(
             "Stage keys the finished run recorded, the same list as the dashboard's `stages`. "
             "A `<key>_skipped` entry means the stage was reached but did not run. "
-            "Null while the job is active, or when its result does not record them."
-        )
+            "Null while the job is active or stopped, or when nothing readable records them."
+        ),
     )
     skip_reasons: dict[str, UiStageSkipReason] = Field(
-        description="Why a stage of the finished run did not run, by stage key, where the run's record says so."
+        default_factory=dict,
+        description=(
+            "Why a stage did not run, or will not run, by stage key: only where the run settings "
+            "or the finished run's record prove it."
+        ),
     )
 
 

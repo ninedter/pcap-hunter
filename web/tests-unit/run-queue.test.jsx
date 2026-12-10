@@ -45,6 +45,26 @@ describe("run queue stage checklist", () => {
     expect(within(stageList()).getByRole("listitem", { name: "YARA scanning, done" })).toHaveClass("done");
   });
 
+  it("shows the skips a running or failed job's settings prove as skipped, never ticked", async () => {
+    const atLlm = { stage: "LLM report", progress: 90, completed_stages: 9, stage_progress: 5, stages: null, skip_reasons: { yara_scan: "disabled", osint: "offline" } };
+    const jobs = [
+      doneJob({ ...atLlm, id: "job-running", name: "running.pcap", status: "running", stage_message: "Generating the saved threat narrative" }),
+      doneJob({ ...atLlm, id: "job-failed", name: "failed.pcap", status: "failed", error: "Analysis failed" }),
+    ];
+    await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs }));
+
+    for (const name of ["running.pcap", "failed.pcap"]) {
+      const list = screen.getByRole("list", { name: `Pipeline stages for ${name}` });
+      const yara = within(list).getByRole("listitem", { name: "YARA scanning, skipped: off for this run" });
+      expect(yara).toHaveClass("skipped");
+      expect(yara).not.toHaveClass("done");
+      expect(yara).toHaveTextContent("Skipped · off for this run");
+      expect(within(list).getByRole("listitem", { name: "OSINT enrichment, skipped: Offline policy" })).not.toHaveClass("done");
+      // The other earlier stages have no proven outcome and keep the progress tick.
+      expect(within(list).getByRole("listitem", { name: "HTTP carving, done" })).toHaveClass("done");
+    }
+  });
+
   it("does not tick any stage of a finished job whose result recorded none", async () => {
     await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [doneJob({ stages: null, skip_reasons: {} })] }));
 

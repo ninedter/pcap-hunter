@@ -452,6 +452,7 @@ def test_agent_reads_close_their_database_connections(environment):
         assert client.get(url, headers=headers(key)).status_code == 200
     # A connection left open sits in a reference cycle, so only the cyclic collector frees its
     # descriptors. With collection paused, every unclosed connection shows up in the count.
+    was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
@@ -461,5 +462,6 @@ def test_agent_reads_close_their_database_connections(environment):
                 assert client.get(url, headers=headers(key)).status_code == 200
         after = _open_descriptors()
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
     assert after == before, f"{after - before} descriptors stayed open after 40 agent reads"

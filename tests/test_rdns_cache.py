@@ -120,24 +120,29 @@ class TestRDNSCacheSingleton:
 def test_a_finished_thread_closes_its_cache_connection(cache):
     import gc
     import os
-    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache.set("192.0.2.1", "host.example")
 
     # Web request and job threads each open their own connection; an unclosed one sits in a
     # reference cycle and keeps its descriptors until a full collection.
-    def query_in_a_new_thread():
-        worker = threading.Thread(target=cache.get, args=("192.0.2.1",))
-        worker.start()
-        worker.join()
+    def read_in_a_fresh_thread():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            value = pool.submit(cache.get, "192.0.2.1").result()
+        # The pool has shut down and its thread has ended before the read is judged.
+        assert value == "host.example"
 
     # SQLite keeps one closed descriptor per database for reuse while another connection holds it.
-    query_in_a_new_thread()
+    read_in_a_fresh_thread()
+    was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
         before = len(os.listdir("/dev/fd"))
         for _ in range(20):
-            query_in_a_new_thread()
+            read_in_a_fresh_thread()
         after = len(os.listdir("/dev/fd"))
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
     assert after == before

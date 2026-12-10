@@ -21,12 +21,37 @@ MAX_PROCESS_FRAMES = 128
 _MAX_XML_BYTES = 64 * 1024 * 1024
 
 
+ENCAP = "frame.encap_type"  # Empty on records that carry no packet, such as a numbered Custom Block.
+_PROBED = (NATIVE, DARWIN, ENCAP)
+
+
 @functools.lru_cache(maxsize=8)
-def _markers(binary: str, modified: int) -> tuple[str, ...]:
-    argv, env = parser_command([binary, "-G", "fields,frame."])
-    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
-    fields = {part for line in result.stdout.decode("utf-8", "replace").splitlines() for part in line.split("\t")[:3]}
-    return tuple(name for name in (NATIVE, DARWIN) if name in fields)
+def _frame_fields(binary: str, modified: int) -> frozenset[str]:
+    """The probed ``frame.*`` fields this TShark registers.
+
+    TShark 4.2 rejects the ``fields,frame.`` prefix form, so the whole registry is listed instead.
+    """
+    for query, timeout in (("fields,frame.", 5), ("fields", 15)):
+        argv, env = parser_command([binary, "-G", query])
+        try:
+            result = subprocess.run(
+                argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True
+            )
+        except subprocess.CalledProcessError:
+            continue
+        found: set[str] = set()
+        for line in result.stdout.decode("utf-8", "replace").splitlines():
+            found.update(part for part in line.split("\t")[:3] if part in _PROBED)
+        return frozenset(found)
+    raise subprocess.SubprocessError("TShark did not list its fields")
+
+
+def frame_fields(binary: str) -> frozenset[str]:
+    """The probed ``frame.*`` fields ``binary`` registers, or none when it cannot be asked."""
+    try:
+        return _frame_fields(binary, os.stat(binary).st_mtime_ns)
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
 
 
 def process_markers(binary: str, capture: str) -> tuple[tuple[str, ...], str]:
@@ -42,9 +67,10 @@ def process_markers(binary: str, capture: str) -> tuple[tuple[str, ...], str]:
                 return (), "unannotated_format"
             if magic != b"\x0a\x0d\x0d\x0a":
                 return (), "unsupported"
-        fields = _markers(binary, os.stat(binary).st_mtime_ns)
+        known = _frame_fields(binary, os.stat(binary).st_mtime_ns)
     except (OSError, subprocess.SubprocessError):
         return (), "unsupported"
+    fields = tuple(name for name in (NATIVE, DARWIN) if name in known)
     if NATIVE in fields:
         return fields, "available"
     return fields, "darwin_only" if DARWIN in fields else "unsupported"

@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 
+from app.pipeline.frame_numbering import MAX_FRAME_NUMBER, read_saved
 from app.services.lineage import LineageError, open_contained_capture
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -260,7 +261,7 @@ def _observations(analysis):
         for n, ts, wire in zip(frames, times, lengths, strict=True):
             if (
                 not isinstance(n, int)
-                or not 0 < n <= MAX_FRAMES
+                or not 0 < n <= MAX_FRAME_NUMBER
                 or not isinstance(ts, (float, int))
                 or not math.isfinite(ts)
             ):
@@ -282,32 +283,38 @@ def _index(analysis):
     if hashlib.sha256(data).hexdigest() != (analysis.pcap_hash or "").lower():
         raise LineageError(409, "The retained capture does not match its saved analysis.")
     records, partial, ip_counts = _observations(analysis)
+    stats = (analysis.features or {}).get("parse_stats") or {}
     index = {}
+    attached = set()
     try:
-        for n, (link, wire, packet, direction) in _frame_numbers(data, records):
+        numbered, unproven, strict = _numbered_packets(data, stats)
+        for n, (link, wire, packet, direction) in numbered:
             key = (link, wire, hashlib.sha256(packet).digest())
-            obs = records.get(n)
-            if obs:
-                if obs.wire != wire:
+            obs = records.get(n) if n is not None else None
+            if obs and obs.wire != wire:
+                if strict:
                     raise LineageError(409, "Saved frame lengths differ from the retained capture.")
+                obs = None
+            if obs:
                 obs.direction = direction
                 obs.source = _source_socket(link, packet)
+                attached.add(n)
             index[key] = None if key in index else obs
     except (ValueError, struct.error) as exc:
         raise LineageError(422, "Use a PCAPNG endpoint capture with supported packet blocks.") from exc
-    return index, partial, ip_counts
+    # A saved frame that names no packet here cannot be checked, so coverage is partial.
+    return index, partial or unproven or attached != records.keys(), ip_counts
 
 
-def _frame_numbers(data, records):
-    """Number each packet the way the TShark that saved ``records`` numbered it.
+def _numbered_packets(data, stats):
+    """Pair each packet block with the frame number TShark gave it in the saved analysis.
 
-    TShark 4.2 counts every Custom Block as a frame, so a packet after k of them is frame n + k.
-    TShark 5.0 counts packets only. Saved frames keep the analyzing TShark's numbers, because
-    lineage filters replay them as ``frame.number`` filters. The saved frames therefore select
-    the numbering here. The packet-only numbering applies unless only the Custom Block numbering
-    agrees with every saved frame's wire length and source socket.
+    Returns ``(numbered, unproven, strict)``. ``numbered`` lists ``(frame number or None, packet)``
+    in file order. ``None`` means no saved frame can refer to that packet. ``unproven`` marks
+    coverage partial. ``strict`` says a saved frame with another wire length is a conflict, not
+    an unproven numbering.
     """
-    packets: list[tuple[int, tuple[int, int, memoryview, int]]] = []
+    packets: list[tuple[int, int, memoryview, int]] = []
     custom = 0
     for block in _blocks(data):
         if block is None:
@@ -315,25 +322,29 @@ def _frame_numbers(data, records):
             continue
         if len(packets) >= MAX_FRAMES:
             raise LineageError(413, "Compare captures up to 100,000 packets each.")
-        packets.append((len(packets) + 1 + custom, block))
-    plain = list(enumerate((block for _, block in packets), 1))
-    if custom and not _agrees(plain, records) and _agrees(packets, records):
-        return packets
-    return plain
-
-
-def _agrees(numbered, records) -> bool:
-    """Whether every saved frame is a packet with the saved wire length, sent from one of its endpoints."""
-    found = 0
-    for n, (link, wire, packet, _) in numbered:
-        obs = records.get(n)
-        if obs is None:
-            continue
-        source = _source_socket(link, packet)
-        if obs.wire != wire or (source is not None and source not in obs.endpoints):
-            return False
-        found += 1
-    return found == len(records)
+        packets.append(block)
+    if "frame_numbering" not in stats:
+        # Saved before TShark's numbering was recorded: count packets only, as before. That
+        # numbering is exact unless TShark also numbered some of the capture's Custom Blocks.
+        return list(enumerate(packets, 1)), bool(custom), not custom
+    saved = read_saved(stats["frame_numbering"])
+    if saved is None:
+        return [(None, packet) for packet in packets], True, True
+    records, ranges = saved
+    numbered: list[tuple[int | None, tuple]] = []
+    number = 0
+    at = 0
+    for packet in packets:
+        number += 1
+        while at < len(ranges) and ranges[at][0] <= number:
+            number = max(number, ranges[at][1] + 1)
+            at += 1
+        # Beyond the last record TShark read (a packet-limited or stopped scan), no frame is known.
+        numbered.append((number if number <= records else None, packet))
+    if sum(n is not None for n, _ in numbered) != records - sum(last - first + 1 for first, last in ranges):
+        # TShark read a different number of packets from this file than its blocks hold.
+        return [(None, packet) for packet in packets], True, True
+    return numbered, False, True
 
 
 def _attribute_sockets(ends, pairs, left_counts, right_counts):

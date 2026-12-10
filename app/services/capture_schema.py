@@ -12,6 +12,7 @@ from app import config as C
 from app.contracts.epoch import TSHARK_EPOCH_TEXT, exact_epoch
 from app.contracts.tls import MAX_CERTIFICATE_ALERTS
 from app.pipeline.dns_analysis import MAX_DGA_RESULTS, MAX_FAST_FLUX_RESULTS, MAX_TOP_QUERIED, MAX_TUNNELING_RESULTS
+from app.pipeline.frame_numbering import valid_saved as _frame_numbering
 from app.pipeline.http_analysis import MAX_HTTP_FINDINGS
 from app.pipeline.process_info import MAX_FLOW_PROCESSES, MAX_PROCESS_FRAMES
 from app.pipeline.tls_certs import MAX_CERT_OBSERVATIONS, MAX_SERVER_IPS_PER_CERT, MAX_ZEEK_SSL_ENTRIES
@@ -449,7 +450,12 @@ class EvidenceValidator:
             stats,
             _group(_uint, "lines_read skipped_lines")
             | _group(_boolean, "limit_reached timed_out scan_complete")
-            | {"packet_limit": _nullable(_uint), "error": _nullable(_LONG), "process_info": _PROCESS_COVERAGE},
+            | {
+                "packet_limit": _nullable(_uint),
+                "error": _nullable(_LONG),
+                "process_info": _PROCESS_COVERAGE,
+                "frame_numbering": _frame_numbering,
+            },
         )
         coverage = self._object(self._object(features, "coverage"), "zeek")
         self._fields(

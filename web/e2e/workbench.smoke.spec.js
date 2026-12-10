@@ -704,6 +704,61 @@ test.describe("workbench smokes", () => {
     }
   });
 
+  test("attack timeline markers clear the axis labels at desktop and 390 px", async ({ page }) => {
+    // tiny.pcap has no timeline events, so serve the shape the real-data walk found: a ~92 s capture
+    // with a High beacon 4 s in, plus markers in the plot's corners (Info at the start, Critical at the end).
+    const bootstrap = /\/api\/ui\/bootstrap(?:\?|$)/;
+    await page.route(bootstrap, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      const event = (time, severity, label) => ({
+        timestamp: "2026-07-14 08:16:06+00:00", time_observed: true, event_type: "c2_beacon",
+        description: "C2 beaconing to 192.0.2.5:443", severity, severity_label: label,
+        source_ip: "192.0.2.1", dest_ip: "192.0.2.5", time, size: severity + 1,
+      });
+      body.dashboard = {
+        ...body.dashboard,
+        capture_summary: { ...body.dashboard.capture_summary, duration_seconds: 92.4 },
+        attack_timeline: [event(0, 0, "info"), event(0.07, 3, "high"), event(1.54, 4, "critical")],
+      };
+      await route.fulfill({ response, json: body });
+    });
+    try {
+      for (const [width, viewport] of [["desktop 1440", DESKTOP], ["phone 390", PHONE]]) {
+        await page.setViewportSize(viewport);
+        await page.goto("/visualizations/attack-timeline");
+        await expectSubPage(page, "Visualizations", "Attack timeline");
+        const chart = page.locator("#attack-timeline");
+        await expect(chart.locator(".recharts-scatter-symbol")).toHaveCount(3);
+        const ticks = chart.locator(".recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value");
+        await expect(ticks.first()).toHaveText("0 s");
+        for (const text of await ticks.allTextContents()) expect(text, `${width} x tick`).toMatch(/^\d+ s$/);
+        // Polled, so the scatter's entry animation has settled before the boxes are compared.
+        await expect.poll(() => chart.evaluate((section) => {
+          const box = (element) => element.getBoundingClientRect();
+          const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+          const yLine = box(section.querySelector(".recharts-yAxis .recharts-cartesian-axis-line"));
+          const xLine = box(section.querySelector(".recharts-xAxis .recharts-cartesian-axis-line"));
+          const labels = [...section.querySelectorAll(".recharts-cartesian-axis-tick-value")]
+            .map((label) => ({ text: label.textContent, rect: box(label) }));
+          const problems = [];
+          section.querySelectorAll(".recharts-scatter-symbol .recharts-symbols").forEach((marker, index) => {
+            const rect = box(marker);
+            if (rect.left <= yLine.right) problems.push(`marker ${index} reaches the y-axis line`);
+            if (rect.bottom >= xLine.top) problems.push(`marker ${index} reaches the x-axis line`);
+            for (const label of labels) {
+              if (overlaps(rect, label.rect)) problems.push(`marker ${index} covers "${label.text}"`);
+            }
+          });
+          return problems;
+        }), { message: `${width}: markers clear the axes and their labels` }).toEqual([]);
+      }
+    } finally {
+      await page.unroute(bootstrap);
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
   test("every page has no serious accessibility violations at desktop and 390 px", async ({ page }) => {
     // 29 pages × 2 widths, each loaded fresh and scanned.
     test.setTimeout(900_000);

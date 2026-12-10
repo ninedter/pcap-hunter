@@ -11,7 +11,7 @@ describe("report language setting", () => {
     const { user } = await renderWorkbench(bootstrap);
 
     await user.click(screen.getByRole("button", { name: "Open settings" }));
-    await screen.findByRole("heading", { name: "Settings" });
+    await screen.findByRole("heading", { level: 1, name: "LLM & reports" });
 
     expect(screen.getByRole("combobox", { name: "Report language" })).toHaveValue("Traditional Chinese (zh-tw)");
   });
@@ -22,7 +22,7 @@ describe("report language setting", () => {
     const { user } = await renderWorkbench(bootstrap);
 
     await user.click(screen.getByRole("button", { name: "Open settings" }));
-    await screen.findByRole("heading", { name: "Settings" });
+    await screen.findByRole("heading", { level: 1, name: "LLM & reports" });
 
     expect(screen.getByRole("combobox", { name: "Report language" })).toHaveValue("Japanese");
   });

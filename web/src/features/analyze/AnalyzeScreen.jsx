@@ -1,21 +1,30 @@
 // @ts-check
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Check, CheckCircle, File, HardDrives, Play, Queue, ShieldCheck, UploadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { PIPELINE_STAGES as pipelineStages } from "../../progress.js";
 import { captureSubmissionError, formatFileSize, resolveCaptureLimits, validateCaptureFiles } from "../../uploads.js";
 import { describeRunSetup } from "../../verdict.js";
 import { isPrivacyMode, privateCaptureName } from "../../privacy.js";
 import { normalizeEgressPolicy } from "../../workbench.js";
+import { getSection } from "../../routes.js";
 import { PageHeading } from "../../components/PageHeading.jsx";
-import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Toggle } from "../../components/Toggle.jsx";
 import { EgressPolicyControl } from "../../components/EgressControls.jsx";
 import { RunQueue } from "./RunQueue.jsx";
 
-export function AnalyzeScreen({ onNavigate, workbench }) {
-  const tabsId = useId();
+const PAGE_DESCRIPTIONS = {
+  upload: "Load one capture or a batch and choose what should run.",
+  "run-queue": "Keep an eye on the latest batch while it runs in the background.",
+};
+
+/**
+ * @param {{ onNavigate: (target: string, state?: object) => void, workbench: any, subPage?: string | null }} props
+ */
+export function AnalyzeScreen({ onNavigate, workbench, subPage = null }) {
+  // The route decides the page; a missing or unknown sub-page opens Upload & configure.
+  const view = subPage === "run-queue" ? "run-queue" : "upload";
+  const title = getSection("analyze")?.subPages.find((page) => page.id === view)?.label;
   const inputRef = useRef(/** @type {HTMLInputElement | null} */ (null));
-  const [view, setView] = useState(() => (new URLSearchParams(window.location.search).get("view") === "runs" ? "runs" : "upload"));
   const [includeLlm, setIncludeLlm] = useState(true);
   const [selectedEgressPolicy, setSelectedEgressPolicy] = useState(/** @type {string | null} */ (null));
   const egressPolicy = normalizeEgressPolicy(selectedEgressPolicy ?? workbench.config?.cfg_egress_policy);
@@ -30,14 +39,6 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
   const displayName = name => privacyMode ? privateCaptureName(name) : name;
   const queueCount = files.length + paths.length;
   const runSetup = describeRunSetup(workbench.config, { includeLlm, totalStages: pipelineStages.length, egressPolicy });
-
-  const changeView = (nextView) => {
-    setView(nextView);
-    const url = new URL(window.location.href);
-    if (nextView === "runs") url.searchParams.set("view", "runs");
-    else url.searchParams.delete("view");
-    window.history.replaceState({ ...window.history.state, analyzeView: nextView }, "", `${url.pathname}${url.search}${url.hash}`);
-  };
 
   const addFiles = (selected) => {
     const { accepted, message } = validateCaptureFiles(selected, files.map((row) => row.file), uploadLimits, displayName);
@@ -71,7 +72,7 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
       setFiles([]);
       setPaths([]);
       setPath("");
-      changeView("runs");
+      onNavigate("analyze/run-queue");
     } catch (error) {
       setSubmitError(captureSubmissionError(error, privacyMode));
     } finally {
@@ -82,24 +83,21 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
   return (
     <div className="screen">
       <PageHeading
-        title="Analyze"
-        description="Load one capture or a batch, choose what should run, and keep an eye on progress."
-        actions={(
-          <button type="button" className="button secondary" onClick={() => changeView(view === "upload" ? "runs" : "upload")}>
-            <Queue size={18} /> {view === "upload" ? "Run queue" : "New analysis"}
+        section="Analyze"
+        title={title}
+        description={PAGE_DESCRIPTIONS[view]}
+        actions={view === "upload" ? (
+          <button type="button" className="button secondary" onClick={() => onNavigate("analyze/run-queue")}>
+            <Queue size={18} /> Run queue
+          </button>
+        ) : (
+          <button type="button" className="button secondary" onClick={() => onNavigate("analyze/upload")}>
+            <UploadSimple size={18} /> New analysis
           </button>
         )}
       />
-      <SegmentedTabs
-        items={[{ id: "upload", label: "Upload & configure", icon: UploadSimple }, { id: "runs", label: "Run queue", icon: Queue }]}
-        active={view}
-        onChange={changeView}
-        label="Analyze workflow"
-        idPrefix={tabsId}
-      />
 
-      <TabPanel idPrefix={tabsId} id={view}>
-        {view === "upload" ? (
+      {view === "upload" ? (
         <div className="analyze-layout">
           <section className="panel upload-panel" {...dropHandlers}>
             <div className="panel-title">
@@ -210,7 +208,6 @@ export function AnalyzeScreen({ onNavigate, workbench }) {
       ) : (
         <RunQueue jobs={workbench.jobs} onNavigate={onNavigate} onRefresh={workbench.refresh} />
       )}
-      </TabPanel>
     </div>
   );
 }

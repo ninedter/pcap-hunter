@@ -466,11 +466,11 @@ test.describe("workbench smokes", () => {
     test.setTimeout(900_000);
     expect(ALL_PAGES).toHaveLength(29);
     const failures = [];
-    const summary = [];
     for (const [width, viewport] of [["desktop 1440", DESKTOP], ["phone 390", PHONE]]) {
       await page.setViewportSize(viewport);
       for (const target of ALL_PAGES) {
         const label = `${width} ${target.path}`;
+        let result;
         try {
           await page.goto(target.path);
           await expect(page).toHaveURL(new RegExp(`${escapeRegExp(target.path)}$`));
@@ -482,16 +482,17 @@ test.describe("workbench smokes", () => {
           }
           await waitForSettledPage(page);
           const counts = await expectNoSeriousAxeViolations(page, target.section.id);
-          summary.push(`${label}: 0 serious/critical · ${counts.other} moderate/minor`);
+          result = `0 serious/critical · ${counts.other.length} moderate/minor${counts.other.length ? ` (${counts.other.join(", ")})` : ""}`;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           failures.push(`${label}\n${message}`);
-          summary.push(`${label}: FAILED`);
+          result = "FAILED";
         }
+        // Printed as it goes, so a stalled scan shows where it stalled.
+        console.log(`axe sweep · ${label}: ${result}`);
       }
     }
     await page.setViewportSize(DESKTOP);
-    console.log(`axe sweep\n${summary.join("\n")}`);
     expect(failures, failures.join("\n\n")).toEqual([]);
   });
 });
@@ -552,8 +553,40 @@ async function scanPreparedView(page, screen, label, prepare) {
   }
 }
 
+/**
+ * A frame that forbids scripts, such as the Full report's sandbox="" frame. Axe runs inside each
+ * frame it scans and never returns from one where scripts cannot run, so such a frame is left out
+ * of the page's scan and its document is scanned on a page of its own.
+ */
+const SCRIPT_FREE_FRAME = 'iframe[sandbox]:not([sandbox~="allow-scripts"])';
+
 async function expectNoSeriousAxeViolations(page, label) {
-  const results = await new AxeBuilder({ page }).analyze();
+  const results = await new AxeBuilder({ page }).exclude(SCRIPT_FREE_FRAME).analyze();
+  const counts = await expectNoBlockingViolations(page, label, results);
+  for (const frame of await page.locator(SCRIPT_FREE_FRAME).all()) {
+    // Left out of the scan, the frame element still needs the name axe's frame-title rule asks for.
+    await expect(frame, `${label}: a script-free frame needs a title`).toHaveAttribute("title", /\S/);
+    const src = await frame.getAttribute("src");
+    if (!src) continue;
+    const response = await page.request.get(new URL(src, page.url()).href);
+    const html = await response.text();
+    expect(response.ok(), `${label}: ${src}\n${html.slice(0, 500)}`).toBeTruthy();
+    // The same markup and inline styles, without the frame's script-free sandbox.
+    const framePage = await page.context().newPage();
+    try {
+      await framePage.setViewportSize(page.viewportSize() || DESKTOP);
+      await framePage.setContent(html);
+      const frameResults = await new AxeBuilder({ page: framePage }).analyze();
+      const frameCounts = await expectNoBlockingViolations(framePage, `${label} · frame ${src}`, frameResults);
+      counts.other.push(...frameCounts.other.map((id) => `frame ${id}`));
+    } finally {
+      await framePage.close();
+    }
+  }
+  return counts;
+}
+
+async function expectNoBlockingViolations(page, label, results) {
   const blocking = [];
   for (const violation of results.violations) {
     if (violation.impact !== "serious" && violation.impact !== "critical") continue;
@@ -571,5 +604,6 @@ async function expectNoSeriousAxeViolations(page, label) {
     return `${violation.id} (${violation.impact}): ${violation.help}\n${nodes}`;
   }).join("\n");
   expect(blocking, `${label}\n${detail}`).toEqual([]);
-  return { other: results.violations.filter(({ impact }) => impact !== "serious" && impact !== "critical").length };
+  // The moderate and minor rules that did not block, by id, for the sweep's summary.
+  return { other: results.violations.filter(({ impact }) => impact !== "serious" && impact !== "critical").map(({ id }) => id) };
 }

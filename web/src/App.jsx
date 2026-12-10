@@ -1,14 +1,17 @@
 // @ts-check
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { WarningCircle } from "@phosphor-icons/react";
 import { shouldShowEgressPolicyNotice } from "./verdict.js";
-import { buildDashboardViewRoute, buildScreenRoute, isCurrentRoute } from "./dashboardFilters.js";
+import { buildRoutePath, defaultSubPage, getSection, parseRoute, splitTarget } from "./routes.js";
 import { getTrafficViewTool } from "./trafficViews.js";
 import { useWorkbench } from "./workbench.js";
 import { EGRESS_POLICY_NOTICE_KEY } from "./lib/egress.js";
+import { lastSubPage, rememberSubPage } from "./lib/lastSubPage.js";
 import { Header, Sidebar } from "./components/AppShell.jsx";
 import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary.jsx";
 import { Notice } from "./components/Notice.jsx";
+import { PageHeading } from "./components/PageHeading.jsx";
+import { SubPageNav } from "./components/SubPageNav.jsx";
 import { clearLegacyPerspectives } from "./features/dashboard/processGraph/perspective.js";
 import { AnalyzeScreen } from "./features/analyze/AnalyzeScreen.jsx";
 
@@ -32,15 +35,61 @@ function createLazyScreens() {
   };
 }
 
-const VALID_SCREENS = ["analyze", "dashboard", "findings", "investigate", "reports", "cases", "settings"];
-
-function pathScreen() {
-  const candidate = window.location.pathname.split("/").filter(Boolean)[0] || "analyze";
-  return VALID_SCREENS.includes(candidate) ? candidate : "analyze";
+/**
+ * Read the route from the address bar. A legacy, partial or unknown URL is replaced (never
+ * pushed) with its canonical form, and the entry keeps its history.state pivots.
+ */
+function readRoute() {
+  const { pathname, search, hash } = window.location;
+  const state = window.history.state;
+  const { section, subPage, redirect } = parseRoute(pathname, search, hash, state);
+  if (redirect) window.history.replaceState(state, "", redirect);
+  return { section, subPage, flowScope: JSON.stringify(state?.mapFlows || null) };
 }
 
-function currentRoute() {
-  return { screen: pathScreen(), flowScope: JSON.stringify(window.history.state?.mapFlows || null) };
+/**
+ * Resolve a navigate target, "<section>" or "<section>/<sub-page>". A bare section opens the
+ * sub-page last shown in this tab, or the section's first one.
+ * @param {string} target
+ */
+function resolveTarget(target) {
+  const { section, subPage } = splitTarget(target);
+  const entry = getSection(section);
+  if (!entry) return null;
+  if (!entry.subPages.length) return { section, subPage: null };
+  if (subPage === null) return { section, subPage: lastSubPage(section) ?? defaultSubPage(section) };
+  return { section, subPage: entry.subPages.some((page) => page.id === subPage) ? subPage : defaultSubPage(section) };
+}
+
+/**
+ * Moves keyboard focus to the new page's heading. It sits inside the screens' Suspense boundary,
+ * so its effect runs only once a lazily loaded screen has rendered.
+ * @param {{ request: number }} props
+ */
+function HeadingFocus({ request }) {
+  useEffect(() => {
+    if (!request) return;
+    const heading = document.querySelector("#main-content h1");
+    if (heading instanceof HTMLElement) heading.focus();
+  }, [request]);
+  return null;
+}
+
+/**
+ * Temporary stand-in until the Visualizations screen exists.
+ * @param {{ subPage: string | null }} props
+ */
+function VisualizationsPlaceholder({ subPage }) {
+  const page = getSection("visualizations")?.subPages.find((item) => item.id === subPage);
+  return (
+    <div className="screen">
+      <PageHeading
+        section="Visualizations"
+        title={page?.label || "Visualizations"}
+        description="This chart is still in the deep-dive panel at the bottom of the Dashboard."
+      />
+    </div>
+  );
 }
 
 export function App() {
@@ -54,69 +103,94 @@ export function App() {
     setEgressNoticeDismissed(true);
   };
 
-  const [route, setRoute] = useState(currentRoute);
-  const { screen } = route;
+  // `focusRequest` is 0 on the first render; each later route change gets a new number.
+  const [route, setRoute] = useState(() => ({ ...readRoute(), focusRequest: 0 }));
+  const focusRequests = useRef(0);
+  const { section, subPage } = route;
   const [lazyScreens, setLazyScreens] = useState(createLazyScreens);
+
+  const showRoute = () => {
+    const next = readRoute();
+    // The Dashboard moves focus to its own anchored view.
+    const anchored = next.section === "dashboard" && Boolean(window.location.hash);
+    setRoute({ ...next, focusRequest: anchored ? 0 : ++focusRequests.current });
+  };
+
   useEffect(() => {
-    const onPopState = () => setRoute(currentRoute());
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    window.addEventListener("popstate", showRoute);
+    return () => window.removeEventListener("popstate", showRoute);
   }, []);
 
+  useEffect(() => {
+    if (subPage) rememberSubPage(section, subPage);
+  }, [section, subPage]);
+
   const retryCurrentScreen = () => {
-    const loader = SCREEN_LOADERS[screen];
+    const loader = SCREEN_LOADERS[section];
     if (!loader) return;
-    setLazyScreens((current) => ({ ...current, [screen]: lazy(loader) }));
+    setLazyScreens((current) => ({ ...current, [section]: lazy(loader) }));
   };
 
-  const navigate = (next, state = {}) => {
-    if (!VALID_SCREENS.includes(next)) return;
-    const nextPath = buildScreenRoute(next, window.location.search);
-    if (!isCurrentRoute(window.location.pathname, window.location.search, nextPath) || Object.keys(state).length) {
-      window.history.pushState({ screen: next, ...state }, "", nextPath);
-    }
-    setRoute(currentRoute());
+  /**
+   * @param {string} target
+   * @param {Record<string, unknown>} state pivot keys for the new history entry
+   * @param {string} hash a Dashboard anchor, without "#"
+   */
+  const pushRoute = (target, state, hash) => {
+    const next = resolveTarget(target);
+    if (!next) return;
+    const path = `${buildRoutePath(next.section, next.subPage, window.location.search)}${hash ? `#${hash}` : ""}`;
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (path === current && !Object.keys(state).length) return;
+    window.history.pushState({ ...state }, "", path);
+    showRoute();
   };
 
+  /** @param {string} target @param {Record<string, unknown>} [state] */
+  const navigate = (target, state = {}) => pushRoute(target, state, "");
+
+  /** @param {string} target a traffic view id from trafficViews.js */
   const openTrafficView = (target) => {
-    if (!getTrafficViewTool(target)) return;
-    const nextPath = buildDashboardViewRoute(target, window.location.search);
-    window.history.pushState({ screen: "dashboard", trafficView: target }, "", nextPath);
-    setRoute(currentRoute());
+    const tool = getTrafficViewTool(target);
+    if (tool) pushRoute(tool.route, {}, tool.route === "dashboard" ? tool.target : "");
   };
 
   const renderScreen = () => {
-    if (screen === "analyze") return <AnalyzeScreen onNavigate={navigate} workbench={workbench} />;
-    if (screen === "dashboard") {
+    const screenProps = { onNavigate: navigate, subPage, workbench };
+    if (section === "analyze") return <AnalyzeScreen {...screenProps} />;
+    if (section === "visualizations") return <VisualizationsPlaceholder subPage={subPage} />;
+    if (section === "dashboard") {
       const DashboardScreen = lazyScreens.dashboard;
-      return <DashboardScreen onNavigate={navigate} workbench={workbench} />;
+      return <DashboardScreen {...screenProps} />;
     }
-    if (screen === "investigate") {
+    if (section === "investigate") {
       const InvestigateScreen = lazyScreens.investigate;
-      return <InvestigateScreen key={route.flowScope} onNavigate={navigate} workbench={workbench} onOpenTrafficView={openTrafficView} />;
+      // Only a new map-flow scope remounts Investigate; switching its sub-pages does not.
+      return <InvestigateScreen key={route.flowScope} {...screenProps} onOpenTrafficView={openTrafficView} />;
     }
-    if (screen === "reports") {
+    if (section === "reports") {
       const ReportsScreen = lazyScreens.reports;
-      return <ReportsScreen workbench={workbench} />;
+      return <ReportsScreen {...screenProps} />;
     }
-    if (screen === "cases") {
+    if (section === "cases") {
       const CasesScreen = lazyScreens.cases;
-      return <CasesScreen onNavigate={navigate} workbench={workbench} />;
+      return <CasesScreen {...screenProps} />;
     }
-    if (screen === "settings") {
+    if (section === "settings") {
       const SettingsScreen = lazyScreens.settings;
-      return <SettingsScreen workbench={workbench} />;
+      return <SettingsScreen {...screenProps} />;
     }
     const FindingsScreen = lazyScreens.findings;
-    return <FindingsScreen onNavigate={navigate} workbench={workbench} />;
+    return <FindingsScreen {...screenProps} />;
   };
 
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">Skip to main content</a>
       <Header onNavigate={navigate} workbench={workbench} />
-      <Sidebar active={screen} onChange={navigate} system={workbench.system} version={workbench.version} />
+      <Sidebar active={section} onChange={navigate} system={workbench.system} version={workbench.version} />
       <main className="main-content" id="main-content" tabIndex={-1}>
+        <SubPageNav section={section} subPage={subPage} onNavigate={navigate} />
         {workbench.error && (
           <div className="global-error" role="alert">
             <WarningCircle size={19} aria-hidden="true" />
@@ -127,19 +201,20 @@ export function App() {
         {shouldShowEgressPolicyNotice(workbench.config, egressNoticeDismissed) && (
           <Notice tone="warning" onClose={dismissEgressNotice}>
             Network egress now defaults to Offline for new runs. Your saved provider keys remain available, but OSINT, rDNS (PTR), and cloud AI reports will be skipped.{" "}
-            <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings"); }}>
+            <button type="button" className="text-button" onClick={() => { dismissEgressNotice(); navigate("settings/threat-intelligence"); }}>
               Choose a policy in Settings
             </button>
           </Notice>
         )}
         <ChunkErrorBoundary
-          resetKey={screen}
+          resetKey={section}
           title="This workspace could not be loaded"
           description="A lazy-loaded screen failed to load, which can happen if a tab stayed open across a deployment. Navigation and other screens remain usable."
           onRetry={retryCurrentScreen}
         >
           <Suspense fallback={<div className="panel" role="status">Loading workspace…</div>}>
             {renderScreen()}
+            <HeadingFocus request={route.focusRequest} />
           </Suspense>
         </ChunkErrorBoundary>
       </main>

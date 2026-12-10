@@ -24,6 +24,8 @@
     "src/AgentsSettings.jsx",
     "src/evidenceExport.js",
     "src/features/reports/ReportClaims.jsx",
+    "src/lib/lastSubPage.js",
+    "src/components/SubPageNav.jsx",
     "src/generated/ui-api.d.ts"
   ]
 }

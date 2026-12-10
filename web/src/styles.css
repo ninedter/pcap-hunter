@@ -285,6 +285,25 @@ summary:focus-visible,
   padding-inline: 5px;
 }
 
+/* Section name above a sub-page's title: plain text, not a link. */
+.page-heading .page-section-label {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/* Navigation focuses the heading; keep it and its section label clear of the fixed header. */
+.page-heading h1 {
+  scroll-margin-top: 120px;
+}
+
+/* Phone-width sub-page picker. Wider screens list sub-pages in the left menu. */
+.subpage-nav {
+  display: none;
+}
+
 .search-wrap {
   position: relative;
   z-index: 12;
@@ -1053,6 +1072,34 @@ summary:focus-visible,
   .settings-item { display: none; }
   .main-content { margin-left: 0; padding-top: 134px; }
   .screen { padding: 24px 16px 36px; }
+  .subpage-nav {
+    position: relative;
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 14px 16px 8px;
+  }
+  .subpage-nav a {
+    min-height: 44px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0 14px;
+    background: var(--surface);
+    color: #43506a;
+    font-size: 13px;
+    font-weight: 700;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .subpage-nav a.active {
+    border-color: var(--navy);
+    background: var(--navy);
+    color: #ffffff;
+  }
+  .page-heading h1 { scroll-margin-top: 220px; }
   .metric-grid { grid-template-columns: 1fr 1fr; }
   .metric:nth-child(2)::after { display: none; }
   .metric:nth-child(-n+2) { border-bottom: 1px solid var(--soft-line); }

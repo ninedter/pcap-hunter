@@ -18,9 +18,11 @@ const investigateTabs = [
   { id: "raw", label: "Raw data", icon: Database },
 ];
 
-export function InvestigateScreen({ workbench, onOpenTrafficView, onNavigate = undefined }) {
-  const requestedTab = window.history.state?.investigateTab;
-  const [tab, setTab] = useState(investigateTabs.some((item) => item.id === requestedTab) ? requestedTab : "evidence");
+// Bridge until Investigate renders from `subPage`: the route's sub-page picks the opening tab.
+const TAB_FOR_SUBPAGE = { evidence: "evidence", traffic: "traffic", "mitre-attack": "mitre", "threat-intel": "intel", "raw-data": "raw" };
+
+export function InvestigateScreen({ workbench, onOpenTrafficView, onNavigate = undefined, subPage = null }) {
+  const [tab, setTab] = useState(Object.hasOwn(TAB_FOR_SUBPAGE, subPage) ? TAB_FOR_SUBPAGE[subPage] : "evidence");
   const [TrafficWorkspaceComponent, setTrafficWorkspaceComponent] = useState(() => lazy(loadTrafficWorkspace));
   const [trafficIp, setTrafficIp] = useState("");
   const tabsId = useId();

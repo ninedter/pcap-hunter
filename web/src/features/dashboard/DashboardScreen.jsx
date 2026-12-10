@@ -36,9 +36,9 @@ export function DashboardScreen({ workbench, onNavigate }) {
     window.history.replaceState(state, "");
     setRequestedProcess(null);
   }
-  function pivot(endpoint, screen, state) {
+  function pivot(endpoint, target, state) {
     if (!privateView) window.history.replaceState({ ...window.history.state, destinationMap: { analysisId, endpoint, query, protocol } }, "");
-    onNavigate(screen, state);
+    onNavigate(target, state);
   }
   const [topMode, setTopMode] = useState("IP");
   const focusTarget = getTrafficViewTool(window.location.hash.slice(1))?.target || "";
@@ -67,7 +67,7 @@ export function DashboardScreen({ workbench, onNavigate }) {
     }, null, 2),
     "application/json",
   );
-  const openIndicator = (value) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: value, evidenceFocus: value });
+  const openIndicator = (value) => onNavigate("investigate/evidence", { evidenceQuery: value, evidenceFocus: value });
   const openTopItem = (row) => openIndicator(row.name);
   const captureSummary = dashboard.capture_summary || {};
   const captureWindow = describeCaptureWindow(captureSummary);
@@ -98,7 +98,7 @@ export function DashboardScreen({ workbench, onNavigate }) {
             <button
               type="button"
               className="button secondary"
-              onClick={() => onNavigate("investigate", { investigateTab: "traffic", trafficProtocol: protocol === "All" ? "" : protocol })}
+              onClick={() => onNavigate("investigate/traffic", { trafficProtocol: protocol === "All" ? "" : protocol })}
             >
               <Play size={17} /> Open traffic replay
             </button>
@@ -152,8 +152,8 @@ export function DashboardScreen({ workbench, onNavigate }) {
             analysisId={privateView ? "" : analysisId}
             protocol={protocol === "All" ? "" : protocol}
             initialIp={restore?.endpoint || ""}
-            onOpenFlows={scope => privateView ? openIndicator(scope.endpoint) : pivot(scope.endpoint, "investigate", {
-              investigateTab: "raw", mapFlows: { analysisId, ...scope },
+            onOpenFlows={scope => privateView ? openIndicator(scope.endpoint) : pivot(scope.endpoint, "investigate/raw-data", {
+              mapFlows: { analysisId, ...scope },
             })}
             onOpenFinding={(endpoint, findingId) => pivot(endpoint, "findings", { mapFinding: { analysisId, findingId } })}
           />
@@ -173,7 +173,7 @@ export function DashboardScreen({ workbench, onNavigate }) {
         onProtocolSelect={setProtocol}
         onCountrySelect={setQuery}
         onOpenHost={openIndicator}
-        onOpenProtocolBreakdown={() => onNavigate("investigate", { investigateTab: "traffic", trafficChart: "all-capture-protocol-distribution" })}
+        onOpenProtocolBreakdown={() => onNavigate("investigate/traffic", { trafficChart: "all-capture-protocol-distribution" })}
       />
       <section className="top-analysis panel dashboard-view-target" id="top-10-analysis" tabIndex={-1}>
         <div className="panel-title compact">

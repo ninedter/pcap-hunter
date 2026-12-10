@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildDashboardViewRoute, buildScreenRoute, filterDashboardMapFlows, formatTimelineTick, formatTrafficBytes, isCurrentRoute, isMultiDayTimeline } from "../src/dashboardFilters.js";
+import { filterDashboardMapFlows, formatTimelineTick, formatTrafficBytes, isMultiDayTimeline } from "../src/dashboardFilters.js";
 
 const flows = [
   {
@@ -59,14 +59,6 @@ test("traffic byte labels remain readable at map scale", () => {
   assert.equal(formatTrafficBytes(0), "0 B");
   assert.equal(formatTrafficBytes(512), "512 B");
   assert.equal(formatTrafficBytes(2_621_440), "2.5 MiB");
-});
-
-test("SPA routes preserve searches and avoid duplicate same-screen targets", () => {
-  assert.equal(buildScreenRoute("dashboard", "?privacy=1"), "/dashboard?privacy=1");
-  assert.equal(buildScreenRoute("investigate", "privacy=1&case=abc"), "/investigate?privacy=1&case=abc");
-  assert.equal(buildDashboardViewRoute("traffic-replay", "?privacy=1"), "/dashboard?privacy=1#traffic-replay");
-  assert.equal(isCurrentRoute("/dashboard", "?privacy=1", "/dashboard?privacy=1"), true);
-  assert.equal(isCurrentRoute("/dashboard", "?privacy=1", "/dashboard"), false);
 });
 
 // Shapes from _traffic_rows/_map_flows in app/web/state.py for a capture that

@@ -55,7 +55,7 @@ export function CasesScreen({ workbench, onNavigate }) {
         description="Keep captures, analyses, IOCs, and analyst notes together across sessions."
         actions={(
           <>
-            <button type="button" className="button secondary" onClick={() => onNavigate("analyze")}>
+            <button type="button" className="button secondary" onClick={() => onNavigate("analyze/upload")}>
               <Copy size={17} /> Analyze into a case
             </button>
             <button type="button" className="button primary" onClick={create} disabled={creating}>

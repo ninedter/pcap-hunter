@@ -67,7 +67,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
         setEvidenceType={setEvidenceType}
         items={evidenceRows}
         totalCount={dashboard.evidence_total}
-        onResult={(item) => onNavigate("investigate", { investigateTab: "evidence", evidenceQuery: item.value })}
+        onResult={(item) => onNavigate("investigate/evidence", { evidenceQuery: item.value })}
       />
       <section className={`risk-summary tone-${verdict.tone}`} aria-live="polite" aria-busy={verdict.state === "loading"}>
         <VerdictIcon size={51} aria-hidden="true" />
@@ -75,10 +75,10 @@ export function FindingsScreen({ onNavigate, workbench }) {
           <h2>{verdict.title}</h2>
           <p>{verdict.detail}</p>
           {verdict.state === "verdict" && (
-            <button type="button" className="text-button" onClick={() => onNavigate("investigate")}>Why this verdict?</button>
+            <button type="button" className="text-button" onClick={() => onNavigate("investigate/evidence")}>Why this verdict?</button>
           )}
           {verdict.state === "empty" && (
-            <button type="button" className="text-button" onClick={() => onNavigate("analyze")}>Analyze a capture</button>
+            <button type="button" className="text-button" onClick={() => onNavigate("analyze/upload")}>Analyze a capture</button>
           )}
           {verdict.state === "error" && (
             <button type="button" className="text-button" onClick={workbench.refresh}>Retry loading</button>
@@ -114,7 +114,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
               <h3>Review capture coverage</h3>
               <p>Confirm the batch covers the expected time range and endpoints.</p>
             </div>
-            <button type="button" className="button primary" onClick={() => onNavigate("investigate", { investigateTab: "mitre", mitreView: "coverage" })}>
+            <button type="button" className="button primary" onClick={() => onNavigate("investigate/mitre-attack", { mitreView: "coverage" })}>
               Review coverage
             </button>
           </article>
@@ -127,7 +127,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
                 {indicators.capped ? ` Threat intel lists the first ${indicators.loaded.toLocaleString()} loaded here.` : ""}
               </p>
             </div>
-            <button type="button" className="button secondary" onClick={() => onNavigate("investigate", { investigateTab: "intel" })}>
+            <button type="button" className="button secondary" onClick={() => onNavigate("investigate/threat-intel")}>
               Open threat intel
             </button>
           </article>
@@ -137,7 +137,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
               <h3>Inspect traffic</h3>
               <p>Replay flows and compare protocols, endpoints, and timing for the active analysis.</p>
             </div>
-            <button type="button" className="button secondary" onClick={() => onNavigate("investigate", { investigateTab: "traffic" })}>
+            <button type="button" className="button secondary" onClick={() => onNavigate("investigate/traffic")}>
               Explore traffic
             </button>
           </article>

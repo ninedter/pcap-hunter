@@ -35,12 +35,12 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
   const scope = !privateView && !clearedScope && kind === "flows" && requestedScope?.analysisId === analysisId ? requestedScope : null;
   const savedFrame = window.history.state?.frameReturn;
   const restore = scope && savedFrame?.analysisId === analysisId && savedFrame.snapshotId === scope.snapshotId ? savedFrame : null;
-  function navigateFromFrame(screen, state, frame) {
+  function navigateFromFrame(target, state, frame) {
     if (!scope || !onNavigate) return;
     window.history.replaceState({ ...window.history.state, frameReturn: {
       ...frame, analysisId, snapshotId: scope.snapshotId, query, cursor, previous,
     } }, "");
-    onNavigate(screen, state);
+    onNavigate(target, state);
   }
   function dismissFrameReturn() {
     if (window.history.state?.frameReturn) {

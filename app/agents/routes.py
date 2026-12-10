@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import closing
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -84,7 +85,7 @@ def actor(request: Request, authorization: Annotated[str | None, Header()] = Non
 def scoped_case(request, principal, case_id, permission, repo):
     AgentRegistry.require(principal, permission, case_id)
     request.state.agent_case = case_id
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         row = conn.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "case_not_found")
@@ -124,7 +125,7 @@ def capabilities(request: Request, principal=Depends(actor)):
 def list_cases(request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     AgentRegistry.require(principal, "cases:read")
     rows = []
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         for case_id in principal["cases"]:
             row = conn.execute(
                 "SELECT id,title,status,(SELECT count(*) FROM analyses WHERE case_id=cases.id) "
@@ -139,7 +140,7 @@ def list_cases(request: Request, principal=Depends(actor), repo=Depends(get_repo
 @router.get("/agent/cases/{case_id}")
 def summary(case_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     case = scoped_case(request, principal, case_id, "cases:read", repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         analysis_count = conn.execute("SELECT count(*) FROM analyses WHERE case_id=?", (case_id,)).fetchone()[0]
         notes = [
             dict(row)
@@ -163,7 +164,7 @@ def summary(case_id: str, request: Request, principal=Depends(actor), repo=Depen
 @router.get("/cases/{case_id}/analyses")
 def analyses(case_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     scoped_case(request, principal, case_id, "cases:read", repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         rows = [
             dict(row)
             for row in conn.execute(

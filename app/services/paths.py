@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -56,7 +57,7 @@ def _has_rows(path: Path, tables: tuple[str, ...]) -> bool:
     if not path.exists():
         return False
     uri = f"file:{quote(str(path))}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         return any(
             conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None

@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
@@ -80,7 +81,7 @@ def _job(
 
 def _set_heartbeat(repo: CaseRepository, job_id: str, age_seconds: float) -> None:
     stamp = (datetime.now() - timedelta(seconds=age_seconds)).isoformat()
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE jobs SET heartbeat_at=? WHERE id=?", (stamp, job_id))
         conn.commit()
 
@@ -495,7 +496,7 @@ def test_worker_error_after_cancellation_keeps_the_cancellation(repo, tmp_path, 
     job_id = _job(repo, pcap=str(tmp_path / "x.pcap"), owner=None)
 
     def cancelled_then_crashes(pcap_path, case_id, options, progress, heartbeat=None):
-        with repo._get_conn() as conn:
+        with closing(repo._get_conn()) as conn, conn:
             conn.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (job_id,))
             conn.commit()
         raise RuntimeError("boom")
@@ -599,7 +600,7 @@ def test_stale_observation_is_forgotten_once_the_worker_ticks(repo, _clean_obser
     assert not queue_mod._stale_observed, "observations must be consecutive"
 
     # Stale again later with the very same old value: counting starts over.
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE jobs SET heartbeat_at=? WHERE id=?", (stale_stamp, job_id))
         conn.commit()
     assert recover_stale_running_jobs(repo, stale_after_seconds=120, confirm_stale=True) == 0

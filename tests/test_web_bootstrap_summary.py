@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -245,7 +246,7 @@ def test_summaries_tolerate_missing_and_malformed_feature_blobs(tmp_path):
     repo.save_analysis(Analysis(id="empty", case_id="c", pcap_path="x.pcap"))
     repo.save_analysis(Analysis(id="odd", case_id="c", pcap_path="y.pcap", features={"flows": _flows(2)}))
     repo.save_analysis(Analysis(id="list", case_id="c", pcap_path="z.pcap", features={"flows": _flows(2)}))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("UPDATE analyses SET features_json=? WHERE id='empty'", (b"not gzip, not json",))
         conn.execute("UPDATE analyses SET features_json=? WHERE id='odd'", (gzip.compress(b'{"flows": 7}'),))
         conn.execute("UPDATE analyses SET features_json=? WHERE id='list'", (gzip.compress(b"[1, 2, 3]"),))

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import time
+from contextlib import closing
 
 from app.agents.spool import atomic_json, collect, dispatch
 from app.database.models import Case, Job, JobKind, JobStatus
@@ -177,7 +178,7 @@ def test_collection_recovery_reuses_analysis_and_snapshot(tmp_path, monkeypatch)
         collect(repo)
     monkeypatch.setattr(repo, "_finish_job", original)
     collect(repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT count(*) FROM analyses").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM evidence_snapshots").fetchone()[0] == 1
     assert repo.get_job(job.id).status == JobStatus.DONE

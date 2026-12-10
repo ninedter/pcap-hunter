@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 import subprocess
+from contextlib import closing
 
 import pytest
 
@@ -184,7 +185,7 @@ def test_bad_optional_perf_cannot_break_analysis_or_case_reads(tmp_path, caplog,
     assert repo.get_analysis(analysis_id).capture_metrics == metrics
     # Reproduce a historical writer which stored the invalid nested block.
     old = json.dumps({"schema_version": 1, "kind": "capture_metrics", "data": metrics | {"perf": perf}})
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE analyses SET capture_metrics_json = ? WHERE id = ?", (old, analysis_id))
     assert repo.get_analysis(analysis_id).capture_metrics == metrics
     assert repo.get_case(case_id).analysis_count == 1

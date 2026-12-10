@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import random
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -770,7 +771,7 @@ class TestTimelinesSavedBeforeTheFix:
 
         from app.contracts.blobs import decode_blob
 
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             (blob,) = conn.execute("SELECT attack_timeline_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
         return decode_blob("attack_timeline", blob)
 
@@ -911,7 +912,7 @@ class TestTimelinesSavedBeforeTheFix:
             )
             + "\n"
         )
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             (blob,) = conn.execute("SELECT session_artifacts_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
             artifacts = decode_blob("session_artifacts", blob)
             for key in ("ja3_coverage", "ja3_records", "ja3_analysis"):
@@ -926,7 +927,7 @@ class TestTimelinesSavedBeforeTheFix:
     def _stored_blob(repo, analysis_id) -> bytes:
         import sqlite3
 
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             return conn.execute("SELECT attack_timeline_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()[0]
 
     def test_ja3_backfill_keeps_the_stored_timeline_bytes(self, saved_before_fix, tmp_path):
@@ -1055,7 +1056,7 @@ class TestTimelinesSavedBeforeTheFix:
             event | {"timestamp": saved_time} if event["event_type"] == "c2_beacon" else event
             for event in self._stored_timeline(repo, analysis_id)
         ]
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             conn.execute(
                 "UPDATE analyses SET attack_timeline_json=? WHERE id=?",
                 (encode_blob("attack_timeline", stored, gzip_bytes=True), analysis_id),
@@ -1187,7 +1188,7 @@ class TestTwinBeaconsAreToldApartByTime:
         case_id = repo.create_case(Case(title="twin beacons"))
         with patch("app.services.analysis.AttackNarrator", _ParentNarrator):
             analysis_id = finalize_analysis(_beacon_source(case_id, flows, [series, heartbeat]), repo=repo).id
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             (blob,) = conn.execute("SELECT attack_timeline_json FROM analyses WHERE id=?", (analysis_id,)).fetchone()
         assert set(self._grades(decode_blob("attack_timeline", blob)).values()) == {"high"}, "the parent's grades"
 
@@ -1317,7 +1318,7 @@ class TestSameInstantBeaconsAreMatchedOneToOne:
             return self._grades(rows, severity="severity_label")
 
         assert web_grades() == saved
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             columns = conn.execute(
                 "SELECT features_json,session_artifacts_json FROM analyses WHERE id=?", (analysis_id,)
             ).fetchone()
@@ -1469,7 +1470,7 @@ class TestRestoredLegacyDashboardKeepsTheSavedTimeline:
 
         repo, analysis_id = self._finalized(tmp_path, AttackNarrator)
         # A row saved before analyses kept their timeline.
-        with sqlite3.connect(repo._db_path) as conn:
+        with closing(sqlite3.connect(repo._db_path)) as conn, conn:
             conn.execute("UPDATE analyses SET attack_timeline_json=NULL WHERE id=?", (analysis_id,))
 
         drawn, captions, timeline = self._dashboard_after_restore(monkeypatch, [repo.get_analysis(analysis_id)])

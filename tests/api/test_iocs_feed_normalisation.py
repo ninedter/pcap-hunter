@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -525,13 +526,13 @@ def test_ledger_rows_from_before_the_created_column_keep_their_version(client):
 
     _seed(datetime(2026, 4, 27, tzinfo=UTC), "ledger.example")
     before = client.get("/api/v1/iocs.stix", headers=FEED)
-    with get_repo()._get_conn() as conn:
+    with closing(get_repo()._get_conn()) as conn, conn:
         conn.execute("ALTER TABLE ioc_stix_versions DROP COLUMN created_ms")
     get_repo.cache_clear()  # the next repository open migrates the older ledger shape
 
     after = client.get("/api/v1/iocs.stix", headers=FEED)
 
     assert after.content == before.content
-    with get_repo()._get_conn() as conn:
+    with closing(get_repo()._get_conn()) as conn, conn:
         (created_ms,) = conn.execute("SELECT created_ms FROM ioc_stix_versions").fetchone()
     assert created_ms == int(datetime(2026, 4, 27, tzinfo=UTC).timestamp() * 1000)

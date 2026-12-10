@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -28,7 +29,7 @@ def _seed_legacy_row(repo: CaseRepository) -> None:
     )
     # Recreate a pre-redaction on-disk blob. Current save_analysis already
     # filters new writes, so legacy fixtures must bypass that write path.
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE analyses SET osint_json=? WHERE id='legacy-analysis'",
             (repo._compress_json({"shodan": {"8.8.8.8": {"_error": _LEAKED_ERROR, "source": "shodan"}}}),),
@@ -39,11 +40,11 @@ def test_startup_migrates_legacy_osint_error_blob_once(tmp_path):
     db_path = tmp_path / "cases.db"
     repo = CaseRepository(db_path=str(db_path))
     _seed_legacy_row(repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("PRAGMA user_version=0")  # The pre-migration schema had no version marker.
 
     migrated = CaseRepository(db_path=str(db_path))
-    with migrated._get_conn() as conn:
+    with closing(migrated._get_conn()) as conn, conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         stored = conn.execute("SELECT osint_json FROM analyses WHERE id='legacy-analysis'").fetchone()[0]
     assert version > 0
@@ -51,7 +52,7 @@ def test_startup_migrates_legacy_osint_error_blob_once(tmp_path):
     assert migrated.get_analysis("legacy-analysis").osint["shodan"]["8.8.8.8"]["source"] == "shodan"
 
     CaseRepository(db_path=str(db_path))
-    with migrated._get_conn() as conn:
+    with closing(migrated._get_conn()) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == version
         assert conn.execute("SELECT osint_json FROM analyses WHERE id='legacy-analysis'").fetchone()[0] == stored
 
@@ -61,7 +62,7 @@ def test_case_api_read_paths_redact_a_late_unsafe_osint_row(tmp_path, monkeypatc
     _seed_legacy_row(repo)
     # This row is written after the startup migration marker. Read-side protection
     # still has to cover API responses from older or external writers.
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE analyses SET osint_json=? WHERE id='legacy-analysis'",
             (repo._compress_json({"shodan": {"8.8.8.8": {"_error": _LEAKED_ERROR}}}),),
@@ -83,7 +84,7 @@ def test_unreadable_legacy_osint_rolls_back_migration(tmp_path):
     repo = CaseRepository(db_path=str(db_path))
     _seed_legacy_row(repo)
     repo.save_analysis(Analysis(id="zz-corrupt", case_id="legacy-osint", pcap_path="capture.pcap", osint={"ok": True}))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         original = conn.execute("SELECT osint_json FROM analyses WHERE id='legacy-analysis'").fetchone()[0]
         conn.execute("UPDATE analyses SET osint_json=? WHERE id='zz-corrupt'", (b"invalid-json",))
         conn.execute("PRAGMA user_version=0")
@@ -91,7 +92,7 @@ def test_unreadable_legacy_osint_rolls_back_migration(tmp_path):
     with pytest.raises(ValueError, match="Stored OSINT data is unreadable"):
         CaseRepository(db_path=str(db_path))
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
         assert conn.execute("SELECT osint_json FROM analyses WHERE id='legacy-analysis'").fetchone()[0] == original
 
@@ -123,7 +124,7 @@ def test_legacy_redaction_commits_bounded_batches_and_resumes(tmp_path):
     repo = CaseRepository(db_path=str(db_path))
     repo.create_case(Case(id="large-legacy", title="large legacy table"))
     leaked = repo._compress_json({"_error": _LEAKED_ERROR})
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.executemany(
             "INSERT INTO analyses (id, case_id, pcap_path, osint_json) VALUES (?,?,?,?)",
             [(f"legacy-{index:04}", "large-legacy", "capture.pcap", leaked) for index in range(450)],
@@ -134,7 +135,7 @@ def test_legacy_redaction_commits_bounded_batches_and_resumes(tmp_path):
     with pytest.raises(ValueError, match="Stored OSINT data is unreadable"):
         CaseRepository(db_path=str(db_path))
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
         assert conn.execute("SELECT last_rowid FROM osint_redaction_progress").fetchone()[0] == 400
         first = repo._decompress_json(
@@ -144,7 +145,7 @@ def test_legacy_redaction_commits_bounded_batches_and_resumes(tmp_path):
         conn.execute("UPDATE analyses SET osint_json=? WHERE id='legacy-0400'", (leaked,))
 
     CaseRepository(db_path=str(db_path))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         assert conn.execute("SELECT last_rowid FROM osint_redaction_progress").fetchone()[0] == 450
         rows = conn.execute("SELECT osint_json FROM analyses").fetchall()
@@ -158,7 +159,7 @@ def test_legacy_redaction_allows_writer_while_processing_blob(tmp_path, monkeypa
     db_path = tmp_path / "cases.db"
     repo = CaseRepository(db_path=str(db_path))
     _seed_legacy_row(repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("PRAGMA user_version=0")
 
     original_redact = repository._redact_stored_osint
@@ -168,7 +169,7 @@ def test_legacy_redaction_allows_writer_while_processing_blob(tmp_path, monkeypa
         nonlocal wrote
         if not wrote:
             wrote = True
-            with sqlite3.connect(str(db_path), timeout=0.1) as writer:
+            with closing(sqlite3.connect(str(db_path), timeout=0.1)) as writer, writer:
                 writer.execute("UPDATE cases SET title='concurrent writer' WHERE id='legacy-osint'")
         return original_redact(value)
 
@@ -185,7 +186,7 @@ def test_legacy_redaction_retries_blob_changed_during_processing(tmp_path, monke
     repo = CaseRepository(db_path=str(db_path))
     repo.create_case(Case(id="race", title="changed osint"))
     repo.save_analysis(Analysis(id="race-analysis", case_id="race", pcap_path="capture.pcap", osint={"_error": "safe"}))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute("PRAGMA user_version=0")
 
     original_redact = repository._redact_stored_osint
@@ -195,7 +196,7 @@ def test_legacy_redaction_retries_blob_changed_during_processing(tmp_path, monke
         nonlocal replaced
         if not replaced:
             replaced = True
-            with sqlite3.connect(str(db_path), timeout=0.1) as writer:
+            with closing(sqlite3.connect(str(db_path), timeout=0.1)) as writer, writer:
                 writer.execute(
                     "UPDATE analyses SET osint_json=? WHERE id='race-analysis'",
                     (repo._compress_json({"_error": _LEAKED_ERROR}),),
@@ -204,7 +205,7 @@ def test_legacy_redaction_retries_blob_changed_during_processing(tmp_path, monke
 
     monkeypatch.setattr(repository, "_redact_stored_osint", replace_blob_while_processing)
     CaseRepository(db_path=str(db_path))
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         stored = repo._decompress_json(
             conn.execute("SELECT osint_json FROM analyses WHERE id='race-analysis'").fetchone()[0]
         )
@@ -221,7 +222,7 @@ def test_save_analysis_redacts_osint_before_storing_it(tmp_path, update_existing
         repo.save_analysis(analysis)
     repo.save_analysis(replace(analysis, osint={"provider": {"_error": _LEAKED_ERROR}}))
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         blob = conn.execute("SELECT osint_json FROM analyses WHERE id=?", (analysis.id,)).fetchone()[0]
     stored = repo._decompress_json(blob)
     assert "SECRET" not in stored["provider"]["_error"]
@@ -236,7 +237,7 @@ def test_migration_cannot_leave_new_osint_behind_its_rowid_cursor(tmp_path, monk
     repo.create_case(Case(id="interleaved", title="migration interleaving"))
     early = Analysis(id="early-null", case_id="interleaved", pcap_path="capture.pcap")
     repo.save_analysis(early)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "INSERT INTO analyses (id, case_id, pcap_path, osint_json) VALUES (?,?,?,?)",
             (
@@ -265,7 +266,7 @@ def test_migration_cannot_leave_new_osint_behind_its_rowid_cursor(tmp_path, monk
     monkeypatch.setattr(repository, "_redact_stored_osint", save_while_later_row_is_processed)
     CaseRepository(db_path=str(db_path))
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         blob = conn.execute("SELECT osint_json FROM analyses WHERE id='early-null'").fetchone()[0]
         version = conn.execute("PRAGMA user_version").fetchone()[0]
     assert interleaved

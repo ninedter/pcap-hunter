@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.contracts.blobs import decode_blob, encode_blob
-from app.database.connection import connect_sqlite
+from app.database.connection import ThreadConnection, connect_sqlite
 from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,7 @@ class OSINTCache:
         # Get or create thread-local connection
         if not hasattr(self._local, "conn") or self._local.conn is None:
             self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
+            self._local.owner = ThreadConnection(self._local.conn)
 
         try:
             yield self._local.conn

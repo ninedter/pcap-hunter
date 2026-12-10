@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 
 import pytest
 from fastapi.routing import APIRoute
@@ -344,7 +345,7 @@ def test_a_reclaimed_job_is_judged_by_its_current_attempt_not_the_one_whose_leas
     assert first is not None
     assert "osint_not_configured" in attempt(first).warnings
     assert poll().skip_reasons == {"yara_scan": "disabled", "osint": "not_configured", "llm": "disabled"}
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE jobs SET heartbeat_at=? WHERE id=?",
             ((datetime.now() - timedelta(hours=1)).isoformat(), "job-reclaimed"),

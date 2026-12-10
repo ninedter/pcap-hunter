@@ -21,6 +21,7 @@ import gzip
 import json
 import os
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -149,7 +150,7 @@ class _Table:
                 rows[zone] = next(row for row in response.json()["jobs"] if row["id"] == job_id)
                 # The one field that follows the server's zone: the stored naive submission time, read in
                 # that zone and sent in UTC with its offset (``ui_time``), so a browser shows its own local time.
-                with self.repo._get_conn() as conn:
+                with closing(self.repo._get_conn()) as conn, conn:
                     stored = conn.execute("SELECT submitted_at FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
                 assert rows[zone]["submitted_at"] == web_state.ui_time(stored)
                 assert datetime.fromisoformat(rows[zone]["submitted_at"]).utcoffset() is not None
@@ -298,7 +299,7 @@ def _reclaimed(table: _Table) -> None:
             "job-reclaimed", options, lease=first, at={"saved": "reclaimed/first-attempt-saved"}, stop=_WorkerCrash()
         )
     assert table.states["reclaimed/first-attempt-saved"]["skip_reasons"]["osint"] == "not_configured"
-    with table.repo._get_conn() as conn:
+    with closing(table.repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE jobs SET heartbeat_at=? WHERE id=?",
             ((datetime.now() - timedelta(hours=1)).isoformat(), "job-reclaimed"),
@@ -317,7 +318,7 @@ def _reclaimed(table: _Table) -> None:
 
 def _stored_before_upgrade(table: _Table, job_ids) -> None:
     """Leave the rows as a version without the attempt's stage outcome record wrote them."""
-    with table.repo._get_conn() as conn:
+    with closing(table.repo._get_conn()) as conn, conn:
         for job_id in job_ids:
             conn.execute("UPDATE jobs SET stage_outcomes=NULL WHERE id=?", (job_id,))
 
@@ -352,7 +353,7 @@ def _legacy_retries(table: _Table) -> None:
         )
         table.repo.update_job_status(job_id, JobStatus.RUNNING)
         assert table.repo.complete_job(job_id, b"{}")
-    with table.repo._get_conn() as conn:
+    with closing(table.repo._get_conn()) as conn, conn:
         for job_id, raw in stored.items():
             conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (raw, job_id))
     _stored_before_upgrade(table, stored)
@@ -385,7 +386,7 @@ def _failed_before_upgrade(table: _Table) -> None:
     table.create("job-old-failed", options)
     table.run("job-old-failed", options, stop=RuntimeError("The AI report stage stopped"))
     _stored_before_upgrade(table, ["job-old-failed"])
-    with table.repo._get_conn() as conn:
+    with closing(table.repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT count(*) FROM evidence_snapshots WHERE case_id='case-ui'").fetchone()[0] >= 1
     row = table.record("before-upgrade/failed", "job-old-failed")
     assert row["status"] == "failed"
@@ -479,7 +480,7 @@ def test_every_run_queue_state_reads_the_same_in_any_time_zone_and_matches_the_s
 
 
 def _outcomes(repo, job_id):
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         value = conn.execute("SELECT stage_outcomes FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
     return None if value is None else json.loads(value)
 
@@ -516,7 +517,7 @@ def test_a_reclaim_empties_the_record_and_the_expired_attempt_can_no_longer_writ
     assert _outcomes(repo, "job-leased") == {"osint": "not_configured", "carve": "done"}
     assert repo.job_stage_outcomes(["job-leased"]) == {"job-leased": {"osint": "not_configured", "carve": "done"}}
 
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         conn.execute(
             "UPDATE jobs SET heartbeat_at=? WHERE id=?",
             ((datetime.now() - timedelta(hours=1)).isoformat(), "job-leased"),

@@ -8,6 +8,7 @@ import re
 import socket
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -212,7 +213,7 @@ def test_isolated_copy_does_not_use_or_replace_worktree_data(tmp_path: Path, mon
     legacy = repo / "data"
     legacy.mkdir()
     database = legacy / "cases.db"
-    with sqlite3.connect(database) as conn:
+    with closing(sqlite3.connect(database)) as conn, conn:
         conn.execute("CREATE TABLE cases (id TEXT)")
         conn.execute("INSERT INTO cases (id) VALUES ('live')")
 

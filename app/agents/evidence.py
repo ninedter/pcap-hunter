@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -36,7 +37,7 @@ class AnalysisRef:
 
 
 def analysis_ref(repo, analysis_id):
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         row = conn.execute("SELECT id,case_id FROM analyses WHERE id=?", (analysis_id,)).fetchone()
     return AnalysisRef(row["id"], row["case_id"]) if row else None
 

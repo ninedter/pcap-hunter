@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import zipfile
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -1974,7 +1975,7 @@ def test_export_configuration_and_queue_wait_return_service_errors(surface, fail
     )
     assert resp.status_code == 503
     assert resp.json()["detail"] == ("supporting_export_busy" if failure == "wait" else "capture_execution_unavailable")
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM supporting_exports").fetchone()[0] == 0
 
 

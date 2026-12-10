@@ -114,3 +114,30 @@ class TestRDNSCacheSingleton:
             if mod._cache is not None:
                 mod._cache.close()
             mod._cache = old
+
+
+@pytest.mark.skipif(not __import__("os").path.isdir("/dev/fd"), reason="needs /dev/fd to count descriptors")
+def test_a_finished_thread_closes_its_cache_connection(cache):
+    import gc
+    import os
+    import threading
+
+    # Web request and job threads each open their own connection; an unclosed one sits in a
+    # reference cycle and keeps its descriptors until a full collection.
+    def query_in_a_new_thread():
+        worker = threading.Thread(target=cache.get, args=("192.0.2.1",))
+        worker.start()
+        worker.join()
+
+    # SQLite keeps one closed descriptor per database for reuse while another connection holds it.
+    query_in_a_new_thread()
+    gc.collect()
+    gc.disable()
+    try:
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(20):
+            query_in_a_new_thread()
+        after = len(os.listdir("/dev/fd"))
+    finally:
+        gc.enable()
+    assert after == before

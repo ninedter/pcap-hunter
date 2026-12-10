@@ -323,6 +323,22 @@ describe("app shell routing", () => {
     expect(fullPath()).toBe("/analyze/run-queue?privacy=1");
   });
 
+  it("the menu marks a section with sub-pages as current and only its sub-page link as the page", async () => {
+    renderAt("/investigate/traffic?privacy=1");
+    const investigate = await screenProps("investigate", "traffic");
+    const menu = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(menu).getByRole("button", { name: "Investigate", exact: true })).toHaveAttribute("aria-current", "true");
+    const pages = () => within(menu).queryAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page");
+    expect(pages().map((link) => link.textContent)).toEqual(["Traffic"]);
+    expect(within(menu).getByRole("link", { name: "Evidence" })).toHaveAttribute("href", "/investigate/evidence?privacy=1");
+
+    act(() => investigate.onNavigate("findings"));
+    await screenProps("findings");
+    expect(within(menu).getByRole("button", { name: "Findings", exact: true })).toHaveAttribute("aria-current", "page");
+    expect(within(menu).getByRole("button", { name: "Investigate", exact: true })).not.toHaveAttribute("aria-current");
+    expect(pages()).toEqual([]);
+  });
+
   it("pivots no longer write the legacy investigate tab", async () => {
     renderAt("/findings");
     const findings = await screenProps("findings");

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { getSection } from "../src/routes.js";
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { renderSettings } from "./render.jsx";
+import { renderSettings, renderWorkbench } from "./render.jsx";
 
 const SETTINGS_PAGES = getSection("settings").subPages;
 const NEW_ENDPOINT = "http://lm.example:1234/v1";
@@ -170,5 +170,55 @@ describe("settings sub-pages", () => {
 
     await user.type(screen.getByPlaceholderText("Paste API key"), "sk-new");
     expect([...onFlagsChange.mock.calls.at(-1)[0]]).toEqual([]);
+  });
+});
+
+describe("settings in the app shell", () => {
+  const menu = () => screen.getByRole("navigation", { name: "Primary navigation" });
+
+  it("menu links switch sub-pages without losing the draft, and the gear reopens the last one", async () => {
+    window.history.replaceState(null, "", "/settings/llm");
+    const { user } = await renderWorkbench(buildBootstrap());
+    const endpoint = await screen.findByRole("textbox", { name: "OpenAI-compatible base URL" });
+    await user.clear(endpoint);
+    await user.type(endpoint, NEW_ENDPOINT);
+
+    await user.click(within(menu()).getByRole("link", { name: "Runtime logs" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Runtime logs" })).toBeVisible();
+    expect(window.location.pathname).toBe("/settings/runtime-logs");
+
+    await user.click(within(menu()).getByRole("link", { name: "LLM & reports" }));
+    expect(await screen.findByRole("textbox", { name: "OpenAI-compatible base URL" })).toHaveValue(NEW_ENDPOINT);
+
+    await user.click(within(menu()).getByRole("link", { name: "Runtime logs" }));
+    await user.click(within(menu()).getByRole("button", { name: "Findings", exact: true }));
+    await screen.findByRole("heading", { level: 1, name: "Findings" });
+    await user.click(screen.getByRole("button", { name: "Open settings" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Runtime logs" })).toBeVisible();
+    expect(window.location.pathname).toBe("/settings/runtime-logs");
+  });
+
+  it("a save error opens the affected sub-page and flags its menu rows only while settings is open", async () => {
+    window.history.replaceState(null, "", "/settings/llm");
+    const { user } = await renderWorkbench(buildBootstrap(), async (call) => (
+      isSettingsPut(call) ? rejectWith(TOP_IPS_ERROR, PYSHARK_ERROR) : undefined
+    ));
+    const endpoint = await screen.findByRole("textbox", { name: "OpenAI-compatible base URL" });
+    await user.clear(endpoint);
+    await user.type(endpoint, NEW_ENDPOINT);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Threat intelligence" })).toBeVisible();
+    expect(window.location.pathname).toBe("/settings/threat-intelligence");
+    const flagged = within(menu()).getAllByRole("img", { name: "Needs attention" }).map((icon) => icon.closest("a").textContent.trim());
+    expect(flagged).toEqual(["Threat intelligence", "Analysis pipeline"]);
+    expect(within(menu()).getByRole("link", { name: "Threat intelligence Needs attention" })).toHaveAttribute("aria-current", "page");
+
+    // Leaving Settings clears the flags, even when its list is opened again with the arrow.
+    await user.click(within(menu()).getByRole("button", { name: "Findings", exact: true }));
+    await screen.findByRole("heading", { level: 1, name: "Findings" });
+    await user.click(within(menu()).getByRole("button", { name: "Show Settings pages" }));
+    expect(within(menu()).getByRole("link", { name: "Analysis pipeline" })).toBeVisible();
+    expect(within(menu()).queryByRole("img", { name: "Needs attention" })).toBeNull();
   });
 });

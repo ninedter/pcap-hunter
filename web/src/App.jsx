@@ -110,6 +110,9 @@ export function App() {
   const focusRequests = useRef(0);
   const { section, subPage } = route;
   const [lazyScreens, setLazyScreens] = useState(createLazyScreens);
+  // Settings sub-pages that need attention. Settings reports them while it is open and clears
+  // them when it unmounts; the menu shows them only while Settings is the current section.
+  const [settingsFlags, setSettingsFlags] = useState(() => /** @type {Set<string>} */ (new Set()));
 
   const showRoute = () => {
     const next = readRoute();
@@ -193,7 +196,8 @@ export function App() {
     }
     if (section === "settings") {
       const SettingsScreen = lazyScreens.settings;
-      return <SettingsScreen {...screenProps} />;
+      // No key: one Settings instance across its sub-pages keeps the unsaved draft.
+      return <SettingsScreen {...screenProps} onFlagsChange={setSettingsFlags} />;
     }
     const FindingsScreen = lazyScreens.findings;
     return <FindingsScreen {...screenProps} />;
@@ -203,7 +207,13 @@ export function App() {
     <div className="app-shell">
       <a className="skip-link" href="#main-content">Skip to main content</a>
       <Header onNavigate={navigate} workbench={workbench} />
-      <Sidebar active={section} onChange={navigate} system={workbench.system} version={workbench.version} />
+      <Sidebar
+        route={{ section, subPage }}
+        onNavigate={navigate}
+        flags={section === "settings" ? settingsFlags : undefined}
+        system={workbench.system}
+        version={workbench.version}
+      />
       <main className="main-content" id="main-content" tabIndex={-1}>
         <SubPageNav section={section} subPage={subPage} onNavigate={navigate} />
         {workbench.error && (

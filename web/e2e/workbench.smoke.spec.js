@@ -246,6 +246,14 @@ test.describe("workbench smokes", () => {
     await page.reload();
     await expectSubPage(page, "Investigate", "Traffic");
     await expect(page).toHaveURL(/\/investigate\/traffic\?privacy=1$/);
+    // The skip link focuses main in place: no `#main-content` entry that would drop the page's pivots.
+    const entries = await page.evaluate(() => window.history.length);
+    await page.getByRole("link", { name: "Skip to main content" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#main-content")).toBeFocused();
+    await expect(page).toHaveURL(/\/investigate\/traffic\?privacy=1$/);
+    expect(await page.evaluate(() => window.history.length)).toBe(entries);
+    await expectSubPage(page, "Investigate", "Traffic");
     await menu.getByRole("link", { name: "MITRE ATT&CK", exact: true }).click();
     await expect(page).toHaveURL(/\/investigate\/mitre-attack\?privacy=1$/);
     await expectSubPage(page, "Investigate", "MITRE ATT&CK");
@@ -298,6 +306,10 @@ test.describe("workbench smokes", () => {
       ["/visualizations", /\/visualizations\/sankey-flow$/, "Visualizations", "Sankey flow"],
       ["/settings", /\/settings\/llm$/, "Settings", "LLM & reports"],
       ["/investigate/no-such-page", /\/investigate\/evidence$/, "Investigate", "Evidence"],
+      // A valid page under an untidy path, or still carrying the legacy `view` param, is tidied.
+      ["/investigate/traffic/", /\/investigate\/traffic$/, "Investigate", "Traffic"],
+      ["/investigate//raw-data?privacy=1", /\/investigate\/raw-data\?privacy=1$/, "Investigate", "Raw data"],
+      ["/investigate/traffic?view=dashboard&privacy=1", /\/investigate\/traffic\?privacy=1$/, "Investigate", "Traffic"],
     ]) {
       await test.step(`${legacy} redirects`, async () => {
         await page.goto(legacy);

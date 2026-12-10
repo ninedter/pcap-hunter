@@ -67,6 +67,7 @@ export function emptyDashboard() {
     packet_sizes: [],
     inter_arrivals: [],
     heatmap: [],
+    heatmap_window: null,
     sankey: { nodes: [], links: [] },
     network: [],
     attack_timeline: [],

@@ -38,7 +38,9 @@ it("keeps the capture-scope duration's number and unit on one line", () => {
 });
 
 it("exposes the profiling heatmap as a named table of time-labelled rows with a caption describing how to read it", () => {
-  const { dashboard } = completedAnalysis({ dashboard: { heatmap: Array.from({ length: 48 }, (_, i) => i % 6) } });
+  const { dashboard } = completedAnalysis({
+    dashboard: { heatmap: Array.from({ length: 48 }, (_, i) => i % 6), heatmap_window: { start_offset_seconds: 0, span_seconds: 94 } },
+  });
   render(<TrafficHeatmap data={dashboard} />);
   const heatmap = screen.getByRole("table", { name: "Traffic timeline heatmap · sampled packet activity" });
   expect(heatmap).toHaveAccessibleDescription(

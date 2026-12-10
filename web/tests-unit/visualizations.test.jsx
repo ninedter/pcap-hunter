@@ -44,6 +44,7 @@ const chartData = {
     { bucket: "0.42", count: 2 },
   ],
   heatmap: Array.from({ length: 48 }, (_, index) => index % 6),
+  heatmap_window: { start_offset_seconds: 0, span_seconds: 94 },
   attack_timeline: [{
     timestamp: "2026-07-14 08:16:06+00:00", time_observed: true, event_type: "c2_beacon",
     description: "C2 beaconing to 192.0.2.5:443 (score: 0.91)", severity: 3, severity_label: "high",

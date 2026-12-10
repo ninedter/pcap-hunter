@@ -996,18 +996,85 @@ def test_saved_packet_charts_are_versioned_and_legacy_rows_recompute(tmp_path):
     )
     repo.save_analysis(analysis)
     saved = repo.get_analysis(analysis.id)
-    assert saved.bootstrap_charts["schema_version"] == 1
+    assert saved.bootstrap_charts["schema_version"] == 2
     expected = build_workbench_state(repo)["dashboard"]
     assert sum(row["count"] for row in expected["packet_sizes"]) == 2
-    for legacy in (analysis.features, analysis.features | {"_bootstrap_charts": {"schema_version": 0}}):
+    assert expected["heatmap_window"] == {"start_offset_seconds": 0.0, "span_seconds": 2.0}
+    # Version 1 blobs carry no sampled window; they are rebuilt from the saved flows.
+    version_one = {key: saved.bootstrap_charts[key] for key in ("packet_sizes", "inter_arrivals", "heatmap")}
+    for legacy in (
+        analysis.features,
+        analysis.features | {"_bootstrap_charts": {"schema_version": 0}},
+        analysis.features | {"_bootstrap_charts": version_one | {"schema_version": 1}},
+    ):
         with repo._get_conn() as conn:
             conn.execute(
                 "UPDATE analyses SET features_json=? WHERE id=?",
                 (encode_blob("features", legacy, gzip_bytes=True), analysis.id),
             )
         fresh = build_workbench_state(repo)["dashboard"]
-        for field in ("packet_sizes", "inter_arrivals", "heatmap"):
+        for field in ("packet_sizes", "inter_arrivals", "heatmap", "heatmap_window"):
             assert fresh[field] == expected[field]
+
+
+def _long_single_flow(packets=20_000, seconds=600.0, start=1_000.0):
+    """One flow of evenly spaced packets whose saved samples stop at MAX_FLOW_SAMPLES, as the parser keeps them."""
+    from app import config as C
+
+    times = [start + index * seconds / (packets - 1) for index in range(packets)]
+    sampled = times[: C.MAX_FLOW_SAMPLES]
+    return {
+        "src": "10.0.0.1",
+        "dst": "10.0.0.2",
+        "proto": "TCP",
+        "count": packets,
+        "first_ts": times[0],
+        "last_ts": times[-1],
+        "pkt_times": sampled,
+        "pkt_lens": [100] * len(sampled),
+    }
+
+
+def test_heatmap_window_covers_sampled_packets_not_the_whole_capture():
+    from app.contracts.bootstrap import packet_sample_charts
+
+    charts = packet_sample_charts([_long_single_flow()])
+    assert len(charts["heatmap"]) == 48
+    assert charts["heatmap_start"] == 1_000.0
+    # 5,000 of 20,000 packets over 600 s: the buckets cover about the first 150 s, not 600 s.
+    assert charts["heatmap_span_seconds"] == pytest.approx(4_999 * 600 / 19_999)
+
+
+def test_dashboard_sends_the_sampled_heatmap_window(tmp_path):
+    repo = CaseRepository(str(tmp_path / "window.db"))
+    repo.create_case(Case(id="window", title="Window"))
+    flow = _long_single_flow()
+    late = {"src": "10.0.0.3", "dst": "10.0.0.4", "first_ts": 990.0, "last_ts": 995.0}
+    repo.save_analysis(Analysis(id="long", case_id="window", features={"flows": [flow, late]}))
+    dashboard = build_workbench_state(repo)["dashboard"]
+    assert dashboard["capture_summary"]["duration_seconds"] == 610.0
+    # A flow with no samples starts the capture 10 s before the sampled window.
+    assert dashboard["heatmap_window"] == {"start_offset_seconds": 10.0, "span_seconds": 149.977}
+
+
+def test_heatmap_window_matches_capture_when_samples_reach_the_end(tmp_path):
+    repo = CaseRepository(str(tmp_path / "full.db"))
+    repo.create_case(Case(id="full", title="Full"))
+    flow = _long_single_flow(packets=4_000)
+    repo.save_analysis(Analysis(id="short", case_id="full", features={"flows": [flow]}))
+    dashboard = build_workbench_state(repo)["dashboard"]
+    assert dashboard["heatmap_window"] == {"start_offset_seconds": 0.0, "span_seconds": 600.0}
+    assert dashboard["capture_summary"]["duration_seconds"] == 600.0
+
+
+def test_heatmap_window_is_empty_without_samples(tmp_path):
+    repo = CaseRepository(str(tmp_path / "none.db"))
+    repo.create_case(Case(id="none", title="None"))
+    flow = {"src": "10.0.0.1", "dst": "10.0.0.2", "first_ts": 1.0, "last_ts": 9.0}
+    repo.save_analysis(Analysis(id="bare", case_id="none", features={"flows": [flow]}))
+    dashboard = build_workbench_state(repo)["dashboard"]
+    assert dashboard["heatmap"] == []
+    assert dashboard["heatmap_window"] is None
 
 
 def test_detector_alerts_use_active_persisted_reputation_findings(tmp_path):

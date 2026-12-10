@@ -1,20 +1,23 @@
 // @ts-check
 import { useId } from "react";
 import { useMediaQuery } from "../../lib/useMediaQuery.js";
-import { HEATMAP_COLUMNS, HEATMAP_NARROW_QUERY, heatmapRows, heatmapSpanSeconds } from "./heatmapRows.js";
+import { HEATMAP_COLUMNS, HEATMAP_NARROW_QUERY, heatmapCoverage, heatmapRows, heatmapWindow } from "./heatmapRows.js";
 
 /**
  * Consecutive time buckets wrapped into rows. Each row is labelled with the span of the capture it
- * covers, and each cell names its own span, so positions read correctly at every row width.
+ * covers, and each cell names its own span, so positions read correctly at every row width. The spans
+ * come from the sampled window the server sends (heatmap_window), not the capture duration: samples
+ * stop at a per-flow cap, so they can end before the capture does, and a line under the grid says so.
  */
 export function TrafficHeatmap({ data }) {
   const id = useId();
   const profileHeat = data?.heatmap || [];
   const narrow = useMediaQuery(HEATMAP_NARROW_QUERY);
   const columns = narrow ? HEATMAP_COLUMNS.narrow : HEATMAP_COLUMNS.wide;
-  const duration = data?.capture_summary?.duration_seconds;
-  const rows = heatmapRows(profileHeat, columns, duration);
-  const reading = heatmapSpanSeconds(duration) === null
+  const sampledWindow = data?.heatmap_window;
+  const rows = heatmapRows(profileHeat, columns, sampledWindow);
+  const coverage = heatmapCoverage(sampledWindow, profileHeat.length, data?.capture_summary?.duration_seconds);
+  const reading = heatmapWindow(sampledWindow) === null
     ? `Rows run left to right through ${profileHeat.length} equal time buckets of the sampled packets.`
     : "Rows run left to right from capture start, each labelled with the time span it covers.";
   const gridStyle = /** @type {import("react").CSSProperties} */ (/** @type {unknown} */ ({ "--heatmap-columns": columns }));
@@ -33,7 +36,7 @@ export function TrafficHeatmap({ data }) {
           data-layout={narrow ? "narrow" : "wide"}
           style={gridStyle}
           aria-labelledby={`${id}-heatmap-title`}
-          aria-describedby={`${id}-heatmap-description`}
+          aria-describedby={coverage ? `${id}-heatmap-description ${id}-heatmap-coverage` : `${id}-heatmap-description`}
         >
           {rows.map((row) => (
             <div className="heatmap-row" role="row" key={row.cells[0].index}>
@@ -45,6 +48,7 @@ export function TrafficHeatmap({ data }) {
           ))}
         </div>
       )}
+      {rows.length > 0 && coverage && <p className="heatmap-coverage" id={`${id}-heatmap-coverage`}>{coverage}</p>}
     </section>
   );
 }

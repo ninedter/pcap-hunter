@@ -2544,6 +2544,16 @@
             "title": "Heatmap",
             "type": "array"
           },
+          "heatmap_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UiHeatmapWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "home": {
             "$ref": "#/components/schemas/UiHome"
           },
@@ -2722,6 +2732,7 @@
           "packet_sizes",
           "inter_arrivals",
           "heatmap",
+          "heatmap_window",
           "sankey",
           "network",
           "attack_timeline",
@@ -3318,6 +3329,26 @@
           "longitude"
         ],
         "title": "UiGeoLocation",
+        "type": "object"
+      },
+      "UiHeatmapWindow": {
+        "additionalProperties": false,
+        "description": "The time the heatmap buckets cover: the sampled packets, which can stop before the capture ends.",
+        "properties": {
+          "span_seconds": {
+            "title": "Span Seconds",
+            "type": "number"
+          },
+          "start_offset_seconds": {
+            "title": "Start Offset Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "start_offset_seconds",
+          "span_seconds"
+        ],
+        "title": "UiHeatmapWindow",
         "type": "object"
       },
       "UiHistogramRow": {

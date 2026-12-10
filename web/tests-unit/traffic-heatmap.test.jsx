@@ -1,6 +1,7 @@
 import { act, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TrafficHeatmap } from "../src/features/visualizations/TrafficHeatmap.jsx";
+import { heatmapCoverage, heatmapRows } from "../src/features/visualizations/heatmapRows.js";
 
 const TITLE = "Traffic timeline heatmap · sampled packet activity";
 const NARROW_QUERY = "(max-width: 560px)";
@@ -9,8 +10,10 @@ const NARROW_QUERY = "(max-width: 560px)";
 // like both real captures in the release walk.
 const levels = Array.from({ length: 48 }, (_, index) => (index === 5 ? 5 : index % 3));
 
+/** A capture whose sampled packets reach its end: the server's window spans max(1 s, duration). */
 function dashboard(durationSeconds, heatmap = levels) {
-  return { heatmap, capture_summary: { duration_seconds: durationSeconds } };
+  const heatmapWindow = durationSeconds === null ? null : { start_offset_seconds: 0, span_seconds: Math.max(1, durationSeconds) };
+  return { heatmap, heatmap_window: heatmapWindow, capture_summary: { duration_seconds: durationSeconds } };
 }
 
 /** Stub the viewport: the 8-per-row breakpoint matches while `narrow` is true, and changes notify listeners. */
@@ -96,6 +99,49 @@ describe("traffic heatmap time labels", () => {
       "Rows run left to right from capture start, each labelled with the time span it covers. Brighter cells indicate more sampled packets in that interval.",
     );
     expect(heatmapTable().querySelector("button, a, [tabindex]")).toBeNull();
+  });
+
+  it("keeps today's labels and adds no coverage line when the sampled span equals the capture", () => {
+    stubViewport(false);
+    render(<TrafficHeatmap data={dashboard(94)} />);
+    expect(rowLabels()).toEqual(["0:00–0:24", "0:24–0:47", "0:47–1:11", "1:11–1:34"]);
+    expect(screen.queryByText(/^Covers /)).toBeNull();
+    expect(heatmapCoverage({ start_offset_seconds: 0, span_seconds: 94 }, 48, 94)).toBeNull();
+    // A window a few milliseconds short still reads 1:34 at the labels' precision.
+    expect(heatmapCoverage({ start_offset_seconds: 0, span_seconds: 93.996 }, 48, 94)).toBeNull();
+  });
+
+  it("labels the buckets from the sampled window when samples stop before the capture ends", () => {
+    // Reviewer repro: one flow of 20,000 packets evenly over 600 s keeps 5,000 samples, so the 48 buckets
+    // cover about the first 150 s, not 0:00–10:00.
+    stubViewport(false);
+    const data = { ...dashboard(600), heatmap_window: { start_offset_seconds: 0, span_seconds: 149.977 } };
+    render(<TrafficHeatmap data={data} />);
+    expect(rowLabels()).toEqual(["0:00–0:37", "0:37–1:15", "1:15–1:52", "1:52–2:30"]);
+    expect(within(heatmapTable()).getAllByRole("cell").at(-1)).toHaveAttribute("title", "2:27–2:30 · activity 2 of 5");
+    expect(screen.getByText("Covers the first 2:30 of 10:00 (sampled packets).")).toBeVisible();
+    expect(heatmapTable()).toHaveAccessibleDescription(
+      "Rows run left to right from capture start, each labelled with the time span it covers. Brighter cells indicate more sampled packets in that interval. Covers the first 2:30 of 10:00 (sampled packets).",
+    );
+  });
+
+  it("offsets the labels when the sampled window starts after capture start", () => {
+    const rows = heatmapRows(levels, 12, { start_offset_seconds: 10, span_seconds: 149.977 });
+    expect(rows.map((row) => row.label)).toEqual(["0:10–0:47", "0:47–1:25", "1:25–2:02", "2:02–2:40"]);
+    expect(heatmapCoverage({ start_offset_seconds: 10, span_seconds: 149.977 }, 48, 610)).toBe(
+      "Covers 0:10–2:40 of 10:10 (sampled packets).",
+    );
+  });
+
+  it("uses neutral bucket labels for older data without a sampled window, even when the duration is known", () => {
+    stubViewport(false);
+    render(<TrafficHeatmap data={{ heatmap: levels, capture_summary: { duration_seconds: 600 } }} />);
+    expect(rowLabels()).toEqual(["Buckets 1–12", "Buckets 13–24", "Buckets 25–36", "Buckets 37–48"]);
+    expect(within(heatmapTable()).getByRole("cell", { name: "Bucket 6 of 48 · activity 5 of 5" })).toBeInTheDocument();
+    expect(screen.queryByText(/^Covers /)).toBeNull();
+    expect(heatmapTable()).toHaveAccessibleDescription(
+      "Rows run left to right through 48 equal time buckets of the sampled packets. Brighter cells indicate more sampled packets in that interval.",
+    );
   });
 
   it("falls back to bucket ranges when the capture duration is unknown", () => {

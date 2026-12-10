@@ -115,6 +115,48 @@ test.describe("workbench smokes", () => {
     await expectNoSeriousAxeViolations(page, "investigate");
   });
 
+  test("the replay path is readable at 390 px and its endpoint dots stay off their labels", async ({ page }) => {
+    const failures = [];
+    try {
+      for (const [width, viewport] of [["desktop 1440", DESKTOP], ["phone 390", PHONE]]) {
+        await page.setViewportSize(viewport);
+        await page.goto(`/investigate/traffic?analysis_id=${encodeURIComponent(uploadedAnalysisId)}`);
+        await expect(page.getByRole("heading", { name: "Communication replay", exact: true })).toBeVisible();
+        const drawing = page.locator(".traffic-replay__flow svg");
+        await expect(drawing.locator(".traffic-replay__endpoint-label")).toHaveCount(2);
+        // Desktop keeps the 1000-unit drawing; a phone card is drawn one unit per pixel.
+        const viewBox = await drawing.getAttribute("viewBox");
+        if (viewport === DESKTOP ? viewBox !== "0 0 1000 250" : !/^0 0 \d+ 240$/.test(viewBox)) failures.push(`${width}: viewBox ${viewBox}`);
+        const { texts, overlaps, dots } = await drawing.evaluate((svg) => {
+          const card = svg.closest(".traffic-replay__flow").getBoundingClientRect();
+          const texts = [...svg.querySelectorAll("text")].map((text) => {
+            const box = text.getBoundingClientRect();
+            // The CSS font size times the drawing's unit-to-pixel scale.
+            const fontPx = parseFloat(getComputedStyle(text).fontSize) * text.getScreenCTM().a;
+            return { text: text.textContent, height: box.height, fontPx, inside: box.left >= card.left - 0.5 && box.right <= card.right + 0.5 };
+          });
+          const labels = [...svg.querySelectorAll(".traffic-replay__endpoint-label")].map((label) => label.getBoundingClientRect());
+          const circles = [...svg.querySelectorAll(".traffic-replay__endpoint")].map((circle) => circle.getBoundingClientRect());
+          const overlaps = circles.flatMap((dot, d) => labels.flatMap((label, l) => {
+            const x = Math.min(dot.right, label.right) - Math.max(dot.left, label.left);
+            const y = Math.min(dot.bottom, label.bottom) - Math.max(dot.top, label.top);
+            return x > 0 && y > 0 ? [`dot ${d} overlaps label ${l} by ${x.toFixed(1)}×${y.toFixed(1)} px`] : [];
+          }));
+          return { texts, overlaps, dots: circles.length };
+        });
+        if (dots !== 2) failures.push(`${width}: ${dots} endpoint dots`);
+        failures.push(...overlaps.map((overlap) => `${width}: ${overlap}`));
+        for (const { text, height, fontPx, inside } of texts) {
+          if (height < 11 || fontPx < 11) failures.push(`${width}: "${text}" renders ${height.toFixed(1)} px tall at ${fontPx.toFixed(1)} px`);
+          if (!inside) failures.push(`${width}: "${text}" leaves the card`);
+        }
+      }
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+    expect(failures, failures.join("\n")).toEqual([]);
+  });
+
   test("the process connections map reorders levels and filters matching socket pairs", async ({ page }) => {
     const client = "map-client.pcapng";
     const server = "map-server.pcapng";

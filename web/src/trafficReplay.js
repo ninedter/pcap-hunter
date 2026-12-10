@@ -126,6 +126,66 @@ export function getReplayMarkerIndexes(eventCount, cursor = 0, cap = 240) {
   return [...indexes].sort((a, b) => a - b);
 }
 
+const REPLAY_LANES = ["internal", "external", "special"];
+// The desktop drawing is 1000 units wide. Below this width its 14-unit lane text would render under 11 px.
+export const REPLAY_PATH_COMPACT_BELOW = 800;
+
+/**
+ * Geometry for the selected-communication drawing.
+ * Desktop: a fixed 1000×250 drawing with horizontal lanes; each address label sits above its dot.
+ * Compact (a measured card narrower than REPLAY_PATH_COMPACT_BELOW): one user unit per CSS pixel, so the
+ * 14–15 px text renders at that size. Lanes become columns; the source label sits above its dot and the
+ * destination label below its dot, each on its own row. `labelLengths` holds each address label's
+ * measured text length: a label is centred on its dot but kept inside the card, and a label longer than
+ * the card is fitted to it (`fit`). Unmeasured labels are anchored to their column's side of the card.
+ */
+export function getReplayPathLayout(sourceLane, destinationLane, width = 0, labelLengths = {}) {
+  const sourceIndex = Math.max(REPLAY_LANES.indexOf(sourceLane), 0);
+  const destinationIndex = Math.max(REPLAY_LANES.indexOf(destinationLane), 0);
+  const radius = 15;
+  if (!(width > 0 && width < REPLAY_PATH_COMPACT_BELOW)) {
+    const laneY = (index) => 40 + index * 82;
+    const ys = laneY(sourceIndex);
+    const yd = laneY(destinationIndex);
+    // Baseline 25 units above the lane clears the r=15 dot and its stroke with room for descenders.
+    const endpoint = (x, y) => ({ x, y, label: { x, y: y - 25, anchor: "middle" } });
+    return {
+      compact: false, width: 1000, height: 250, viewBox: "0 0 1000 250", radius,
+      lanes: REPLAY_LANES.map((lane, index) => ({ lane, x: 35, y: laneY(index) + 5, anchor: "start", line: { x1: 155, y1: laneY(index), x2: 960, y2: laneY(index) } })),
+      source: endpoint(220, ys), destination: endpoint(820, yd),
+      connector: `M220 ${ys} C 450 ${ys}, 590 ${yd}, 820 ${yd}`,
+      motion: `M0 0 C 230 0, 370 ${yd - ys}, 600 ${yd - ys}`,
+      protocol: { x: 520, y: 232 },
+      labelWidth: null,
+    };
+  }
+  const w = Math.round(width);
+  const height = 240;
+  const pad = 4;
+  const labelWidth = w - 2 * pad;
+  const columnX = (index) => Math.round((w * (2 * index + 1)) / 6);
+  const labelAt = (index, y, length) => {
+    if (!(length > 0)) return [{ x: pad, y, anchor: "start" }, { x: w / 2, y, anchor: "middle" }, { x: w - pad, y, anchor: "end" }][index];
+    if (length > labelWidth) return { x: w / 2, y, anchor: "middle", fit: labelWidth };
+    return { x: Math.min(Math.max(columnX(index), pad + length / 2), w - pad - length / 2), y, anchor: "middle" };
+  };
+  const ys = 84;
+  const yd = 146;
+  const xs = columnX(sourceIndex);
+  const xd = columnX(destinationIndex);
+  const bend = (yd - ys) / 2;
+  return {
+    compact: true, width: w, height, viewBox: `0 0 ${w} ${height}`, radius,
+    lanes: REPLAY_LANES.map((lane, index) => ({ lane, x: columnX(index), y: 16, anchor: "middle", line: { x1: columnX(index), y1: 60, x2: columnX(index), y2: 166 } })),
+    source: { x: xs, y: ys, label: labelAt(sourceIndex, 50, labelLengths.source) },
+    destination: { x: xd, y: yd, label: labelAt(destinationIndex, 184, labelLengths.destination) },
+    connector: `M${xs} ${ys} C ${xs} ${ys + bend}, ${xd} ${yd - bend}, ${xd} ${yd}`,
+    motion: `M0 0 C 0 ${bend}, ${xd - xs} ${yd - ys - bend}, ${xd - xs} ${yd - ys}`,
+    protocol: { x: w / 2, y: 222 },
+    labelWidth,
+  };
+}
+
 
 export function summarizeTrafficReplayEvents(replayOrEvents = [], filters = {}) {
   const rawEvents = Array.isArray(replayOrEvents) ? replayOrEvents : replayOrEvents?.events;

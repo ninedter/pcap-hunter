@@ -355,6 +355,57 @@ def _latest_case_and_analysis(summaries: CaseSummaries) -> tuple[Case | None, An
     return latest_case, latest_analysis
 
 
+def ui_time(value: datetime | str | None) -> str | None:
+    """A stored time for the workbench UI: naive text gains its UTC instant, anything else is kept.
+
+    Case, note and job times are written with naive ``datetime.now()``: wall-clock time in the
+    server's zone, which is UTC in the Docker image. Sent without an offset, a browser in another
+    zone reads that text as its own local time, so a naive value is read here in the server's
+    zone and sent as UTC with ``+00:00``. A value that already carries an offset (new
+    ``analyzed_at`` values) is returned exactly as stored, and one this function cannot convert
+    (text it cannot parse, or a year the conversion cannot represent) is returned unchanged
+    instead of raising. A stored case or note time the database reader cannot parse at all fails
+    before it reaches this function and is outside that guarantee. Limit: a host install in a
+    zone with daylight saving time stores the repeated autumn hour twice as the same naive text;
+    that hour is read as its first occurrence and the second cannot be recovered. The Docker
+    image runs in UTC, so its naive values are unambiguous.
+    """
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else value.isoformat()
+    try:
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if moment.tzinfo is not None:
+            return text
+        return moment.astimezone().astimezone(UTC).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return text
+
+
+_UI_CASE_TIMES = ("created_at", "updated_at", "closed_at")
+_UI_NOTE_TIMES = ("created_at", "updated_at")
+_UI_ANALYSIS_TIMES = ("analyzed_at", "report_updated_at")
+
+
+def _with_ui_times(row: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return row | {key: ui_time(row[key]) for key in keys if key in row}
+
+
+def ui_case_times(payload: dict[str, Any]) -> dict[str, Any]:
+    """A ``Case.to_dict()``-shaped payload with its case, note and analysis times as ``ui_time`` gives them.
+
+    For the workbench's case detail route; the Integrations API keeps the stored text.
+    """
+    return _with_ui_times(payload, _UI_CASE_TIMES) | {
+        "notes": [_with_ui_times(note, _UI_NOTE_TIMES) for note in payload.get("notes") or []],
+        "analyses": [_with_ui_times(analysis, _UI_ANALYSIS_TIMES) for analysis in payload.get("analyses") or []],
+    }
+
+
+def _serialize_note(note) -> dict[str, Any]:
+    return _with_ui_times(note.to_dict(), _UI_NOTE_TIMES)
+
+
 def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for case, analyses in summaries:
@@ -366,8 +417,8 @@ def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[
                 "status": case.status.value,
                 "severity": case.severity.value,
                 "tags": case.tags,
-                "created_at": case.created_at.isoformat(),
-                "updated_at": case.updated_at.isoformat(),
+                "created_at": ui_time(case.created_at),
+                "updated_at": ui_time(case.updated_at),
                 "analysis_count": len(analyses),
                 "ioc_count": sum(analysis.ioc_count for analysis in analyses),
                 "note_count": len(case.notes),
@@ -378,11 +429,11 @@ def _serialize_cases(summaries: CaseSummaries, upload_names: dict) -> list[dict[
                         "packet_count": analysis.packet_count,
                         "flow_count": analysis.flow_count,
                         "ioc_count": analysis.ioc_count,
-                        "analyzed_at": analysis.analyzed_at.isoformat(),
+                        "analyzed_at": ui_time(analysis.analyzed_at),
                     }
                     for analysis in analyses
                 ],
-                "notes": [note.to_dict() for note in case.notes],
+                "notes": [_serialize_note(note) for note in case.notes],
             }
         )
     return rows
@@ -629,7 +680,7 @@ def _serialize_jobs(
                 "total_stages": job.progress_total,
                 "stage_progress": phase_percent,
                 "stage_message": job.progress_message,
-                "submitted_at": job.submitted_at.isoformat(),
+                "submitted_at": ui_time(job.submitted_at),
                 "started_at": job.started_at.isoformat() if job.started_at else None,
                 "finished_at": job.finished_at.isoformat() if job.finished_at else None,
                 "error": job.error_detail,

@@ -11,7 +11,7 @@ import pytest
 import app.database.repository as repository_mod
 from app.database.models import IOC, Analysis, Case, IOCType, Severity
 from app.database.repository import CaseRepository
-from app.web.state import _map_flows, _traffic_rows, build_workbench_state
+from app.web.state import _map_flows, _traffic_rows, build_workbench_state, ui_time
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +85,10 @@ def _seed(repo: CaseRepository) -> None:
 
 
 def _legacy_cases(repo: CaseRepository) -> list[dict]:
-    """The pre-change ``_serialize_cases``: one full ``get_case`` per listed case."""
+    """The pre-change ``_serialize_cases``: one full ``get_case`` per listed case.
+
+    Times use the workbench's UTC-with-offset form (``ui_time``); ``tests/test_case_time_zone.py`` covers it.
+    """
     rows = []
     for summary in repo.list_cases(limit=100):
         case = repo.get_case(summary.id)
@@ -97,8 +100,8 @@ def _legacy_cases(repo: CaseRepository) -> list[dict]:
                 "status": case.status.value,
                 "severity": case.severity.value,
                 "tags": case.tags,
-                "created_at": case.created_at.isoformat(),
-                "updated_at": case.updated_at.isoformat(),
+                "created_at": ui_time(case.created_at),
+                "updated_at": ui_time(case.updated_at),
                 "analysis_count": len(case.analyses),
                 "ioc_count": case.ioc_count,
                 "note_count": len(case.notes),
@@ -109,11 +112,14 @@ def _legacy_cases(repo: CaseRepository) -> list[dict]:
                         "packet_count": analysis.packet_count,
                         "flow_count": len((analysis.features or {}).get("flows") or []),
                         "ioc_count": len(analysis.iocs),
-                        "analyzed_at": analysis.analyzed_at.isoformat(),
+                        "analyzed_at": ui_time(analysis.analyzed_at),
                     }
                     for analysis in case.analyses
                 ],
-                "notes": [note.to_dict() for note in case.notes],
+                "notes": [
+                    note.to_dict() | {"created_at": ui_time(note.created_at), "updated_at": ui_time(note.updated_at)}
+                    for note in case.notes
+                ],
             }
         )
     return rows

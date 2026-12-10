@@ -1,0 +1,33 @@
+{
+  "id": "case-tz",
+  "title": "Sample case",
+  "description": "",
+  "status": "open",
+  "severity": "medium",
+  "tags": [
+    "dns"
+  ],
+  "created_at": "2026-12-10T19:21:52.123456+00:00",
+  "updated_at": "2026-12-10T19:21:52.123456+00:00",
+  "analysis_count": 1,
+  "ioc_count": 0,
+  "note_count": 1,
+  "analyses": [
+    {
+      "id": "analysis-tz",
+      "name": "sample.pcap",
+      "packet_count": 0,
+      "flow_count": 0,
+      "ioc_count": 0,
+      "analyzed_at": "2026-12-10T19:21:54.456789+00:00"
+    }
+  ],
+  "notes": [
+    {
+      "id": 1,
+      "content": "Beacon interval confirmed in Zeek conn.log.",
+      "created_at": "2026-12-10T19:22:30+00:00",
+      "updated_at": null
+    }
+  ]
+}

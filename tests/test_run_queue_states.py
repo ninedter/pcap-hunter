@@ -55,7 +55,7 @@ _PIPELINE_PHASES = [
     "HTTP carving (tshark)",
 ]
 _TIMES = {
-    "submitted_at": "2026-12-10T09:00:00",
+    "submitted_at": "2026-12-10T09:00:00+00:00",
     "started_at": "2026-12-10T09:00:01",
     "finished_at": "2026-12-10T09:05:00",
 }
@@ -147,6 +147,12 @@ class _Table:
                 assert response.status_code == 200
                 UiJobsResponse.model_validate(response.json())
                 rows[zone] = next(row for row in response.json()["jobs"] if row["id"] == job_id)
+                # The one field that follows the server's zone: the stored naive submission time, read in
+                # that zone and sent in UTC with its offset (``ui_time``), so a browser shows its own local time.
+                with self.repo._get_conn() as conn:
+                    stored = conn.execute("SELECT submitted_at FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+                assert rows[zone]["submitted_at"] == web_state.ui_time(stored)
+                assert datetime.fromisoformat(rows[zone]["submitted_at"]).utcoffset() is not None
         finally:
             self.set_zone(self.writer_zone)
         return rows
@@ -154,6 +160,8 @@ class _Table:
     def record(self, state: str, job_id: str) -> dict:
         rows = self.read(job_id)
         row = rows[ZONES[0]]
+        # Everything else must read the same wherever the reader is (``read`` checks ``submitted_at``).
+        rows = {zone: reading | {"submitted_at": row["submitted_at"]} for zone, reading in rows.items()}
         # Kept for the end of the test: the worker catches an exception raised inside one of its stages.
         self.mismatches += [
             f"{state}: read under {zone} gave stages={rows[zone]['stages']} skip_reasons={rows[zone]['skip_reasons']}, "

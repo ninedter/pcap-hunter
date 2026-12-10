@@ -135,7 +135,11 @@ describe("traffic heatmap time labels", () => {
 
   it("uses neutral bucket labels for older data without a sampled window, even when the duration is known", () => {
     stubViewport(false);
-    render(<TrafficHeatmap data={{ heatmap: levels, capture_summary: { duration_seconds: 600 } }} />);
+    // The server sends a null window for version 1 charts it cannot rebuild (app/contracts/bootstrap.py).
+    const { unmount } = render(<TrafficHeatmap data={{ heatmap: levels, capture_summary: { duration_seconds: 600 } }} />);
+    expect(rowLabels()).toEqual(["Buckets 1–12", "Buckets 13–24", "Buckets 25–36", "Buckets 37–48"]);
+    unmount();
+    render(<TrafficHeatmap data={{ heatmap: levels, heatmap_window: null, capture_summary: { duration_seconds: 600 } }} />);
     expect(rowLabels()).toEqual(["Buckets 1–12", "Buckets 13–24", "Buckets 25–36", "Buckets 37–48"]);
     expect(within(heatmapTable()).getByRole("cell", { name: "Bucket 6 of 48 · activity 5 of 5" })).toBeInTheDocument();
     expect(screen.queryByText(/^Covers /)).toBeNull();

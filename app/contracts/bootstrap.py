@@ -76,14 +76,27 @@ def _optional_number(value: object) -> bool:
     return value is None or (type(value) in (int, float) and math.isfinite(value))
 
 
+def _has_chart_lists(payload: dict[str, Any]) -> bool:
+    return all(isinstance(payload.get(key), list) for key in ("packet_sizes", "inter_arrivals", "heatmap"))
+
+
 def read_packet_sample_charts(payload: object, flows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Use current aggregates or rebuild them from historical flow data."""
+    """Use current aggregates or rebuild them from historical flow data.
+
+    A version 1 aggregate has no sampled window. It is rebuilt when the flows still hold packet
+    timestamps; otherwise its charts are kept as saved, with no window, so the heatmap keeps its
+    buckets and is labelled by bucket number instead of time.
+    """
+    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int:
+        return packet_sample_charts(flows)
+    version = payload["schema_version"]
     if (
-        isinstance(payload, dict)
-        and type(payload.get("schema_version")) is int
-        and payload["schema_version"] == BOOTSTRAP_CHART_VERSION
-        and all(isinstance(payload.get(key), list) for key in ("packet_sizes", "inter_arrivals", "heatmap"))
+        version == BOOTSTRAP_CHART_VERSION
+        and _has_chart_lists(payload)
         and all(key in payload and _optional_number(payload[key]) for key in ("heatmap_start", "heatmap_span_seconds"))
     ):
         return payload
+    has_samples = any(sample_sequence(flow.get("pkt_times")) for flow in flows if isinstance(flow, dict))
+    if version == 1 and _has_chart_lists(payload) and not has_samples:
+        return payload | {"heatmap_start": None, "heatmap_span_seconds": None}
     return packet_sample_charts(flows)

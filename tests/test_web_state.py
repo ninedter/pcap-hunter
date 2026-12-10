@@ -1067,6 +1067,53 @@ def test_heatmap_window_matches_capture_when_samples_reach_the_end(tmp_path):
     assert dashboard["capture_summary"]["duration_seconds"] == 600.0
 
 
+_VERSION_ONE_CHARTS = {
+    "schema_version": 1,
+    "packet_sizes": [{"bucket": "60", "count": 1}],
+    "inter_arrivals": [],
+    "heatmap": [5] + [0] * 47,
+}
+
+
+def test_version_one_charts_are_kept_when_their_samples_are_gone():
+    from app.contracts.bootstrap import read_packet_sample_charts
+
+    for flows in ([], [{"src": "10.0.0.1", "dst": "10.0.0.2", "first_ts": 1_000.0, "last_ts": 1_600.0}]):
+        charts = read_packet_sample_charts(dict(_VERSION_ONE_CHARTS), flows)
+        for field in ("packet_sizes", "inter_arrivals", "heatmap"):
+            assert charts[field] == _VERSION_ONE_CHARTS[field]
+        # Nothing says which time the buckets cover, so the heatmap gets neutral bucket labels.
+        assert charts["heatmap_start"] is None
+        assert charts["heatmap_span_seconds"] is None
+
+
+def test_version_one_charts_are_rebuilt_with_the_window_when_samples_exist():
+    from app.contracts.bootstrap import BOOTSTRAP_CHART_VERSION, read_packet_sample_charts
+
+    charts = read_packet_sample_charts(dict(_VERSION_ONE_CHARTS), [_long_single_flow()])
+    assert charts["schema_version"] == BOOTSTRAP_CHART_VERSION
+    assert charts["heatmap_start"] == 1_000.0
+    assert charts["heatmap_span_seconds"] == pytest.approx(4_999 * 600 / 19_999)
+    assert sum(row["count"] for row in charts["packet_sizes"]) == 5_000
+
+
+def test_saved_version_one_heatmap_without_samples_reaches_the_dashboard_unlabelled(tmp_path):
+    from app.contracts.blobs import encode_blob
+
+    repo = CaseRepository(str(tmp_path / "legacy.db"))
+    repo.create_case(Case(id="legacy", title="Legacy"))
+    bounds = {"src": "10.0.0.1", "dst": "10.0.0.2", "first_ts": 1_000.0, "last_ts": 1_600.0}
+    repo.save_analysis(Analysis(id="old", case_id="legacy", features={"flows": [bounds]}))
+    legacy = encode_blob("features", {"flows": [bounds], "_bootstrap_charts": _VERSION_ONE_CHARTS}, gzip_bytes=True)
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE analyses SET features_json=? WHERE id=?", (legacy, "old"))
+    dashboard = build_workbench_state(repo)["dashboard"]
+    assert dashboard["heatmap"] == _VERSION_ONE_CHARTS["heatmap"]
+    assert dashboard["packet_sizes"] == _VERSION_ONE_CHARTS["packet_sizes"]
+    assert dashboard["capture_summary"]["duration_seconds"] == 600.0
+    assert dashboard["heatmap_window"] is None
+
+
 def test_heatmap_window_is_empty_without_samples(tmp_path):
     repo = CaseRepository(str(tmp_path / "none.db"))
     repo.create_case(Case(id="none", title="None"))

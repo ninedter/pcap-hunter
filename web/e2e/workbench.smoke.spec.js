@@ -574,6 +574,53 @@ test.describe("workbench smokes", () => {
     }
   });
 
+  test("Data & retention fits a phone and keeps its card icon whole", async ({ page }) => {
+    try {
+      for (const viewport of [PHONE, DESKTOP]) {
+        const width = `${viewport.width} px`;
+        await page.setViewportSize(viewport);
+        await page.goto("/settings/data-retention");
+        await expectSubPage(page, "Settings", "Data & retention");
+        const main = page.getByRole("main");
+        await expect(main.getByRole("heading", { name: "Integrations API hourly cleanup (when Integrations API is running)" })).toBeVisible();
+
+        // The info card's 25 px icon is not squeezed by the text beside it.
+        const icon = await main.locator(".retention-card > svg").boundingBox();
+        expect(icon?.width, `${width}: icon width`).toBeCloseTo(25, 0);
+        expect(icon?.height, `${width}: icon height`).toBeCloseTo(25, 0);
+
+        // The page never scrolls sideways, and every window's value stays inside its card.
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), `${width}: sideways scroll`).toBe(0);
+        const rows = await main.locator(".retention-windows > div").evaluateAll((elements) => elements.map((row) => {
+          const card = row.closest(".settings-card").getBoundingClientRect();
+          const description = row.firstElementChild.getBoundingClientRect();
+          const label = row.querySelector(":scope > span");
+          const box = label.getBoundingClientRect();
+          return {
+            text: label.textContent,
+            insideCard: box.left >= card.left && box.right <= card.right,
+            besideDescription: box.left >= description.right && box.top === description.top,
+            belowDescription: box.top >= description.bottom,
+            oneLine: box.height < parseFloat(getComputedStyle(label).fontSize) * 2,
+          };
+        }));
+        expect(rows, `${width}: retention windows`).toHaveLength(6);
+        for (const row of rows) {
+          expect(row.insideCard, `${width}: "${row.text}" inside its card`).toBe(true);
+          if (viewport === PHONE) {
+            expect(row.belowDescription, `${width}: "${row.text}" below its description`).toBe(true);
+          } else {
+            // Desktop keeps each value on one line, level with its description.
+            expect(row.besideDescription, `${width}: "${row.text}" beside its description`).toBe(true);
+            expect(row.oneLine, `${width}: "${row.text}" on one line`).toBe(true);
+          }
+        }
+      }
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
   test("additional traffic views open their pages and move focus there", async ({ page }) => {
     const failures = [];
     for (const tool of trafficViewTools) {

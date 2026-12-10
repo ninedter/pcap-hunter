@@ -326,9 +326,10 @@ class UiJob(UiModel):
     stages: list[str] | None = Field(
         default=None,
         description=(
-            "Stage keys the finished run recorded, the same list as the dashboard's `stages`. "
+            "Stage keys the run recorded, the same list as the dashboard's `stages`. "
             "A `<key>_skipped` entry means the stage was reached but did not run. "
-            "Null while the job is active or stopped, or when nothing readable records them."
+            "A running, failed or cancelled job has the stages recorded so far once its analysis is saved, "
+            "before the AI report stage. Null until then, while queued, or when nothing readable records them."
         ),
     )
     skip_reasons: dict[str, UiStageSkipReason] = Field(

@@ -65,6 +65,51 @@ describe("run queue stage checklist", () => {
     }
   });
 
+  it("uses what a running or failed job's saved analysis records, as the jobs endpoint sends it", async () => {
+    // /api/ui/jobs for the review's case: YARA and the AI report on, nothing carved, Offline OSINT. The worker
+    // saved the analysis and moved on to the AI report stage; the same job is then marked failed.
+    const live = {
+      id: "job-live",
+      case_id: "case-ui",
+      name: "capture.pcap",
+      status: "running",
+      stage: "LLM report",
+      progress: 80,
+      completed_stages: 8,
+      total_stages: 10,
+      stage_progress: 5,
+      stage_message: "Generating the saved threat narrative",
+      submitted_at: "2026-12-10T22:02:20.514102",
+      started_at: "2026-12-10T22:02:20.514964",
+      finished_at: null,
+      error: null,
+      stages: ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve", "yara_scan_skipped"],
+      skip_reasons: { osint: "offline", yara_scan: "nothing_to_scan" },
+    };
+    const failed = { ...live, id: "job-failed", name: "failed.pcap", status: "failed", finished_at: "2026-12-10T22:02:21.595778", error: "The AI report stage stopped" };
+    // A deadline stopped this run after it was saved: its record says YARA was skipped, with no proven reason.
+    const deadline = { ...failed, id: "job-deadline", name: "deadline.pcap", error: "Analysis failed", skip_reasons: { osint: "deadline" } };
+    await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [live, failed, deadline] }));
+
+    for (const [name, yaraName] of [
+      ["capture.pcap", "YARA scanning, skipped: nothing to scan"],
+      ["failed.pcap", "YARA scanning, skipped: nothing to scan"],
+      ["deadline.pcap", "YARA scanning, skipped"],
+    ]) {
+      const list = screen.getByRole("list", { name: `Pipeline stages for ${name}` });
+      const yara = within(list).getByRole("listitem", { name: yaraName });
+      expect(yara).toHaveClass("skipped");
+      expect(yara).not.toHaveClass("done");
+      expect(yara).toHaveTextContent(/^YARA scanningSkipped/);
+      expect(within(list).getByRole("listitem", { name: /^OSINT enrichment, skipped: / })).not.toHaveClass("done");
+      expect(within(list).getByRole("listitem", { name: "HTTP carving, done" })).toHaveClass("done");
+    }
+    const running = screen.getByRole("list", { name: "Pipeline stages for capture.pcap" });
+    expect(within(running).getByRole("listitem", { name: "LLM report, in progress" })).toHaveClass("active");
+    const stopped = screen.getByRole("list", { name: "Pipeline stages for failed.pcap" });
+    expect(within(stopped).getByRole("listitem", { name: "LLM report, not started" })).not.toHaveClass("done");
+  });
+
   it("does not tick any stage of a finished job whose result recorded none", async () => {
     await renderScreen(AnalyzeScreen, { subPage: "run-queue" }, buildBootstrap({ jobs: [doneJob({ stages: null, skip_reasons: {} })] }));
 

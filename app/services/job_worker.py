@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -78,6 +79,48 @@ _LLM_OUTCOME_WARNINGS = frozenset(
         WARNING_LLM_ENV_KEY_WITHHELD,
     }
 )
+
+
+def legacy_report_retry_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Judge a report-only retry receipt written before retries kept their own LLM outcome.
+
+    Such a receipt (no ``analysis_stages_run``) copied the analysis's stage list
+    and warnings, so its ``llm`` stage and LLM warnings can be the saved report's.
+    Only the retry sets the receipt's narrative, so a narrative proves that the
+    retry generated the report. Otherwise the retry's own warnings are the
+    receipt's beyond the analysis's. An attempt that reached the provider, was
+    not blocked, hit no deadline and left no LLM warning of its own failed: its
+    ``llm_failed`` matched one the analysis already had. Without the analysis's
+    warnings the retry claims no LLM outcome, and the deadline is left out
+    because it may be the analysis's.
+
+    Args:
+        record: A ``CaseRepository.job_stage_records`` entry with ``report_attempt``.
+
+    Returns:
+        The entry in the current receipt's terms: the analysis's coverage plus
+        ``llm`` only when this retry generated the report, and only this
+        retry's LLM warnings.
+    """
+    attempt = record["report_attempt"]
+    coverage = [stage for stage in record["stages"] if stage not in _LLM_STAGE_KEYS]
+    kept = [item for item in record["warnings"] if item not in _LLM_OUTCOME_WARNINGS]
+    entry = {"egress_policy": record["egress_policy"]}
+    if attempt["narrative"]:
+        return entry | {"stages": [*coverage, "llm"], "warnings": kept}
+    if attempt["analysis_warnings"] is None:
+        return entry | {"stages": coverage, "warnings": [item for item in kept if item != WARNING_JOB_DEADLINE]}
+    inherited = Counter(attempt["analysis_warnings"])
+    own: list[str] = []
+    for item in record["warnings"]:
+        if inherited[item] > 0:
+            inherited[item] -= 1
+        elif item in _LLM_OUTCOME_WARNINGS:
+            own.append(item)
+    if not own and attempt["attempted"] and not attempt["blocked"] and WARNING_JOB_DEADLINE not in record["warnings"]:
+        own.append(WARNING_LLM_FAILED)
+    return entry | {"stages": coverage, "warnings": [*kept, *own]}
+
 
 # A timed-out libc PTR lookup cannot be cancelled. Keep one bounded pool for
 # this worker process and retain its slot until the resolver really exits.

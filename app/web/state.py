@@ -426,10 +426,10 @@ _STAGE_WARNINGS = {
 def _stage_skip_reasons(record: dict[str, Any] | None, options: dict[str, Any]) -> dict[str, str]:
     """Why each stage did not run, or will not run, where the run settings or the run's record prove it.
 
-    ``record`` is one entry of ``CaseRepository.job_stage_records``, or None when
-    the job has not finished or its record is unreadable: then only the run
-    settings count. A stage the run recorded never gets a reason; a stage with
-    no proven cause is left out.
+    ``record`` is one entry of ``CaseRepository.job_stage_records`` or
+    ``CaseRepository.run_stage_records``, or None when the run has recorded
+    nothing readable yet: then only the run settings count. A stage the run
+    recorded never gets a reason; a stage with no proven cause is left out.
     """
     record = record or {"stages": [], "warnings": [], "egress_policy": None}
     recorded = {stage.strip().lower() for stage in record["stages"]}
@@ -468,42 +468,54 @@ def _stage_skip_reasons(record: dict[str, Any] | None, options: dict[str, Any]) 
     return {stage: reason for stage, reason in reasons.items() if stage not in recorded}
 
 
-_JOB_STAGE_CACHE: OrderedDict[tuple[str, str], tuple[list[str] | None, dict[str, str]]] = OrderedDict()
+_JOB_STAGE_CACHE: OrderedDict[tuple[str, str, str], tuple[list[str] | None, dict[str, str]]] = OrderedDict()
 _JOB_STAGE_CACHE_SIZE = 512
 _JOB_STAGE_CACHE_LOCK = Lock()
+_TERMINAL_JOB_STATUSES = frozenset({"done", "failed", "cancelled"})
 
 
 def _job_stage_outcomes(repo: CaseRepository, jobs: list, options: dict[str, dict]) -> dict[str, tuple]:
     """``(stages, skip_reasons)`` for each job.
 
-    A finished job's outcome is read once: its result never changes, so the
-    cache spares the job poll from reading every finished result again. An
-    active or stopped job has no recorded stages yet; only skips its run
-    settings prove are given.
+    A finished job's stages come from its result. A running, failed or
+    cancelled job has the stages its run recorded so far once the worker has
+    saved the analysis, which it does before the AI report stage; until then,
+    and for a queued job, it has none and only skips its run settings prove
+    are given. A terminal job's outcome never changes, so it is read once: the
+    cache spares the job poll from reading every terminal record again.
     """
     db_path = str(repo._db_path)
     outcomes: dict[str, tuple] = {}
-    missing: list[str] = []
+    finished: list[str] = []
+    runs: dict[str, str] = {}  # job id -> case id
     with _JOB_STAGE_CACHE_LOCK:
         for job in jobs:
-            if job.status.value != "done":
-                outcomes[job.id] = (None, _stage_skip_reasons(None, options[job.id]))
-                continue
-            cached = _JOB_STAGE_CACHE.get((db_path, job.id))
-            if cached is None:
-                missing.append(job.id)
-            else:
-                _JOB_STAGE_CACHE.move_to_end((db_path, job.id))
+            status = job.status.value
+            cached = _JOB_STAGE_CACHE.get((db_path, job.id, status))
+            if cached is not None:
+                _JOB_STAGE_CACHE.move_to_end((db_path, job.id, status))
                 outcomes[job.id] = cached
-    if not missing:
+            elif status == "done":
+                finished.append(job.id)
+            elif status != "queued":
+                runs[job.id] = job.case_id
+            else:
+                outcomes[job.id] = (None, _stage_skip_reasons(None, options[job.id]))
+    if not finished and not runs:
         return outcomes
-    records = repo.job_stage_records(missing)
+    records = repo.job_stage_records(finished) if finished else {}
+    records.update(repo.run_stage_records(runs) if runs else {})
     with _JOB_STAGE_CACHE_LOCK:
-        for job_id in missing:
-            record = records.get(job_id)
-            outcome = (record["stages"] if record else None, _stage_skip_reasons(record, options[job_id]))
-            outcomes[job_id] = outcome
-            _JOB_STAGE_CACHE[(db_path, job_id)] = outcome
+        for job in jobs:
+            if job.id in outcomes:
+                continue
+            record = records.get(job.id)
+            if record is not None and "report_attempt" in record:
+                record = _worker.legacy_report_retry_record(record)
+            outcome = (record["stages"] if record else None, _stage_skip_reasons(record, options[job.id]))
+            outcomes[job.id] = outcome
+            if job.status.value in _TERMINAL_JOB_STATUSES:
+                _JOB_STAGE_CACHE[(db_path, job.id, job.status.value)] = outcome
         while len(_JOB_STAGE_CACHE) > _JOB_STAGE_CACHE_SIZE:
             _JOB_STAGE_CACHE.popitem(last=False)
     return outcomes

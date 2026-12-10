@@ -355,11 +355,78 @@ def test_finished_jobs_read_legacy_gzip_results_and_leave_only_unreadable_ones_u
     # The bounded job-result decoder recovers what an older version saved compressed.
     assert jobs["job-legacy"]["stages"] == [*_DETECTOR_STAGES, "yara_scan"]
     assert jobs["job-legacy"]["skip_reasons"] == {"osint": "offline", "llm": "failed"}
-    # Only a result that cannot be read, or whose LLM outcome is not its own, stays unrecorded.
-    for job_id in ("job-corrupt", "job-legacy-report"):
-        assert jobs[job_id]["stages"] is None
-        assert jobs[job_id]["skip_reasons"] == {}
+    # Only a result that cannot be read stays unrecorded.
+    assert jobs["job-corrupt"]["stages"] is None
+    assert jobs["job-corrupt"]["skip_reasons"] == {}
+    # The old report retry keeps its analysis's coverage, but not the copied "llm": it holds no narrative of its own,
+    # and with no saved analysis to compare its warnings with, it claims no LLM outcome either.
+    assert jobs["job-legacy-report"]["stages"] == [*_DETECTOR_STAGES, "yara_scan"]
+    assert jobs["job-legacy-report"]["skip_reasons"] == {}
     assert jobs["job-current"]["stages"] == _DETECTOR_STAGES
+
+
+def test_a_poll_holds_one_compressed_legacy_result_at_a_time(tmp_path, monkeypatch):
+    import gzip
+    import itertools
+    import os
+    import tracemalloc
+
+    import app.database.job_store as job_store
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Legacy results"))
+    legacy_ids = [f"job-legacy-{index:02d}" for index in range(32)]
+    current_ids = [f"job-current-{index}" for index in range(4)]
+    for job_id in [*legacy_ids, *current_ids]:
+        _finished_job(repo, job_id, {"llm_enabled": False}, stages=_DETECTOR_STAGES)
+    # Random hex does not compress well, so each stored result is about 16 KB.
+    blobs = {
+        job_id: gzip.compress(
+            json.dumps(
+                {
+                    "stages_run": [*_DETECTOR_STAGES, "yara_scan"],
+                    "warnings": [],
+                    "capture_metrics": {"egress": {"policy": "offline"}},
+                    "zeek_file_hashes": [os.urandom(13_500).hex()],
+                }
+            ).encode("utf-8")
+        )
+        for job_id in legacy_ids
+    }
+    blob_size = max(len(blob) for blob in blobs.values())
+    assert 15_000 < blob_size < 17_000
+    conn = repo._get_conn()
+    try:
+        conn.executemany("UPDATE jobs SET result_json=? WHERE id=?", [(blob, job_id) for job_id, blob in blobs.items()])
+        conn.commit()
+    finally:
+        conn.close()
+    del blobs
+    held_at_decode: list[int] = []
+    decode = job_store.decode_blob
+
+    def measured_decode(kind, raw, **kwargs):
+        held_at_decode.append(tracemalloc.get_traced_memory()[0] - baseline)
+        return decode(kind, raw, **kwargs)
+
+    monkeypatch.setattr(job_store, "decode_blob", measured_decode)
+    tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        records = repo.job_stage_records([*legacy_ids, *current_ids])
+    finally:
+        tracemalloc.stop()
+
+    # Every legacy result went through the bounded decoder, and the mixed batch keeps its coverage.
+    assert len(held_at_decode) == len(legacy_ids)
+    assert {job_id: records[job_id]["stages"] for job_id in legacy_ids} == dict.fromkeys(
+        legacy_ids, [*_DETECTOR_STAGES, "yara_scan"]
+    )
+    assert {job_id: records[job_id]["stages"] for job_id in current_ids} == dict.fromkeys(current_ids, _DETECTOR_STAGES)
+    # The first decode starts with one compressed result held, not the whole batch of 32.
+    assert held_at_decode[0] < 2 * blob_size
+    # Between decodes the poll keeps only each job's small stage record, never another compressed result.
+    assert max(later - earlier for earlier, later in itertools.pairwise(held_at_decode)) < blob_size // 4
 
 
 def test_agent_job_reads_its_stages_from_the_analysis_its_receipt_names(tmp_path):

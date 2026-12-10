@@ -237,6 +237,129 @@ def test_jobs_without_the_stage_fields_still_validate_through_the_jobs_and_boots
     assert {"stages", "skip_reasons"}.isdisjoint(schema["required"])
 
 
+_DETECTOR_STAGES = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve"]
+
+
+def test_running_and_failed_jobs_use_the_outcomes_their_saved_analysis_records(monkeypatch, tmp_path):
+    from app.contracts.ui import UiJobsResponse
+    from app.database.models import JobStatus
+    from app.pipeline.runner import PipelineResult
+    from app.security.egress import EgressPolicy
+    from app.services import job_worker as worker
+
+    client, repo, manager = _client(monkeypatch, tmp_path)
+    # The worker's own settings reads stay in this test's settings file.
+    monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.agents.provenance.get_config_manager", lambda: manager)
+    pcap = tmp_path / "capture.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    repo.create_case(Case(id="case-ui", title="capture.pcap"))
+    # YARA and the AI report are on, but nothing gets carved and the Offline policy blocks OSINT.
+    options = {"egress_policy": "offline", "osint_enabled": False, "do_yara": True, "llm_enabled": True}
+    repo.create_job(Job(id="job-live", case_id="case-ui", pcap_path=str(pcap), options_json=json.dumps(options)))
+    repo.update_job_status("job-live", JobStatus.RUNNING)
+    repo.update_job_progress("job-live", "HTTP carving", 7, 10, 100, None)
+    # The worker's stages after run_pipeline, as _worker_run calls them for an in-process run.
+    result = PipelineResult(
+        case_id="case-ui",
+        packet_count=1,
+        stages_run=list(_DETECTOR_STAGES),
+        features={"flows": [], "artifacts": {"ips": [], "domains": []}},
+    )
+    worker._egress_metrics(result, EgressPolicy.OFFLINE)["capture_execution"] = "in-process"
+    yara_results = worker._run_yara_stage(result, options, "job-live", repo)
+    osint_data = worker._run_osint_stage(result, options, "job-live", repo)
+    worker._persist_analysis(result, repo.get_job("job-live"), str(pcap), osint_data, yara_results, repo)
+    assert result.analysis_id is not None
+    worker._update_manual_stage(repo, "job-live", "LLM report", message="Generating the saved threat narrative")
+
+    def poll():
+        response = client.get("/api/ui/jobs")
+        assert response.status_code == 200
+        return UiJobsResponse.model_validate(response.json()).jobs[0]
+
+    running = poll()
+    dashboard = client.get("/api/ui/bootstrap").json()["dashboard"]
+    assert (running.status, running.stage) == ("running", "LLM report")
+    # The saved analysis already records the skipped YARA scan, as the Dashboard shows it.
+    assert running.stages == dashboard["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    assert running.skip_reasons == {"yara_scan": "nothing_to_scan", "osint": "offline"}
+
+    assert repo.fail_job_if_active("job-live", "pipeline_error", "The AI report stage stopped")
+    failed = poll()
+    assert failed.status == "failed"
+    assert failed.stages == running.stages
+    assert failed.skip_reasons == running.skip_reasons
+
+
+def test_report_retries_saved_before_they_kept_their_own_outcome_are_judged_by_that_attempt(monkeypatch, tmp_path):
+    import gzip
+    from pathlib import Path
+
+    from app.contracts.ui import UiJobsResponse
+    from app.database.models import JobKind, JobStatus
+
+    # Receipts the report-only worker of commit a0c9e31 wrote: see tests/fixtures/_make_legacy_report_receipts.py.
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "legacy_report_receipts.json").read_text())
+    client, repo, _ = _client(monkeypatch, tmp_path)
+    case_id = fixture["case_id"]
+    repo.create_case(Case(id=case_id, title="capture.pcap"))
+    for analysis_id, saved in fixture["analyses"].items():
+        repo.save_analysis(
+            Analysis(
+                id=analysis_id,
+                case_id=case_id,
+                pcap_path="/data/capture.pcap",
+                report=saved["report"],
+                session_artifacts={"pipeline_stages": saved["stages"], "pipeline_warnings": saved["warnings"]},
+            )
+        )
+    stored = {job_id: job["stored_result"].encode("utf-8") for job_id, job in fixture["jobs"].items()}
+    # An older version compressed results; the same receipt, gzip-compressed, is judged the same way.
+    stored["job-retry-generated-gzip"] = gzip.compress(stored["job-retry-generated"])
+    for job_id in stored:
+        options = fixture["jobs"][job_id.removesuffix("-gzip")]["options"]
+        repo.create_job(
+            Job(
+                id=job_id,
+                case_id=case_id,
+                pcap_path="/data/capture.pcap",
+                options_json=json.dumps(options),
+                kind=JobKind.LLM_REPORT,
+            )
+        )
+        repo.update_job_status(job_id, JobStatus.RUNNING)
+        assert repo.complete_job(job_id, b"{}")
+    conn = repo._get_conn()
+    try:
+        for job_id, raw in stored.items():
+            conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (raw, job_id))
+        conn.commit()
+    finally:
+        conn.close()
+    # Each receipt copied its analysis's stage list, so the "llm" entry alone says nothing about the retry.
+    receipts = {job_id: json.loads(job["stored_result"]) for job_id, job in fixture["jobs"].items()}
+    assert "analysis_stages_run" not in receipts["job-retry-missing-key"]
+    assert "llm" in receipts["job-retry-missing-key"]["stages_run"]
+    assert receipts["job-retry-missing-key"]["capture_metrics"]["egress"]["llm"]["attempted"] is False
+
+    response = client.get("/api/ui/jobs")
+    assert response.status_code == 200
+    jobs = {job.id: job for job in UiJobsResponse.model_validate(response.json()).jobs}
+
+    coverage = [*_DETECTOR_STAGES, "yara_scan", "osint"]
+    # attempted=true with the retry's own narrative: this retry generated the report.
+    for job_id in ("job-retry-generated", "job-retry-generated-gzip"):
+        assert jobs[job_id].stages == [*coverage, "llm"]
+        assert jobs[job_id].skip_reasons == {}
+    # attempted=false with llm_not_configured beyond the analysis's own llm_failed.
+    assert jobs["job-retry-missing-key"].stages == coverage
+    assert jobs["job-retry-missing-key"].skip_reasons == {"llm": "not_configured"}
+    # The analysis had llm_not_configured; this retry reached the provider and failed.
+    assert jobs["job-retry-failed"].stages == coverage
+    assert jobs["job-retry-failed"].skip_reasons == {"llm": "failed"}
+
+
 def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tmp_path):
     from app.contracts.ui import UiCaseDetail, UiEvidencePage
 

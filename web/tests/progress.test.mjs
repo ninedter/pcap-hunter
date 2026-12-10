@@ -198,6 +198,34 @@ test("a running or failed job shows the skips its run settings prove instead of 
   assert.equal(running["LLM report"].state, "active");
 });
 
+// What the worker saved before the AI report stage: YARA was reached with nothing carved, the
+// deadline stopped OSINT, and the record holds no Beaconing result. None of these has a reason.
+const SAVED_BEFORE_REPORT = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "carve", "yara_scan_skipped"];
+
+test("a running or failed job ticks only the passed stages its saved analysis records", () => {
+  for (const status of ["running", "failed", "cancelled"]) {
+    const byLabel = stateByLabel({ status, stage: "LLM report", completed_stages: 8, total_stages: 10, stage_progress: 5, stages: SAVED_BEFORE_REPORT, skip_reasons: {} });
+    assert.equal(byLabel["HTTP carving"].state, "done", status);
+    assert.equal(byLabel["YARA scanning"].state, "skipped", status);
+    assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
+    assert.equal(byLabel.Beaconing.state, "skipped", status);
+    assert.equal(byLabel["OSINT enrichment"].state, "skipped", status);
+    assert.equal(byLabel["LLM report"].state, status === "running" ? "active" : "pending", status);
+  }
+});
+
+test("a record saved before the AI report leaves that stage and unpassed stages to the progress checklist", () => {
+  // The job failed after the counter passed the AI report: the saved record cannot say how it went.
+  const late = stateByLabel({ status: "failed", stage: "LLM report", completed_stages: 10, total_stages: 10, stages: SAVED_BEFORE_REPORT, skip_reasons: {} });
+  assert.equal(late["LLM report"].state, "done");
+  assert.equal(late["YARA scanning"].state, "skipped");
+  // A retried attempt that has not passed a stage again does not take that stage from an earlier attempt's record.
+  const early = stateByLabel({ status: "running", stage: "Zeek processing", completed_stages: 2, total_stages: 10, stages: SAVED_BEFORE_REPORT, skip_reasons: {} });
+  assert.equal(early["Packet parsing"].state, "done");
+  assert.equal(early["Zeek processing"].state, "active");
+  assert.equal(early["YARA scanning"].state, "pending");
+});
+
 test("a finished job without recorded stages still shows the skips its settings prove", () => {
   const byLabel = stateByLabel({ status: "done", stages: null, skip_reasons: { llm: "disabled" } });
   assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");

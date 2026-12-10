@@ -65,8 +65,31 @@ def _stage_record(stages: Any, warnings: Any, policy: Any) -> dict[str, Any]:
     }
 
 
+def _flag(value: Any) -> bool | None:
+    """A JSON boolean, as SQLite's ``json_type`` or Python's decoder gives it; None for anything else."""
+    if value is True or value == "true":
+        return True
+    if value is False or value == "false":
+        return False
+    return None
+
+
+# The result fields read for each finished job, in this order: stage keys, warnings, egress
+# policy, analysis ID, result kind, the JSON type of ``analysis_stages_run``, whether the result
+# holds a narrative, and the egress receipt's LLM ``attempted`` and ``blocked`` flags. SQLite
+# reads them from a plain JSON result, so a narrative or other large field never reaches Python.
+_RESULT_FIELDS_SQL = (
+    "json_array(json_extract(result, '$.stages_run'), json_extract(result, '$.warnings'), "
+    "json_extract(result, '$.capture_metrics.egress.policy'), json_extract(result, '$.analysis_id'), "
+    "json_extract(result, '$.kind'), json_type(result, '$.analysis_stages_run'), "
+    "json_type(result, '$.summary_narrative')='text' AND length(json_extract(result, '$.summary_narrative'))>0, "
+    "json_type(result, '$.capture_metrics.egress.llm.attempted'), "
+    "json_type(result, '$.capture_metrics.egress.llm.blocked'))"
+)
+
+
 def _legacy_result_fields(raw: bytes | str | None) -> list[Any] | None:
-    """The stage fields of a result that is not plain JSON, such as an older gzip result.
+    """The ``_RESULT_FIELDS_SQL`` fields of a result that is not plain JSON, such as an older gzip result.
 
     Uses the bounded job-result decoder. Returns None when the result cannot be read.
     """
@@ -78,13 +101,19 @@ def _legacy_result_fields(raw: bytes | str | None) -> list[Any] | None:
         return None
     metrics = payload.get("capture_metrics")
     egress = metrics.get("egress") if isinstance(metrics, dict) else None
+    egress = egress if isinstance(egress, dict) else {}
+    llm = egress.get("llm") if isinstance(egress.get("llm"), dict) else {}
+    narrative = payload.get("summary_narrative")
     return [
         payload.get("stages_run"),
         payload.get("warnings"),
-        egress.get("policy") if isinstance(egress, dict) else None,
+        egress.get("policy"),
         payload.get("analysis_id"),
         payload.get("kind"),
         "array" if isinstance(payload.get("analysis_stages_run"), list) else None,
+        isinstance(narrative, str) and narrative != "",
+        _flag(llm.get("attempted")),
+        _flag(llm.get("blocked")),
     ]
 
 
@@ -259,54 +288,126 @@ class JobStore:
 
         SQLite extracts these fields from a plain JSON result, so a result
         payload, which can be large, is not decoded in Python. An older gzip
-        result goes through the bounded job-result decoder. A receipt without a
-        stage list that names its analysis (an agent job's) is read from that
-        analysis's evidence snapshot, which records the same pipeline stages,
-        warnings and egress receipt as the saved analysis. A job whose record
-        cannot be read, or proves nothing, is left out.
+        result is fetched and decoded one row at a time through the bounded
+        job-result decoder, so a poll holds at most one compressed result and
+        its decoded form. A receipt without a stage list that names its analysis
+        (an agent job's) is read from that analysis's evidence snapshot, which
+        records the same pipeline stages, warnings and egress receipt as the
+        saved analysis. A job whose record cannot be read, or proves nothing, is
+        left out.
+
+        A report-only retry receipt written before the retry kept the analysis's
+        coverage apart (no ``analysis_stages_run``) copied the analysis's stage
+        list and warnings. Its entry also has ``report_attempt``: whether the
+        receipt holds a narrative, the egress receipt's LLM ``attempted`` and
+        ``blocked`` flags, and the analysis's own warnings from its evidence
+        snapshot (None when unreadable), so the caller can judge the retry by
+        its own attempt.
 
         Returns:
             ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``.
         """
         records: dict[str, dict[str, Any]] = {}
         linked: dict[str, tuple[str, str]] = {}  # job id -> (analysis id, case id)
+        old_reports: dict[str, tuple[str, str, list[Any]]] = {}  # job id -> (analysis id, case id, fields)
         ids = list(dict.fromkeys(job_ids))
         conn = self._get_conn()
         try:
             for start in range(0, len(ids), 500):
                 chunk = ids[start : start + 500]
                 placeholders = ", ".join("?" for _ in chunk)
+                # Only the extracted fields are fetched here: a result that is not plain JSON is read below on its own.
                 rows = conn.execute(
-                    "SELECT id, case_id, kind, CASE WHEN json_valid(result) THEN json_array("
-                    "json_extract(result, '$.stages_run'), json_extract(result, '$.warnings'), "
-                    "json_extract(result, '$.capture_metrics.egress.policy'), json_extract(result, '$.analysis_id'), "
-                    "json_extract(result, '$.kind'), json_type(result, '$.analysis_stages_run')) END AS fields, "
-                    "CASE WHEN json_valid(result) THEN NULL ELSE result_json END AS raw FROM "
-                    "(SELECT id, case_id, kind, result_json, CAST(result_json AS TEXT) AS result FROM jobs "
+                    f"SELECT id, case_id, kind, CASE WHEN json_valid(result) THEN {_RESULT_FIELDS_SQL} END AS fields "
+                    "FROM (SELECT id, case_id, kind, CAST(result_json AS TEXT) AS result FROM jobs "
                     f"WHERE status='done' AND result_json IS NOT NULL AND id IN ({placeholders}))",  # noqa: S608 - placeholders only
                     chunk,
                 ).fetchall()
                 for row in rows:
                     fields = (
-                        json.loads(row["fields"]) if row["fields"] is not None else _legacy_result_fields(row["raw"])
+                        json.loads(row["fields"])
+                        if row["fields"] is not None
+                        else self._legacy_job_fields(conn, row["id"])
                     )
                     if fields is None:
                         continue
-                    stages, warnings, policy, analysis_id, kind, analysis_stages_type = fields
+                    stages, warnings, policy, analysis_id, kind, analysis_stages_type = fields[:6]
                     if (kind or row["kind"]) == JobKind.LLM_REPORT.value and analysis_stages_type != "array":
-                        # A report-only retry from before it tracked its own LLM outcome copied the
-                        # analysis's stage list, so its LLM stage says nothing about this job.
-                        continue
-                    if isinstance(stages, list):
+                        if isinstance(stages, list):
+                            old_reports[row["id"]] = (analysis_id, row["case_id"], fields)
+                    elif isinstance(stages, list):
                         records[row["id"]] = _stage_record(stages, warnings, policy)
                     elif isinstance(analysis_id, str) and analysis_id:
                         linked[row["id"]] = (analysis_id, row["case_id"])
-            snapshots = self._analysis_stage_fields(conn, sorted({analysis_id for analysis_id, _ in linked.values()}))
+            analysis_ids = {analysis_id for analysis_id, _ in linked.values()}
+            analysis_ids.update(
+                analysis_id for analysis_id, _, _ in old_reports.values() if isinstance(analysis_id, str)
+            )
+            snapshots = self._analysis_stage_fields(conn, sorted(analysis_ids))
         finally:
             conn.close()
         for job_id, key in linked.items():
             if key in snapshots:
                 records[job_id] = _stage_record(*snapshots[key])
+        for job_id, (analysis_id, case_id, fields) in old_reports.items():
+            stages, warnings, policy, _, _, _, narrative, attempted, blocked = fields
+            saved = snapshots.get((analysis_id, case_id))
+            records[job_id] = _stage_record(stages, warnings, policy) | {
+                "report_attempt": {
+                    "narrative": bool(narrative),
+                    "attempted": _flag(attempted),
+                    "blocked": _flag(blocked),
+                    "analysis_warnings": _stage_record([], saved[1], None)["warnings"] if saved else None,
+                }
+            }
+        return records
+
+    @staticmethod
+    def _legacy_job_fields(conn, job_id: str) -> list[Any] | None:
+        """Fetch and decode one result that is not plain JSON, releasing the compressed blob on return."""
+        row = conn.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return _legacy_result_fields(row[0]) if row is not None else None
+
+    def run_stage_records(self, runs: dict[str, str]) -> dict[str, dict[str, Any]]:
+        """Stage keys, warnings and egress policy that unfinished or stopped jobs have saved so far.
+
+        A worker saves its analysis, with the stages run so far, before the AI
+        report stage, so a running job, or one that failed or was cancelled
+        later, already has a record. Each evidence snapshot keeps the run's
+        ingest receipt, whose ``run_id`` is the job ID. The latest matching
+        snapshot is the one the job's last attempt saved. Its manifest is plain
+        JSON, so SQLite extracts the fields.
+
+        Args:
+            runs: ``{job_id: case_id}`` of the jobs to look up.
+
+        Returns:
+            ``{job_id: {"stages": [...], "warnings": [...], "egress_policy": str | None}}``,
+            only for jobs with a saved record.
+        """
+        records: dict[str, dict[str, Any]] = {}
+        job_ids = sorted(runs)
+        conn = self._get_conn()
+        try:
+            for start in range(0, len(job_ids), 400):
+                chunk = job_ids[start : start + 400]
+                cases = sorted({runs[job_id] for job_id in chunk})
+                rows = conn.execute(
+                    "SELECT json_extract(s.manifest, '$.provenance.run_id') AS run_id, s.case_id, "
+                    "json_array(json_extract(s.manifest, '$.coverage.pipeline_stages'), "
+                    "json_extract(s.manifest, '$.warnings'), json_extract(s.manifest, '$.provenance.egress.policy')) "
+                    "AS fields FROM analyses a JOIN evidence_snapshots s ON s.analysis_id=a.id "
+                    f"WHERE a.case_id IN ({', '.join('?' for _ in cases)}) AND json_valid(s.manifest) "  # noqa: S608 - placeholders only
+                    "AND json_type(s.manifest, '$.coverage.pipeline_stages')='array' "
+                    f"AND json_extract(s.manifest, '$.provenance.run_id') IN ({', '.join('?' for _ in chunk)}) "
+                    "ORDER BY s.created_at, s.rowid",
+                    [*cases, *chunk],
+                ).fetchall()
+                for row in rows:
+                    if runs.get(row["run_id"]) == row["case_id"]:
+                        records[row["run_id"]] = _stage_record(*json.loads(row["fields"]))
+        finally:
+            conn.close()
         return records
 
     @staticmethod

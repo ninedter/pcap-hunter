@@ -94,6 +94,27 @@ describe("investigate sub-pages", () => {
     expect(screen.queryByLabelText("Filter traffic by IP")).toBeNull();
   });
 
+  it("keeps the pivot IP into Traffic and drops it once the menu leaves Traffic", async () => {
+    serveEvidence();
+    const user = userEvent.setup();
+    const { onNavigate, show } = renderInvestigate("evidence");
+    await user.click(await screen.findByRole("button", { name: new RegExp(IP.replaceAll(".", "\\.")) }));
+    const panel = (await screen.findByRole("heading", { level: 2, name: IP })).closest("section");
+    await user.click(within(panel).getByRole("button", { name: "Open in traffic replay" }));
+    expect(onNavigate).toHaveBeenLastCalledWith("investigate/traffic");
+
+    // Evidence → Traffic is the pivot itself: the IP survives the sub-page switch.
+    show("traffic");
+    expect(await screen.findByLabelText("Filter traffic by IP", {}, { timeout: 5_000 })).toHaveValue(IP);
+
+    // The menu or the phone picker (no in-page shortcut) leaves Traffic after it used the IP.
+    show("threat-intel");
+    expect(await screen.findByRole("heading", { level: 2, name: "IOC triage" })).toBeVisible();
+    show("traffic");
+    expect(await screen.findByRole("heading", { level: 2, name: "Additional traffic views" })).toBeVisible();
+    expect(screen.queryByLabelText("Filter traffic by IP")).toBeNull();
+  });
+
   it("no investigation tablist remains", async () => {
     serveEvidence();
     const { show } = renderInvestigate("evidence");

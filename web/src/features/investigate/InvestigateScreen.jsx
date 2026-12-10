@@ -20,6 +20,14 @@ export function InvestigateScreen({ workbench, subPage = null, onNavigate = unde
   const page = investigatePages.find((item) => item.id === subPage) || investigatePages[0];
   const [TrafficWorkspaceComponent, setTrafficWorkspaceComponent] = useState(() => lazy(loadTrafficWorkspace));
   const [trafficIp, setTrafficIp] = useState("");
+  // The pending IP is for the Traffic page it was opened for. Once Traffic has shown it, leaving
+  // Traffic by any route (menu, picker, Back) drops it, as the old tab change did, so a filter the
+  // analyst cleared does not come back. The Evidence → Traffic pivot itself keeps it.
+  const [shownPage, setShownPage] = useState(page.id);
+  if (shownPage !== page.id) {
+    setShownPage(page.id);
+    if (shownPage === "traffic") setTrafficIp("");
+  }
   const changeTab = (next) => { setTrafficIp(""); onNavigate?.(`investigate/${next}`); };
   const openTraffic = (ip) => { setTrafficIp(ip); onNavigate?.("investigate/traffic"); };
 

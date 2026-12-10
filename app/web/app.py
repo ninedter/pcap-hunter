@@ -22,11 +22,11 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import date, datetime
 from itertools import islice
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from app import config as C
@@ -94,6 +94,10 @@ from app.web.state import build_workbench_state, public_config, serialize_jobs
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).with_name("static")
+# RFC 3986 path characters kept as they are when a request path is echoed into a
+# Location header. Everything else is percent-encoded, including the backslash
+# that browsers read as a slash and the tab and newline they silently drop.
+_LOCATION_PATH_SAFE = "/!$&'()*+,;=:@"
 UPLOADS_DIR_DEFAULT = DataPaths.resolve(environ={}).uploads
 MAX_CAPTURE_FILES = 50
 MAX_CAPTURE_TOTAL_BYTES = C.UPLOAD_MAX_BATCH_BYTES
@@ -994,7 +998,9 @@ def create_app() -> FastAPI:
         return {"models": models, "message": message}
 
     @app.get("/{asset_path:path}")
-    def frontend(asset_path: str) -> FileResponse:
+    def frontend(asset_path: str, request: Request) -> Response:
+        if asset_path.startswith("/"):
+            return _collapse_leading_slashes(asset_path, request.url.query)
         candidate = (STATIC_DIR / asset_path).resolve()
         try:
             candidate.relative_to(STATIC_DIR.resolve())
@@ -1008,3 +1014,17 @@ def create_app() -> FastAPI:
         return FileResponse(index)
 
     return app
+
+
+def _collapse_leading_slashes(asset_path: str, query: str) -> RedirectResponse:
+    """Send ``//cases`` to ``/cases`` so the client's route table can take over.
+
+    The path arrives percent-decoded and is re-encoded here, so the target is
+    always a path on this origin: one leading slash, never followed by a slash
+    or a backslash that would turn it into another host (``//evil.example``
+    becomes ``/evil.example``). The query string is kept as sent.
+    """
+    location = "/" + quote(asset_path.lstrip("/"), safe=_LOCATION_PATH_SAFE)
+    if query:
+        location = f"{location}?{query}"
+    return RedirectResponse(location, status_code=307)

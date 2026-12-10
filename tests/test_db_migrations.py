@@ -163,7 +163,7 @@ def _version(path):
 def test_new_and_partial_legacy_case_schema_are_upgraded(tmp_path):
     fresh = tmp_path / "fresh.db"
     CaseRepository(str(fresh))
-    assert _version(fresh) == 8
+    assert _version(fresh) == 9
     assert _version(fresh) == _version(tmp_path / "fresh.db")
 
     legacy = tmp_path / "legacy.db"
@@ -195,7 +195,7 @@ def test_new_and_partial_legacy_case_schema_are_upgraded(tmp_path):
             "correlations_json",
             "attack_timeline_json",
         }
-    assert _version(legacy) == 8
+    assert _version(legacy) == 9
 
 
 def test_simultaneous_migrators_serialize_and_future_version_rejects(tmp_path):
@@ -203,7 +203,7 @@ def test_simultaneous_migrators_serialize_and_future_version_rejects(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(lambda _: CaseRepository(str(path))._db_path, range(2)))
     assert ids == [path, path]
-    assert _version(path) == 8
+    assert _version(path) == 9
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA user_version=999")
     with pytest.raises(UnsupportedSchemaVersion):
@@ -229,7 +229,7 @@ def test_simultaneous_case_and_key_startup_promotes_to_combined(tmp_path):
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='agent_cancelled_job_no_analysis'").fetchone()
-    assert _version(path) == 8
+    assert _version(path) == 9
 
 
 def test_api_shared_path_initializes_combined_schema_before_key_repo(tmp_path, monkeypatch):
@@ -288,7 +288,7 @@ def test_failed_ddl_rolls_back_and_retry_completes(tmp_path, monkeypatch):
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='injected_partial'").fetchone()
     monkeypatch.setattr(migrations, "_evidence_schema", original)
     CaseRepository(str(path))
-    assert _version(path) == 8
+    assert _version(path) == 9
 
 
 @pytest.mark.parametrize("tag", ["v2.0.0", "v3.1.0"])
@@ -329,7 +329,7 @@ def test_populated_historical_db_survives_two_process_start_and_repeat_open(tmp_
 
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == "combined"
         assert conn.execute("SELECT name FROM sqlite_master WHERE name='agent_cancelled_job_no_analysis'").fetchone()
     migrated, migrated_ids, _ = _historical_rows(path, original_columns)
@@ -374,7 +374,7 @@ def test_v5_capture_ownership_and_quota_survive_job_expiry_and_reopen(tmp_path, 
             )
     for _ in range(2):
         with CaseRepository(str(path))._get_conn() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
             assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert tuple(conn.execute("SELECT job_id,pcap_path FROM agent_capture_inputs").fetchone()) == (job, owned)
             assert conn.execute(
@@ -418,3 +418,103 @@ def test_v6_ioc_spelling_upgrade_preserves_rows_and_indexes_aliases(tmp_path):
                 ("domain", "mixed.test"),
             ).fetchall()
             assert any(index in row[3] for row in plan)
+
+
+def _released_v8_migrations():
+    """The migration module of the released version-8 schema (see the fixture's header)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("migrations_v8", HISTORICAL_SCHEMAS / "migrations_v8.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.LATEST_CASES_VERSION == 8
+    return module
+
+
+@pytest.mark.parametrize("profile", ["cases", "combined"])
+@pytest.mark.parametrize("parent", ["db8ae8c", "b2807d2"])
+def test_version_8_database_gains_the_stage_outcome_record_and_serves_jobs(tmp_path, monkeypatch, profile, parent):
+    """The round-4 review's Critical: a database the parent revision created must start and read jobs."""
+    from fastapi.testclient import TestClient
+
+    from app.api.deps import get_repo
+    from app.contracts.ui import UiBootstrapResponse, UiJobsResponse
+    from app.database.connection import connect_sqlite
+    from app.database.models import Job, JobStatus
+    from app.services import jobs as jobs_service
+    from app.utils.config_manager import ConfigManager
+    from app.web import app as web_app
+    from app.web import state as web_state
+
+    released = _released_v8_migrations()
+    path = tmp_path / f"{profile}-{parent}.db"
+    conn = connect_sqlite(path)
+    try:
+        (released.migrate_combined_db if profile == "combined" else released.migrate_cases_db)(conn)
+        if parent == "b2807d2":
+            # That revision's only schema change: a jobs column its core migration added to new files.
+            conn.execute("ALTER TABLE jobs ADD COLUMN attempt_started_at TEXT")
+        conn.execute("INSERT INTO cases (id,title) VALUES ('case-old','old.pcap')")
+        conn.execute(
+            "INSERT INTO jobs (id,case_id,pcap_path,options_json,status,kind,progress_stage,progress_done,"
+            "progress_total,progress_percent,progress_message,submitted_at,started_at,finished_at,heartbeat_at,"
+            "error_code,error_detail) VALUES ('job-old-failed','case-old','/data/old.pcap',?,'failed','analysis',"
+            "'LLM report',8,10,5,'Generating the saved threat narrative','2026-12-09T09:00:00','2026-12-09T09:00:01',"
+            "'2026-12-09T09:05:00','2026-12-09T09:05:00','pipeline_error','The AI report stage stopped')",
+            (json.dumps({"egress_policy": "offline", "osint_enabled": False, "do_yara": True, "llm_enabled": True}),),
+        )
+        conn.commit()
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == profile
+        assert "stage_outcomes" not in {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+    finally:
+        conn.close()
+
+    if profile == "combined":
+        monkeypatch.setenv("PCAP_HUNTER_API_DB_PATH", str(path))
+    else:
+        monkeypatch.delenv("PCAP_HUNTER_API_DB_PATH", raising=False)
+    repo = CaseRepository(str(path))
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("SELECT profile FROM schema_profile").fetchone()[0] == profile
+        assert "stage_outcomes" in {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        # The old job keeps no record: nothing is invented for an attempt that never wrote one.
+        assert conn.execute("SELECT status,stage_outcomes FROM jobs WHERE id='job-old-failed'").fetchone() == (
+            "failed",
+            None,
+        )
+
+    # Claiming a new job, which raised "no such column" and left it queued.
+    repo.create_job(Job(id="job-new", case_id="case-old", pcap_path="/data/old.pcap", options_json="{}"))
+    lease = jobs_service.claim_job(repo, "job-new", expected_owner=None)
+    assert lease is not None
+    assert repo.get_job("job-new").status == JobStatus.RUNNING
+    CaseRepository(str(path), job_lease=lease).complete_job_stage(
+        "job-new", "YARA Scanning", "Skipped — no carved files", outcomes={"yara_scan": "nothing_to_scan"}
+    )
+
+    manager = ConfigManager(tmp_path / "settings.json")
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    monkeypatch.setattr(web_app, "get_config_manager", lambda: manager)
+    monkeypatch.setattr("app.web.state.get_config_manager", lambda: manager)
+    app = web_app.create_app()
+    app.dependency_overrides[get_repo] = lambda: repo
+    client = TestClient(app, base_url="http://localhost")
+    for url, model in (("/api/ui/jobs", UiJobsResponse), ("/api/ui/bootstrap", UiBootstrapResponse)):
+        with web_state._JOB_STAGE_CACHE_LOCK:
+            web_state._JOB_STAGE_CACHE.clear()
+        response = client.get(url)
+        assert response.status_code == 200, (url, response.text)
+        jobs = {job.id: job for job in model.model_validate(response.json()).jobs}
+        assert jobs["job-new"].status == "running"
+        assert jobs["job-new"].stages == ["yara_scan_skipped"]
+        assert jobs["job-new"].skip_reasons["yara_scan"] == "nothing_to_scan"
+        assert (jobs["job-old-failed"].status, jobs["job-old-failed"].stages) == ("failed", None)
+
+    # A second start finds the schema current and changes nothing.
+    CaseRepository(str(path))
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2

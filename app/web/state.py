@@ -26,10 +26,15 @@ from app.contracts.bootstrap import sample_sequence as _sample_sequence
 from app.contracts.ja3 import ja3_artifact_contexts
 from app.contracts.ui import PUBLIC_CONFIG_KEYS
 from app.database.connection import connect_sqlite
+from app.database.job_store import STAGE_DONE, STAGE_SKIP_REASONS
 from app.database.models import Analysis, AnalysisSummary, Case
 from app.database.repository import CaseRepository
+from app.pipeline import runner as _runner
 from app.pipeline.geoip import GeoIP
+from app.pipeline.progress import WARNING_JOB_DEADLINE
 from app.pipeline.rdns_cache import get_rdns_cache
+from app.security.egress import EgressKind, EgressPolicy, allows
+from app.services import job_worker as _worker
 from app.utils.common import is_public_ipv4
 from app.utils.config_manager import SENSITIVE_KEYS, get_config_manager
 
@@ -388,15 +393,221 @@ def serialize_jobs(repo: CaseRepository) -> list[dict[str, Any]]:
     return _serialize_jobs(repo, {case.id: case.title for case in repo.list_cases(limit=100)})
 
 
+# Run options that turn stages off. The AI report is opt-in instead, so it is handled
+# on its own below.
+_STAGE_OPTIONS = _worker.PIPELINE_STAGE_OPTIONS | {"do_yara": ("yara_scan",), "osint_enabled": ("osint",)}
+# Every stage key, in pipeline order; all but the AI report come before the analysis is saved.
+_STAGE_KEYS = (
+    "pcap_count",
+    "pyshark_pass",
+    "zeek",
+    "dns_analysis",
+    "tls_certs",
+    "beacon",
+    "carve",
+    "yara_scan",
+    "osint",
+    "llm",
+)
+# Warnings that say why a stage recorded no result: (stage key, reason).
+_STAGE_WARNINGS = {
+    _runner.WARNING_PCAP_COUNT_UNAVAILABLE: ("pcap_count", "failed"),
+    _runner.WARNING_PYSHARK_FAILED: ("pyshark_pass", "failed"),
+    _runner.WARNING_ZEEK_FAILED: ("zeek", "failed"),
+    _runner.WARNING_DNS_ANALYSIS_FAILED: ("dns_analysis", "failed"),
+    _runner.WARNING_TLS_CERTS_FAILED: ("tls_certs", "failed"),
+    _runner.WARNING_BEACON_FAILED: ("beacon", "failed"),
+    _runner.WARNING_CARVE_FAILED: ("carve", "failed"),
+    _worker.WARNING_YARA_FAILED: ("yara_scan", "failed"),
+    _worker.WARNING_OSINT_NOT_CONFIGURED: ("osint", "not_configured"),
+    _worker.WARNING_OSINT_FAILED: ("osint", "failed"),
+    _worker.WARNING_CLOUD_LLM_BLOCKED: ("llm", "egress_policy"),
+    # A missing model, a missing API key or a missing LM Studio endpoint: the worker does not say which.
+    _worker.WARNING_LLM_NOT_CONFIGURED: ("llm", "not_configured"),
+    # The queued settings snapshot is missing or incomplete, or the trusted endpoint changed after queueing.
+    _worker.WARNING_LLM_SNAPSHOT_MISMATCH: ("llm", "settings_unavailable"),
+    _worker.WARNING_LLM_FAILED: ("llm", "failed"),
+}
+
+
+def _stage_skip_reasons(record: dict[str, Any] | None, options: dict[str, Any]) -> dict[str, str]:
+    """Why each stage did not run, or will not run, where the run settings or the run's record prove it.
+
+    ``record`` is one entry of ``CaseRepository.job_stage_records`` or
+    ``CaseRepository.stopped_run_stage_records``, or None when there is no
+    saved record to read: then only the run settings count. A stage the run
+    recorded never gets a reason; a stage with no proven cause is left out.
+    A record can name stages whose outcome is ``undetermined``, which get no
+    reason from its warnings, and a ``deadline_uncertain`` receipt, from which
+    neither a deadline nor its absence is concluded.
+    """
+    record = record or {"stages": [], "warnings": [], "egress_policy": None}
+    recorded = {stage.strip().lower() for stage in record["stages"]}
+    warnings = set(record["warnings"])
+    undetermined = set(record.get("undetermined") or ())
+    # The run's egress receipt holds the effective policy. A submitted policy
+    # is only lowered by the saved ceiling, so it still proves a block.
+    policy = record["egress_policy"] or options.get("egress_policy")
+    offline = policy == EgressPolicy.OFFLINE.value
+    reasons: dict[str, str] = {}
+    try:
+        osint_allowed = not isinstance(policy, str) or allows(policy, EgressKind.OSINT)
+    except ValueError:
+        osint_allowed = True
+    # The policy comes first: run settings store osint_enabled as "requested
+    # and allowed by the policy", so a blocked run also reads osint_enabled=False.
+    if not osint_allowed:
+        reasons["osint"] = "offline" if offline else "egress_policy"
+    for option, stages in _STAGE_OPTIONS.items():
+        if options.get(option) is False:
+            for stage in stages:
+                reasons.setdefault(stage, "disabled")
+    # The worker writes an AI report only when the run asked for one.
+    if not options.get("llm_enabled"):
+        reasons["llm"] = "disabled"
+    for warning, (stage, reason) in _STAGE_WARNINGS.items():
+        if warning in warnings and stage not in undetermined:
+            reasons.setdefault(stage, "offline" if reason == "egress_policy" and offline else reason)
+    if WARNING_JOB_DEADLINE in warnings:
+        # An enabled OSINT or AI report stage ends in a result or a warning
+        # unless the job deadline stopped it first.
+        for stage in ("osint", "llm"):
+            if stage not in undetermined:
+                reasons.setdefault(stage, "deadline")
+    elif "yara_scan_skipped" in recorded and not record.get("deadline_uncertain"):
+        # Without a deadline, the worker skips an enabled scan only when there is nothing carved to scan.
+        reasons.setdefault("yara_scan", "nothing_to_scan")
+    return {stage: reason for stage, reason in reasons.items() if stage not in recorded}
+
+
+def _attempt_outcome(outcomes: dict[str, str], options: dict[str, Any]) -> tuple[list[str] | None, dict[str, str]]:
+    """``(stages, skip_reasons)`` of an unfinished or stopped job, from its current attempt's own record.
+
+    The worker records how each stage ended as it completes it, so a stage is
+    listed as run only when this attempt ran it, and a skip carries the reason
+    code the worker gave. A stage the attempt has not completed has no entry;
+    its skip is known beforehand only where the run settings prove it.
+    """
+    known = {stage: outcome for stage, outcome in outcomes.items() if stage in _STAGE_KEYS}
+    stages = [stage if known[stage] == STAGE_DONE else f"{stage}_skipped" for stage in _STAGE_KEYS if stage in known]
+    reasons = {
+        stage: reason for stage, reason in _stage_skip_reasons(None, options).items() if known.get(stage) != STAGE_DONE
+    }
+    reasons.update({stage: outcome for stage, outcome in known.items() if outcome in STAGE_SKIP_REASONS})
+    return (stages or None), reasons
+
+
+def _stopped_run_outcome(record: dict[str, Any], options: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+    """``(stages, skip_reasons)`` of a job that stopped before attempts recorded their own outcomes.
+
+    Its run's saved analysis is the only record. That record was saved after
+    the enrichment stage, so every stage before the AI report that it does not
+    list as run did not run: each is listed as skipped. The reasons are the
+    ones the saved record proves; nothing is added for a stage it leaves
+    unexplained.
+    """
+    recorded = {stage.strip().lower() for stage in record["stages"]}
+    stages = list(record["stages"]) + [
+        f"{stage}_skipped" for stage in _STAGE_KEYS[:-1] if stage not in recorded and f"{stage}_skipped" not in recorded
+    ]
+    return stages, _stage_skip_reasons(record, options)
+
+
+_JOB_STAGE_CACHE: OrderedDict[tuple[str, str, str], tuple[list[str] | None, dict[str, str]]] = OrderedDict()
+_JOB_STAGE_CACHE_SIZE = 512
+_JOB_STAGE_CACHE_LOCK = Lock()
+_TERMINAL_JOB_STATUSES = frozenset({"done", "failed", "cancelled"})
+
+
+def _job_stage_outcomes(repo: CaseRepository, jobs: list, options: dict[str, dict]) -> dict[str, tuple]:
+    """``(stages, skip_reasons)`` for each job.
+
+    A finished job's stages come from its result. A running, failed or
+    cancelled job has the outcomes its current attempt recorded as it completed
+    each stage; a queued job has only the skips its run settings prove. A job
+    that failed or was cancelled before attempts kept that record falls back to
+    the record its run saved with the analysis. A terminal job's outcome never
+    changes, so it is read once: the cache spares the job poll from reading
+    every terminal record again.
+    """
+    db_path = str(repo._db_path)
+    outcomes: dict[str, tuple] = {}
+    finished: list[str] = []
+    started: dict[str, str] = {}  # job id -> case id
+    with _JOB_STAGE_CACHE_LOCK:
+        for job in jobs:
+            status = job.status.value
+            cached = _JOB_STAGE_CACHE.get((db_path, job.id, status))
+            if cached is not None:
+                _JOB_STAGE_CACHE.move_to_end((db_path, job.id, status))
+                outcomes[job.id] = cached
+            elif status == "done":
+                finished.append(job.id)
+            elif status != "queued":
+                started[job.id] = job.case_id
+            else:
+                outcomes[job.id] = (None, _stage_skip_reasons(None, options[job.id]))
+    if not finished and not started:
+        return outcomes
+    records = repo.job_stage_records(finished) if finished else {}
+    attempts = repo.job_stage_outcomes([*finished, *started])
+    stopped = {
+        job.id: job.case_id
+        for job in jobs
+        if job.id in started and job.id not in attempts and job.status.value in _TERMINAL_JOB_STATUSES
+    }
+    saved = repo.stopped_run_stage_records(stopped) if stopped else {}
+    with _JOB_STAGE_CACHE_LOCK:
+        for job in jobs:
+            if job.id in outcomes:
+                continue
+            if job.id in started:
+                if job.id in attempts:
+                    outcome = _attempt_outcome(attempts[job.id], options[job.id])
+                elif job.id in saved:
+                    outcome = _stopped_run_outcome(saved[job.id], options[job.id])
+                else:
+                    outcome = (None, _stage_skip_reasons(None, options[job.id]))
+            else:
+                record = records.get(job.id)
+                if record is not None and "report_attempt" in record:
+                    record = _worker.legacy_report_retry_record(record)
+                reasons = _stage_skip_reasons(record, options[job.id])
+                if record is not None:
+                    # The reason the worker recorded when it skipped a stage stands over one read back from warnings.
+                    ran = {stage.strip().lower() for stage in record["stages"]}
+                    reasons.update(
+                        {
+                            stage: reason
+                            for stage, reason in attempts.get(job.id, {}).items()
+                            if reason in STAGE_SKIP_REASONS and stage in _STAGE_KEYS and stage not in ran
+                        }
+                    )
+                outcome = (record["stages"] if record else None, reasons)
+            outcomes[job.id] = outcome
+            if job.status.value in _TERMINAL_JOB_STATUSES:
+                _JOB_STAGE_CACHE[(db_path, job.id, job.status.value)] = outcome
+        while len(_JOB_STAGE_CACHE) > _JOB_STAGE_CACHE_SIZE:
+            _JOB_STAGE_CACHE.popitem(last=False)
+    return outcomes
+
+
 def _serialize_jobs(
     repo: CaseRepository, case_titles: dict[str, str] | None = None, *, upload_names: dict | None = None
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for job in repo.list_jobs(limit=100):
+    jobs = repo.list_jobs(limit=100)
+    job_options: dict[str, dict] = {}
+    for job in jobs:
         try:
             options = json.loads(job.options_json or "{}")
         except (TypeError, json.JSONDecodeError):
             options = {}
+        job_options[job.id] = options if isinstance(options, dict) else {}
+    stage_outcomes = _job_stage_outcomes(repo, jobs, job_options)
+    for job in jobs:
+        options = job_options[job.id]
+        stages, skip_reasons = stage_outcomes.get(job.id, (None, {}))
         case_title = (case_titles or {}).get(job.case_id, "")
         display_name = options.get("display_name") or (
             case_title if case_title.lower().endswith((".pcap", ".pcapng")) else Path(job.pcap_path).name
@@ -422,6 +633,8 @@ def _serialize_jobs(
                 "started_at": job.started_at.isoformat() if job.started_at else None,
                 "finished_at": job.finished_at.isoformat() if job.finished_at else None,
                 "error": job.error_detail,
+                "stages": list(stages) if stages is not None else None,
+                "skip_reasons": dict(skip_reasons),
             }
         )
     return rows

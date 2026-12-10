@@ -82,6 +82,14 @@ test.describe("workbench smokes", () => {
       throw new Error(`Analysis failed:\n${await page.locator(".run-layout").innerText()}`);
     }
     await expect(page.getByText("Analysis complete", { exact: true })).toBeVisible();
+    // Offline policy and no AI report: the run queue marks both stages skipped and says why,
+    // and ticks exactly as many stages as the Dashboard's "N/10 stages recorded".
+    const stageList = page.getByRole("list", { name: "Pipeline stages for tiny.pcap" });
+    await expect(stageList.getByRole("listitem", { name: "OSINT enrichment, skipped: Offline policy" })).toBeVisible();
+    await expect(stageList.getByRole("listitem", { name: "LLM report, skipped: off for this run" })).toBeVisible();
+    const ticked = await stageList.locator(":scope > .done").count();
+    await page.goto("/dashboard");
+    await expect(page.getByText(`${ticked}/10 stages recorded`, { exact: true })).toBeVisible();
     const bootstrap = await page.request.get("/api/ui/bootstrap");
     expect(bootstrap.ok()).toBeTruthy();
     const body = await bootstrap.json();

@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -27,7 +28,7 @@ import pandas as pd
 
 from app import config as C
 from app.contracts.perf import copy_perf
-from app.database.job_store import LEASE_PREFIX, JobLease
+from app.database.job_store import LEASE_PREFIX, STAGE_DONE, STAGE_SKIPPED, JobLease
 from app.database.models import Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 from app.pipeline.osint import enrich as osint_enrich
@@ -66,6 +67,118 @@ WARNING_RDNS_COVERAGE_LIMITED = "rdns_coverage_limited"
 # An environment-supplied provider key was not sent because the configured base URL
 # points at a different origin than the one that key was provisioned for.
 WARNING_LLM_ENV_KEY_WITHHELD = "llm_env_key_withheld_base_url_changed"
+# The LLM stage's own outcome markers, which a report-only retry replaces with its own.
+_LLM_STAGE_KEYS = frozenset({"llm", "llm_skipped"})
+_LLM_OUTCOME_WARNINGS = frozenset(
+    {
+        WARNING_LLM_NOT_CONFIGURED,
+        WARNING_LLM_FAILED,
+        WARNING_LLM_SNAPSHOT_MISMATCH,
+        WARNING_LLM_LEGACY_LIVE_SETTINGS,
+        WARNING_CLOUD_LLM_BLOCKED,
+        WARNING_LLM_ENV_KEY_WITHHELD,
+    }
+)
+
+
+# How one report-only retry from before retries kept their own LLM outcome could end, by the warning the
+# LLM stage left. Each outcome needs these egress-receipt LLM flags, ``(attempted, blocked)``, where None
+# means either. A failed call or exception never sets ``blocked``, and only a provider call sets
+# ``attempted``, so a missing configuration or a queued-settings mismatch leaves it false.
+_LEGACY_RETRY_OUTCOME_FLAGS: dict[str, tuple[bool | None, bool]] = {
+    WARNING_CLOUD_LLM_BLOCKED: (None, True),
+    WARNING_LLM_SNAPSHOT_MISMATCH: (False, True),
+    WARNING_LLM_NOT_CONFIGURED: (False, False),
+    WARNING_LLM_FAILED: (None, False),
+    WARNING_JOB_DEADLINE: (None, False),
+}
+
+
+def _legacy_retry_outcomes(
+    receipt: Counter[str], copied: Counter[str] | None, attempted: bool | None, blocked: bool | None
+) -> set[str]:
+    """The outcome warnings one old retry can have ended with, given the analysis warnings it copied.
+
+    ``copied`` is None when they are unknown: then any warning in the receipt
+    may be the analysis's, and an outcome is possible wherever its warning is.
+    Otherwise the retry's own warnings are the receipt's beyond the copied ones.
+    The stage leaves one outcome warning, so another own outcome warning rules
+    an outcome out, unless the receipt's flags rule that warning out: the
+    receipt's flags win over a warning they contradict. A failed provider call
+    (``attempted`` true) and the deadline do not add a warning the copied list
+    already holds, so a copied one still allows them.
+    """
+    allowed = {
+        outcome
+        for outcome, (want_attempted, want_blocked) in _LEGACY_RETRY_OUTCOME_FLAGS.items()
+        if (want_attempted is None or attempted is None or attempted is want_attempted)
+        and (blocked is None or blocked is want_blocked)
+    }
+    if copied is None:
+        return {outcome for outcome in allowed if receipt[outcome]}
+    own = receipt - copied
+    unexplained = {outcome for outcome in allowed if own[outcome]}
+    possible: set[str] = set()
+    for outcome in allowed:
+        if unexplained - {outcome}:
+            continue
+        unrepeated = outcome == WARNING_JOB_DEADLINE or (outcome == WARNING_LLM_FAILED and attempted is not False)
+        if own[outcome] or (unrepeated and copied[outcome]):
+            possible.add(outcome)
+    return possible
+
+
+def legacy_report_retry_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Judge a report-only retry receipt written before retries kept their own LLM outcome.
+
+    Such a receipt (no ``analysis_stages_run``) copied the analysis's stage list
+    and warnings, so its ``llm`` stage and LLM warnings can be the saved report's.
+    Only the retry sets the receipt's narrative, so a narrative proves that the
+    retry generated the report. Otherwise each analysis snapshot the retry may
+    have copied gives the outcomes its own warnings and LLM flags allow (see
+    ``_legacy_retry_outcomes``). Only when they all agree on one outcome does the
+    retry record it. Otherwise it records no LLM outcome (``undetermined``), so
+    the Run queue shows the AI report as not recorded rather than with a reason
+    that may be wrong. A deadline in such a receipt is the analysis's when every
+    snapshot the retry may have copied holds it, and the retry's own when none
+    does. In between, whose it is cannot be told (``deadline_uncertain``): it is
+    left out, and nothing is concluded from its absence either, so a scan or an
+    enrichment the deadline may have stopped keeps its recorded skip without a
+    reason.
+
+    Args:
+        record: A ``CaseRepository.job_stage_records`` entry with ``report_attempt``.
+
+    Returns:
+        The entry in the current receipt's terms: the analysis's coverage plus
+        ``llm`` only when this retry generated the report, and only this
+        retry's LLM outcome warning.
+    """
+    attempt = record["report_attempt"]
+    coverage = [stage for stage in record["stages"] if stage not in _LLM_STAGE_KEYS]
+    kept = [item for item in record["warnings"] if item not in _LLM_OUTCOME_WARNINGS]
+    entry = {"egress_policy": record["egress_policy"]}
+    if attempt["narrative"]:
+        return entry | {"stages": [*coverage, "llm"], "warnings": kept}
+    receipt = Counter(record["warnings"])
+    possible: set[str] = set()
+    for copied in attempt["copied_warnings"] or [None]:
+        inherited = None if copied is None else Counter(copied)
+        possible |= _legacy_retry_outcomes(receipt, inherited, attempt["attempted"], attempt["blocked"])
+    if len(possible) != 1:
+        undetermined = entry | {"stages": coverage, "undetermined": ["llm"]}
+        if WARNING_JOB_DEADLINE not in kept:
+            return undetermined | {"warnings": kept}
+        candidates = attempt["copied_warnings"]
+        if candidates and all(copied is not None and WARNING_JOB_DEADLINE in copied for copied in candidates):
+            return undetermined | {"warnings": kept}  # The analysis's own deadline.
+        without_deadline = [item for item in kept if item != WARNING_JOB_DEADLINE]
+        if candidates and all(copied is not None and WARNING_JOB_DEADLINE not in copied for copied in candidates):
+            return undetermined | {"warnings": without_deadline}  # This retry's own deadline.
+        return undetermined | {"warnings": without_deadline, "deadline_uncertain": True}
+    (outcome,) = possible
+    return entry | {"stages": coverage, "warnings": kept if outcome in kept else [*kept, outcome]}
+
 
 # A timed-out libc PTR lookup cannot be cancelled. Keep one bounded pool for
 # this worker process and retain its slot until the resolver really exits.
@@ -262,12 +375,100 @@ def _update_manual_stage(
     *,
     completed: bool = False,
     message: str | None = None,
+    outcome: tuple[str, str] | None = None,
 ) -> None:
-    """Publish progress for worker-owned stages that run after ``run_pipeline``."""
-    if completed:
+    """Publish progress for worker-owned stages that run after ``run_pipeline``.
+
+    Args:
+        outcome: ``(stage key, outcome)`` of a completed stage: ``"done"``, ``"skipped"`` or a
+            skip reason code. It is stored in the same write as the completion, so the job
+            row never counts the stage as complete without saying how it ended.
+    """
+    if completed and outcome is not None:
+        repo.complete_job_stage(job_id, stage, message, outcomes={outcome[0]: outcome[1]})
+    elif completed:
         repo.complete_job_stage(job_id, stage, message)
     else:
         repo.update_job_stage(job_id, stage, 5, message)
+
+
+# Run options that turn pipeline stages off. DNS and TLS analysis read Zeek's logs, so the runner
+# skips them with Zeek.
+PIPELINE_STAGE_OPTIONS = {
+    "pre_count": ("pcap_count",),
+    "do_pyshark": ("pyshark_pass",),
+    "do_zeek": ("zeek", "dns_analysis", "tls_certs"),
+    "do_carve": ("carve",),
+}
+_PIPELINE_STAGE_KEYS = ("pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve")
+
+
+def _pipeline_stage_outcomes(result: PipelineResult, opts: dict) -> dict[str, str]:
+    """How each of the seven pipeline stages ended, from the result the pipeline just returned.
+
+    A stage in ``stages_run`` ran. Otherwise the reason is the run option that turned it off or
+    the stage's own failure warning; the carving stage also records the deadline that stopped
+    it before it started. A stage with none of these did not run for a cause the pipeline does
+    not name (no flows to rank, no Zeek logs to analyse), so it gets no reason.
+    """
+    from app.pipeline import runner
+
+    failures = {
+        "pcap_count": runner.WARNING_PCAP_COUNT_UNAVAILABLE,
+        "pyshark_pass": runner.WARNING_PYSHARK_FAILED,
+        "zeek": runner.WARNING_ZEEK_FAILED,
+        "dns_analysis": runner.WARNING_DNS_ANALYSIS_FAILED,
+        "tls_certs": runner.WARNING_TLS_CERTS_FAILED,
+        "beacon": runner.WARNING_BEACON_FAILED,
+        "carve": runner.WARNING_CARVE_FAILED,
+    }
+    disabled = {
+        stage for option, stages in PIPELINE_STAGE_OPTIONS.items() if opts.get(option) is False for stage in stages
+    }
+    ran, warnings = set(result.stages_run), set(result.warnings)
+    outcomes: dict[str, str] = {}
+    for stage in _PIPELINE_STAGE_KEYS:
+        if stage in ran:
+            outcomes[stage] = STAGE_DONE
+        elif stage in disabled:
+            outcomes[stage] = "disabled"
+        elif failures[stage] in warnings:
+            outcomes[stage] = "failed"
+        elif stage == "carve" and WARNING_JOB_DEADLINE in warnings:
+            outcomes[stage] = "deadline"
+        else:
+            outcomes[stage] = STAGE_SKIPPED
+    return outcomes
+
+
+def _container_yara_outcome(result: PipelineResult, opts: dict) -> str:
+    """How the scan ended when the isolated capture job ran it, from the result that job returned."""
+    if "yara_scan" in result.stages_run:
+        return STAGE_DONE
+    if WARNING_YARA_FAILED in result.warnings:
+        return "failed"
+    if opts.get("do_yara", True) is False:
+        return "disabled"
+    if not result.carved_items:
+        return "nothing_to_scan"
+    # With the scan on and files to scan, the isolated job skips it only for an expired deadline.
+    return "deadline" if "yara_scan_skipped" in result.stages_run else STAGE_SKIPPED
+
+
+def _blocked_reason(policy: EgressPolicy) -> str:
+    """The skip reason for a stage the egress policy blocked."""
+    return "offline" if policy == EgressPolicy.OFFLINE else "egress_policy"
+
+
+def _osint_off_reason(opts: dict, policy: EgressPolicy) -> str | None:
+    """Why the run settings keep OSINT enrichment from running, or None when they allow it.
+
+    The policy comes first: run settings store ``osint_enabled`` as "requested and allowed by
+    the policy", so a blocked run also reads ``osint_enabled=False``.
+    """
+    if not allows(policy, EgressKind.OSINT):
+        return _blocked_reason(policy)
+    return "disabled" if opts.get("osint_enabled") is False else None
 
 
 def _json_safe_records(value: Any) -> list[dict]:
@@ -300,8 +501,13 @@ def _deadline_reached(result: PipelineResult, on_truncated: Callable[[], None] |
     return True
 
 
-def _skip_expired_stage(repo: CaseRepository, job_id: str, stage: str) -> None:
-    _update_manual_stage(repo, job_id, stage, completed=True, message="Skipped: job deadline reached")
+def _skip_expired_stage(repo: CaseRepository, job_id: str, stage: str, outcome: tuple[str, str]) -> None:
+    _update_manual_stage(repo, job_id, stage, completed=True, message="Skipped: job deadline reached", outcome=outcome)
+
+
+def _expired_llm_outcome(opts: dict) -> tuple[str, str]:
+    """The AI report's outcome when the deadline passed before it started: a run that asked for none has it off."""
+    return "llm", "deadline" if opts.get("llm_enabled") else "disabled"
 
 
 def _configured_yara_rules() -> str:
@@ -322,6 +528,7 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
     yara_results = None
     _update_manual_stage(repo, job_id, "YARA Scanning")
     if opts.get("do_yara", True) and result.carved_items:
+        outcome = STAGE_DONE
         try:
             from app.pipeline.yara_scan import scan_carved_files
 
@@ -337,11 +544,27 @@ def _run_yara_stage(result: PipelineResult, opts: dict, job_id: str, repo: CaseR
         except Exception:
             logger.exception("Job %s: yara stage failed", job_id)
             result.warnings.append(WARNING_YARA_FAILED)
-        _update_manual_stage(repo, job_id, "YARA Scanning", completed=True, message="YARA scan complete")
+            outcome = "failed"
+        _update_manual_stage(
+            repo,
+            job_id,
+            "YARA Scanning",
+            completed=True,
+            message="YARA scan complete",
+            outcome=("yara_scan", outcome),
+        )
     else:
-        reason = "Skipped — no carved files" if opts.get("do_yara", True) else "Skipped by run settings"
+        enabled = opts.get("do_yara", True)
+        reason = "Skipped — no carved files" if enabled else "Skipped by run settings"
         result.stages_run.append("yara_scan_skipped")
-        _update_manual_stage(repo, job_id, "YARA Scanning", completed=True, message=reason)
+        _update_manual_stage(
+            repo,
+            job_id,
+            "YARA Scanning",
+            completed=True,
+            message=reason,
+            outcome=("yara_scan", "nothing_to_scan" if enabled else "disabled"),
+        )
     return yara_results
 
 
@@ -467,8 +690,10 @@ def _run_osint_stage(
         return osint_data
     _update_manual_stage(repo, job_id, "OSINT enrichment", message="Querying configured reputation providers")
     keys = _load_osint_keys()
+    outcome = STAGE_DONE
     if not keys:
         result.warnings.append(WARNING_OSINT_NOT_CONFIGURED)
+        outcome = "not_configured"
     else:
         request_counts = metrics["osint_requests"]
 
@@ -504,7 +729,15 @@ def _run_osint_stage(
         except Exception:
             logger.exception("Job %s: osint stage failed", job_id)
             result.warnings.append(WARNING_OSINT_FAILED)
-    _update_manual_stage(repo, job_id, "OSINT enrichment", completed=True, message="Provider enrichment complete")
+            outcome = "failed"
+    _update_manual_stage(
+        repo,
+        job_id,
+        "OSINT enrichment",
+        completed=True,
+        message="Provider enrichment complete",
+        outcome=("osint", outcome),
+    )
 
     if _deadline_reached(result, on_truncated):
         return osint_data
@@ -817,7 +1050,14 @@ def _run_llm_stage(
         metrics["llm"]["provider"] = opts.get("_llm_provider")
         metrics["llm"]["blocked"] = True
         result.warnings.append(WARNING_LLM_SNAPSHOT_MISMATCH)
-        _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Queued LLM settings unavailable")
+        _update_manual_stage(
+            repo,
+            job_id,
+            "LLM report",
+            completed=True,
+            message="Queued LLM settings unavailable",
+            outcome=("llm", "settings_unavailable"),
+        )
         return
     for warning in settings_warnings:
         if warning not in result.warnings:
@@ -836,7 +1076,14 @@ def _run_llm_stage(
     except EgressDenied:
         metrics["llm"]["blocked"] = True
         result.warnings.append(WARNING_CLOUD_LLM_BLOCKED)
-        _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Blocked by egress policy")
+        _update_manual_stage(
+            repo,
+            job_id,
+            "LLM report",
+            completed=True,
+            message="Blocked by egress policy",
+            outcome=("llm", _blocked_reason(policy)),
+        )
         return
     if auth_mode != llm_providers.AUTH_SUBSCRIPTION:
         # Subscription mode uses the signed-in CLI: no key to withhold, no key or model to require.
@@ -846,11 +1093,11 @@ def _run_llm_stage(
             result.warnings.append(withheld)
         if provider in (llm_providers.PROVIDER_OPENAI, llm_providers.PROVIDER_ANTHROPIC) and not api_key:
             result.warnings.append(WARNING_LLM_NOT_CONFIGURED)
-            _update_manual_stage(repo, job_id, "LLM report", completed=True)
+            _update_manual_stage(repo, job_id, "LLM report", completed=True, outcome=("llm", "not_configured"))
             return
         if not model or (provider == llm_providers.PROVIDER_LMSTUDIO and not base_url):
             result.warnings.append(WARNING_LLM_NOT_CONFIGURED)
-            _update_manual_stage(repo, job_id, "LLM report", completed=True)
+            _update_manual_stage(repo, job_id, "LLM report", completed=True, outcome=("llm", "not_configured"))
             return
 
     # Build the same deterministic post-analysis evidence used by the foreground
@@ -966,6 +1213,7 @@ def _run_llm_stage(
         },
     }
     stage_message = "No threat narrative generated"
+    outcome = "failed"
     cited_report = None
     try:
         report_options = {"deadline_monotonic": result.deadline.expires_at} if result.deadline is not None else {}
@@ -1021,25 +1269,35 @@ def _run_llm_stage(
             )
         if _deadline_reached(result, on_truncated):
             stage_message = "Skipped: job deadline reached"
+            outcome = "deadline"
         elif narrative and not isinstance(narrative, llm_providers.ReportFailure):
             result.summary_narrative = narrative
             if "llm" not in result.stages_run:
                 result.stages_run.append("llm")
             stage_message = "Threat narrative saved"
+            outcome = STAGE_DONE
         elif WARNING_LLM_FAILED not in result.warnings:
             result.warnings.append(WARNING_LLM_FAILED)
     except EgressDenied:
         metrics["llm"]["blocked"] = True
         result.warnings.append(WARNING_CLOUD_LLM_BLOCKED)
-        _update_manual_stage(repo, job_id, "LLM report", completed=True, message="Blocked by egress policy")
+        _update_manual_stage(
+            repo,
+            job_id,
+            "LLM report",
+            completed=True,
+            message="Blocked by egress policy",
+            outcome=("llm", _blocked_reason(policy)),
+        )
         return
     except Exception:
         if _deadline_reached(result, on_truncated):
             stage_message = "Skipped: job deadline reached"
+            outcome = "deadline"
         else:
             logger.exception("Job %s: LLM stage failed", job_id)
             result.warnings.append(WARNING_LLM_FAILED)
-    _update_manual_stage(repo, job_id, "LLM report", completed=True, message=stage_message)
+    _update_manual_stage(repo, job_id, "LLM report", completed=True, message=stage_message, outcome=("llm", outcome))
     return cited_report if result.summary_narrative else None
 
 
@@ -1162,12 +1420,15 @@ def _run_llm_report_job(
         raise RuntimeError("The persisted analysis for this report job could not be found.")
 
     artifacts = analysis.session_artifacts or {}
+    analysis_stages = list(artifacts.get("pipeline_stages") or [])
+    # The retry's LLM outcome is its own: it starts from the analysis's coverage without the
+    # earlier report's stage and warnings, so its receipt never claims a saved report as this attempt.
     result = PipelineResult(
         case_id=analysis.case_id,
         analysis_id=analysis.id,
         packet_count=analysis.packet_count,
-        stages_run=list(artifacts.get("pipeline_stages") or []),
-        warnings=list(artifacts.get("pipeline_warnings") or []),
+        stages_run=[stage for stage in analysis_stages if stage not in _LLM_STAGE_KEYS],
+        warnings=[item for item in artifacts.get("pipeline_warnings") or [] if item not in _LLM_OUTCOME_WARNINGS],
         dns_analysis=analysis.dns_analysis or {},
         tls_analysis=analysis.tls_analysis or {},
         beacon_df_records=list(artifacts.get("beacon_records") or []),
@@ -1192,7 +1453,7 @@ def _run_llm_report_job(
     cited_report = None
     with result.time_optional_stage("llm", enabled=bool(options_dict.get("llm_enabled"))) as mark_partial:
         if _deadline_reached(result, mark_partial):
-            _skip_expired_stage(repo, job.id, "LLM report")
+            _skip_expired_stage(repo, job.id, "LLM report", _expired_llm_outcome(options_dict))
         else:
             cited_report = _run_llm_stage(
                 result,
@@ -1221,7 +1482,13 @@ def _run_llm_report_job(
         repo=repo,
         cited_report=cited_report,
     )
-    report_result = {"schema_version": 1, "kind": JobKind.LLM_REPORT.value, **result.to_dict()}
+    # The analysis's own coverage stays separate from this retry's record.
+    report_result = {
+        "schema_version": 1,
+        "kind": JobKind.LLM_REPORT.value,
+        **result.to_dict(),
+        "analysis_stages_run": analysis_stages,
+    }
     if not repo.complete_job(job.id, json.dumps(report_result).encode("utf-8")):
         logger.warning("Report job %s finished after it was already closed; keeping the earlier outcome", job.id)
 
@@ -1388,6 +1655,12 @@ def _worker_run(
             result.deadline = options.deadline
 
             opts = options_dict  # raw dict: includes keys PipelineOptions doesn't model (e.g. do_yara)
+            # The pipeline's stages report progress from their own threads and only the returned result
+            # says how each ended, so their outcomes are recorded here, before any later stage starts.
+            pipeline_outcomes = _pipeline_stage_outcomes(result, opts)
+            if execution == "container":
+                pipeline_outcomes["yara_scan"] = _container_yara_outcome(result, opts)
+            repo.record_job_stage_outcomes(job_id, pipeline_outcomes)
             receipt = _egress_metrics(result, options.egress_policy)
             receipt["capture_execution"] = execution
             if execution == "in-process":
@@ -1396,7 +1669,12 @@ def _worker_run(
                 with result.time_optional_stage("yara_scan", enabled=yara_enabled) as mark_partial:
                     if _deadline_reached(result, mark_partial):
                         result.stages_run.append("yara_scan_skipped")
-                        _skip_expired_stage(repo, job_id, "YARA Scanning")
+                        _skip_expired_stage(
+                            repo,
+                            job_id,
+                            "YARA Scanning",
+                            ("yara_scan", "deadline" if opts.get("do_yara", True) else "disabled"),
+                        )
                     else:
                         yara_results = _run_yara_stage(result, opts, job_id, repo)
                         if mark_partial is not None and yara_results is not None:
@@ -1407,12 +1685,24 @@ def _worker_run(
             elif _deadline_reached(result) and not yara_results:
                 if "yara_scan_skipped" not in result.stages_run:
                     result.stages_run.append("yara_scan_skipped")
-                _skip_expired_stage(repo, job_id, "YARA Scanning")
+                # Publishes the skip; the outcome stays the one the isolated job's result gave above.
+                yara_outcome = pipeline_outcomes["yara_scan"]
+                _skip_expired_stage(
+                    repo,
+                    job_id,
+                    "YARA Scanning",
+                    ("yara_scan", yara_outcome),
+                )
+            osint_off = _osint_off_reason(opts, _effective_egress_policy(opts))
             with result.time_optional_stage("osint", enabled=options.osint_enabled) as mark_partial:
                 if _deadline_reached(result, mark_partial):
                     osint_data = {"ips": {}, "domains": {}, "ja3": {}}
-                    _skip_expired_stage(repo, job_id, "OSINT enrichment")
+                    _skip_expired_stage(repo, job_id, "OSINT enrichment", ("osint", osint_off or "deadline"))
                 else:
+                    if osint_off is not None:
+                        # The stage publishes no progress when the run settings turn it off, so its
+                        # outcome is recorded on its own.
+                        repo.record_job_stage_outcomes(job_id, {"osint": osint_off})
                     osint_data = _run_osint_stage(result, opts, job_id, repo, on_truncated=mark_partial)
             result.refresh_perf()
             if ja3.coverage == "unavailable" and WARNING_JA3_UNAVAILABLE not in result.warnings:
@@ -1424,7 +1714,7 @@ def _worker_run(
             cited_report = None
             with result.time_optional_stage("llm", enabled=bool(opts.get("llm_enabled"))) as mark_partial:
                 if _deadline_reached(result, mark_partial):
-                    _skip_expired_stage(repo, job_id, "LLM report")
+                    _skip_expired_stage(repo, job_id, "LLM report", _expired_llm_outcome(opts))
                 else:
                     cited_report = _run_llm_stage(
                         result, opts, job_id, repo, osint_data, yara_results, ja3, on_truncated=mark_partial

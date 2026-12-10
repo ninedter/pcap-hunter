@@ -68,6 +68,95 @@ export function summarizeStageCoverage(stages) {
   };
 }
 
+/** Short text for a job's `skip_reasons` codes, read after "Skipped ·" or "skipped:". */
+export const STAGE_SKIP_REASON_LABELS = {
+  disabled: "off for this run",
+  offline: "Offline policy",
+  egress_policy: "egress policy",
+  not_configured: "not configured",
+  settings_unavailable: "queued settings unavailable",
+  failed: "stage failed",
+  deadline: "time limit reached",
+  nothing_to_scan: "nothing to scan",
+};
+
+const STAGE_STATE_TEXT = {
+  done: "done",
+  active: "in progress",
+  pending: "not started",
+  skipped: "skipped",
+  unrecorded: "not recorded",
+};
+
+/**
+ * Checklist state of each pipeline stage for one run-queue job.
+ *
+ * A tick needs a record that the stage ran. The backend gives two things:
+ * `job.stages`, the stage keys recorded as run (`<key>`) or as not run
+ * (`<key>_skipped`), and `job.skip_reasons`, why a stage did not or will not
+ * run, only where the run settings or the run's record prove it.
+ *
+ * A finished job's stages are its result's (the list the Dashboard counts):
+ * a stage is done only when listed as run, and every other stage is skipped,
+ * except an AI report with neither a record nor a reason, whose outcome is
+ * unknown, so it is not recorded. A finished job with no recorded stages
+ * claims none of them.
+ *
+ * For a running, failed or cancelled job the worker records how each stage
+ * ended in the same write that publishes the stage's completion, per attempt.
+ * So, in order: the stage a running job is still inside (named by the worker,
+ * below 100%) is in progress; a stage with a reason is skipped; a stage with a
+ * record shows it, done or skipped. Only a stage with none of these falls back
+ * to the completion counter, which also counts stages the worker passed over.
+ * There the stage is never ticked when the worker's own message for it says it
+ * was skipped; otherwise it keeps the counter's tick, as before stages were
+ * recorded.
+ *
+ * @param {{status?: string, stage?: string|null, stage_message?: string|null, completed_stages?: number, total_stages?: number, stage_progress?: number, stages?: string[]|null, skip_reasons?: Record<string, string>}} job
+ * @returns {Array<{label: string, key: string, state: "done"|"active"|"pending"|"skipped"|"unrecorded", reason: string, name: string}>}
+ */
+export function describeJobStages(job) {
+  const reasons = job?.skip_reasons || {};
+  const named = (item) => ({
+    ...item,
+    name: `${item.label}, ${STAGE_STATE_TEXT[item.state]}${item.reason ? `: ${item.reason}` : ""}`,
+  });
+  const skipped = (label, key) => named({ label, key, state: "skipped", reason: STAGE_SKIP_REASON_LABELS[reasons[key]] || "" });
+  if (job?.status === "done") {
+    if (!Array.isArray(job.stages)) {
+      return PIPELINE_STAGES.map((label) => {
+        const key = PIPELINE_STAGE_KEYS[label];
+        return reasons[key] ? skipped(label, key) : named({ label, key, state: "unrecorded", reason: "" });
+      });
+    }
+    return buildStageCoverage(job.stages).map(({ label, key, status }) => {
+      if (status === "available") return named({ label, key, state: "done", reason: "" });
+      // The optional AI report leaves no entry when it did not run: without a proven reason, how it went is unknown.
+      if (status === "optional" && !reasons[key]) return named({ label, key, state: "unrecorded", reason: "" });
+      return skipped(label, key);
+    });
+  }
+  const { activeStageIndex, completedStages, stageProgress } = normalizeJobProgress(job || {});
+  const running = job?.status === "running";
+  const activeIndex = running ? (activeStageIndex >= 0 ? activeStageIndex : completedStages) : -1;
+  const recorded = Array.isArray(job?.stages) ? buildStageCoverage(job.stages) : null;
+  // The worker's message for the stage it names, e.g. "Skipped — no carved files".
+  const namedStageSkipped = /^\s*skipped\b/i.test(String(job?.stage_message || ""));
+  return PIPELINE_STAGES.map((label, index) => {
+    const key = PIPELINE_STAGE_KEYS[label];
+    // The worker is inside this stage, so nothing can say yet how it went.
+    if (running && index === activeStageIndex && stageProgress < 100) return named({ label, key, state: "active", reason: "" });
+    // The progress counter also counts stages the worker passed over, so a proven skip overrides it.
+    if (reasons[key]) return skipped(label, key);
+    const status = recorded?.[index].status;
+    if (status === "available") return named({ label, key, state: "done", reason: "" });
+    if (status === "skipped") return skipped(label, key);
+    // Only the counter is left. It never ticks a stage whose skip the worker published.
+    if (index === activeStageIndex && namedStageSkipped) return skipped(label, key);
+    return named({ label, key, state: index < completedStages ? "done" : index === activeIndex ? "active" : "pending", reason: "" });
+  });
+}
+
 const STAGE_PATTERNS = [
   /packet count/i,
   /parsing packets|packet parsing|pyshark/i,

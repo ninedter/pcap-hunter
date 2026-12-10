@@ -1098,6 +1098,70 @@ def test_report_only_deadline_during_llm_keeps_saved_report_and_stage_state(tmp_
     assert persisted.capture_metrics["perf"]["stages"]["llm"] == stage
 
 
+def test_report_retry_is_judged_by_its_own_llm_attempt_not_the_saved_report(tmp_path, monkeypatch):
+    import app.llm.providers as provider_mod
+    from app.web.state import serialize_jobs
+
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    db = str(tmp_path / "t.db")
+    repo = CaseRepository(db_path=db)
+    case_id = repo.create_case(Case(title="report retry", status=CaseStatus.IN_PROGRESS))
+    # The analysis already has a successful report, and its stage list says so.
+    coverage = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve", "yara_scan"]
+    analysis_id = repo.save_analysis(
+        Analysis(
+            case_id=case_id,
+            pcap_path=str(pcap),
+            report="# Good old report",
+            session_artifacts={"pipeline_stages": [*coverage, "osint", "llm"], "pipeline_warnings": ["llm_failed"]},
+        )
+    )
+    options = {"_job_type": "llm_report", "_analysis_id": analysis_id, "llm_enabled": True, "egress_policy": "full"}
+
+    def retry():
+        job_id = repo.create_job(
+            Job(case_id=case_id, pcap_path=str(pcap), options_json=json.dumps(options), kind=JobKind.LLM_REPORT)
+        )
+        _worker_run(job_id, db, str(pcap), options)
+        assert repo.get_job(job_id).status == JobStatus.DONE
+        return job_id, json.loads(repo.get_job(job_id).result_json)
+
+    # A configured cloud model whose API key is missing: this retry never attempts generation.
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("anthropic", "", "", "test-model", "US English", 32_000, False, "api_key"),
+    )
+    unconfigured, receipt = retry()
+    assert receipt["capture_metrics"]["egress"]["llm"]["attempted"] is False
+    assert "llm_not_configured" in receipt["warnings"]
+    assert "llm" not in receipt["stages_run"]
+    # The saved report and the analysis's own coverage are untouched.
+    assert repo.get_analysis(analysis_id).report == "# Good old report"
+    assert repo.get_analysis(analysis_id).session_artifacts["pipeline_stages"] == [*coverage, "osint", "llm"]
+
+    # A retry that does generate the report.
+    monkeypatch.setattr(
+        queue_mod,
+        "_load_llm_settings",
+        lambda: ("lmstudio", "http://localhost:1234/v1", "", "model", "en", 32000, False, "api_key"),
+    )
+    monkeypatch.setattr(
+        provider_mod, "synthesize_cited_report", lambda _provider, **kwargs: _fake_cited_report("# New", kwargs)
+    )
+    generated, receipt = retry()
+    assert "llm" in receipt["stages_run"]
+    # An earlier LLM failure in the analysis is not this retry's outcome.
+    assert "llm_failed" not in receipt["warnings"]
+
+    jobs = {job["id"]: job for job in serialize_jobs(repo)}
+    assert jobs[unconfigured]["stages"] == [*coverage, "osint"]
+    assert jobs[unconfigured]["skip_reasons"] == {"llm": "not_configured"}
+    assert jobs[generated]["stages"] == [*coverage, "osint", "llm"]
+    assert jobs[generated]["skip_reasons"] == {}
+
+
 # ---------------------------------------------------------------------------
 # Task 3: progress reconciliation on completion
 # ---------------------------------------------------------------------------

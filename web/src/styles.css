@@ -1403,6 +1403,9 @@ summary:focus-visible,
 .mini-stage-list span.done i { border-color: transparent; background: var(--green-soft); }
 .mini-stage-list span.active { color: var(--blue); font-weight: 750; }
 .mini-stage-list span.active i { border-color: #8ebfe4; background: var(--blue-soft); }
+.mini-stage-list span.skipped { color: #a56800; }
+.mini-stage-list span.skipped i { border-style: dashed; border-color: #d9a441; background: #fff8eb; }
+.mini-stage-list em small { display: block; font-size: inherit; font-weight: 650; }
 
 .risk-summary { position: relative; }
 .risk-summary .text-button { padding: 5px 0 0; }

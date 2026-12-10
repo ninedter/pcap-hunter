@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { PIPELINE_STAGES, PIPELINE_STAGE_KEYS, buildStageCoverage, isActiveJob, jobOutcomeMessage, normalizeJobProgress, pipelineStageIndex, summarizeRunQueue, summarizeStageCoverage } from "../src/progress.js";
+import { readFileSync } from "node:fs";
+
+import { PIPELINE_STAGES, PIPELINE_STAGE_KEYS, STAGE_SKIP_REASON_LABELS, buildStageCoverage, describeJobStages, isActiveJob, jobOutcomeMessage, normalizeJobProgress, pipelineStageIndex, summarizeRunQueue, summarizeStageCoverage } from "../src/progress.js";
 
 test("maps worker stage names to the ten visible pipeline stages", () => {
   assert.equal(pipelineStageIndex("Packet counting (tshark)"), 0);
@@ -133,4 +135,208 @@ test("visibility gaps count missing and skipped detector stages, not list length
   assert.deepEqual(summarizeStageCoverage([]), { total: 10, available: 0, gaps: 9 });
   assert.deepEqual(summarizeStageCoverage(undefined), { total: 10, available: 0, gaps: 9 });
   assert.equal(coverageByLabel([" DNS_Analysis ", null])["DNS analysis"], "available");
+});
+
+// The walk's case: Offline policy and no AI report. The job reports 10/10 progress steps.
+const OFFLINE_RUN = FULL_RUN.slice(0, 8);
+const stateByLabel = (job) => Object.fromEntries(describeJobStages(job).map((item) => [item.label, item]));
+
+test("a finished run ticks only the stages it recorded and says why the others were skipped", () => {
+  const job = { status: "done", completed_stages: 10, total_stages: 10, stages: OFFLINE_RUN, skip_reasons: { osint: "offline", llm: "disabled" } };
+  const stages = describeJobStages(job);
+  const byLabel = stateByLabel(job);
+
+  assert.deepEqual(stages.map((item) => item.label), PIPELINE_STAGES);
+  assert.equal(byLabel["OSINT enrichment"].state, "skipped");
+  assert.equal(byLabel["OSINT enrichment"].reason, "Offline policy");
+  assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, skipped: Offline policy");
+  assert.equal(byLabel["LLM report"].state, "skipped");
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  assert.equal(byLabel["Packet counting"].name, "Packet counting, done");
+  // Same source and count as the Dashboard's "N/10 stages recorded".
+  assert.equal(stages.filter((item) => item.state === "done").length, summarizeStageCoverage(OFFLINE_RUN).available);
+});
+
+test("a skipped stage with no recorded cause still never shows as done", () => {
+  const byLabel = stateByLabel({ status: "done", stages: [...FULL_RUN.slice(0, 7), "yara_scan_skipped"], skip_reasons: {} });
+  assert.equal(byLabel["YARA scanning"].state, "skipped");
+  assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
+  assert.equal(byLabel["OSINT enrichment"].state, "skipped");
+  assert.equal(byLabel["HTTP carving"].state, "done");
+});
+
+test("a finished job without recorded stages claims none of them", () => {
+  const stages = describeJobStages({ status: "done", completed_stages: 10, total_stages: 10, stages: null, skip_reasons: {} });
+  assert.ok(stages.every((item) => item.state === "unrecorded"));
+  assert.equal(stages[0].name, "Packet counting, not recorded");
+});
+
+test("an active job keeps its progress checklist", () => {
+  const byLabel = stateByLabel({ status: "running", stage: "Zeek processing", completed_stages: 2, total_stages: 10, stages: null, skip_reasons: {} });
+  assert.equal(byLabel["Packet parsing"].state, "done");
+  assert.equal(byLabel["Zeek processing"].state, "active");
+  assert.equal(byLabel["Zeek processing"].name, "Zeek processing, in progress");
+  assert.equal(byLabel["DNS analysis"].state, "pending");
+  assert.equal(byLabel["DNS analysis"].name, "DNS analysis, not started");
+});
+
+// The walk's review fixture: YARA off and Offline OSINT, advanced to the LLM stage. The progress
+// counter alone would tick both, and the ticks used to stay after the worker failed.
+const PROVEN_SKIPS = { yara_scan: "disabled", osint: "offline" };
+
+test("a running or failed job shows the skips its run settings prove instead of ticking them", () => {
+  for (const status of ["running", "failed", "cancelled"]) {
+    const byLabel = stateByLabel({ status, stage: "LLM report", completed_stages: 9, total_stages: 10, stage_progress: 5, stages: null, skip_reasons: PROVEN_SKIPS });
+    assert.equal(byLabel["YARA scanning"].state, "skipped", status);
+    assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped: off for this run");
+    assert.equal(byLabel["OSINT enrichment"].state, "skipped", status);
+    assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, skipped: Offline policy");
+    // A stage whose outcome is unknown keeps the progress checklist.
+    assert.equal(byLabel["HTTP carving"].state, "done", status);
+  }
+  const running = stateByLabel({ status: "running", stage: "LLM report", completed_stages: 9, total_stages: 10, skip_reasons: PROVEN_SKIPS });
+  assert.equal(running["LLM report"].state, "active");
+});
+
+// What the worker saved before the AI report stage: YARA was reached with nothing carved, the
+// deadline stopped OSINT, and the record holds no Beaconing result. None of these has a reason.
+// What the jobs endpoint sends for an unfinished or stopped job: the attempt's own record, with an entry for
+// every stage it completed. A stage that did not run is listed as `<key>_skipped`.
+const RECORDED_BEFORE_REPORT = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon_skipped", "carve", "yara_scan_skipped", "osint_skipped"];
+
+test("a running or failed job ticks only the stages its attempt recorded as run", () => {
+  for (const status of ["running", "failed", "cancelled"]) {
+    const byLabel = stateByLabel({ status, stage: "LLM report", completed_stages: 8, total_stages: 10, stage_progress: 5, stages: RECORDED_BEFORE_REPORT, skip_reasons: {} });
+    assert.equal(byLabel["HTTP carving"].state, "done", status);
+    assert.equal(byLabel["YARA scanning"].state, "skipped", status);
+    assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
+    assert.equal(byLabel.Beaconing.state, "skipped", status);
+    assert.equal(byLabel["OSINT enrichment"].state, "skipped", status);
+    assert.equal(byLabel["LLM report"].state, status === "running" ? "active" : "pending", status);
+  }
+});
+
+test("a recorded outcome decides its stage whatever the counter says, and only an unrecorded stage uses the counter", () => {
+  // The job failed after the counter passed the AI report: nothing recorded says how it went, so the counter stands.
+  const late = stateByLabel({ status: "failed", stage: "LLM report", completed_stages: 10, total_stages: 10, stages: RECORDED_BEFORE_REPORT, skip_reasons: {} });
+  assert.equal(late["LLM report"].state, "done");
+  assert.equal(late["YARA scanning"].state, "skipped");
+  // The counter misses stages that publish nothing, so it lags: a recorded skip or run still shows.
+  const lagging = stateByLabel({ status: "running", stage: "LLM report", completed_stages: 5, total_stages: 10, stage_progress: 5, stages: RECORDED_BEFORE_REPORT, skip_reasons: {} });
+  assert.equal(lagging["HTTP carving"].state, "done");
+  assert.equal(lagging["YARA scanning"].state, "skipped");
+  // Only the scan was recorded: the stages before it have no entry and keep the counter's tick, never "skipped".
+  const partial = stateByLabel({ status: "running", stage: "YARA Scanning", stage_message: "Skipped — no carved files", completed_stages: 8, total_stages: 10, stage_progress: 100, stages: ["yara_scan_skipped"], skip_reasons: { yara_scan: "nothing_to_scan" } });
+  assert.equal(partial["HTTP carving"].name, "HTTP carving, done");
+  assert.equal(partial["YARA scanning"].name, "YARA scanning, skipped: nothing to scan");
+  assert.equal(partial["OSINT enrichment"].state, "pending");
+  // A new attempt starts with an empty record: nothing of an earlier attempt is shown.
+  const fresh = stateByLabel({ status: "running", stage: "Zeek processing", completed_stages: 2, total_stages: 10, stage_progress: 40, stages: null, skip_reasons: {} });
+  assert.equal(fresh["Packet parsing"].state, "done");
+  assert.equal(fresh["Zeek processing"].state, "active");
+  assert.equal(fresh["YARA scanning"].state, "pending");
+});
+
+test("with only the counter to go on, a stage whose skip the worker published is never ticked", () => {
+  // The row the round-4 jobs endpoint sent right after the scan completed with nothing to scan: no record and
+  // no reason, eight completed steps, 100% stage progress and the worker's own "Skipped" message.
+  const published = { status: "running", stage: "YARA Scanning", stage_message: "Skipped — no carved files", completed_stages: 8, total_stages: 10, stage_progress: 100, stages: null, skip_reasons: { osint: "offline" } };
+  const byLabel = stateByLabel(published);
+  assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped");
+  assert.equal(byLabel["HTTP carving"].state, "done");
+  for (const status of ["failed", "cancelled"]) {
+    assert.equal(stateByLabel({ ...published, status })["YARA scanning"].state, "skipped", status);
+  }
+  // The deadline's message is a published skip too.
+  assert.equal(stateByLabel({ ...published, stage_message: "Skipped: job deadline reached" })["YARA scanning"].state, "skipped");
+  // A completed stage whose message reports work keeps the counter's tick, as before.
+  assert.equal(stateByLabel({ ...published, stage_message: "YARA scan complete" })["YARA scanning"].state, "done");
+  // The message belongs to the stage the worker names: no other stage is affected.
+  assert.equal(stateByLabel({ ...published, stage: "LLM report", stage_progress: 5 })["YARA scanning"].state, "done");
+});
+
+test("a finished job without recorded stages still shows the skips its settings prove", () => {
+  const byLabel = stateByLabel({ status: "done", stages: null, skip_reasons: { llm: "disabled" } });
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  assert.equal(byLabel["Zeek processing"].state, "unrecorded");
+});
+
+test("every skip reason the jobs contract can send has a fixed label", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../docs/api/ui-openapi.json", import.meta.url), "utf8"));
+  const codes = schema.components.schemas.UiJob.properties.skip_reasons.additionalProperties.enum;
+  assert.deepEqual(Object.keys(STAGE_SKIP_REASON_LABELS).sort(), [...codes].sort());
+  // A missing API key is not a missing model, and changed queued settings need a different remedy.
+  assert.equal(STAGE_SKIP_REASON_LABELS.not_configured, "not configured");
+  assert.equal(STAGE_SKIP_REASON_LABELS.settings_unavailable, "queued settings unavailable");
+});
+
+// The review's reclaimed job: its first attempt saved "OSINT not configured", then its lease expired. This is what
+// the jobs endpoint of 74028a3 sent while the second attempt was inside its OSINT provider call.
+const RECLAIMED = {
+  status: "running",
+  stage: "OSINT enrichment",
+  completed_stages: 0,
+  total_stages: 10,
+  stage_progress: 5,
+  stages: FULL_RUN.slice(0, 7),
+  skip_reasons: { yara_scan: "disabled", llm: "disabled", osint: "not_configured" },
+};
+
+test("the stage a running job reports is in progress, never skipped by a record or setting", () => {
+  const byLabel = stateByLabel(RECLAIMED);
+  assert.equal(byLabel["OSINT enrichment"].state, "active");
+  assert.equal(byLabel["OSINT enrichment"].name, "OSINT enrichment, in progress");
+  assert.equal(byLabel["YARA scanning"].name, "YARA scanning, skipped: off for this run");
+  assert.equal(byLabel["LLM report"].name, "LLM report, skipped: off for this run");
+  assert.equal(byLabel["HTTP carving"].state, "done");
+  // A stopped job has no active stage, so the same reason shows.
+  assert.equal(stateByLabel({ ...RECLAIMED, status: "failed" })["OSINT enrichment"].state, "skipped");
+});
+
+test("a finished job whose record cannot prove how the AI report went says not recorded, not skipped", () => {
+  // An old report retry whose copied warnings leave its own outcome open: the backend sends no reason for it.
+  const unknown = stateByLabel({ status: "done", stages: FULL_RUN.slice(0, 9), skip_reasons: {} });
+  assert.equal(unknown["LLM report"].state, "unrecorded");
+  assert.equal(unknown["LLM report"].name, "LLM report, not recorded");
+  assert.equal(unknown["OSINT enrichment"].name, "OSINT enrichment, done");
+  // A proven reason still makes it skipped.
+  const failed = stateByLabel({ status: "done", stages: FULL_RUN.slice(0, 9), skip_reasons: { llm: "failed" } });
+  assert.equal(failed["LLM report"].name, "LLM report, skipped: stage failed");
+});
+
+// The round-three review's poll: the worker completed the YARA stage (100%, counted) and has not named
+// another stage yet, because the Offline policy passes over OSINT without publishing anything.
+const YARA_PUBLISHED = { status: "running", stage: "YARA Scanning", completed_stages: 8, total_stages: 10, stage_progress: 100 };
+
+test("a stage the worker has completed shows its recorded outcome, not in progress, while the worker still names it", () => {
+  const record = [...FULL_RUN.slice(0, 7), "yara_scan_skipped"];
+  // Nothing was carved: the current attempt's saved record and its reason say so.
+  const nothing = stateByLabel({ ...YARA_PUBLISHED, stage_message: "Skipped — no carved files", stages: record, skip_reasons: { yara_scan: "nothing_to_scan", osint: "offline" } });
+  assert.equal(nothing["YARA scanning"].name, "YARA scanning, skipped: nothing to scan");
+  assert.equal(nothing["OSINT enrichment"].name, "OSINT enrichment, skipped: Offline policy");
+  assert.equal(nothing["LLM report"].name, "LLM report, not started");
+  assert.equal(nothing["HTTP carving"].name, "HTTP carving, done");
+  // YARA off for the run: proven by the settings before anything is saved, and after.
+  for (const stages of [null, record]) {
+    const off = stateByLabel({ ...YARA_PUBLISHED, stage_message: "Skipped by run settings", stages, skip_reasons: { yara_scan: "disabled", osint: "offline", llm: "disabled" } });
+    assert.equal(off["YARA scanning"].name, "YARA scanning, skipped: off for this run");
+    assert.equal(off["YARA scanning"].state, "skipped");
+  }
+  // A recorded skip without a proven reason, with a counter that never reached the stage's index.
+  const bare = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: record, skip_reasons: {} });
+  assert.equal(bare["YARA scanning"].name, "YARA scanning, skipped");
+  // The record says the completed stage ran.
+  const ran = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: FULL_RUN.slice(0, 8), skip_reasons: {} });
+  assert.equal(ran["YARA scanning"].name, "YARA scanning, done");
+});
+
+test("a stage is in progress only until the worker publishes its completion", () => {
+  // Inside the stage (below 100%), even with a stale record or a reason for it.
+  const inside = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stage_progress: 40, stages: [...FULL_RUN.slice(0, 7), "yara_scan_skipped"], skip_reasons: { yara_scan: "nothing_to_scan" } });
+  assert.equal(inside["YARA scanning"].name, "YARA scanning, in progress");
+  // Completed with nothing recorded and no reason: the outcome is unknown, so the progress checklist stays.
+  const unknown = stateByLabel({ ...YARA_PUBLISHED, stages: null, skip_reasons: {} });
+  assert.equal(unknown["YARA scanning"].state, "done");
+  const uncounted = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: null, skip_reasons: {} });
+  assert.equal(uncounted["YARA scanning"].state, "active");
 });

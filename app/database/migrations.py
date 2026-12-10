@@ -3,6 +3,7 @@
 Version 1 was previously assigned to the resumable OSINT secret redaction.
 Versions 2 and 3 add job/analysis metadata and agent evidence storage.
 Version 4 adds deterministic findings and append-only analyst dispositions.
+Version 9 adds the per-attempt stage outcome record on jobs.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from collections.abc import Callable
 
 from app.database.ioc_severity import ioc_lookup_alias
 
-LATEST_CASES_VERSION = 8
+LATEST_CASES_VERSION = 9
 LATEST_KEYS_VERSION = 1
 
 
@@ -268,7 +269,7 @@ def _cases_current(conn: sqlite3.Connection) -> bool:
         "detector_versions_json",
         "detection_profile_hash",
     } <= _table_columns(conn, "analyses") and (
-        {"kind", "owner_token"} <= _table_columns(conn, "jobs")
+        {"kind", "owner_token", "stage_outcomes"} <= _table_columns(conn, "jobs")
         and "created_ms" in _table_columns(conn, "ioc_stix_versions")
     )
 
@@ -286,6 +287,7 @@ def prepare_cases_db(conn: sqlite3.Connection) -> int:
             _evidence_schema(conn)
             _capture_accounting(conn)
             _supporting_exports(conn)
+            _job_stage_outcomes(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -488,6 +490,16 @@ def _ioc_lookup_aliases(conn: sqlite3.Connection) -> None:
     )
 
 
+def _job_stage_outcomes(conn: sqlite3.Connection) -> None:
+    """Add the record of how each stage of a job's current attempt ended.
+
+    A JSON object by stage key, written by the worker as each stage completes and emptied when an
+    attempt claims the job. NULL marks a row no attempt of this version has started: one written
+    before the column existed, or a job still queued.
+    """
+    _columns(conn, "jobs", {"stage_outcomes": "TEXT"})
+
+
 def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], None] | None = None) -> int:
     """Upgrade case storage after preserving the legacy redaction migration."""
     if _cases_current(conn):
@@ -514,6 +526,7 @@ def migrate_cases_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[], No
         (6, _capture_accounting),
         (7, _ioc_lookup_aliases),
         (8, _supporting_exports),
+        (9, _job_stage_outcomes),
     ):
         if _version(conn) >= target:
             continue
@@ -613,6 +626,8 @@ def migrate_combined_db(conn: sqlite3.Connection, *, redact_legacy: Callable[[],
             _ioc_lookup_aliases(conn)
         if _version(conn) < 8:
             _supporting_exports(conn)
+        if _version(conn) < 9:
+            _job_stage_outcomes(conn)
         conn.execute(f"PRAGMA user_version={LATEST_CASES_VERSION}")
         conn.commit()
     except Exception:

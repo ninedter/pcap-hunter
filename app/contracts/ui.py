@@ -294,6 +294,18 @@ class UiEndpointRankingRow(UiModel):
     received_bytes: int
 
 
+UiStageSkipReason = Literal[
+    "disabled",
+    "offline",
+    "egress_policy",
+    "not_configured",
+    "settings_unavailable",
+    "failed",
+    "deadline",
+    "nothing_to_scan",
+]
+
+
 class UiJob(UiModel):
     id: str
     case_id: str
@@ -301,6 +313,7 @@ class UiJob(UiModel):
     status: Literal["queued", "running", "done", "failed", "cancelled"]
     stage: str | None
     progress: int = Field(ge=0, le=100)
+    # Progress steps, not stages that ran: a finished job counts skipped stages too.
     completed_stages: int
     total_stages: int
     stage_progress: int
@@ -309,6 +322,25 @@ class UiJob(UiModel):
     started_at: str | None
     finished_at: str | None
     error: str | None
+    # Both stage fields are optional on the wire, so a job object without them still validates.
+    stages: list[str] | None = Field(
+        default=None,
+        description=(
+            "Stage keys the run recorded. A `<key>_skipped` entry means the stage did not run. "
+            "A finished job has its result's list, the same as the dashboard's `stages`. "
+            "A running, failed or cancelled job has the outcomes its current attempt recorded as it completed "
+            "each stage, written with the stage's completion; claiming or reclaiming the job empties that "
+            "record, so an expired attempt's outcomes never carry over. Null until the attempt records a stage, "
+            "while queued, or when nothing readable records them."
+        ),
+    )
+    skip_reasons: dict[str, UiStageSkipReason] = Field(
+        default_factory=dict,
+        description=(
+            "Why a stage did not run, or will not run, by stage key: only where the run settings, "
+            "the attempt's own record or the finished run's record prove it."
+        ),
+    )
 
 
 class UiJobsResponse(UiModel):

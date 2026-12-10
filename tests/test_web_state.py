@@ -1,3 +1,4 @@
+import json
 from datetime import UTC
 
 import pytest
@@ -217,6 +218,353 @@ def test_workbench_serializes_live_stage_progress(tmp_path):
     assert job["completed_stages"] == 2
     assert job["stage_progress"] == 45
     assert job["stage_message"] == "Reading packet 450 of 1000"
+    # A running job has no recorded stages yet. Its run settings prove only that no AI report was requested.
+    assert job["stages"] is None
+    assert job["skip_reasons"] == {"llm": "disabled"}
+
+
+_DETECTOR_STAGES = ["pcap_count", "pyshark_pass", "zeek", "dns_analysis", "tls_certs", "beacon", "carve"]
+
+
+def _finished_job(repo, job_id, options, *, stages, warnings=(), policy="offline"):
+    repo.create_job(
+        Job(id=job_id, case_id="case-001", pcap_path=f"/data/{job_id}.pcap", options_json=json.dumps(options))
+    )
+    repo.update_job_status(job_id, JobStatus.RUNNING)
+    result = {
+        "schema_version": 1,
+        "kind": "analysis",
+        "stages_run": list(stages),
+        "warnings": list(warnings),
+        "capture_metrics": {"egress": {"policy": policy}},
+        "dns_analysis": {"queries": [{"name": f"host{index}.example"} for index in range(50)]},
+    }
+    assert repo.complete_job(job_id, json.dumps(result).encode("utf-8"))
+
+
+def test_finished_jobs_carry_the_recorded_stages_and_why_the_rest_were_skipped(tmp_path):
+    from app.contracts.ui import UiJob
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Skipped stages"))
+    # The walk's case: Offline policy, no AI report requested. The job still reports 10/10 progress steps.
+    # The upload route stores osint_enabled as "requested and allowed by the policy", so Offline writes False.
+    _finished_job(
+        repo,
+        "job-offline",
+        {"egress_policy": "offline", "osint_enabled": False, "llm_enabled": False},
+        stages=[*_DETECTOR_STAGES, "yara_scan"],
+    )
+    _finished_job(
+        repo,
+        "job-unconfigured",
+        {"egress_policy": "full", "osint_enabled": True, "llm_enabled": True},
+        stages=[*_DETECTOR_STAGES, "yara_scan_skipped"],
+        warnings=["osint_not_configured", "llm_not_configured"],
+        policy="full",
+    )
+    _finished_job(
+        repo,
+        "job-blocked",
+        {"egress_policy": "intel-only", "osint_enabled": False, "llm_enabled": True, "do_yara": False},
+        stages=[*_DETECTOR_STAGES, "yara_scan_skipped"],
+        warnings=["cloud_llm_blocked_by_egress_policy", "beacon_failed"],
+        policy="intel-only",
+    )
+    _finished_job(
+        repo,
+        "job-complete",
+        {"egress_policy": "full", "osint_enabled": True, "llm_enabled": True},
+        stages=[*_DETECTOR_STAGES, "yara_scan", "osint", "llm"],
+        policy="full",
+    )
+    _finished_job(
+        repo,
+        "job-settings-changed",
+        {"egress_policy": "full", "osint_enabled": True, "llm_enabled": True},
+        stages=[*_DETECTOR_STAGES, "yara_scan", "osint"],
+        warnings=["llm_snapshot_mismatch"],
+        policy="full",
+    )
+    _finished_job(
+        repo,
+        "job-no-zeek",
+        {"egress_policy": "offline", "osint_enabled": False, "llm_enabled": False, "do_zeek": False},
+        stages=["pcap_count", "pyshark_pass", "beacon", "carve", "yara_scan"],
+    )
+
+    jobs = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    offline = jobs["job-offline"]
+    assert offline["completed_stages"] == offline["total_stages"] == 10
+    assert offline["stages"] == [*_DETECTOR_STAGES, "yara_scan"]
+    assert offline["skip_reasons"] == {"osint": "offline", "llm": "disabled"}
+    # A missing model or API key is "not configured"; it is not reported as a missing model.
+    assert jobs["job-unconfigured"]["skip_reasons"] == {
+        "yara_scan": "nothing_to_scan",
+        "osint": "not_configured",
+        "llm": "not_configured",
+    }
+    # Queued LLM settings that no longer match the trusted configuration need a different remedy.
+    assert jobs["job-settings-changed"]["skip_reasons"] == {"llm": "settings_unavailable"}
+    # DNS and TLS analysis read Zeek's logs, so turning Zeek off skips them for the same reason.
+    assert jobs["job-no-zeek"]["skip_reasons"] == {
+        "zeek": "disabled",
+        "dns_analysis": "disabled",
+        "tls_certs": "disabled",
+        "osint": "offline",
+        "llm": "disabled",
+    }
+    blocked = jobs["job-blocked"]
+    assert blocked["stages"] == [*_DETECTOR_STAGES, "yara_scan_skipped"]
+    # A failure warning names no reason for a stage that still recorded a result.
+    assert blocked["skip_reasons"] == {"yara_scan": "disabled", "osint": "disabled", "llm": "egress_policy"}
+    assert jobs["job-complete"]["skip_reasons"] == {}
+    for job in jobs.values():
+        UiJob.model_validate(job)
+
+
+def test_finished_jobs_read_legacy_gzip_results_and_leave_only_unreadable_ones_unrecorded(tmp_path):
+    import gzip
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Legacy results"))
+    for job_id in ("job-legacy", "job-corrupt", "job-legacy-report", "job-current"):
+        _finished_job(repo, job_id, {"llm_enabled": True}, stages=_DETECTOR_STAGES)
+    legacy = {
+        "stages_run": [*_DETECTOR_STAGES, "yara_scan"],
+        "warnings": ["llm_failed"],
+        "capture_metrics": {"egress": {"policy": "offline"}},
+    }
+    # A report-only retry from before its own LLM outcome was tracked: its stage list is the analysis's.
+    legacy_report = {"kind": "llm_report", "stages_run": [*_DETECTOR_STAGES, "yara_scan", "llm"], "warnings": []}
+    conn = repo._get_conn()
+    try:
+        for job_id, blob in (
+            ("job-legacy", gzip.compress(json.dumps(legacy).encode("utf-8"))),
+            ("job-corrupt", b"\x1f\x8b not a gzip stream"),
+            ("job-legacy-report", json.dumps(legacy_report).encode("utf-8")),
+        ):
+            conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (blob, job_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    jobs = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    # The bounded job-result decoder recovers what an older version saved compressed.
+    assert jobs["job-legacy"]["stages"] == [*_DETECTOR_STAGES, "yara_scan"]
+    assert jobs["job-legacy"]["skip_reasons"] == {"osint": "offline", "llm": "failed"}
+    # Only a result that cannot be read stays unrecorded.
+    assert jobs["job-corrupt"]["stages"] is None
+    assert jobs["job-corrupt"]["skip_reasons"] == {}
+    # The old report retry keeps its analysis's coverage, but not the copied "llm": it holds no narrative of its own,
+    # and with no saved analysis to compare its warnings with, it claims no LLM outcome either.
+    assert jobs["job-legacy-report"]["stages"] == [*_DETECTOR_STAGES, "yara_scan"]
+    assert jobs["job-legacy-report"]["skip_reasons"] == {}
+    assert jobs["job-current"]["stages"] == _DETECTOR_STAGES
+
+
+def test_a_malformed_analysis_reference_leaves_only_that_job_without_its_analysis(tmp_path):
+    import gzip
+
+    import app.web.state as state
+    from app.web.state import serialize_jobs
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Malformed references"))
+    coverage = [*_DETECTOR_STAGES, "yara_scan", "osint"]
+    # The analysis a well-formed old retry names: it had no warnings when the retry copied them.
+    repo.save_analysis(
+        Analysis(
+            id="analysis-ok",
+            case_id="case-001",
+            pcap_path="/data/capture.pcap",
+            session_artifacts={"pipeline_stages": [*coverage, "llm"], "pipeline_warnings": []},
+        )
+    )
+    job_ids = ("job-array-id", "job-object-id", "job-gzip-array-id", "job-agent-array-id", "job-valid-report")
+    for job_id in (*job_ids, "job-current"):
+        _finished_job(repo, job_id, {"llm_enabled": True}, stages=_DETECTOR_STAGES)
+    # Old report-only retries copied the analysis's stage list; this one reached the provider and failed.
+    old_report = {
+        "kind": "llm_report",
+        "stages_run": [*coverage, "llm"],
+        "warnings": ["llm_failed"],
+        "capture_metrics": {"egress": {"policy": "full", "llm": {"attempted": True, "blocked": False}}},
+    }
+    missing_key = old_report | {
+        "analysis_id": "analysis-ok",
+        "warnings": ["llm_not_configured"],
+        "capture_metrics": {"egress": {"policy": "full", "llm": {"attempted": False, "blocked": False}}},
+    }
+    results = {
+        "job-array-id": json.dumps(old_report | {"analysis_id": ["analysis-ok", "analysis-other"]}).encode("utf-8"),
+        "job-object-id": json.dumps(
+            old_report | {"analysis_id": {"id": "analysis-ok"}, "summary_narrative": "# Regenerated report"}
+        ).encode("utf-8"),
+        "job-gzip-array-id": gzip.compress(json.dumps(old_report | {"analysis_id": [7]}).encode("utf-8")),
+        "job-agent-array-id": json.dumps({"schema_version": 1, "analysis_id": ["analysis-ok"]}).encode("utf-8"),
+        "job-valid-report": json.dumps(missing_key).encode("utf-8"),
+    }
+    conn = repo._get_conn()
+    try:
+        conn.executemany("UPDATE jobs SET result_json=? WHERE id=?", [(raw, job_id) for job_id, raw in results.items()])
+        conn.commit()
+    finally:
+        conn.close()
+
+    polled = {job["id"]: job for job in serialize_jobs(repo)}
+    # Read again, not from the cache of terminal outcomes: bootstrap uses the same serializer.
+    with state._JOB_STAGE_CACHE_LOCK:
+        state._JOB_STAGE_CACHE.clear()
+    bootstrapped = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    for jobs in (polled, bootstrapped):
+        # An array or object ID names no analysis. The receipt's own evidence still counts: attempted=true and no
+        # narrative is a failed call, and a narrative of its own is a generated report.
+        for job_id in ("job-array-id", "job-gzip-array-id"):
+            assert (jobs[job_id]["stages"], jobs[job_id]["skip_reasons"]) == (coverage, {"llm": "failed"})
+        assert (jobs["job-object-id"]["stages"], jobs["job-object-id"]["skip_reasons"]) == ([*coverage, "llm"], {})
+        # An agent receipt with no stage list of its own and an unusable analysis ID has no record.
+        assert jobs["job-agent-array-id"]["stages"] is None
+        # Every other job in the batch is still read.
+        assert jobs["job-valid-report"]["stages"] == coverage
+        assert jobs["job-valid-report"]["skip_reasons"] == {"llm": "not_configured"}
+        assert jobs["job-current"]["stages"] == _DETECTOR_STAGES
+
+
+def test_a_poll_holds_one_compressed_legacy_result_at_a_time(tmp_path, monkeypatch):
+    import gzip
+    import itertools
+    import os
+    import tracemalloc
+
+    import app.database.job_store as job_store
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Legacy results"))
+    legacy_ids = [f"job-legacy-{index:02d}" for index in range(32)]
+    current_ids = [f"job-current-{index}" for index in range(4)]
+    for job_id in [*legacy_ids, *current_ids]:
+        _finished_job(repo, job_id, {"llm_enabled": False}, stages=_DETECTOR_STAGES)
+    # Random hex does not compress well, so each stored result is about 16 KB.
+    blobs = {
+        job_id: gzip.compress(
+            json.dumps(
+                {
+                    "stages_run": [*_DETECTOR_STAGES, "yara_scan"],
+                    "warnings": [],
+                    "capture_metrics": {"egress": {"policy": "offline"}},
+                    "zeek_file_hashes": [os.urandom(13_500).hex()],
+                }
+            ).encode("utf-8")
+        )
+        for job_id in legacy_ids
+    }
+    blob_size = max(len(blob) for blob in blobs.values())
+    assert 15_000 < blob_size < 17_000
+    conn = repo._get_conn()
+    try:
+        conn.executemany("UPDATE jobs SET result_json=? WHERE id=?", [(blob, job_id) for job_id, blob in blobs.items()])
+        conn.commit()
+    finally:
+        conn.close()
+    del blobs
+    held_at_decode: list[int] = []
+    decode = job_store.decode_blob
+
+    def measured_decode(kind, raw, **kwargs):
+        held_at_decode.append(tracemalloc.get_traced_memory()[0] - baseline)
+        return decode(kind, raw, **kwargs)
+
+    monkeypatch.setattr(job_store, "decode_blob", measured_decode)
+    tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        records = repo.job_stage_records([*legacy_ids, *current_ids])
+    finally:
+        tracemalloc.stop()
+
+    # Every legacy result went through the bounded decoder, and the mixed batch keeps its coverage.
+    assert len(held_at_decode) == len(legacy_ids)
+    assert {job_id: records[job_id]["stages"] for job_id in legacy_ids} == dict.fromkeys(
+        legacy_ids, [*_DETECTOR_STAGES, "yara_scan"]
+    )
+    assert {job_id: records[job_id]["stages"] for job_id in current_ids} == dict.fromkeys(current_ids, _DETECTOR_STAGES)
+    # The first decode starts with one compressed result held, not the whole batch of 32.
+    assert held_at_decode[0] < 2 * blob_size
+    # Between decodes the poll keeps only each job's small stage record, never another compressed result.
+    assert max(later - earlier for earlier, later in itertools.pairwise(held_at_decode)) < blob_size // 4
+
+
+def test_agent_job_reads_its_stages_from_the_analysis_its_receipt_names(tmp_path):
+    from app.agents.spool import completion_receipt
+    from app.database.models import JobKind
+
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Agent capture"))
+    # Agent runs never request OSINT or a report; the policy comes from the analysis's egress receipt.
+    options = {"osint_enabled": False, "llm_enabled": False}
+    repo.create_job(
+        Job(
+            id="job-agent",
+            case_id="case-001",
+            pcap_path="/data/agent.pcap",
+            kind=JobKind.AGENT_ANALYSIS,
+            options_json=json.dumps(options),
+        )
+    )
+    repo.update_job_status("job-agent", JobStatus.RUNNING)
+    recorded = [*_DETECTOR_STAGES, "yara_scan"]
+    egress = {"policy": "offline"}
+    repo.save_analysis(
+        Analysis(
+            id="job-agent_analysis",
+            case_id="case-001",
+            pcap_path="/data/agent.pcap",
+            capture_metrics={"egress": egress},
+            session_artifacts={
+                "pipeline_stages": recorded,
+                "pipeline_warnings": [],
+                "evidence_provenance": {"egress": egress},
+            },
+        ),
+        complete_job=("job-agent", completion_receipt("job-agent", "case-001")),
+    )
+
+    state = build_workbench_state(repo)
+    job = next(job for job in state["jobs"] if job["id"] == "job-agent")
+
+    assert job["status"] == "done"
+    # The receipt names the analysis; the stages are saved on the analysis, as the Dashboard reads them.
+    assert "stages_run" not in json.loads(repo.get_job("job-agent").result_json)
+    assert state["dashboard"]["stages"] == job["stages"] == recorded
+    assert job["skip_reasons"] == {"osint": "offline", "llm": "disabled"}
+
+
+def test_active_and_stopped_jobs_carry_the_skips_their_run_settings_prove(tmp_path):
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-001", title="Live run"))
+    skipping = {"egress_policy": "offline", "osint_enabled": False, "llm_enabled": False, "do_yara": False}
+    full = {"egress_policy": "full", "osint_enabled": True, "llm_enabled": True}
+    for job_id, options in (("job-running", skipping), ("job-failed", skipping), ("job-full", full)):
+        repo.create_job(
+            Job(id=job_id, case_id="case-001", pcap_path=f"/data/{job_id}.pcap", options_json=json.dumps(options))
+        )
+        repo.update_job_status(job_id, JobStatus.RUNNING)
+    repo.update_job_progress("job-running", "LLM report", 9, 10, 5, "Generating the saved threat narrative")
+    repo.update_job_progress("job-failed", "LLM report", 9, 10, 5, None)
+    assert repo.fail_job_if_active("job-failed", "pipeline_error", "Analysis failed")
+
+    jobs = {job["id"]: job for job in build_workbench_state(repo)["jobs"]}
+
+    # YARA off, Offline OSINT and no AI report are proven by the run settings before the run records anything.
+    for job_id in ("job-running", "job-failed"):
+        assert jobs[job_id]["stages"] is None
+        assert jobs[job_id]["skip_reasons"] == {"yara_scan": "disabled", "osint": "offline", "llm": "disabled"}
+    # Settings that leave every stage on prove nothing, so the progress checklist is left as it was.
+    assert jobs["job-full"]["skip_reasons"] == {}
 
 
 def test_sankey_keeps_bidirectional_endpoints_in_separate_layers():

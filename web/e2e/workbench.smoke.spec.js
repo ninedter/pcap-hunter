@@ -486,6 +486,79 @@ test.describe("workbench smokes", () => {
     expect(failures, failures.join("\n\n")).toEqual([]);
   });
 
+  test("the traffic heatmap labels every wrapped row with the time span it covers", async ({ page }) => {
+    const bootstrap = await page.request.get("/api/ui/bootstrap");
+    expect(bootstrap.ok()).toBeTruthy();
+    const { heatmap, capture_summary: summary } = (await bootstrap.json()).dashboard;
+    expect(heatmap).toHaveLength(48);
+    expect(summary.duration_seconds).toEqual(expect.any(Number));
+    const busiest = heatmap.indexOf(Math.max(...heatmap));
+    const spanOf = (text) => /^(\S+)–(\S+)/.exec(text)?.slice(1) ?? [];
+    try {
+      for (const [width, viewport, columns] of [["desktop 1440", DESKTOP, 12], ["phone 390", PHONE, 8]]) {
+        await test.step(`${width}: ${columns} cells per row, each row labelled with its span`, async () => {
+          await page.setViewportSize(viewport);
+          await page.goto("/visualizations/traffic-heatmap");
+          await expectSubPage(page, "Visualizations", "Traffic heatmap");
+          const table = page.getByRole("table", { name: "Traffic timeline heatmap · sampled packet activity" });
+          await expect(table).toBeVisible();
+          // The old single "Start · 25% · 50% · 75% · End" axis mislabelled every wrapped row.
+          await expect(page.locator("#traffic-heatmap").getByText("50%", { exact: true })).toHaveCount(0);
+          const rows = table.getByRole("row");
+          await expect(rows).toHaveCount(48 / columns);
+          await expect(table.getByRole("cell")).toHaveCount(48);
+          const layout = await table.evaluate((grid) => {
+            const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
+            return {
+              grid: box(grid),
+              pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+              rows: [...grid.querySelectorAll('[role="row"]')].map((row) => {
+                const label = row.querySelector('[role="rowheader"]');
+                return {
+                  label: { text: label.textContent, ...box(label) },
+                  cells: [...row.querySelectorAll('[role="cell"]')].map((cell) => ({ title: cell.title, ...box(cell) })),
+                };
+              }),
+            };
+          });
+          expect(layout.pageOverflow, "no horizontal page scroll").toBeLessThanOrEqual(0);
+          const titles = layout.rows.flatMap((row) => row.cells.map((cell) => cell.title));
+          for (let index = 1; index < titles.length; index += 1) {
+            expect(spanOf(titles[index])[0], `cell ${index + 1} starts where cell ${index} ends`).toBe(spanOf(titles[index - 1])[1]);
+          }
+          layout.rows.forEach((row, index) => {
+            const where = `${width} row ${index + 1} (${row.label.text})`;
+            expect(row.cells, where).toHaveLength(columns);
+            // The row label spans exactly its own cells.
+            expect(spanOf(row.label.text), where).toEqual([spanOf(row.cells[0].title)[0], spanOf(row.cells.at(-1).title)[1]]);
+            for (const [position, cell] of row.cells.entries()) {
+              expect(Math.abs(cell.top - row.cells[0].top), `${where}: cell ${position + 1} is on the row's line`).toBeLessThanOrEqual(1);
+              if (position) expect(cell.left, `${where}: cell ${position + 1} follows cell ${position}`).toBeGreaterThan(row.cells[position - 1].right - 1);
+            }
+            expect(row.cells.at(-1).right, `${where}: last cell fits`).toBeLessThanOrEqual(layout.grid.right + 1);
+            expect(Math.abs(row.cells[0].left - layout.rows[0].cells[0].left), `${where}: columns align`).toBeLessThanOrEqual(1);
+            if (columns === 12) {
+              expect(row.label.right, `${where}: label sits left of the cells`).toBeLessThanOrEqual(row.cells[0].left + 1);
+              expect(row.label.top, `${where}: label is on the row's line`).toBeLessThan(row.cells[0].bottom);
+              expect(row.label.bottom, `${where}: label is on the row's line`).toBeGreaterThan(row.cells[0].top);
+            } else {
+              expect(row.label.bottom, `${where}: label sits above the cells`).toBeLessThanOrEqual(row.cells[0].top + 1);
+            }
+            if (index) expect(row.cells[0].top, `${where}: rows stack in time order`).toBeGreaterThan(layout.rows[index - 1].cells[0].bottom - 1);
+          });
+          // The busiest bucket is named with its own span and sits in the row whose label covers it.
+          const busiestRow = layout.rows[Math.floor(busiest / columns)];
+          const busiestCell = busiestRow.cells[busiest % columns];
+          expect(busiestCell.title).toMatch(new RegExp(`· activity ${heatmap[busiest]} of 5$`));
+          await expect(table.getByRole("cell", { name: busiestCell.title, exact: true })).toHaveAttribute("data-level", String(heatmap[busiest]));
+          await expect(rows.nth(Math.floor(busiest / columns)).getByRole("rowheader")).toHaveText(busiestRow.label.text);
+        });
+      }
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
   test("every page has no serious accessibility violations at desktop and 390 px", async ({ page }) => {
     // 29 pages × 2 widths, each loaded fresh and scanned.
     test.setTimeout(900_000);

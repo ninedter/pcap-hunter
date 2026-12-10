@@ -88,9 +88,12 @@ const chartPages = [
     subPage: "traffic-heatmap", label: "Traffic heatmap", id: "traffic-heatmap",
     region: "Traffic timeline heatmap · sampled packet activity", data: chartData.heatmap,
     marks: (region) => {
-      const heatmap = within(region).getByRole("img", { name: "Traffic timeline heatmap · sampled packet activity" });
-      expect(heatmap).toHaveAccessibleDescription("Brighter cells indicate more sampled packets in that interval.");
-      expect(heatmap.children).toHaveLength(48);
+      const heatmap = within(region).getByRole("table", { name: "Traffic timeline heatmap · sampled packet activity" });
+      expect(heatmap).toHaveAccessibleDescription(
+        "Rows run left to right from capture start, each labelled with the time span it covers. Brighter cells indicate more sampled packets in that interval.",
+      );
+      expect(within(heatmap).getAllByRole("rowheader")).toHaveLength(4);
+      expect(within(heatmap).getAllByRole("cell")).toHaveLength(48);
       expect(heatmap.querySelector("button, a, [tabindex]")).toBeNull();
     },
   },

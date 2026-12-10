@@ -21,14 +21,18 @@
 .network-key strong { min-width: 0; overflow-wrap: anywhere; color: #263b5e; font-size: 10px; }
 .network-key small { color: var(--subtle); font-size: 8px; }
 
-.traffic-heatmap { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
-.traffic-heatmap span { height: clamp(32px, 7vh, 56px); border-radius: 4px; background: #edf2f7; }
-.traffic-heatmap span[data-level="1"] { background: #dceaf5; }
-.traffic-heatmap span[data-level="2"] { background: #abd3ed; }
-.traffic-heatmap span[data-level="3"] { background: #6bb6e3; }
-.traffic-heatmap span[data-level="4"] { background: #ee9a5d; }
-.traffic-heatmap span[data-level="5"] { background: #e65c4f; }
-.heatmap-axis { display: flex; justify-content: space-between; margin-top: 8px; color: var(--subtle); font-size: 8px; }
+/* TrafficHeatmap.jsx sets --heatmap-columns (12, or 8 at <= 560 px) and data-layout; each row is labelled with its time span. */
+.traffic-heatmap { display: grid; grid-template-columns: max-content repeat(var(--heatmap-columns, 12), minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
+.traffic-heatmap .heatmap-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; gap: 4px; align-items: center; }
+.traffic-heatmap .heatmap-row-label { padding-right: 6px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.traffic-heatmap[data-layout="narrow"] { grid-template-columns: repeat(var(--heatmap-columns, 8), minmax(0, 1fr)); }
+.traffic-heatmap[data-layout="narrow"] .heatmap-row-label { grid-column: 1 / -1; padding: 4px 0 0; }
+.traffic-heatmap .heatmap-cell { height: clamp(32px, 7vh, 56px); border-radius: 4px; background: #edf2f7; }
+.traffic-heatmap .heatmap-cell[data-level="1"] { background: #dceaf5; }
+.traffic-heatmap .heatmap-cell[data-level="2"] { background: #abd3ed; }
+.traffic-heatmap .heatmap-cell[data-level="3"] { background: #6bb6e3; }
+.traffic-heatmap .heatmap-cell[data-level="4"] { background: #ee9a5d; }
+.traffic-heatmap .heatmap-cell[data-level="5"] { background: #e65c4f; }
 
 @media (max-width: 820px) {
   .visualization-canvas { height: clamp(360px, 52vh, 460px); }
@@ -41,6 +45,5 @@
   .visualization-canvas { height: 380px; }
   .sankey-label-grid { grid-template-columns: 1fr; margin-inline: 12px; }
   .network-key { grid-template-columns: 1fr; padding-inline: 10px; }
-  .traffic-heatmap { grid-template-columns: repeat(8, minmax(0, 1fr)); }
-  .traffic-heatmap span { height: 30px; }
+  .traffic-heatmap .heatmap-cell { height: 30px; }
 }

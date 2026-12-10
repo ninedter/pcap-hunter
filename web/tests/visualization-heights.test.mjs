@@ -95,7 +95,7 @@ test("every visualization chart is taller than its old dashboard height at every
 });
 
 test("traffic heatmap cells are taller than the old dashboard cells at every breakpoint", () => {
-  const heights = declaredHeights(".traffic-heatmap span", "traffic-heatmap");
+  const heights = declaredHeights(".traffic-heatmap .heatmap-cell", "traffic-heatmap");
   assert.ok(heights.some((entry) => entry.maxWidth === Infinity), "the heatmap declares a desktop cell height");
   for (const entry of heights) {
     const floor = pxFloor(entry.value);

@@ -566,22 +566,47 @@ def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(
             "/?ipv6only&base64url&oauth2callback&withCredentials&showHiddenFiles&disablepagination",
             "/?ipv6only&base64url&oauth2callback&withCredentials&showHiddenFiles&disablepagination",
         ),
-        # Finding 3: rule boundary pairs
-        ("/?abcd123", "/?abcd123"),
-        ("/?abcd1234", "/"),
-        ("/?deadbee", "/?deadbee"),
-        ("/?deadbeef", "/"),
+        # Finding 3: rule boundary pairs (non-hex so each rule is independently exercised)
+        ("/?wxyz123", "/?wxyz123"),
+        ("/?wxyz1234", "/"),
+        ("/?there123", "/?there123"),
+        ("/?there12345", "/"),
+        ("/?THERE123", "/"),
+        ("/?tag_deadbee", "/?tag_deadbee"),
+        ("/?tag_deadbeef", "/"),
+        ("/?xkqjzvbn2", "/"),
+        ("/?qzxWvbKrtm", "/"),
+        ("/?zpailxnsrongjqm", "/"),
         ("/?xkqjzvbnp", "/?xkqjzvbnp"),
         ("/?xkqjzvbnpm", "/"),
         ("/?GgHhJjKkGhg", "/?GgHhJjKkGhg"),
         ("/?GgHhJjKkMmG", "/"),
         ("/?abcd-efgh-ijkl-mnop", "/"),
-        # Finding 4: key=value parameter names use the same token/entropy check
+        # Flag-only camelCase (...Id/...Js), PascalCase, and ALL-CAPS rescues
+        (
+            "/?customerId&enableJsApi&Authorization&SAMLResponse&__EVENTVALIDATION&__VIEWSTATEGENERATOR&__EVENTARGUMENT",
+            "/?customerId&enableJsApi&Authorization&SAMLResponse&__EVENTVALIDATION&__VIEWSTATEGENERATOR&__EVENTARGUMENT",
+        ),
+        # Finding 4 (round 2): conservative key=value name check keeps ordinary names and drops 16+ char random keys
+        ("/?Authorization=Bearer&customerId=42", "/?Authorization=[removed]&customerId=[removed]"),
+        (
+            "/?customerId=1&merchantId=2&transactionId=3&workspaceId=4&categoryId=5&advertisingId=6&enableJsApi=1",
+            "/?customerId=[removed]&merchantId=[removed]&transactionId=[removed]&workspaceId=[removed]&categoryId=[removed]&advertisingId=[removed]&enableJsApi=[removed]",
+        ),
+        (
+            "/?Authorization=x&AWSAccessKeyId=x&X-Amz-Security-Token=x&SAMLRequest=x&SAMLResponse=x",
+            "/?Authorization=[removed]&AWSAccessKeyId=[removed]&X-Amz-Security-Token=[removed]&SAMLRequest=[removed]&SAMLResponse=[removed]",
+        ),
+        (
+            "/?__EVENTVALIDATION=x&__VIEWSTATEGENERATOR=x&__EVENTARGUMENT=x&es2015=1&b2b2c=1&x1y2=1",
+            "/?__EVENTVALIDATION=[removed]&__VIEWSTATEGENERATOR=[removed]&__EVENTARGUMENT=[removed]&es2015=[removed]&b2b2c=[removed]&x1y2=[removed]",
+        ),
         ("/?xkqj9vbn2wpl4z8m1r5t=1", "/"),
+        ("/?qwertzuiopasdfghjklm=secret", "/"),
         ("/?AKIAIOSFODNN7EXAMPLE=", "/"),
         ("/?4111-1111-1111-1111=1", "/"),
         (
-            "/?ipv6only=1&withCredentials=true&xkqjzvbnmwplr=secret&deadbeef=1",
+            "/?ipv6only=1&withCredentials=true&qwertzuiopasdfghjklm=secret&deadbeef=1",
             "/?ipv6only=[removed]&withCredentials=[removed]",
         ),
     ],

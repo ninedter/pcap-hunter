@@ -49,6 +49,11 @@ def _min_context() -> dict:
     return {"features": {}, "osint": {}, "zeek": {}, "packet_count": 7}
 
 
+_TAIWAN_INSTRUCTION = (
+    "IMPORTANT: You MUST write the entire report in Traditional Chinese (using Taiwan usage/wording/vocabulary)."
+)
+
+
 def _zeek_http_context() -> dict:
     """LLM context whose ``zeek`` block is a Zeek http.log as the job worker converts it for the prompt."""
     import pandas as pd
@@ -213,9 +218,20 @@ class TestSingleShotPrompt(unittest.TestCase):
         self.assertIn("intranet.example", prompt)
 
     def test_language_instruction_traditional_chinese(self):
-        prompt = P.build_single_shot_prompt(_min_context(), "Tradition Chinese (zh-tw)")
-        self.assertIn("Traditional Chinese", prompt)
-        self.assertIn("Taiwan", prompt)
+        # The settings screens save this exact value; older releases saved the misspelling.
+        for language in ("Traditional Chinese (zh-tw)", "Tradition Chinese (zh-tw)"):
+            with self.subTest(language=language):
+                prompt = P.build_single_shot_prompt(_min_context(), language)
+                self.assertIn(_TAIWAN_INSTRUCTION, prompt)
+
+    def test_language_instruction_simplified_chinese_and_english_unchanged(self):
+        prompt = P.build_single_shot_prompt(_min_context(), "Simplified Chinese (zh-cn)")
+        self.assertIn(
+            "IMPORTANT: You MUST write the entire report in Simplified Chinese "
+            "(using Mainland China usage/wording/vocabulary).",
+            prompt,
+        )
+        self.assertNotIn("IMPORTANT: You MUST write", P.build_single_shot_prompt(_min_context(), "US English"))
 
     def test_larger_context_window_includes_more_evidence(self):
         ctx = _min_context()
@@ -632,6 +648,65 @@ class TestSynthesizeDispatch(unittest.TestCase):
                 self.assertNotIn("sk-ant-FAKE", out)
                 self.assertNotIn("CASE-TEXT-MARKER", logged)
                 self.assertIn(log_text, logged)
+
+
+class TestReportLanguage(unittest.TestCase):
+    """The report language the settings screens save must reach every provider path."""
+
+    def _lmstudio_report(self, language: str):
+        with patch.object(P._client, "OpenAI") as sdk:
+            completion = MagicMock()
+            completion.choices = [MagicMock(message=MagicMock(content="Body"))]
+            sdk.return_value.chat.completions.create.return_value = completion
+            report = P.synthesize_report(
+                P.PROVIDER_LMSTUDIO,
+                base_url="http://localhost:1234",
+                api_key="lm",
+                model="local",
+                context=_min_context(),
+                language=language,
+            )
+            system = sdk.return_value.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        return report, system
+
+    def test_lmstudio_traditional_chinese_gets_taiwan_instruction_and_translated_titles(self):
+        for language in ("Traditional Chinese (zh-tw)", "Tradition Chinese (zh-tw)"):
+            with self.subTest(language=language):
+                report, system = self._lmstudio_report(language)
+                self.assertTrue(system.endswith(_TAIWAN_INSTRUCTION))
+                self.assertIn("## 執行摘要", report)
+                self.assertIn("## 建議處置行動", report)
+                self.assertNotIn("## Executive Summary", report)
+
+    def test_lmstudio_simplified_chinese_and_english_titles_unchanged(self):
+        report, _ = self._lmstudio_report("Simplified Chinese (zh-cn)")
+        self.assertIn("## 执行摘要", report)
+        report, system = self._lmstudio_report("US English")
+        self.assertIn("## Executive Summary", report)
+        self.assertNotIn("IMPORTANT: You MUST write", system)
+
+    def test_cited_summary_uses_taiwan_wording_for_traditional_chinese(self):
+        for language in ("Traditional Chinese (zh-tw)", "Tradition Chinese (zh-tw)"):
+            with self.subTest(language=language):
+                prompt = P._cited_prompt({"packet_count": 7}, [], language)
+                self.assertTrue(
+                    prompt.startswith(
+                        "Write the summary in Traditional Chinese (using Taiwan usage/wording/vocabulary). "
+                    )
+                )
+
+    def test_cited_summary_language_matches_the_report_paths(self):
+        self.assertTrue(
+            P._cited_prompt({"packet_count": 7}, [], "Simplified Chinese (zh-cn)").startswith(
+                "Write the summary in Simplified Chinese (using Mainland China usage/wording/vocabulary). "
+            )
+        )
+        self.assertTrue(
+            P._cited_prompt({"packet_count": 7}, [], "US English").startswith("Write the summary in US English. ")
+        )
+        self.assertTrue(
+            P._cited_prompt({"packet_count": 7}, [], "Japanese").startswith("Write the summary in Japanese. ")
+        )
 
 
 class TestProbeProvider(unittest.TestCase):

@@ -1,6 +1,9 @@
 import re
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from app.llm.client import fetch_models
 
@@ -275,7 +278,7 @@ class TestRiskMatrixTableInstruction(unittest.TestCase):
     def test_translated_risk_instruction_still_carries_table_spec(self):
         # Static translations replace the English instruction wholesale; the
         # fallback must re-append the table spec for non-English reports.
-        _, prompts, _ = _capture_section_prompts(_production_context(), language="Tradition Chinese (zh-tw)")
+        _, prompts, _ = _capture_section_prompts(_production_context(), language="Traditional Chinese (zh-tw)")
         risk = prompts["風險評估"]
         self.assertIn(RISK_TABLE_HEADER, risk)
         self.assertIn("|---|---|---|---|---|", risk)
@@ -852,3 +855,125 @@ def test_chunked_prompt_zeek_http_samples_keep_paths_and_parameter_names_but_not
     assert "/api/export?session_token=[removed]&format=[removed]" in evidence
     assert "https://portal.example/login?next=[removed]&sso=[removed]" in evidence
     assert "http://203.0.113.9/stage2?id=[removed]" in evidence
+
+
+# ---------------------------------------------------------------------------
+# Report language: the value the settings screens save must reach the prompt
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB_LLM_SETTINGS = REPO_ROOT / "web" / "src" / "features" / "settings" / "LlmSettings.jsx"
+TAIWAN_INSTRUCTION = (
+    "IMPORTANT: You MUST write the entire report in Traditional Chinese (using Taiwan usage/wording/vocabulary)."
+)
+MAINLAND_INSTRUCTION = (
+    "IMPORTANT: You MUST write the entire report in Simplified Chinese (using Mainland China usage/wording/vocabulary)."
+)
+ZH_TW_TITLES = ["執行摘要", "主要發現", "指標與證據", "OSINT 情報驗證", "信標 / C2 分析", "風險評估", "建議處置行動"]
+# Mainland vocabulary that has a different Taiwan term (協定, 網路, 資訊, 資料, 軟體, 預設, 伺服器,
+# 連接埠, 使用者, 品質, 影片, 網域, 通道).
+MAINLAND_TERMS = [
+    "協議",
+    "網絡",
+    "信息",
+    "數據",
+    "軟件",
+    "默認",
+    "服務器",
+    "端口",
+    "用戶",
+    "質量",
+    "視頻",
+    "域名",
+    "隧道",
+]
+
+
+def _web_report_languages() -> list[str]:
+    """Return the report languages the React settings screen offers, in display order."""
+    source = WEB_LLM_SETTINGS.read_text(encoding="utf-8")
+    match = re.search(r'onChange\("cfg_llm_language".*?\{\[(?P<options>[^\]]*)\]\.map', source, re.S)
+    assert match, "LlmSettings.jsx no longer lists report languages inline; update _web_report_languages"
+    return re.findall(r'"([^"]*)"', match.group("options"))
+
+
+@pytest.mark.parametrize("language", ["Traditional Chinese (zh-tw)", "Tradition Chinese (zh-tw)"])
+def test_traditional_chinese_report_gets_taiwan_instruction_and_translated_titles(language):
+    """The settings value (and the misspelling older releases saved) must produce a Taiwan-wording report."""
+    from app.llm import client as llm_client
+
+    report, prompts, system_prompt = _capture_section_prompts(_production_context(), language=language)
+
+    assert system_prompt == f"{llm_client.SYSTEM_INSTRUCTIONS}\n\n{TAIWAN_INSTRUCTION}"
+    for title in ZH_TW_TITLES:
+        assert title in prompts
+        assert f"## {title}" in report
+    assert "Executive Summary" not in prompts
+
+
+def test_simplified_chinese_report_keeps_mainland_instruction_and_titles():
+    from app.llm import client as llm_client
+
+    report, prompts, system_prompt = _capture_section_prompts(_production_context(), "Simplified Chinese (zh-cn)")
+
+    assert system_prompt == f"{llm_client.SYSTEM_INSTRUCTIONS}\n\n{MAINLAND_INSTRUCTION}"
+    assert "执行摘要" in prompts
+    assert "## 风险评估" in report
+
+
+def test_us_english_report_has_no_language_instruction_and_english_titles():
+    from app.llm import client as llm_client
+
+    report, prompts, system_prompt = _capture_section_prompts(_production_context(), "US English")
+
+    assert system_prompt == llm_client.SYSTEM_INSTRUCTIONS
+    assert "Executive Summary" in prompts
+    assert "## Risk Assessment" in report
+
+
+def test_every_report_language_the_web_settings_offer_is_one_the_backend_supports():
+    """The React list and the backend list must stay identical, so a label change cannot silently drift."""
+    from app.llm import client as llm_client
+
+    assert _web_report_languages() == list(llm_client.REPORT_LANGUAGES)
+
+
+@pytest.mark.parametrize("language", _web_report_languages())
+def test_each_offered_language_is_handled_specially_or_falls_through_deliberately(language):
+    """US English gets no instruction; Chinese variants get regional wording; the rest get the generic line.
+
+    Every language except US English also needs translated section titles.
+    """
+    from app.llm import client as llm_client
+
+    instruction = llm_client.language_instruction(language)
+    translations = llm_client._get_translations()
+    if language == llm_client.LANGUAGE_US_ENGLISH:
+        assert instruction == ""
+        assert language not in translations
+        return
+    assert set(translations[language]) == set(translations[llm_client.LANGUAGE_ZH_TW])
+    regional = {
+        llm_client.LANGUAGE_ZH_TW: TAIWAN_INSTRUCTION,
+        llm_client.LANGUAGE_ZH_CN: MAINLAND_INSTRUCTION,
+    }
+    assert instruction == regional.get(language, f"IMPORTANT: You MUST write the entire report in {language}.")
+
+
+def test_backend_language_tables_name_only_supported_languages():
+    """A misspelled key in a backend table is unreachable from the UI; catch it here."""
+    from app.llm import client as llm_client
+
+    supported = set(llm_client.REPORT_LANGUAGES)
+    assert set(llm_client._get_translations()) == supported - {llm_client.LANGUAGE_US_ENGLISH}
+    assert set(llm_client.LANGUAGE_ALIASES.values()) <= supported
+    assert not set(llm_client.LANGUAGE_ALIASES) & supported
+
+
+def test_traditional_chinese_prompts_use_taiwan_vocabulary():
+    from app.llm import client as llm_client
+
+    zh_tw = llm_client._get_translations()[llm_client.LANGUAGE_ZH_TW]
+    text = "".join(entry["title"] + entry["instruction"] for entry in zh_tw.values())
+
+    assert [term for term in MAINLAND_TERMS if term in text] == []

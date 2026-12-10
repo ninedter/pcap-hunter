@@ -1226,6 +1226,52 @@ def _build_section_prompts(
 
 
 # ---------------------------------------------------------------------------
+# Report language
+# ---------------------------------------------------------------------------
+
+LANGUAGE_US_ENGLISH = "US English"
+LANGUAGE_ZH_TW = "Traditional Chinese (zh-tw)"
+LANGUAGE_ZH_CN = "Simplified Chinese (zh-cn)"
+# Every report language the settings screens offer, in display order. The web
+# settings list (web/src/features/settings/LlmSettings.jsx) must match it.
+REPORT_LANGUAGES = (
+    LANGUAGE_US_ENGLISH,
+    LANGUAGE_ZH_TW,
+    LANGUAGE_ZH_CN,
+    "Japanese",
+    "Korean",
+    "Italian",
+    "Spanish",
+    "French",
+    "German",
+)
+# Releases before the settings label was corrected saved this misspelling.
+LANGUAGE_ALIASES = {"Tradition Chinese (zh-tw)": LANGUAGE_ZH_TW}
+_REGIONAL_WORDING = {
+    LANGUAGE_ZH_TW: "Traditional Chinese (using Taiwan usage/wording/vocabulary)",
+    LANGUAGE_ZH_CN: "Simplified Chinese (using Mainland China usage/wording/vocabulary)",
+}
+
+
+def normalize_language(language: str) -> str:
+    """Return the canonical report language for a saved or requested value."""
+    return LANGUAGE_ALIASES.get(language, language)
+
+
+def describe_language(language: str) -> str:
+    """Name the language as prompts state it, with the regional wording the model must use."""
+    language = normalize_language(language)
+    return _REGIONAL_WORDING.get(language, language)
+
+
+def language_instruction(language: str) -> str:
+    """Return the system-prompt line that sets the report language; US English needs none."""
+    if normalize_language(language) == LANGUAGE_US_ENGLISH:
+        return ""
+    return f"IMPORTANT: You MUST write the entire report in {describe_language(language)}."
+
+
+# ---------------------------------------------------------------------------
 # Report generation
 # ---------------------------------------------------------------------------
 
@@ -1443,23 +1489,10 @@ def generate_report(
     )
 
     # --- Language handling ---
-    lang_instruction = ""
-    if language == "Tradition Chinese (zh-tw)":
-        lang_instruction = (
-            "IMPORTANT: You MUST write the entire report in Traditional Chinese "
-            "(using Taiwan usage/wording/vocabulary)."
-        )
-    elif language == "Simplified Chinese (zh-cn)":
-        lang_instruction = (
-            "IMPORTANT: You MUST write the entire report in Simplified Chinese "
-            "(using Mainland China usage/wording/vocabulary)."
-        )
-    elif language != "US English":
-        lang_instruction = f"IMPORTANT: You MUST write the entire report in {language}."
+    lang_instruction = language_instruction(language)
 
     # Section title translations
-    translations = _get_translations()
-    t_map = translations.get(language, {})
+    t_map = _get_translations().get(normalize_language(language), {})
 
     # --- Build system message ---
     msg_system = SYSTEM_INSTRUCTIONS
@@ -1636,12 +1669,12 @@ def _strip_duplicate_heading(content: str, title_aliases: set[str]) -> str:
 def _get_translations() -> dict:
     """Return section title/instruction translations for supported languages."""
     return {
-        "Tradition Chinese (zh-tw)": {
+        LANGUAGE_ZH_TW: {
             "Executive Summary": {
                 "title": "執行摘要",
                 "instruction": "撰寫「執行摘要」章節（3-5段落）。\n"
                 "結構：\n"
-                "1. **流量概況**：根據協議分佈、主要通訊者及流量模式，描述網路類型。\n"
+                "1. **流量概況**：根據協定分佈、主要通訊者及流量模式，描述網路類型。\n"
                 "2. **整體風險**：明確陳述風險等級，並以證據為基礎說明原因。\n"
                 "3. **關鍵威脅**：摘要前 1-3 項發現（如有），引用具體 IP、分數及偵測數量。\n"
                 "4. **信心程度**：說明整體評估信心（高/中/低）及資料缺口。\n",
@@ -1659,7 +1692,7 @@ def _get_translations() -> dict:
             "OSINT Corroboration": {
                 "title": "OSINT 情報驗證",
                 "instruction": "撰寫「OSINT 情報驗證」章節。引用 VirusTotal 偵測率、GreyNoise 分類、"
-                "AbuseIPDB 分數、Shodan 開放端口等資料。\n",
+                "AbuseIPDB 分數、Shodan 開放連接埠等資料。\n",
             },
             "Beaconing / C2 Analysis": {
                 "title": "信標 / C2 分析",
@@ -1668,7 +1701,7 @@ def _get_translations() -> dict:
             },
             "DNS & TLS Analysis": {
                 "title": "DNS 與 TLS 分析",
-                "instruction": "撰寫「DNS 與 TLS 分析」章節。討論 DGA 偵測、DNS 隧道、快速變動域名、"
+                "instruction": "撰寫「DNS 與 TLS 分析」章節。討論 DGA 偵測、DNS 通道、快速變動網域、"
                 "自簽憑證及過期憑證的發現。\n",
             },
             "Risk Assessment": {
@@ -1682,7 +1715,7 @@ def _get_translations() -> dict:
                 "涵蓋圍堵、調查、強化及監控等類別。\n",
             },
         },
-        "Simplified Chinese (zh-cn)": {
+        LANGUAGE_ZH_CN: {
             "Executive Summary": {
                 "title": "执行摘要",
                 "instruction": "撰写「执行摘要」章节（3-5段落）。描述流量概况、整体风险、关键威胁和信心程度。\n",

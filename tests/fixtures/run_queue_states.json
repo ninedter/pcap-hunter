@@ -1,0 +1,764 @@
+{
+  "settings-skip/running-yara-published": {
+    "job": {
+      "id": "settings-skip-running-yara-published",
+      "case_id": "case-ui",
+      "name": "settings-skip-running-yara-published.pcap",
+      "status": "running",
+      "stage": "YARA Scanning",
+      "progress": 90,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Skipped by run settings",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": null,
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "settings-skip/running-saved": {
+    "job": {
+      "id": "settings-skip-running-saved",
+      "case_id": "case-ui",
+      "name": "settings-skip-running-saved.pcap",
+      "status": "running",
+      "stage": "YARA Scanning",
+      "progress": 90,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Skipped by run settings",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "settings-skip/completed": {
+    "job": {
+      "id": "settings-skip-completed",
+      "case_id": "case-ui",
+      "name": "settings-skip-completed.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "settings-skip/failed": {
+    "job": {
+      "id": "settings-skip-failed",
+      "case_id": "case-ui",
+      "name": "settings-skip-failed.pcap",
+      "status": "failed",
+      "stage": "YARA Scanning",
+      "progress": 80,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Skipped by run settings",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": "The worker stopped",
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "runtime-skip/running-before-save": {
+    "job": {
+      "id": "runtime-skip-running-before-save",
+      "case_id": "case-ui",
+      "name": "runtime-skip-running-before-save.pcap",
+      "status": "running",
+      "stage": "YARA Scanning",
+      "progress": 90,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Skipped — no carved files",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": null,
+      "skip_reasons": {
+        "osint": "offline"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, done",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, not started"
+    ],
+    "note": "The scan was skipped, but the worker has not saved its record yet and the run settings do not prove a skip, so the outcome is unknown and the progress counter's tick stays until the save."
+  },
+  "runtime-skip/running-saved": {
+    "job": {
+      "id": "runtime-skip-running-saved",
+      "case_id": "case-ui",
+      "name": "runtime-skip-running-saved.pcap",
+      "status": "running",
+      "stage": "YARA Scanning",
+      "progress": 90,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Skipped — no carved files",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "nothing_to_scan"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: nothing to scan",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, not started"
+    ]
+  },
+  "runtime-skip/completed": {
+    "job": {
+      "id": "runtime-skip-completed",
+      "case_id": "case-ui",
+      "name": "runtime-skip-completed.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "llm": "offline",
+        "yara_scan": "nothing_to_scan"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: nothing to scan",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, skipped: Offline policy"
+    ]
+  },
+  "runtime-skip/running-report": {
+    "job": {
+      "id": "runtime-skip-running-report",
+      "case_id": "case-ui",
+      "name": "runtime-skip-running-report.pcap",
+      "status": "running",
+      "stage": "LLM report",
+      "progress": 80,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 5,
+      "stage_message": "Generating the saved threat narrative",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "nothing_to_scan"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: nothing to scan",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, in progress"
+    ]
+  },
+  "runtime-skip/failed": {
+    "job": {
+      "id": "runtime-skip-failed",
+      "case_id": "case-ui",
+      "name": "runtime-skip-failed.pcap",
+      "status": "failed",
+      "stage": "LLM report",
+      "progress": 80,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 5,
+      "stage_message": "Generating the saved threat narrative",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": "The AI report stage stopped",
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "osint": "offline",
+        "yara_scan": "nothing_to_scan"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: nothing to scan",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, not started"
+    ]
+  },
+  "reclaimed/first-attempt-saved": {
+    "job": {
+      "id": "reclaimed-first-attempt-saved",
+      "case_id": "case-ui",
+      "name": "reclaimed-first-attempt-saved.pcap",
+      "status": "running",
+      "stage": "OSINT enrichment",
+      "progress": 100,
+      "completed_stages": 9,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Provider enrichment complete",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped"
+      ],
+      "skip_reasons": {
+        "yara_scan": "disabled",
+        "llm": "disabled",
+        "osint": "not_configured"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, skipped: not configured",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "reclaimed/second-attempt-provider-call": {
+    "job": {
+      "id": "reclaimed-second-attempt-provider-call",
+      "case_id": "case-ui",
+      "name": "reclaimed-second-attempt-provider-call.pcap",
+      "status": "running",
+      "stage": "OSINT enrichment",
+      "progress": 80,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 5,
+      "stage_message": "Querying configured reputation providers",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": null,
+      "skip_reasons": {
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, in progress",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "reclaimed/second-attempt-saved": {
+    "job": {
+      "id": "reclaimed-second-attempt-saved",
+      "case_id": "case-ui",
+      "name": "reclaimed-second-attempt-saved.pcap",
+      "status": "running",
+      "stage": "OSINT enrichment",
+      "progress": 100,
+      "completed_stages": 9,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "Provider enrichment complete",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": null,
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped",
+        "osint"
+      ],
+      "skip_reasons": {
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, done",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "reclaimed/completed": {
+    "job": {
+      "id": "reclaimed-completed",
+      "case_id": "case-ui",
+      "name": "reclaimed-completed.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan_skipped",
+        "osint"
+      ],
+      "skip_reasons": {
+        "yara_scan": "disabled",
+        "llm": "disabled"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, skipped: off for this run",
+      "OSINT enrichment, done",
+      "LLM report, skipped: off for this run"
+    ]
+  },
+  "legacy-retry/failed": {
+    "job": {
+      "id": "legacy-retry-failed",
+      "case_id": "case-legacy-retry",
+      "name": "legacy-retry-failed.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan",
+        "osint"
+      ],
+      "skip_reasons": {
+        "llm": "failed"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, done",
+      "OSINT enrichment, done",
+      "LLM report, skipped: stage failed"
+    ]
+  },
+  "legacy-retry/generated": {
+    "job": {
+      "id": "legacy-retry-generated",
+      "case_id": "case-legacy-retry",
+      "name": "legacy-retry-generated.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan",
+        "osint",
+        "llm"
+      ],
+      "skip_reasons": {}
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, done",
+      "OSINT enrichment, done",
+      "LLM report, done"
+    ]
+  },
+  "legacy-retry/missing-key": {
+    "job": {
+      "id": "legacy-retry-missing-key",
+      "case_id": "case-legacy-retry",
+      "name": "legacy-retry-missing-key.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan",
+        "osint"
+      ],
+      "skip_reasons": {
+        "llm": "not_configured"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, done",
+      "OSINT enrichment, done",
+      "LLM report, skipped: not configured"
+    ]
+  },
+  "legacy-retry/generated-gzip": {
+    "job": {
+      "id": "legacy-retry-generated-gzip",
+      "case_id": "case-legacy-retry",
+      "name": "legacy-retry-generated-gzip.pcap",
+      "status": "done",
+      "stage": "Complete",
+      "progress": 100,
+      "completed_stages": 10,
+      "total_stages": 10,
+      "stage_progress": 100,
+      "stage_message": "All stages completed",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": null,
+      "stages": [
+        "pcap_count",
+        "pyshark_pass",
+        "zeek",
+        "dns_analysis",
+        "tls_certs",
+        "beacon",
+        "carve",
+        "yara_scan",
+        "osint",
+        "llm"
+      ],
+      "skip_reasons": {}
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, done",
+      "OSINT enrichment, done",
+      "LLM report, done"
+    ]
+  },
+  "before-upgrade/failed": {
+    "job": {
+      "id": "before-upgrade-failed",
+      "case_id": "case-ui",
+      "name": "before-upgrade-failed.pcap",
+      "status": "failed",
+      "stage": "LLM report",
+      "progress": 80,
+      "completed_stages": 8,
+      "total_stages": 10,
+      "stage_progress": 5,
+      "stage_message": "Generating the saved threat narrative",
+      "submitted_at": "2026-12-10T09:00:00",
+      "started_at": "2026-12-10T09:00:01",
+      "finished_at": "2026-12-10T09:05:00",
+      "error": "The AI report stage stopped",
+      "stages": null,
+      "skip_reasons": {
+        "osint": "offline"
+      }
+    },
+    "checklist": [
+      "Packet counting, done",
+      "Packet parsing, done",
+      "Zeek processing, done",
+      "DNS analysis, done",
+      "TLS certificates, done",
+      "Beaconing, done",
+      "HTTP carving, done",
+      "YARA scanning, done",
+      "OSINT enrichment, skipped: Offline policy",
+      "LLM report, not started"
+    ],
+    "note": "Started before attempts stored an absolute start time: the attempt cannot be identified, so nothing is taken from saved records and only the run settings count."
+  }
+}

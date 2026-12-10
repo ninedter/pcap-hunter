@@ -7,7 +7,7 @@ import logging
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -65,18 +65,41 @@ def _stage_record(stages: Any, warnings: Any, policy: Any) -> dict[str, Any]:
     }
 
 
-def _instant(value: Any) -> datetime | None:
-    """A stored time as an aware instant, or None when unreadable.
+# A naive wall-clock time was written in the writer's time zone, which nothing stored names. UTC
+# offsets run from -12:00 to +14:00, so the instant lies between these two distances from the same
+# reading taken as UTC.
+_NAIVE_EARLIEST = timedelta(hours=-14)
+_NAIVE_LATEST = timedelta(hours=12)
 
-    Job times are naive local time; evidence snapshot times carry their UTC offset.
+
+def _attempt_now() -> str:
+    """The current instant for ``jobs.attempt_started_at``: UTC with its offset, like evidence snapshot times."""
+    return datetime.now(UTC).isoformat()
+
+
+def _instant_bounds(value: Any) -> tuple[datetime, datetime] | None:
+    """The earliest and latest instant a stored time can mean, or None when unreadable.
+
+    A time stored with its UTC offset is one instant. A naive one (job ``started_at`` and
+    ``finished_at``) is local wall-clock time in the writer's zone, so it is never read in the
+    reader's zone: it stands for every instant a UTC offset could give it.
     """
     if not isinstance(value, str):
         return None
     try:
         moment = datetime.fromisoformat(value)
-        return moment if moment.tzinfo is not None else moment.astimezone()
-    except (ValueError, OverflowError, OSError):
+        if moment.tzinfo is not None:
+            return moment, moment
+        as_utc = moment.replace(tzinfo=UTC)
+        return as_utc + _NAIVE_EARLIEST, as_utc + _NAIVE_LATEST
+    except (ValueError, OverflowError):
         return None
+
+
+def _instant(value: Any) -> datetime | None:
+    """A time stored with its UTC offset as an aware instant; None for a naive or unreadable one."""
+    bounds = _instant_bounds(value)
+    return bounds[0] if bounds is not None and bounds[0] == bounds[1] else None
 
 
 def _flag(value: Any) -> bool | None:
@@ -394,7 +417,12 @@ class JobStore:
         every save of the analysis adds an evidence snapshot with them. So it
         copied the latest snapshot saved before it started, or one saved while
         it ran. A snapshot saved after it finished is not a candidate, and a
-        missing job time leaves that side open. A candidate without a warning
+        missing job time leaves that side open. The retry's times are naive
+        local wall-clock time and the snapshots' are UTC, so a snapshot counts
+        as before the start or after the finish only when that holds in every
+        time zone the retry could have been written in (``_instant_bounds``).
+        One saved within that margin stays a candidate, so the same rows give
+        the same candidates to a reader in any time zone. A candidate without a warning
         list gives None: its warnings are unknown. An agent receipt's lookup,
         which reads the first snapshot, is separate.
 
@@ -422,15 +450,15 @@ class JobStore:
             during: dict[str, list[list[str] | None]] = {}
             for row in rows:
                 saved = _instant(row["created_at"])
-                started, finished = _instant(row["started_at"]), _instant(row["finished_at"])
+                started, finished = _instant_bounds(row["started_at"]), _instant_bounds(row["finished_at"])
                 warnings = (
                     _stage_record([], json.loads(row["warnings"]), None)["warnings"]
                     if row["warnings"] is not None
                     else None
                 )
-                if saved is not None and finished is not None and saved > finished:
-                    continue
-                if saved is not None and started is not None and saved <= started:
+                if saved is not None and finished is not None and saved > finished[1]:
+                    continue  # Saved after the retry finished, whatever the writer's time zone was.
+                if saved is not None and started is not None and saved <= started[0]:
                     before[row["job_id"]] = warnings  # In save order, so the latest one stays.
                 else:
                     during.setdefault(row["job_id"], []).append(warnings)
@@ -447,9 +475,14 @@ class JobStore:
         later, already has a record. Each evidence snapshot keeps the run's
         ingest receipt, whose ``run_id`` is the job ID. Only a snapshot saved
         since the job's current attempt started counts: claiming or reclaiming a
-        lease sets ``started_at``, so an expired attempt's save does not stand
-        for the attempt that replaced it. The latest such snapshot wins. Its
-        manifest is plain JSON, so SQLite extracts the fields.
+        lease sets ``attempt_started_at``, so an expired attempt's save does not
+        stand for the attempt that replaced it. Both that time and the
+        snapshot's are stored in UTC with their offset, so the comparison does
+        not depend on the reader's time zone. A job started before
+        ``attempt_started_at`` existed has only a naive local start, which names
+        no instant: its attempt cannot be told from an earlier one, so it has no
+        record. The latest snapshot of the current attempt wins. Its manifest is
+        plain JSON, so SQLite extracts the fields.
 
         Args:
             runs: ``{job_id: case_id}`` of the jobs to look up.
@@ -465,7 +498,7 @@ class JobStore:
             for start in range(0, len(job_ids), 400):
                 chunk = job_ids[start : start + 400]
                 rows = conn.execute(
-                    "SELECT j.id AS run_id, s.case_id, j.started_at, s.created_at, "
+                    "SELECT j.id AS run_id, s.case_id, j.attempt_started_at, s.created_at, "
                     "json_array(json_extract(s.manifest, '$.coverage.pipeline_stages'), "
                     "json_extract(s.manifest, '$.warnings'), json_extract(s.manifest, '$.provenance.egress.policy')) "
                     "AS fields FROM jobs j JOIN analyses a ON a.case_id=j.case_id "
@@ -477,7 +510,7 @@ class JobStore:
                     chunk,
                 ).fetchall()
                 for row in rows:
-                    started, saved = _instant(row["started_at"]), _instant(row["created_at"])
+                    started, saved = _instant(row["attempt_started_at"]), _instant(row["created_at"])
                     current = started is not None and saved is not None and saved >= started
                     if current and runs.get(row["run_id"]) == row["case_id"]:
                         records[row["run_id"]] = _stage_record(*json.loads(row["fields"]))
@@ -538,9 +571,9 @@ class JobStore:
         try:
             if status == JobStatus.RUNNING:
                 cur = conn.execute(
-                    "UPDATE jobs SET status=?, started_at=?, heartbeat_at=? "
+                    "UPDATE jobs SET status=?, started_at=?, attempt_started_at=?, heartbeat_at=? "
                     "WHERE id=? AND status IN ('queued','running')",
-                    (status.value, now, now, job_id),
+                    (status.value, now, _attempt_now(), now, job_id),
                 )
             elif status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
                 result_json = self._version_result(conn, job_id, result_json)
@@ -572,9 +605,9 @@ class JobStore:
         conn = self._get_conn()
         try:
             cur = conn.execute(
-                "UPDATE jobs SET status='running', started_at=?, heartbeat_at=?, "
+                "UPDATE jobs SET status='running', started_at=?, attempt_started_at=?, heartbeat_at=?, "
                 "owner_token=COALESCE(?, owner_token) WHERE id=? AND status='queued'",
-                (now, now, owner_token, job_id),
+                (now, _attempt_now(), now, owner_token, job_id),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -622,10 +655,10 @@ class JobStore:
             conn.execute("BEGIN IMMEDIATE")
             now = datetime.now().isoformat()
             cur = conn.execute(
-                "UPDATE jobs SET status='running', owner_token=?, started_at=?, heartbeat_at=?, "
+                "UPDATE jobs SET status='running', owner_token=?, started_at=?, attempt_started_at=?, heartbeat_at=?, "
                 "progress_stage=NULL, progress_done=0, progress_percent=0, progress_message='Starting analysis' "
                 f"WHERE id=? AND owner_token IS ? AND {_DISPATCHABLE}",
-                (lease.token, now, now, lease.job_id, expected_owner, _lease_cutoff()),
+                (lease.token, now, _attempt_now(), now, lease.job_id, expected_owner, _lease_cutoff()),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -810,8 +843,9 @@ class JobStore:
         now = datetime.now().isoformat()
         guard, lease_params = self._job_write_guard(job_id)
         conn.execute(
-            "UPDATE jobs SET status='running', started_at=?, heartbeat_at=? WHERE id=? AND status='queued'",
-            (now, now, job_id),
+            "UPDATE jobs SET status='running', started_at=?, attempt_started_at=?, heartbeat_at=? "
+            "WHERE id=? AND status='queued'",
+            (now, _attempt_now(), now, job_id),
         )
         cur = conn.execute(
             "UPDATE jobs SET progress_stage=?, progress_percent=?, progress_message=?, heartbeat_at=? "

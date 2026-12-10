@@ -440,6 +440,7 @@ def test_report_retries_saved_before_they_kept_their_own_outcome_are_judged_by_t
 
 
 def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_its_own_flags(monkeypatch, tmp_path):
+    from datetime import UTC, datetime, timedelta
     from pathlib import Path
 
     from app.contracts.ui import UiJobsResponse
@@ -451,24 +452,31 @@ def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_it
     case_id = fixture["case_id"]
     coverage = [*_DETECTOR_STAGES, "yara_scan", "osint"]
 
-    def judge(name, analysis_id, receipt, *, before=(), during=(), after=()):
-        """Save the analysis with each warning list before, while and after the retry runs; return its job row."""
+    def judge(name, analysis_id, receipt, *, long_before=(), before=(), during=(), after=(), long_after=()):
+        """Save the analysis with each warning list before, while and after the retry runs; return its job row.
+
+        ``long_before`` and ``long_after`` saves are a day away from the retry, the others moments away.
+        """
         (tmp_path / name).mkdir()
         client, repo, _ = _client(monkeypatch, tmp_path / name)
         repo.create_case(Case(id=case_id, title="capture.pcap"))
         saved = fixture["analyses"][analysis_id]
 
-        def save(warnings):
-            repo.save_analysis(
-                Analysis(
-                    id=analysis_id,
-                    case_id=case_id,
-                    pcap_path="/data/capture.pcap",
-                    report=saved["report"],
-                    session_artifacts={"pipeline_stages": saved["stages"], "pipeline_warnings": list(warnings)},
+        def save(warnings, days=0):
+            with monkeypatch.context() as patch:
+                patch.setattr("app.database.evidence_store.utcnow", lambda: datetime.now(UTC) + timedelta(days=days))
+                repo.save_analysis(
+                    Analysis(
+                        id=analysis_id,
+                        case_id=case_id,
+                        pcap_path="/data/capture.pcap",
+                        report=saved["report"],
+                        session_artifacts={"pipeline_stages": saved["stages"], "pipeline_warnings": list(warnings)},
+                    )
                 )
-            )
 
+        for warnings in long_before:
+            save(warnings, days=-1)
         for warnings in before:
             save(warnings)
         options = fixture["jobs"][receipt]["options"]
@@ -487,12 +495,14 @@ def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_it
         assert repo.complete_job(receipt, b"{}")
         for warnings in after:
             save(warnings)
+        for warnings in long_after:
+            save(warnings, days=1)
         conn = repo._get_conn()
         try:
             stored = fixture["jobs"][receipt]["stored_result"].encode("utf-8")
             conn.execute("UPDATE jobs SET result_json=? WHERE id=?", (stored, receipt))
             assert conn.execute("SELECT count(*) FROM evidence_snapshots").fetchone()[0] == (
-                len(before) + len(during) + len(after)
+                len(long_before) + len(before) + len(during) + len(after) + len(long_after)
             )
             conn.commit()
         finally:
@@ -533,14 +543,34 @@ def test_an_old_report_retry_is_judged_by_the_analysis_snapshot_it_copied_and_it
         )
         == {}
     )
-    # A save after the retry finished cannot be what it copied.
+    # A save after the retry finished cannot be what it copied. The retry's times are naive local time, so "after"
+    # is certain only beyond the range of UTC offsets: here the later save is a day on.
     assert judge(
         "save-after",
         "analysis-reported",
         "job-retry-missing-key",
         before=(["llm_failed"],),
-        after=(["llm_not_configured"],),
+        long_after=(["llm_not_configured"],),
     ) == {"llm": "not_configured"}
+    # Likewise only the latest save certainly before the retry started is what it copied.
+    assert judge(
+        "save-before",
+        "analysis-reported",
+        "job-retry-missing-key",
+        long_before=(["llm_not_configured"], ["llm_failed"]),
+    ) == {"llm": "not_configured"}
+    # Moments after the finish, a reader cannot tell which side of it the save fell on in the writer's time zone:
+    # either warning could be the retry's own, so it says neither.
+    assert (
+        judge(
+            "save-just-after",
+            "analysis-reported",
+            "job-retry-missing-key",
+            before=(["llm_failed"],),
+            after=(["llm_not_configured"],),
+        )
+        == {}
+    )
 
 
 def test_saved_analysis_and_evidence_page_are_typed_and_paginate(monkeypatch, tmp_path):

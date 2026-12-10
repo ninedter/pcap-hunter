@@ -274,3 +274,40 @@ test("a finished job whose record cannot prove how the AI report went says not r
   const failed = stateByLabel({ status: "done", stages: FULL_RUN.slice(0, 9), skip_reasons: { llm: "failed" } });
   assert.equal(failed["LLM report"].name, "LLM report, skipped: stage failed");
 });
+
+// The round-three review's poll: the worker completed the YARA stage (100%, counted) and has not named
+// another stage yet, because the Offline policy passes over OSINT without publishing anything.
+const YARA_PUBLISHED = { status: "running", stage: "YARA Scanning", completed_stages: 8, total_stages: 10, stage_progress: 100 };
+
+test("a stage the worker has completed shows its recorded outcome, not in progress, while the worker still names it", () => {
+  const record = [...FULL_RUN.slice(0, 7), "yara_scan_skipped"];
+  // Nothing was carved: the current attempt's saved record and its reason say so.
+  const nothing = stateByLabel({ ...YARA_PUBLISHED, stage_message: "Skipped — no carved files", stages: record, skip_reasons: { yara_scan: "nothing_to_scan", osint: "offline" } });
+  assert.equal(nothing["YARA scanning"].name, "YARA scanning, skipped: nothing to scan");
+  assert.equal(nothing["OSINT enrichment"].name, "OSINT enrichment, skipped: Offline policy");
+  assert.equal(nothing["LLM report"].name, "LLM report, not started");
+  assert.equal(nothing["HTTP carving"].name, "HTTP carving, done");
+  // YARA off for the run: proven by the settings before anything is saved, and after.
+  for (const stages of [null, record]) {
+    const off = stateByLabel({ ...YARA_PUBLISHED, stage_message: "Skipped by run settings", stages, skip_reasons: { yara_scan: "disabled", osint: "offline", llm: "disabled" } });
+    assert.equal(off["YARA scanning"].name, "YARA scanning, skipped: off for this run");
+    assert.equal(off["YARA scanning"].state, "skipped");
+  }
+  // A recorded skip without a proven reason, with a counter that never reached the stage's index.
+  const bare = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: record, skip_reasons: {} });
+  assert.equal(bare["YARA scanning"].name, "YARA scanning, skipped");
+  // The record says the completed stage ran.
+  const ran = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: FULL_RUN.slice(0, 8), skip_reasons: {} });
+  assert.equal(ran["YARA scanning"].name, "YARA scanning, done");
+});
+
+test("a stage is in progress only until the worker publishes its completion", () => {
+  // Inside the stage (below 100%), even with a stale record or a reason for it.
+  const inside = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stage_progress: 40, stages: [...FULL_RUN.slice(0, 7), "yara_scan_skipped"], skip_reasons: { yara_scan: "nothing_to_scan" } });
+  assert.equal(inside["YARA scanning"].name, "YARA scanning, in progress");
+  // Completed with nothing recorded and no reason: the outcome is unknown, so the progress checklist stays.
+  const unknown = stateByLabel({ ...YARA_PUBLISHED, stages: null, skip_reasons: {} });
+  assert.equal(unknown["YARA scanning"].state, "done");
+  const uncounted = stateByLabel({ ...YARA_PUBLISHED, completed_stages: 7, stages: null, skip_reasons: {} });
+  assert.equal(uncounted["YARA scanning"].state, "active");
+});

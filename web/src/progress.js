@@ -92,8 +92,12 @@ const STAGE_STATE_TEXT = {
  * Checklist state of each pipeline stage for one run-queue job.
  *
  * A stage with a reason in `job.skip_reasons` is skipped: the backend gives one
- * only where the run settings or the run's record prove it. The one exception is
- * the stage a running job reports it is in, which is always in progress.
+ * only where the run settings or the current attempt's record prove it. The one
+ * exception is the stage a running job is still inside, which is in progress.
+ * The worker keeps naming a stage after completing it, until the next one
+ * starts; it publishes the completion as 100% stage progress. From then on the
+ * stage shows its recorded outcome like any other, and counts as in progress
+ * only when nothing recorded says how it went and the counter has not passed it.
  * A finished job ticks a stage only when its recorded stages (`job.stages`, the
  * same list the Dashboard counts) say the stage ran; every other stage is
  * skipped, except an AI report with neither a record nor a reason, whose outcome
@@ -130,18 +134,20 @@ export function describeJobStages(job) {
       return skipped(label, key);
     });
   }
-  const { activeStageIndex, completedStages } = normalizeJobProgress(job || {});
+  const { activeStageIndex, completedStages, stageProgress } = normalizeJobProgress(job || {});
   const running = job?.status === "running";
   const activeIndex = running ? (activeStageIndex >= 0 ? activeStageIndex : completedStages) : -1;
   const recorded = Array.isArray(job?.stages) ? buildStageCoverage(job.stages) : null;
   return PIPELINE_STAGES.map((label, index) => {
     const key = PIPELINE_STAGE_KEYS[label];
-    // The worker is in this stage now, so no record or setting can say it was skipped.
-    if (running && index === activeStageIndex) return named({ label, key, state: "active", reason: "" });
+    const namedByWorker = running && index === activeStageIndex;
+    // The worker is inside this stage, so nothing can say yet how it went.
+    if (namedByWorker && stageProgress < 100) return named({ label, key, state: "active", reason: "" });
     // The progress counter also counts stages the worker passed over, so a proven skip overrides it.
     if (reasons[key]) return skipped(label, key);
     const status = recorded?.[index].status;
-    if (index < completedStages && status && status !== "optional") {
+    // A stage the worker completed is passed even when the counter, which misses unpublished stages, lags.
+    if ((index < completedStages || namedByWorker) && status && status !== "optional") {
       return status === "available" ? named({ label, key, state: "done", reason: "" }) : skipped(label, key);
     }
     return named({ label, key, state: index < completedStages ? "done" : index === activeIndex ? "active" : "pending", reason: "" });

@@ -203,6 +203,9 @@ def _core_cases(conn: sqlite3.Connection) -> None:
                 "error_detail": "TEXT",
                 "result_json": "BLOB",
                 "owner_token": "TEXT",
+                # When the current attempt started, in UTC with its offset. The other job times are
+                # naive local wall-clock time, which names no instant once the time zone changes.
+                "attempt_started_at": "TEXT",
             },
         ),
         ("ioc_stix_versions", {"created_ms": "INTEGER"}),

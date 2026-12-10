@@ -146,6 +146,8 @@ COPY --chown=runner:runner docs/ ./docs/
 COPY --chown=runner:runner requirements*.txt requirements*.lock ./
 COPY --chown=runner:runner web/package.json ./web/package.json
 COPY --chown=runner:runner web/package-lock.json ./web/package-lock.json
+# The report-language tests check the settings screen offers the languages the backend handles.
+COPY --chown=runner:runner web/src/features/settings/LlmSettings.jsx ./web/src/features/settings/LlmSettings.jsx
 COPY --chown=runner:runner tests/ ./tests/
 COPY --chown=runner:runner docker/ ./docker/
 # Corpus, benchmark and release-tagging tests import these helpers and read the release workflow.

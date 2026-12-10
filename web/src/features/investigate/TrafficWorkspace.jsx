@@ -214,7 +214,7 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
               type="button"
               key={tool.target}
               onClick={() => onOpenTrafficView(tool.target)}
-              aria-label={`Open ${tool.label} on the dashboard`}
+              aria-label={`Open ${tool.label}`}
             >
               <ChartLine size={19} />{tool.label}<ArrowRight size={16} />
             </button>

@@ -1,0 +1,200 @@
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { downloadText } from "../src/lib/download.js";
+import { trafficViewTools } from "../src/trafficViews.js";
+import VisualizationsScreen from "../src/features/visualizations/VisualizationsScreen.jsx";
+import { DashboardScreen } from "../src/features/dashboard/DashboardScreen.jsx";
+import { TrafficWorkspace } from "../src/features/investigate/TrafficWorkspace.jsx";
+import { completedAnalysis } from "./fixtures/bootstrap.js";
+import { installWorkbenchFetch } from "./fetch.js";
+
+vi.mock("../src/lib/download.js", () => ({ downloadText: vi.fn() }));
+
+// Production-shape chart rows, as app/web/state.py (_sankey, _network, _attack_timeline_chart_rows)
+// and app/contracts/bootstrap.py (packet_sample_charts) build them.
+const chartData = {
+  sankey: {
+    nodes: [
+      { name: "10.0.0.8", layer: "source" },
+      { name: "443 / TCP", layer: "service" },
+      { name: "192.0.2.5", layer: "destination" },
+      { name: "53 / UDP", layer: "service" },
+      { name: "198.51.100.53", layer: "destination" },
+    ],
+    links: [
+      { source: 0, target: 1, value: 12 },
+      { source: 1, target: 2, value: 12 },
+      { source: 0, target: 3, value: 4 },
+      { source: 3, target: 4, value: 4 },
+    ],
+  },
+  network: [
+    { x: 86, y: 50, size: 16, name: "10.0.0.8", private: true },
+    { x: 32, y: 81.18, size: 12, name: "192.0.2.5", private: false },
+    { x: 32, y: 18.82, size: 4, name: "198.51.100.53", private: false },
+  ],
+  packet_sizes: [
+    { bucket: "60.0", count: 10 },
+    { bucket: "236.25", count: 3 },
+    { bucket: "412.5", count: 1 },
+  ],
+  inter_arrivals: [
+    { bucket: "0.0", count: 8 },
+    { bucket: "0.42", count: 2 },
+  ],
+  heatmap: Array.from({ length: 48 }, (_, index) => index % 6),
+  attack_timeline: [{
+    timestamp: "2026-07-14 08:16:06+00:00", time_observed: true, event_type: "c2_beacon",
+    description: "C2 beaconing to 192.0.2.5:443 (score: 0.91)", severity: 3, severity_label: "high",
+    source_ip: "10.0.0.8", dest_ip: "192.0.2.5", iocs: ["192.0.2.5"], time: 4.2, size: 4,
+  }],
+};
+
+function workbenchWith(dashboard = chartData) {
+  const data = completedAnalysis({ dashboard });
+  return { ...data, activeResourceId: () => data.active_analysis_id };
+}
+
+function renderPage(subPage, workbench = workbenchWith()) {
+  return render(<VisualizationsScreen workbench={workbench} subPage={subPage} onNavigate={vi.fn()} />);
+}
+
+const chartPages = [
+  {
+    subPage: "sankey-flow", label: "Sankey flow", id: "sankey-flow",
+    region: "Traffic flow · client → service → server", data: chartData.sankey,
+    marks: (region) => expect(region.querySelectorAll(".recharts-sankey-link").length).toBe(4),
+  },
+  {
+    subPage: "network-graph", label: "Network graph", id: "network-graph",
+    region: "Network communication graph", data: chartData.network,
+    marks: (region) => {
+      expect(region.querySelectorAll(".recharts-scatter-symbol").length).toBe(3);
+      expect(within(region).getByText("16 weighted connections")).toBeVisible();
+    },
+  },
+  {
+    subPage: "packet-sizes", label: "Packet sizes", id: "packet-size-histogram",
+    region: "Packet size distribution", data: chartData.packet_sizes,
+    marks: (region) => expect(region.querySelectorAll(".recharts-bar-rectangle").length).toBe(3),
+  },
+  {
+    subPage: "inter-arrival-times", label: "Inter-arrival times", id: "inter-arrival-histogram",
+    region: "Inter-arrival distribution", data: chartData.inter_arrivals,
+    marks: (region) => expect(region.querySelectorAll(".recharts-bar-rectangle").length).toBe(2),
+  },
+  {
+    subPage: "traffic-heatmap", label: "Traffic heatmap", id: "traffic-heatmap",
+    region: "Traffic timeline heatmap · sampled packet activity", data: chartData.heatmap,
+    marks: (region) => {
+      const heatmap = within(region).getByRole("img", { name: "Traffic timeline heatmap · sampled packet activity" });
+      expect(heatmap).toHaveAccessibleDescription("Brighter cells indicate more sampled packets in that interval.");
+      expect(heatmap.children).toHaveLength(48);
+      expect(heatmap.querySelector("button, a, [tabindex]")).toBeNull();
+    },
+  },
+  {
+    subPage: "attack-timeline", label: "Attack timeline", id: "attack-timeline",
+    region: "Attack timeline", data: chartData.attack_timeline,
+    marks: (region) => expect(region.querySelectorAll(".recharts-scatter-symbol").length).toBe(1),
+  },
+];
+
+beforeEach(() => {
+  vi.mocked(downloadText).mockClear();
+});
+
+describe("visualization pages", () => {
+  it.each(chartPages)("$label renders its heading and its chart region", ({ subPage, label, id, region, marks }) => {
+    renderPage(subPage);
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+    expect(screen.getByRole("heading", { level: 1, name: label })).toBeVisible();
+    const chart = screen.getByRole("region", { name: region });
+    expect(chart.id).toBe(id);
+    expect(chart).toHaveClass("dashboard-view-target");
+    expect(chart.tabIndex).toBe(-1);
+    marks(chart);
+  });
+
+  it.each(chartPages)("export uses the sub-page name on $label", async ({ subPage, data }) => {
+    const user = userEvent.setup();
+    renderPage(subPage);
+    await user.click(screen.getByRole("button", { name: "Export current chart" }));
+    expect(downloadText).toHaveBeenCalledTimes(1);
+    const [filename, content, type] = vi.mocked(downloadText).mock.calls[0];
+    expect(filename).toBe(`pcap-hunter-${subPage}.json`);
+    expect(type).toBe("application/json");
+    expect(JSON.parse(content)).toEqual({ visualization: subPage, data });
+  });
+
+  it("keeps Process connections' own controls, without a chart export", () => {
+    const workbench = workbenchWith();
+    workbench.cases = [{ id: workbench.active_case_id, analyses: [{ id: "analysis-1", name: "one.pcapng" }] }];
+    renderPage("process-connections", workbench);
+    expect(screen.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
+    const section = document.getElementById("process-connections");
+    expect(section).toHaveClass("dashboard-view-target");
+    expect(within(section).getByText(/Upload two endpoint PCAPNG captures together in Analyze/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Export current chart" })).toBeNull();
+  });
+
+  it("hides process identities in privacy view", () => {
+    window.history.replaceState(null, "", "/visualizations/process-connections?privacy=1");
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const workbench = workbenchWith();
+    workbench.cases = [{ id: workbench.active_case_id, analyses: [{ id: "a", name: "one" }, { id: "b", name: "two" }] }];
+    renderPage("process-connections", workbench);
+    expect(screen.getByText("Process identities are hidden in privacy view.")).toBeVisible();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the empty-state copy when a capture has no chart data", () => {
+    const empty = workbenchWith({});
+    for (const [subPage, label] of [
+      ["sankey-flow", "No flow paths are available for this capture."],
+      ["network-graph", "No network graph is available for this capture."],
+      ["traffic-heatmap", "No packet samples are available."],
+      ["attack-timeline", "Attack timeline is not available for this analysis."],
+    ]) {
+      const { unmount } = renderPage(subPage, empty);
+      expect(screen.getByText(label)).toBeVisible();
+      if (subPage === "attack-timeline") {
+        expect(screen.getByText("No attack-timeline data was provided, so this empty view is not evidence that nothing happened. Use Findings and Investigate for detections.")).toBeVisible();
+      }
+      unmount();
+    }
+  });
+
+  it("opens the first visualization when no sub-page is given", () => {
+    renderPage(null);
+    expect(screen.getByRole("heading", { level: 1, name: "Sankey flow" })).toBeVisible();
+  });
+});
+
+it("dashboard no longer renders the deep-dive block", async () => {
+  installWorkbenchFetch();
+  render(<DashboardScreen workbench={workbenchWith()} onNavigate={vi.fn()} />);
+  expect(await screen.findByRole("heading", { name: "Top 10 analysis" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Deep-Dive Visualization" })).toBeNull();
+  expect(screen.queryByRole("tablist", { name: "Dashboard visualization" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Export current chart" })).toBeNull();
+  for (const id of ["dashboard-deep-dives", "sankey-flow", "network-graph", "process-connections", "attack-timeline",
+    "packet-size-histogram", "inter-arrival-histogram", "traffic-heatmap"]) {
+    expect(document.getElementById(id), id).toBeNull();
+  }
+});
+
+it("additional traffic views open visualization pages", async () => {
+  const user = userEvent.setup();
+  const onOpenTrafficView = vi.fn();
+  const { dashboard } = completedAnalysis();
+  render(<TrafficWorkspace data={dashboard} onOpenTrafficView={onOpenTrafficView} onChangeTab={vi.fn()} />);
+  for (const tool of trafficViewTools) {
+    const button = screen.getByRole("button", { name: `Open ${tool.label}` });
+    expect(button).toHaveAttribute("aria-label", `Open ${tool.label}`);
+    await user.click(button);
+    expect(onOpenTrafficView).toHaveBeenLastCalledWith(tool.target);
+  }
+  expect(onOpenTrafficView).toHaveBeenCalledTimes(trafficViewTools.length);
+});

@@ -16,7 +16,7 @@ const FORBIDDEN_EAGER_PATTERNS = [
   /node_modules\/topojson/,
   /src\/features\/dashboard\/DashboardScreen\.jsx$/,
   /src\/features\/dashboard\/WorldFlowMap\.jsx$/,
-  /src\/features\/dashboard\/FamiliarVisualizations\.jsx$/,
+  /src\/features\/visualizations\//,
   /src\/components\/TrafficOverview\.jsx$/,
   /src\/components\/ProtocolByteDistribution\.jsx$/,
 ];

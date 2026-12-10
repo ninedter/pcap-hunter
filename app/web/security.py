@@ -122,12 +122,41 @@ def _without_token_parameter(query_string: bytes) -> bytes:
 def query_without_token(request: Request) -> bytes:
     """Return the request's query string as sent, without the launch token.
 
-    In token mode the middleware removes every token parameter, in any
-    capitalisation, from ``scope["query_string"]`` and leaves the rest as sent,
-    so the credential never reaches a handler or the access log. A handler
-    that passes the query on, such as a redirect, reads it here.
+    In token mode a handler's request already carries that query: every token
+    parameter, in any capitalisation, is gone and the rest is as sent. A
+    handler that passes the query on, such as a redirect, reads it here.
     """
     return request.scope.get("query_string", b"")
+
+
+# Where the middleware leaves the token-free query of a token-bearing request
+# for ``_HandlerQuery``. Uvicorn's access logger does not read this key.
+_HANDLER_QUERY = "pcap_hunter.handler_query"
+
+
+class _HandlerQuery:
+    """Give handlers the token-free query without putting it in the access log.
+
+    Uvicorn's access logger reads ``query_string`` from the scope dict the
+    server created, when the response starts. FastAPI binds endpoint arguments
+    from ``query_string`` in the scope it is called with. For a token-bearing
+    request the middleware empties the server's scope, so nothing in the query
+    is logged, and this wrapper calls the application with a copy of the scope
+    that carries every non-token parameter as sent. Any other request passes
+    through with the server's own scope, untouched.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and _HANDLER_QUERY in scope:
+            # Created here so the copy and the server's scope share one
+            # request.state, as they would without the copy.
+            scope.setdefault("state", {})
+            scope = {**scope, "query_string": scope[_HANDLER_QUERY]}
+            del scope[_HANDLER_QUERY]
+        await self.app(scope, receive, send)
 
 
 def _origin(value: str) -> tuple[str, str, int] | None:
@@ -156,7 +185,7 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
     """
 
     def __init__(self, app, *, launch_token: str | None = None):
-        super().__init__(app)
+        super().__init__(_HandlerQuery(app))
         self._launch_token = launch_token
         self._session_token = secrets.token_urlsafe(32) if launch_token else None
 
@@ -172,12 +201,15 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
         # a token parameter in any capitalisation is removed.
         token_values = request.query_params.getlist(_TOKEN_PARAMETER) if self._launch_token else []
         if self._launch_token and _has_token_parameter(request.scope["query_string"]):
-            # Uvicorn's access logger reads scope.query_string when it starts
-            # the response, and FastAPI binds endpoint arguments from it. Remove
-            # only the credential, before any response or log, so a handler
-            # still receives every other parameter (an upload's egress_policy
-            # and include_llm, a redirect's privacy flag) as sent.
-            request.scope["query_string"] = _without_token_parameter(request.scope["query_string"])
+            # A token-bearing request is logged without its query: the server's
+            # scope, which Uvicorn's access logger reads when the response
+            # starts, is emptied before any response or log, so neither the
+            # token nor a second credential sent beside it is recorded.
+            # Handlers still receive every other parameter (an upload's
+            # egress_policy and include_llm, a redirect's privacy flag) as
+            # sent: _HandlerQuery calls them with a scope of their own.
+            request.scope[_HANDLER_QUERY] = _without_token_parameter(request.scope["query_string"])
+            request.scope["query_string"] = b""
 
         def reject(detail: str, status_code: int) -> Response:
             return _harden(JSONResponse({"detail": detail}, status_code=status_code), api=api)

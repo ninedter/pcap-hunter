@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.database.repository import CaseRepository
 from app.utils.config_manager import ConfigManager
 from app.web import app as web_app
+from tests.web_live_server import request_target, serving
 
 
 def _app(tmp_path, monkeypatch):
@@ -33,7 +34,11 @@ def _client(tmp_path, monkeypatch) -> TestClient:
 
 
 def _recording_client(tmp_path, monkeypatch) -> tuple[TestClient, dict]:
-    """A client whose ``seen["query_string"]`` is what uvicorn's access log reads."""
+    """A client whose ``seen["query_string"]`` is the server-owned scope's query.
+
+    That is the scope Uvicorn builds and its access logger reads; the live
+    tests below read Uvicorn's real log line as well.
+    """
     app = _app(tmp_path, monkeypatch)
     seen: dict = {}
 
@@ -146,8 +151,8 @@ def test_a_differently_capitalised_token_never_signs_in_or_reaches_the_access_lo
 
             assert response.status_code == (401 if path.startswith("/api/") else 200), (path, field)
             assert "set-cookie" not in response.headers, (path, field)
-            # The access log keeps the rest of the query, never the token field.
-            assert seen["query_string"] == b"privacy=1", (path, field)
+            # A token-bearing request is logged without any query at all.
+            assert seen["query_string"] == b"", (path, field)
             assert launch_token not in str(response.headers) + response.text, (path, field)
         assert client.get("/api/ui/bootstrap").status_code == 401, field
     assert launch_token not in caplog.text
@@ -217,7 +222,98 @@ def test_a_signed_in_upload_keeps_its_offline_policy_and_llm_opt_out_beside_a_to
     assert submission.options["egress_policy"] == "offline"
     assert submission.options["llm_enabled"] is False
     assert submission.options["osint_enabled"] is False
-    # The handler saw every other parameter; the access log sees them too, but
-    # never the token field.
-    assert seen["query_string"] == b"egress_policy=offline&include_llm=false"
+    # The handler saw every other parameter; the server-owned scope the access
+    # log reads holds no query at all.
+    assert seen["query_string"] == b""
     assert launch_token not in str(response.headers) + response.text + caplog.text
+
+
+# A second credential an integration might put beside the launch token. No
+# route reads it; it must still never reach the access log.
+SECOND_CREDENTIAL = "fixture-api-key-placeholder"
+
+
+def test_uvicorn_logs_no_query_for_a_login_that_carries_a_second_credential(tmp_path, monkeypatch, caplog):
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+
+    with serving(_app(tmp_path, monkeypatch)) as (client, access_log):
+        exchange = client.get(f"/?token={launch_token}&api_key={SECOND_CREDENTIAL}")
+
+        assert exchange.status_code == 303
+        assert exchange.headers["location"] == "/"
+        assert "pcap_hunter_ui_session=" in exchange.headers["set-cookie"]
+        assert client.get("/api/ui/bootstrap").status_code == 200
+        session = client.cookies["pcap_hunter_ui_session"]
+
+    assert [request_target(line) for line in access_log] == ["/", "/api/ui/bootstrap"]
+    logged = "\n".join(access_log) + caplog.text
+    assert SECOND_CREDENTIAL not in logged
+    assert launch_token not in logged
+    assert session not in logged
+
+
+@pytest.mark.parametrize("field", ["Token", "token", "%54oKEN"], ids=["mixed-case", "lowercase", "encoded"])
+def test_uvicorn_logs_no_query_for_a_signed_in_upload_whose_handler_still_gets_its_options(
+    tmp_path, monkeypatch, caplog, field
+):
+    # Two observations of one request, asserted apart: what the handler was
+    # given, and what Uvicorn itself wrote to its access log.
+    launch_token = "test-launch-token-secret"
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", launch_token)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_EGRESS_POLICY", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_LLM_ENABLED", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_API_UPLOADS_DIR", str(tmp_path / "uploads"))
+    app = _app(tmp_path, monkeypatch)
+    web_app.get_config_manager().set("cfg_egress_policy", "full")
+    queue = _RecordingQueue()
+    monkeypatch.setattr(web_app, "get_queue", lambda: queue)
+
+    with serving(app) as (client, access_log):
+        assert client.get("/", params={"token": launch_token}).status_code == 303
+        response = client.post(
+            f"/api/ui/uploads?{field}={launch_token}&egress_policy=offline"
+            f"&api_key={SECOND_CREDENTIAL}&include_llm=false",
+            files={"files": ("fixture.pcap", FIXTURE_CAPTURE)},
+        )
+
+    # The handler: every non-token parameter arrived as sent.
+    assert response.status_code == 202
+    [submission] = queue.submissions
+    assert submission.options["egress_policy"] == "offline"
+    assert submission.options["llm_enabled"] is False
+    assert submission.options["osint_enabled"] is False
+    # Uvicorn's access log: the path alone, for the login and for the upload.
+    assert [request_target(line) for line in access_log] == ["/", "/api/ui/uploads"]
+    logged = "\n".join(access_log) + caplog.text
+    assert SECOND_CREDENTIAL not in logged
+    assert launch_token not in logged
+
+
+def test_uvicorn_logs_a_query_without_a_token_field_as_sent(tmp_path, monkeypatch):
+    # Token mode on, no token field: logged and handled as before this change.
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", "test-launch-token-secret")
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+
+    with serving(_app(tmp_path, monkeypatch)) as (client, access_log):
+        assert client.get("/cases?privacy=1&tokens=2&q=Token").status_code == 200
+        assert client.get("/api/ui/bootstrap?privacy=1").status_code == 401
+
+    assert [request_target(line) for line in access_log] == [
+        "/cases?privacy=1&tokens=2&q=Token",
+        "/api/ui/bootstrap?privacy=1",
+    ]
+
+
+def test_uvicorn_logs_the_whole_query_when_token_mode_is_off(tmp_path, monkeypatch):
+    # Without a launch token there is no credential in the URL to protect, and
+    # the middleware leaves the query alone, as it always has.
+    monkeypatch.delenv("PCAP_HUNTER_UI_TOKEN", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_UI_AUTH", raising=False)
+
+    with serving(_app(tmp_path, monkeypatch)) as (client, access_log):
+        assert client.get("/cases?token=anything&privacy=1").status_code == 200
+
+    assert [request_target(line) for line in access_log] == ["/cases?token=anything&privacy=1"]

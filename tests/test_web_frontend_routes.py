@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.database.repository import CaseRepository
 from app.utils.config_manager import ConfigManager
 from app.web import app as web_app
+from tests.web_live_server import request_target, serving
 
 # Requests go out as absolute URLs: httpx strips the leading slashes of a
 # relative "//cases" when it joins it to the client's base URL.
@@ -248,10 +249,11 @@ def test_token_mode_redirect_keeps_privacy_without_a_token_in_the_query(token_cl
 
 
 def _recording_client(app) -> tuple[TestClient, dict]:
-    """A client whose ``seen["query_string"]`` is what uvicorn's access log reads.
+    """A client whose ``seen["query_string"]`` is the server-owned scope's query.
 
-    Uvicorn's access logger reads scope["query_string"] when the response
-    starts, after the middleware has had its say.
+    Uvicorn's access logger reads that scope's query when the response starts,
+    after the middleware has had its say. The live tests further down read
+    Uvicorn's real log line as well.
     """
     seen: dict = {}
 
@@ -268,8 +270,10 @@ def test_token_mode_still_hides_the_token_from_the_access_log(token_app):
     client, seen = _recording_client(token_app)
     response = client.get(BASE + f"//cases?privacy=1&token={SYNTHETIC_TOKEN}")
 
+    # The handler built the Location from the token-free query; the scope the
+    # access log reads holds no query at all.
     assert response.headers["location"] == "/cases?privacy=1"
-    assert seen["query_string"] == b"privacy=1"
+    assert seen["query_string"] == b""
 
 
 # Every ASCII capitalisation of the parameter name, "token" first.
@@ -299,8 +303,8 @@ def test_token_mode_redirect_drops_the_token_in_every_capitalisation(token_app, 
         # privacy, a value that reads "Token" and a longer name all survive.
         assert response.status_code == 307, field
         assert response.headers["location"] == "/cases?privacy=1&q=Token&tokens=2", field
-        # The access log keeps the same token-free query the redirect echoes.
-        assert seen["query_string"] == b"privacy=1&q=Token&tokens=2", field
+        # A token-bearing request is logged without any query at all.
+        assert seen["query_string"] == b"", field
         sent = str(response.headers) + response.text
         assert SYNTHETIC_TOKEN not in sent, field
         assert LAUNCH_TOKEN not in sent, field
@@ -336,3 +340,49 @@ def test_signed_out_visitor_gets_what_other_routes_give_them(token_client):
     assert (response.status_code, response.text) == (direct.status_code, direct.text) == (200, SHELL)
     assert "set-cookie" not in response.headers and "set-cookie" not in direct.headers
     assert token_client.get("/api/ui/bootstrap").status_code == 401
+
+
+# A second credential an integration might put beside the launch token. The
+# redirect carries it on like any other parameter; the access log must not.
+SECOND_CREDENTIAL = "fixture-api-key-placeholder"
+
+
+def _live(client, target: str) -> str:
+    """An absolute URL on the live server; httpx would collapse a relative ``//``."""
+    return str(client.base_url).rstrip("/") + target
+
+
+@pytest.mark.parametrize("spell", NAME_SPELLINGS.values(), ids=NAME_SPELLINGS.keys())
+@pytest.mark.parametrize("beside_lowercase", [False, True], ids=["alone", "beside-lowercase"])
+def test_uvicorn_logs_no_query_for_a_token_bearing_redirect_in_any_spelling(token_app, caplog, spell, beside_lowercase):
+    # Two observations of each request, asserted apart: the Location the
+    # handler built from its query, and the line Uvicorn itself logged.
+    rest = f"privacy=1&api_key={SECOND_CREDENTIAL}&q=Token&tokens=2"
+    locations = []
+    with serving(token_app) as (client, access_log):
+        for name in TOKEN_CAPITALISATIONS:
+            query = f"privacy=1&{spell(name)}={SYNTHETIC_TOKEN}&api_key={SECOND_CREDENTIAL}&q=Token&tokens=2"
+            if beside_lowercase:
+                query = f"token={LAUNCH_TOKEN}&{query}"
+            response = client.get(_live(client, "//cases?" + query))
+            assert response.status_code == 307, name
+            assert "set-cookie" not in response.headers, name
+            locations.append(response.headers["location"])
+
+    # The handler: every non-token parameter, as sent, and no token variant.
+    assert locations == [f"/cases?{rest}"] * 32
+    # Uvicorn's access log: the path alone.
+    assert [request_target(line) for line in access_log] == ["//cases"] * 32
+    logged = "\n".join(access_log) + caplog.text
+    assert SECOND_CREDENTIAL not in logged
+    assert SYNTHETIC_TOKEN not in logged
+    assert LAUNCH_TOKEN not in logged
+
+
+def test_uvicorn_logs_a_redirect_without_a_token_field_as_sent(token_app):
+    with serving(token_app) as (client, access_log):
+        response = client.get(_live(client, "//cases?privacy=1&analysis_id=a1&tokens=2"))
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/cases?privacy=1&analysis_id=a1&tokens=2"
+    assert [request_target(line) for line in access_log] == ["//cases?privacy=1&analysis_id=a1&tokens=2"]

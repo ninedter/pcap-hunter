@@ -12,7 +12,7 @@ export PCAP_HUNTER_FEED_KEY="$(openssl rand -hex 32)"
 make run-api      # starts on http://127.0.0.1:8000
 ```
 
-Or in Docker: `docker compose up -d pcap-hunter-api` (binds `127.0.0.1:8000`; export the key env vars first).
+Or in Docker: `docker compose up -d pcap-hunter-api` (binds `127.0.0.1:8000`; export the key env vars and `DOCKER_GID` first, as in the [API Quick Start](../API.md#quick-start)).
 
 Browse the auto-generated docs:
 - Swagger UI: `http://127.0.0.1:8000/docs`

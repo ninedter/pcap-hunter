@@ -65,11 +65,22 @@ On Linux, run them without Docker socket access, or use the default container mo
 The default uses a network-disabled Docker parser per capture. See the jobs configuration for
 standalone Docker workers. [Running the Jobs Service](../README.md#running-the-jobs-service)
 
-Or with Docker Compose (the `pcap-hunter-api` service binds `127.0.0.1:8000` on the host):
+Or with Docker Compose (the `pcap-hunter-api` service binds `127.0.0.1:8000` on the host).
+Compose requires `DOCKER_GID`, the Docker socket's group as containers see it, and stops
+without it. Build the image, ask it for the group (`0` on Docker Desktop), then start the API
+with the key exported above:
 
 ```bash
-PCAP_HUNTER_API_KEY="$(openssl rand -hex 32)" docker compose up -d pcap-hunter-api
+make docker-build
+export DOCKER_GID="$(docker run --rm --pull never --network none \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro pcap-hunter:latest \
+  python -c 'import os, sys; print(os.stat(sys.argv[1]).st_gid)' /var/run/docker.sock)"
+docker compose up -d pcap-hunter-api
 ```
+
+Starting `pcap-hunter-api` also starts the workbench and the jobs service it depends on. Keep
+`DOCKER_GID` set for later `docker compose` commands; `make docker-down` stops everything
+without it.
 
 > Compose passes `PCAP_HUNTER_API_KEY` and `PCAP_HUNTER_FEED_KEY` through from your shell and sets `PCAP_HUNTER_AGENT_MODE=1`, so the API starts even with zero integration keys. Protected integration and agent routes still require their respective credentials. Outside agent mode, startup requires an integration key. See [Startup Requirement](#startup-requirement).
 

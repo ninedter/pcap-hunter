@@ -7,359 +7,579 @@
 
 > **[繁體中文版 README (Traditional Chinese)](docs/zh-TW/README.md)**
 
-**PCAP Hunter** is an AI-enhanced threat hunting workbench that bridges manual packet analysis and automated security monitoring. It gives SOC analysts and threat hunters one place to ingest captures, follow the durable analysis pipeline, review findings, explore linked traffic visualizations, validate ATT&CK hypotheses, enrich indicators, and preserve case evidence.
+**PCAP Hunter** is a threat-hunting workbench for packet captures. You upload a
+`.pcap` or `.pcapng` file. It runs **Zeek** and **TShark**, applies a set of
+network detectors, and keeps the results as a case that you can search, link
+and export. Optional OSINT lookups and an optional **LLM** report build on the
+same saved evidence. Packet analysis, findings and exports all work offline,
+without an LLM or an OSINT key.
 
-The latest workbench uses **Zeek** and **TShark** for packet analysis, then adds an analyst-first interface for geographic flow aggregation, cross-filtered traffic views, evidence inventory, OSINT, reports, and optional **Large Language Model (LLM)** assistance. Deterministic evidence remains available even when an LLM or enrichment provider is unavailable.
+It is built for SOC analysts, threat hunters and incident responders who need
+to move from a capture to verified findings and a handoff: a report, IOC feed,
+STIX bundle or ATT&CK layer. It runs on your own machine. The supported
+deployment binds the workbench and API to loopback for a single trusted operator.
 
-![PCAP Hunter v3 dashboard with privacy-safe destination labels](docs/images/workbench-v3/02-dashboard.png)
+This README follows the current source. Changes that are not in a tagged release
+yet are listed under [Unreleased](CHANGELOG.md#unreleased) in the changelog;
+release images built from earlier tags do not include them.
 
-See every current workspace in the [version 3 visual tour](#visual-tour).
+<!-- ![PCAP Hunter Dashboard in privacy view](docs/images/workbench-v3/03-dashboard.png) -->
+<!-- SCREENSHOT: capture 03-dashboard.png per README-screenshot-plan.md -->
 
-> Documentation and design-handoff images use irreversible replacement labels such as `[IP 01]`, `[HOST 01]`, and `[CAPTURE 01]`. Raw addresses, hostnames, case details, capture filenames, secrets, email addresses, local paths, and precise home-location data are never embedded in these files.
+> Screenshots in this repository are taken in the workbench's privacy view. It
+> replaces addresses, hostnames, case details, capture filenames, secrets, email
+> addresses, local paths and precise locations with labels such as `[IP 01]`,
+> `[HOST 01]` and `[CAPTURE 01]` before the screenshot is taken.
 
-📖 **[v3 Workbench Manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Prebuilt Image Guide](docs/install-prebuilt-image.md)**
+📖 **[Workbench manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Prebuilt image guide](docs/install-prebuilt-image.md)** | **[Changelog](CHANGELOG.md)**
 
 ---
 
-## What's new in version 3
+## Contents
 
-- **A new analyst-first workbench** — the production UI is now a responsive React application with clear Analyze, Dashboard, Findings, Investigate, Reports, Cases, and Settings workspaces.
-- **A proportioned, scalable world map** — global traffic stays readable as destination volume grows, grouping endpoints by continent, country, and city while preserving every underlying address.
-- **Compact destination navigation** — the former flat endpoint list is now an expandable continent → country → city → endpoint hierarchy with the active path opened automatically.
-- **Linked visual analysis** — protocol, timeline, search, and map selections share one filter state, so interacting with one visualization updates the other traffic views instead of becoming a visual-only selection.
-- **Working visualization shortcuts** — World map, Top IPs and domains, Sankey, network graph, attack timeline, histograms, and heatmap controls now open and focus their real destinations.
-- **More room without distortion** — the desktop connectivity panel is taller, the geographic projection scales with it, and responsive layouts retain readable proportions on smaller screens.
-- **No hidden investigation text** — protocols, hostnames, identifiers, tables, legends, and chart marks wrap or resize instead of being silently clipped.
-- **Durable analysis workflow** — run progress, cases, findings, ATT&CK hypotheses, reports, exports, OSINT, and raw evidence remain connected through a single workbench state.
-- **Privacy-safe documentation mode** — an explicit opt-in view replaces addresses, hostnames, case details, filenames, locations, and other sensitive values with irreversible labels for screenshots and design handoffs.
-- **Production-ready delivery** — Docker now builds and serves the React workbench directly while retaining the existing Python analysis engine, persistent configuration, OSINT cache, and authenticated integrations API.
-
----
-
-## Table of Contents
-
-- [What's new in version 3](#whats-new-in-version-3)
-- [Visual Tour](#visual-tour)
-- [Key Features](#key-features)
-- [Integrations API](#integrations-api)
-- [Architecture](#architecture)
+- [Quick start](#quick-start)
+- [Visual tour](#visual-tour)
+- [What the analysis does](#what-the-analysis-does)
+- [Security model](#security-model)
+- [Upgrade notes](#upgrade-notes)
 - [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Usage Guide](#usage-guide)
+- [Operating the services](#operating-the-services)
 - [Configuration](#configuration)
+- [Integrations API](#integrations-api)
+- [Agent access](#agent-access)
+- [Architecture](#architecture)
 - [Development](#development)
 - [Documentation](#documentation)
 - [License](#license)
 
 ---
 
-## Visual Tour
+## Quick start
 
-These captures come from the production version 3 React workbench. Documentation
-privacy mode irreversibly replaces addresses, hostnames, case details, capture
-filenames, secrets, email addresses, local paths, and precise locations before a
-screenshot is saved.
-
-### 1. Analyze — upload, configure, and monitor
-
-Load one capture or a batch, review the ten-stage run profile, choose whether to
-generate an AI report, and follow durable background progress from the run queue.
-
-![Analyze workspace in PCAP Hunter v3](docs/images/workbench-v3/01-analyze.png)
-
-### 2. Dashboard — connected geographic overview
-
-The capture scope shows packet count, parsed traffic bytes, flow count, unique
-IP endpoints, and the observed time span. Byte-weighted protocol and endpoint
-rankings sit alongside risk and detector status. Coverage labels distinguish
-parsed flow totals from the original capture and the replay sample. The world
-map still groups destinations by continent, country, and city, with the
-expandable region tree preserving each underlying endpoint.
-
-![Dashboard workspace in PCAP Hunter v3](docs/images/workbench-v3/02-dashboard.png)
-
-### 3. Findings — verdict and next actions
-
-The findings summary explains the current verdict, keeps pipeline coverage
-visible, and provides direct next steps into capture coverage, threat intelligence,
-linked traffic, and the saved report.
-
-![Findings workspace in PCAP Hunter v3](docs/images/workbench-v3/03-findings.png)
-
-### 4. Evidence — searchable indicator inventory
-
-Search and filter the active batch across IPs, domains, hashes, and fingerprints.
-Source capture, context, assessment, reverse-DNS names, WHOIS access, and IOC export
-stay together in one inventory.
-
-![Evidence workspace in PCAP Hunter v3](docs/images/workbench-v3/04-evidence.png)
-
-### 5. Traffic — linked visual analysis
-
-Investigate → Traffic adds a chronological replay of retained packet samples.
-Analysts can filter by IP, protocol, or time range; play, pause, step, seek, and
-inspect the full source and destination addresses, ports, protocol, and capture
-timestamp. Internal, external, and special-address lanes show direction without
-claiming geographic location. The replay shows its sample and truncation limits;
-the existing flow timeline and deeper Dashboard visualizations remain available.
-
-![Traffic workspace in PCAP Hunter v3](docs/images/workbench-v3/05-traffic.png)
-
-### 6. MITRE ATT&CK — evidence-backed hypotheses
-
-Network observations are presented as ATT&CK hypotheses rather than proof of
-endpoint execution. Analysts can review confidence, disposition, coverage gaps,
-and exports from the same workspace.
-
-![MITRE ATT&CK workspace in PCAP Hunter v3](docs/images/workbench-v3/06-mitre.png)
-
-### 7. Threat intelligence — provider-aware IOC triage
-
-VirusTotal, AbuseIPDB, GreyNoise, OTX, and Shodan coverage stays distinct from a
-provider returning no data. IP and domain triage retain verdict, ASN, organization,
-score, enrichment state, and WHOIS access.
-
-![Threat intelligence workspace in PCAP Hunter v3](docs/images/workbench-v3/07-threat-intel.png)
-
-### 8. Raw data — inspect the underlying evidence
-
-Flow, DNS, TLS, JA3/JA3S, Zeek, carved payload metadata, and YARA datasets remain
-available with exact timestamps, capture lineage, protocol details, packet counts,
-and byte counts. Saved JA3 evidence remains available after expired per-run Zeek
-directories are pruned. Per-run carved files become eligible for pruning after 30 days.
-
-![Raw data workspace in PCAP Hunter v3](docs/images/workbench-v3/08-raw-data.png)
-
-### 9. Reports — narrative and machine-readable handoff
-
-Review the saved AI threat report, reload saved state with **Refresh**, verify which deterministic
-evidence sources and egress policy applied, download the PDF, and switch to structured export
-formats without re-running packet analysis.
-
-![Reports workspace in PCAP Hunter v3](docs/images/workbench-v3/09-reports.png)
-
-### 10. Cases — persistent investigation tracking
-
-Keep captures, analyses, IOCs, severity, status, tags, and analyst notes together
-across sessions. Search existing cases or begin a new analysis directly from the
-case workspace.
-
-![Cases workspace in PCAP Hunter v3](docs/images/workbench-v3/10-cases.png)
-
-### 11. Settings — one place for runtime configuration
-
-Manage LLM and report options, threat-intelligence providers, pipeline stages,
-tools and YARA, map location, API access, retention, and runtime logs. Stored
-secrets stay write-only and are encrypted at rest.
-
-![Settings workspace in PCAP Hunter v3](docs/images/workbench-v3/11-settings.png)
-
----
-
-## Key Features
-
-### AI-Powered Threat Analysis
-- **Multi-Provider LLM Support** — three interchangeable backends under **Settings → LLM & reports**:
-  - **LM Studio** (local) — privacy-first, air-gapped friendly; reports are generated section-by-section to fit small context windows.
-  - **OpenAI** (cloud) — single-shot report with the entire evidence corpus in one full-context call.
-  - **Anthropic** (cloud) — Claude via the official `anthropic` SDK (`claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5`), single-shot with streaming.
-  - OpenAI and Anthropic support **API key** authentication. Anthropic also supports **Subscription** through Claude Code. See [LLM subscription mode](#llm-subscription-mode).
-- **Configurable Context Budget** — select a 10K–1M-token model window with a conservative 50% input ceiling, or explicitly enable unlimited mode to send all sanitized evidence at once.
-- **Evidence-Grounded Reporting** — SOC-ready reports with severity-calibrated assessments, false-positive awareness, confidence qualifiers, a Risk Matrix rendered as a real Markdown table, and an IOC Summary table.
-- **LLM-Optional Evidence View** — parsed packet, flow, IOC, correlation, stage, and warning evidence remains visible when generation is skipped or the provider is unavailable.
-- **Multi-Language Reports** — 9 languages with region-specific terminology: English, Traditional Chinese (Taiwan), Simplified Chinese, Japanese, Korean, Italian, Spanish, French, German.
-- **MITRE ATT&CK Analysis** — A separate Behaviors & Coverage workspace that maps network evidence to versioned ATT&CK hypotheses, links applicable Detection Strategies/Data Components, records analyst dispositions, and exports Navigator layers.
-- **Capture-quality telemetry** — Packet/flow scale, parse coverage, time window, sampling limits, pipeline warnings, and detector visibility gaps are recorded alongside findings.
-- **Attack Narrative Synthesis** — Translates raw events into a coherent, actionable security story.
-
-### Cross-Indicator Correlation & Risk Scoring
-- **Independence-complement formula** — Uses `1 − Π(1 − wᵢsᵢ)` (Bayesian independence model) instead of linear summation, producing diminishing returns while allowing multiple weak signals to compound meaningfully.
-- **Tiered corroboration & strong-signal floors** — Confirmed Tier 1 OSINT detections (such as VirusTotal or malicious GreyNoise hits) set a minimum score floor; contextual signals alone stay bounded while multi-tier corroboration elevates indicators to High or Critical.
-- **Broad signal coverage** — Aggregates signals across OSINT, beaconing, DNS (DGA, tunneling, fast flux), TLS/JA3, YARA, flow analysis, and Zeek `notice.log` / `http.log` anomalies, covering both IPv4 and IPv6 indicators.
-- Produces composite threat scores per indicator with verdict classification (critical / high / medium / low) and persists correlations and the attack timeline with every saved analysis.
-
-### Flow Analysis & Exfiltration Detection
-- **Data Exfiltration Detection** — Identifies suspicious outbound:inbound byte ratios per src/dst pair (default threshold: 10:1, minimum 1 MB).
-- **Port Anomaly Detection** — Flags non-standard port usage, C2 common ports (4444, 5555, 6666, etc.), and high port pairs.
-- **Memory-Bounded Sampling** — per-flow packet timestamps/lengths are capped at 5,000 samples while true byte/packet totals and first/last-seen times are kept exact.
-
-### Multi-PCAP Batch Processing
-- **Multi-File Upload** — Upload and analyze multiple PCAP files simultaneously.
-- **Validated Streaming Upload Intake** — The shared streaming multipart parser writes request chunks directly into destination `.pcap`/`.pcapng` files under `./data/api_uploads` by default, enforces file and batch limits plus magic bytes, and rolls back created files and the provisional case if validation or queueing fails.
-- **Cross-File Correlation** — Detects shared IPs, domains, and JA3 fingerprints across files.
-- **Merged Dashboard** — Aggregated results with per-file detail cards and batch summary.
-- **Resource Limits** — 2 GiB per file by default (`PCAP_HUNTER_API_MAX_PCAP_BYTES`), 50 files, and 5 GiB per workbench batch. The browser reads these limits from the server.
-
-### Concurrent Pipeline Execution
-- **TShark field parsing + Zeek in parallel** — the two heaviest stages run concurrently via ThreadPoolExecutor.
-- **Four-way analysis fan-out** — after the parse join, DNS, TLS, beaconing, and HTTP carving all run concurrently.
-- **Per-run artifact isolation** — Zeek and carve outputs go to `data/zeek|carved/<case>_<uuid8>/` so concurrent runs never clobber each other. Expired carved run dirs are pruned on the next carve run; expired Zeek run dirs are pruned on the next Zeek run.
-- **Bounded subprocesses** — every external tool call (zeek, tshark counting/carving/TLS extraction) runs under an explicit timeout.
-- **Tshark `-c` optimization** — packet limit enforced at the tshark level for zero-waste I/O.
-
-### Deep Packet Inspection & Flow Analysis
-- **Multi-Engine Pipeline**: TShark fields for granular packet inspection and Zeek for protocol logs.
-- **Protocol Parsing**: Automatically extracts metadata for HTTP, DNS, TLS/SSL, and SMB protocols.
-
-### Zeek Integration
-- Automated Zeek execution on uploaded PCAPs — no manual CLI required.
-- Parses and correlates core Zeek logs (`conn.log`, `dns.log`, `http.log`, `ssl.log`) and collects optional `files.log`, `notice.log`, `weird.log`, and `x509.log` when present — surfacing `notice.log` alerts, `http.log` anomalies (IP-literal `Host`, rare UAs, periodic POST URIs, cleartext Basic auth), and `files.log` MD5/SHA1/SHA256 digests in IOC exports alongside carved HTTP hashes.
-
-### Advanced DNS & TLS Forensics
-- **DGA Detection** — Shannon entropy-based Domain Generation Algorithm identification.
-- **DNS Tunneling** — Detects high-volume / anomalous DNS payloads.
-- **Fast Flux Detection** — Identifies domains resolving to rapidly changing IP addresses.
-- **JA3/JA3S Fingerprinting** — Matches TLS fingerprints against 90+ known malware signatures (Cobalt Strike, Trickbot, Emotet, QakBot, etc.).
-- **Certificate Analysis** — Validates certificate chains; detects self-signed and expired certificates.
-
-### C2 Beaconing Detection
-- Statistical algorithm scoring flows based on:
-  - **Periodicity** — Regularity of communication intervals (CV + entropy scoring).
-  - **Jitter** — Modal interval analysis with ±20% tolerance for detecting randomized C2.
-  - **Volume** — Packet count and payload size consistency.
-- **False-Positive Reduction** — Multi-layered penalties to prevent benign traffic from triggering alerts:
-  - Infrastructure allowlist (major public DNS resolvers)
-  - Protocol awareness (ICMP, NTP, mDNS, SSDP, IGMP are inherently periodic)
-  - Service port penalties (HTTPS, IMAPS, Apple Push, MQTT, SIP)
-  - High-volume large-payload filtering (streaming/downloads vs. C2)
-
-### Payload Carving & YARA Scanning
-- **HTTP Payload Extraction** via `tshark` with automatic SHA256 hashing.
-- **YARA Rules Config** — point **Settings → Tools & YARA** at any rules directory (scanned recursively); zero-config default is `data/yara_rules/` when present.
-- **Safe Storage** — quarantined per-run directory with path traversal and symlink protection.
-
-### Honest, Analyst-First UI
-- **Central severity color system** — one palette drives every verdict badge, chart, and pill, with a one-line legend for calibration.
-- **Honest provider status** — OSINT provider pills distinguish OK / cached / rate-limited / key-rejected / no-data instead of a generic error, aggregated across all queried indicators; **Settings → Threat intelligence** can live-check each configured provider.
-- **Contextual empty states** — panels distinguish "ran clean" from "stage skipped/failed"; nothing renders as a silent blank.
-- **Humanized tables** — UTC-labelled timestamps, progress-bar score columns, named chart axes.
-- **Cross-Filtering** — unified drill-down across Map, Protocol Pie Chart, and Flow Timeline; "Exclude Private IPs" persists during exploration.
-- **TopN Charts** — top IPs, ports, protocols, domains with reverse-DNS hostnames.
-- **World Map** — threat-level coloring, connectivity arcs with volume-based thickness, configurable home location.
-
-### OSINT Enrichment
-Integrates with leading threat intelligence providers:
-- **VirusTotal** — File hash and IP/Domain reputation.
-- **AbuseIPDB** — Crowdsourced IP abuse reports.
-- **GreyNoise** — Internet background noise and scanner identification.
-- **OTX (AlienVault)** — Open Threat Exchange pulses and indicators.
-- **Shodan** — Internet-facing device details and open ports.
-- **Smart Caching** — SQLite-backed caching with configurable TTL to preserve API quotas.
-- **Bulk Reverse DNS** — Parallel rDNS resolution for all public IPs with 7-day SQLite cache.
-- **WHOIS Lookup** — on-demand WHOIS dialog for any listed IP, via row-click or an explicit selectbox + button.
-
-### Case Management System
-- Create, track, and close investigation cases.
-- Store IOCs (IP, Domain, Hash, JA3, URL) with severity and context.
-- Persist ATT&CK hypotheses and capture-quality metrics with each analysis.
-- Replace stale IOC rows cleanly when an existing analysis is re-saved.
-- Investigation notes, tag-based organization, and search.
-
-### Professional PDF Export
-- Multi-page PDF reports with executive summary, key findings, technical analysis, and recommendations.
-- **Self-consistent section registry** — section numbering and the table of contents are generated from one registry, so they always agree; LLM-authored headings are demoted below section level.
-- **Risk Matrix & IOC Summary** — rendered as real tables in the PDF, not prose.
-- **Embedded dashboard charts** — protocol distribution, top talkers, flow timeline, network graph, world map — embedded as SVG for static handoff.
-- **Timezone-aware timestamps** plus configurable TLP classification and analyst metadata.
-
-### Export Formats
-- **CSV / JSON** — Export any data table with CSV injection protection.
-- **STIX 2.0/2.1** — Export indicators in standard STIX format.
-- **ATT&CK Navigator** — Export technique mappings for MITRE ATT&CK Navigator.
-- **CEF (ArcSight)** — SIEM-ingestible events from correlations, beacons, DNS, and IOCs.
-
----
-
-## Integrations API
-
-PCAP Hunter ships a FastAPI-based REST API alongside the production React workbench so SOAR
-platforms, SIEM systems, and custom scripts can submit PCAPs, poll job progress,
-retrieve cases/PDF reports, and pull IOC feeds (JSON / CSV / STIX 2.1)
-programmatically. It shares the pipeline, SQLite case database and configuration
-with the workbench. Manage database-backed integration keys (`phk_`) through
-authenticated admin endpoints such as `POST /api/v1/admin/keys`. The workbench’s
-**Settings → API access** displays status.
-Headless results include capture quality and ATT&CK hypotheses. IOC feeds
-include technique IDs from contributing analyses. Uploads are streamed and
-validated before queueing. Failed submissions roll back their provisional
-files and case. A queued job that later fails to save evidence reports
-`evidence_persistence_failed`.
+Docker is the supported way to run the workbench. The image contains the tested
+Zeek, TShark, Python and PDF dependencies, so the host needs only Docker.
 
 ```bash
-make run-api  # host development on :8000 with in-process parsing
-make smoke-api   # end-to-end smoke test against the local API
+git clone https://github.com/ninedter/pcap-hunter.git
+cd pcap-hunter
+make docker-up        # build the image, then start the workbench and its jobs service
 ```
 
-> Endpoint reference, authentication, curl examples, and SIEM integration guides:
-> **[docs/API.md](docs/API.md)** and **[docs/api/README.md](docs/api/README.md)**
+Open <http://localhost:8501>. The first build compiles Zeek and TShark from
+source and can take tens of minutes. To skip that, pull a signed multi-arch
+release image instead: see **[Install the prebuilt image](docs/install-prebuilt-image.md)**.
+
+`make docker-up` starts `pcap-hunter-ui` and the `pcap-hunter-jobs` service it
+depends on. To also run the Integrations API (port 8000) and the agent launcher,
+start the whole Compose project. Compose needs `DOCKER_GID`, the Docker socket's
+group as containers see it. `make docker-up` looks it up for you. When you run
+Compose yourself, export it first:
+
+```bash
+export DOCKER_GID="$(docker run --rm --pull never --network none \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro pcap-hunter:latest \
+  python -c 'import os, sys; print(os.stat(sys.argv[1]).st_gid)' /var/run/docker.sock)"
+docker compose up -d   # workbench, jobs service, Integrations API and agent launcher
+make docker-down       # stop everything
+```
+
+On Docker Desktop the value is `0`. On Linux with Docker Engine you can also use
+`stat -c '%g' /var/run/docker.sock`.
+
+### First run with the bundled capture
+
+The repository includes a small synthetic capture,
+[`tests/fixtures/e2e_small.pcap`](tests/fixtures/e2e_small.pcap). It holds DNS,
+one HTTP download, short TCP sessions and periodic UDP traffic, and no TLS
+handshake. It is a file in your checkout, not a path inside the image.
+
+1. Open **Analyze → Upload & configure** and choose the file.
+2. Keep the default **Offline** network policy and turn off **Generate AI threat report**.
+3. Select **Analyze capture**. **Analyze → Run queue** shows each stage. Reloading the page does not stop the job.
+4. When it finishes, select **Review findings**, then look at **Dashboard**, **Visualizations**, **Investigate → Evidence** and **Cases**.
+
+Empty TLS and enrichment sections are expected for this file. They are not a
+clean verdict for other captures.
+
+### Shared hosts and jump boxes
+
+The workbench has no login by default and is bound to `127.0.0.1:8501`. On a
+shared host, enable the optional launch token on `pcap-hunter-ui`: uncomment
+`PCAP_HUNTER_UI_AUTH: token` in `docker-compose.yml` (or set
+`PCAP_HUNTER_UI_TOKEN` to a secret you choose). Then **recreate** the container:
+run `make docker-up` again, or `docker compose up -d pcap-hunter-ui` with
+`DOCKER_GID` exported. `docker compose restart` keeps the old environment.
+
+The startup log prints a `http://localhost:8501/?token=...` launch URL (with
+`PCAP_HUNTER_UI_TOKEN`, open `/?token=<your secret>`). Open it through a local
+port forward. The token is exchanged for an `HttpOnly`, `SameSite=Strict`
+cookie and removed from the address bar; `/api/ui/*` then requires the cookie.
+Exchanging the token does **not** consume it, so the launch URL stays reusable
+while its secret is valid. Keep it private. With `PCAP_HUNTER_UI_AUTH=token` the
+token changes whenever `pcap-hunter-ui` restarts or is recreated. With
+`PCAP_HUNTER_UI_TOKEN` it stays fixed until you change the variable and
+recreate the container. The session cookie secret changes on every UI restart
+in both modes.
+
+The session cookie is shared across ports on the same hostname. Reserve the
+workbench hostname for trusted services, or give the workbench its own hostname.
 
 ---
 
-## Architecture
+## Visual tour
 
-```
-app/
-├── agents/          # Case-scoped agent routes, local stdio MCP adapter, trusted launcher, spool
-├── analysis/        # Correlation, flow analysis, narration, capture visibility
-├── api/             # FastAPI integrations API (REST endpoints, auth, key mgmt, GC)
-│   ├── routers/     # health, pcaps, jobs, cases, iocs, admin
-│   ├── key_auth.py  # DB + env-var authentication pipeline
-│   ├── key_repository.py  # SQLite API key store
-│   ├── rate_limiter.py    # Sliding-window per-key rate limiter
-│   └── queue.py     # Compatibility import for the former API worker module
-├── contracts/       # Versioned persistence blobs, analysis/TLS/UI Pydantic wire contracts
-├── database/        # SQLite connection helper, user_version migrations and dedicated stores
-├── detectors/       # Finding registry and analysis profiles
-├── llm/             # LLM client, multi-provider dispatch (providers.py), subscription CLI/bridge
-├── pipeline/        # 10-stage analysis pipeline
-│   ├── runner.py    # Headless orchestrator (parallel stages, per-run dirs, deadlines)
-│   ├── beacon.py    # C2 beaconing detection (flow + connection level)
-│   ├── carve.py     # HTTP payload carving (capped, SHA256-deduped, wrapped .carved.gz)
-│   ├── dns_analysis.py  # DGA, tunneling, fast flux
-│   ├── geoip.py     # GeoIP resolution
-│   ├── ja3.py       # JA3/JA3S fingerprinting & persisted session evidence
-│   ├── batch.py     # Multi-PCAP batch processing & correlation
-│   ├── osint.py     # OSINT provider queries (parallel, bounded retries & circuit breaker)
-│   ├── osint_cache.py   # SQLite OSINT caching layer
-│   ├── rdns_cache.py    # SQLite reverse-DNS caching layer (bounded top-N & timeout breaker)
-│   ├── tls_certs.py # Certificate validation
-│   └── yara_scan.py # YARA rule scanning (bounded time budget)
-├── reports/         # PDF report generation (WeasyPrint + SVG charts, charts.py & colors.py)
-├── security/        # Egress policy, parser env/rlimit isolation, OPSEC hardening & sanitization
-├── services/        # Shared jobs, isolated capture execution, analysis saves, settings, paths and lineage
-├── threat_intel/    # MITRE ATT&CK mapping
-├── web/             # Production FastAPI UI service, optional launch token, React static assets
-├── ui/              # Optional legacy Streamlit interface (`pip install -e '.[legacy]'`)
-├── utils/           # Export, GeoIP, config, binary discovery, retention, CEF, STIX
-├── cli.py           # Packaged `pcap-hunter` CLI entry point
-├── config.py        # Application defaults
-└── main.py          # Optional legacy Streamlit entry point (`make run`)
+The left menu follows the order of an investigation. A section with several
+views opens as a list of sub-pages. The current section stays open, and the
+arrow beside another section opens its list without leaving the page. Selecting
+a section's name returns to the sub-page you last used there. Every sub-page
+has its own address, such as `/investigate/traffic`, so a refresh, **Back** or a
+copied link returns to the same view. Older links such as
+`/dashboard#sankey-flow` and `/analyze?view=runs` redirect to the matching page.
+On screens 820 px wide or narrower, the menu becomes a row of icons and each
+section shows its sub-pages as a scrolling row of links at the top of the page.
 
-web/
-├── src/             # React 19 workbench, linked filters, maps, privacy mode, generated .d.ts
-├── worker/          # Frontend worker entry point
-└── vite.config.mjs  # Production frontend build
-```
+| Section | Sub-pages |
+| --- | --- |
+| **Analyze** | Upload & configure · Run queue |
+| **Dashboard** | single page |
+| **Visualizations** | Sankey flow · Network graph · Process connections · Packet sizes · Inter-arrival times · Traffic heatmap · Attack timeline |
+| **Findings** | single page |
+| **Investigate** | Evidence · Traffic · MITRE ATT&CK · Threat intel · Raw data |
+| **Reports** | Full report · AI threat report · Exports |
+| **Cases** | single page |
+| **Settings** | LLM & reports · Threat intelligence · Analysis pipeline · Tools & YARA · Map & location · API access · Agent access · Data & retention · Runtime logs |
 
-### Analysis Pipeline (10 Stages)
+### Analyze
 
-1. **Packet Counting** — Fast preliminary count via Capinfos, with TShark as a fallback
-2. **Packet Parsing** — Deep inspection up to 200,000 packets (configurable)
-3. **Zeek Processing** — Automated Zeek execution and log parsing
-4. **DNS Analysis** — DGA, tunneling, fast flux, NXDOMAIN, query velocity
-5. **TLS Certificate Analysis** — Chain validation, self-signed/expired detection
-6. **Beaconing Ranking** — Temporal pattern analysis for C2 detection
-7. **HTTP Carving** — Payload extraction with SHA256 hashing
-8. **YARA Scanning** — Rule-based file scanning
-9. **OSINT Enrichment** — Multi-provider reputation lookup
-10. **LLM Report Generation** — AI-powered threat synthesis
+**Upload & configure** accepts one capture or a batch. Drag `.pcap` or
+`.pcapng` files onto the page, or add a path that the server can read inside its
+allowed capture directories. Several files become one batch case with
+cross-file correlation. **Run setup** summarizes the saved profile, the network
+egress policy, the active and skipped stages and the OSINT limit.
+**Generate AI threat report** controls only the optional report stage for that
+submission.
 
-Stages 2–3 (TShark field parsing, Zeek) run in parallel; after that parse join, stages 4–7
-(DNS, TLS, beaconing, carving) can run concurrently. TLS uses Zeek certificate
-evidence when sufficient. If TLS needs deep extraction and HTTP carving also
-runs, they share one TShark capture read. Each capture has its own scratch
-space. Isolated parsing returns bounded Zeek samples, JA3/JA3S evidence and
-wrapped carved files. Full Zeek logs are temporary.
+**Run queue** lists active, completed, failed and cancelled jobs with their
+stage and progress. Jobs are stored in SQLite and run in the background, so
+closing the browser does not stop them.
+
+- Uploads stream straight to disk and are checked for PCAP/PCAPNG magic bytes.
+  The defaults are 2 GiB per file (`PCAP_HUNTER_API_MAX_PCAP_BYTES`), 50 files
+  and 5 GiB per batch. The browser reads the limits from the server.
+- If validation or queueing fails, files created for that batch and the
+  provisional case are removed.
+
+<!-- ![Analyze, Upload & configure](docs/images/workbench-v3/01-analyze-upload.png) -->
+<!-- SCREENSHOT: capture 01-analyze-upload.png per README-screenshot-plan.md -->
+
+<!-- ![Analyze, Run queue](docs/images/workbench-v3/02-analyze-run-queue.png) -->
+<!-- SCREENSHOT: capture 02-analyze-run-queue.png per README-screenshot-plan.md -->
+
+### Dashboard
+
+The Dashboard opens with the world flow map. Destinations are grouped by
+continent, country and city, and an expandable region list keeps every
+underlying endpoint. Below the map are the capture metrics (packets, parsed
+bytes, flows, unique IP endpoints and time span), risk and detector status,
+**Traffic at a glance** (protocol share of parsed bytes, destination countries
+and the busiest hosts' sent/received split) and the Top 10 tables.
+
+Selecting a protocol or country filters the map. Selecting a host or a Top 10
+row opens it in Investigate. Selecting a map destination shows the
+capture-host processes seen on its flows, when the capture recorded them.
+Capture size, parsed flow bytes and replay sample sizes are different measures
+and are labeled separately.
+
+<!-- ![Dashboard](docs/images/workbench-v3/03-dashboard.png) -->
+<!-- SCREENSHOT: capture 03-dashboard.png per README-screenshot-plan.md -->
+
+### Visualizations
+
+Each chart that used to sit at the bottom of the Dashboard now has its own page
+at full content width. Every page except Process connections has an
+**Export current chart** action (JSON data, not a packet export); Process
+connections has its own controls. Dashboard map, protocol and country
+selections do not filter these pages.
+
+- **Sankey flow** traces traffic from client to service to server.
+- **Network graph** shows hosts and the connections between them.
+- **Process connections** compares two endpoint PCAPNG captures from the same
+  batch. It links the processes on each machine that exchanged the same packets.
+  Nodes can be dragged and expanded through machine, process, IP, port and PID,
+  and the drill-down order is adjustable. Each capture is limited to 64 MiB and
+  100,000 packets. Privacy view hides this page's process identities.
+- **Packet sizes** and **Inter-arrival times** are distributions of bytes per packet and seconds between packets.
+- **Traffic heatmap** shows sampled packet activity from the start to the end of the capture.
+- **Attack timeline** orders analytical observations by capture minute and severity. An empty timeline is not evidence that nothing happened.
+
+<!-- ![Visualizations, Sankey flow](docs/images/workbench-v3/04-visualizations-sankey-flow.png) -->
+<!-- SCREENSHOT: capture 04-visualizations-sankey-flow.png per README-screenshot-plan.md -->
+
+<!-- ![Visualizations, Network graph](docs/images/workbench-v3/05-visualizations-network-graph.png) -->
+<!-- SCREENSHOT: capture 05-visualizations-network-graph.png per README-screenshot-plan.md -->
+
+<!-- ![Visualizations, Traffic heatmap](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png) -->
+<!-- SCREENSHOT: capture 06-visualizations-traffic-heatmap.png per README-screenshot-plan.md -->
+
+<!-- ![Visualizations, Attack timeline](docs/images/workbench-v3/07-visualizations-attack-timeline.png) -->
+<!-- SCREENSHOT: capture 07-visualizations-attack-timeline.png per README-screenshot-plan.md -->
+
+### Findings
+
+Findings explains the current verdict and keeps pipeline coverage and
+policy-skipped stages visible. The verdict counts active detector findings once.
+Marking a finding benign lowers it, and the original finding is kept with the
+reason and scope you record. A capture whose only risk evidence is an OSINT
+provider verdict shows LOW and points to **Investigate → Threat intel**.
+
+A severity and detector breakdown filters the finding cards. **By process**
+filters them to one capture-host process instance, and **Related by process**
+links two findings from different detector families that share a process.
+Each finding can open **Packet lineage**: copy-ready display filters and a
+supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
+
+<!-- ![Findings](docs/images/workbench-v3/08-findings.png) -->
+<!-- SCREENSHOT: capture 08-findings.png per README-screenshot-plan.md -->
+
+### Investigate
+
+**Saved analysis** selects which completed run to inspect; the default is the latest.
+
+- **Evidence** searches the complete saved inventory by exact value and type:
+  IPs, domains, URLs, JA3 fingerprints and file hashes. It shows 100 records per
+  page with total counts. Selecting a record opens a drill-down with location,
+  volume, threat-intel verdict, the detections that name it, related flows and
+  actions for replay, WHOIS/RDAP, packet lineage and copying.
+- **Traffic** starts with the all-capture overview (protocol flow counts, top
+  talkers and traffic over time). A replay of retained packet samples can be
+  filtered by IP, protocol and time range and stepped through. Internal,
+  external and special-address lanes show direction without claiming location.
+  Its **Additional traffic views** links open the matching Visualizations page.
+- **MITRE ATT&CK** presents network observations as technique hypotheses, not
+  proof of execution on an endpoint, with confidence, disposition,
+  **Coverage & gaps** and Navigator exports.
+- **Threat intel** keeps VirusTotal, AbuseIPDB, GreyNoise, OTX and Shodan coverage
+  distinct from a provider that returned no data, with verdict, ASN,
+  organization, score and WHOIS/RDAP access.
+- **Raw data** holds the saved flow inventory, Zeek log samples, JA3/JA3S
+  records and carved-file and YARA metadata. Selecting a flow opens a drill-down,
+  including **Processes on capture host → View frames** when the capture recorded them.
+
+<!-- ![Investigate, Evidence](docs/images/workbench-v3/09-investigate-evidence.png) -->
+<!-- SCREENSHOT: capture 09-investigate-evidence.png per README-screenshot-plan.md -->
+
+<!-- ![Investigate, Traffic](docs/images/workbench-v3/10-investigate-traffic.png) -->
+<!-- SCREENSHOT: capture 10-investigate-traffic.png per README-screenshot-plan.md -->
+
+<!-- ![Investigate, MITRE ATT&CK](docs/images/workbench-v3/11-investigate-mitre-attack.png) -->
+<!-- SCREENSHOT: capture 11-investigate-mitre-attack.png per README-screenshot-plan.md -->
+
+<!-- ![Investigate, Threat intel](docs/images/workbench-v3/12-investigate-threat-intel.png) -->
+<!-- SCREENSHOT: capture 12-investigate-threat-intel.png per README-screenshot-plan.md -->
+
+<!-- ![Investigate, Raw data](docs/images/workbench-v3/13-investigate-raw-data.png) -->
+<!-- SCREENSHOT: capture 13-investigate-raw-data.png per README-screenshot-plan.md -->
+
+### Reports
+
+- **Full report** shows the PDF's content as a page in the workbench, with
+  **Download PDF** beside it. **Open in new tab** gives a printable page and
+  **Re-render** rebuilds it from saved data. The page runs no scripts and makes
+  no network requests. Privacy view hides it, because it shows capture
+  addresses and case details.
+- **AI threat report** shows the saved narrative with its evidence coverage,
+  citations and egress receipt. **Refresh** reloads saved state; it does not
+  start a new LLM job.
+- **Exports** downloads the narrative as Markdown, saved evidence and flows as
+  JSON, and the evidence inventory as CSV.
+
+The Full report and **Download PDF** use the analysis selected in the
+workbench: the latest by default, or the one you chose in
+**Investigate → Saved analysis** or opened from **Cases**. The Integrations
+API's `GET /api/v1/cases/{case_id}/report.pdf` uses the case's latest analysis
+unless the request names one with `analysis_id`.
+
+<!-- ![Reports, AI threat report](docs/images/workbench-v3/14-reports-ai-report.png) -->
+<!-- SCREENSHOT: capture 14-reports-ai-report.png per README-screenshot-plan.md -->
+
+<!-- ![Reports, Exports](docs/images/workbench-v3/15-reports-exports.png) -->
+<!-- SCREENSHOT: capture 15-reports-exports.png per README-screenshot-plan.md -->
+
+### Cases
+
+Every Analyze submission creates a case. Cases keep captures, analyses, IOCs,
+severity, status, tags and notes together across sessions. Open a case to see
+its **Analyses**, **Notes** and **IOCs** tabs, or open a saved analysis in
+Investigate.
+
+<!-- ![Cases](docs/images/workbench-v3/16-cases.png) -->
+<!-- SCREENSHOT: capture 16-cases.png per README-screenshot-plan.md -->
+
+### Settings
+
+Settings sits at the foot of the menu, next to the system-health summary. Each
+sub-page edits part of one saved configuration, and a single save bar keeps
+unsaved changes while you move between sub-pages. Stored secrets are write-only
+in the browser and encrypted at rest.
+
+- **LLM & reports**: provider, authentication, model, report language and context budget.
+- **Threat intelligence**: OSINT keys, the number of public IPs to enrich, caching and a live provider check.
+- **Analysis pipeline**: packet-depth preset and the stages to run.
+- **Tools & YARA**: detected Zeek and TShark, and the YARA rules directory.
+- **Map & location**: the home location used by the map.
+- **API access**: Integrations API status (read-only; keys are managed through the API).
+- **Agent access**: create and revoke case-scoped agent credentials.
+- **Data & retention**: retained counts and retention status. The browser never deletes data.
+- **Runtime logs**: the 50 most recent job-queue entries, read-only.
+
+<!-- ![Settings, LLM & reports](docs/images/workbench-v3/17-settings-llm.png) -->
+<!-- SCREENSHOT: capture 17-settings-llm.png per README-screenshot-plan.md -->
+
+---
+
+## What the analysis does
+
+### Pipeline
+
+| # | Stage | Main output |
+| --- | --- | --- |
+| 1 | Packet counting | Packet total via Capinfos, with TShark as a fallback |
+| 2 | Packet parsing | Flows, endpoints, protocols and timing from TShark fields (200,000 packets by default) |
+| 3 | Zeek | `conn`, `dns`, `http`, `ssl` logs, plus `files`, `notice`, `weird` and `x509` when present |
+| 4 | DNS analysis | DGA, tunneling, fast flux, NXDOMAIN and query velocity |
+| 5 | TLS certificates | Chain validation and self-signed, expired and future-dated certificates |
+| 6 | Beaconing | Flow- and connection-level periodicity ranking |
+| 7 | HTTP carving | Extracted bodies with SHA-256 hashes |
+| 8 | YARA | Rule matches on carved files |
+| 9 | OSINT | Provider reputation for eligible indicators, when policy and keys allow |
+| 10 | LLM report | Optional narrative from sanitized evidence |
+
+Packet parsing and Zeek run in parallel. DNS, TLS, beaconing and carving can
+then run concurrently. TLS uses Zeek certificate evidence first. When it needs
+deep extraction and carving also runs, both share one TShark read. Every
+external tool call has a timeout, and each job has a 30-minute deadline
+(`JOB_DEADLINE_SECONDS`) after which valid partial results are kept and labeled.
+
+**Analysis pipeline** profiles set the parsing depth: **Fast triage** (50,000
+packets), **Balanced** (200,000) and **Deep inspection** (no packet limit).
+
+### Detectors and scoring
+
+- **Correlation and risk scoring** combine signals with `1 − Π(1 − wᵢsᵢ)`, so
+  weak signals compound with diminishing returns. Confirmed Tier 1 OSINT
+  detections set a score floor. Correlations and the attack timeline are saved
+  with every analysis.
+- **IOC severity** takes the highest corroborating finding. Private, loopback
+  and other non-global addresses are never raised above medium by corroborating
+  findings, so a victim host does not appear as a high-severity indicator.
+- **DNS**: entropy- and pronounceability-based DGA scoring, tunneling, fast flux
+  over newly introduced addresses, and query velocity. Zeek `dns.log` rows with
+  no timestamp are kept for every measure except the time-based ones (fast-flux
+  rate, velocity and first/last seen).
+- **TLS**: certificate validation and JA3/JA3S fingerprints matched against a
+  built-in catalog of 23 known malware and tool fingerprints (for example
+  Cobalt Strike, Trickbot, Emotet and QakBot).
+- **Beaconing**: interval regularity, jitter and volume consistency, with
+  penalties for infrastructure resolvers, inherently periodic protocols and
+  common service ports. Timing alone is not proof of command and control.
+- **Flows**: directional exfiltration candidates (10:1 byte ratio and at least
+  1 MB) and C2-suspect ports; ATT&CK mapping requires sustained use of such a port.
+- **Zeek**: `notice.log` alerts, `http.log` anomalies (IP-literal `Host`, rare
+  User-Agents, periodic POST URIs, cleartext Basic auth) and `files.log`
+  MD5/SHA-1/SHA-256 hashes exported as IOCs with carved hashes.
+- **Detector registry**: findings are versioned with their detector and profile
+  hash. A per-detector budget keeps a flood of one finding type from pushing out
+  others.
+
+### Capture-host processes
+
+Captures taken with Wireshark 5's `dumpcap --process-info=basic` record which
+local process sent or received each packet. PCAP Hunter also reads legacy macOS
+Darwin process annotations. It stores the process name, PID and available start
+time, and leaves out command lines, paths and user names. Processes appear in
+map destination details, Raw data flows, **Findings → By process** and
+**Visualizations → Process connections**. Shared supporting-packet downloads
+strip PCAPNG process metadata. Ordinary PCAPs and captures taken on another
+host generally lack this evidence.
+
+### OSINT enrichment
+
+VirusTotal, AbuseIPDB, GreyNoise, OTX and Shodan are queried in parallel with
+bounded retries, `Retry-After` handling and a per-provider circuit breaker.
+Results are cached in SQLite, by default the top 50 public IPs and 100 domains
+are queried, and reverse DNS is bounded and cached for 7 days. Provider status
+distinguishes OK, cached, rate-limited, key-rejected and no-data.
+
+### LLM reports
+
+Choose **LM Studio** (local), **OpenAI** or **Anthropic** in
+**Settings → LLM & reports**. Local LM Studio reports are generated section by
+section to fit small context windows; cloud providers receive one full-context
+request. Anthropic models include `claude-opus-4-8` (default),
+`claude-sonnet-4-6` and `claude-haiku-4-5`. OpenAI and Anthropic accept an API
+key; Anthropic can also use a Claude subscription through Claude Code (see
+[LLM subscription mode](#llm-subscription-mode)).
+
+Reports cite saved evidence, include a risk matrix and IOC summary table, and
+can be written in 9 languages: US English, Traditional Chinese (zh-tw),
+Simplified Chinese (zh-cn), Japanese, Korean, Italian, Spanish, French and
+German. Traditional Chinese reports use Taiwan wording, and their section
+headings and saved cited summary are written in Traditional Chinese too. A
+setting saved by an older release as `Tradition Chinese (zh-tw)` is read as
+Traditional Chinese. In the other non-English languages some section headings
+can stay in English, and the PDF's own labels are always English.
+The context budget is selectable from 10K to 1M tokens with a 50% input ceiling,
+or unlimited if you enable it explicitly.
+
+### Exports
+
+- **CSV / JSON** with CSV-injection protection.
+- **STIX 2.1** IOC feed from the Integrations API. A corrected indicator gets a
+  later `modified` time while `created` stays fixed, so importers keep the correction.
+- **ATT&CK Navigator** layers and technique evidence JSON.
+- **PDF** with an executive summary, detector findings, risk matrix, IOC table
+  and SVG charts, rendered offline by WeasyPrint and marked `TLP:CLEAR`.
+
+---
+
+## Security model
+
+PCAP Hunter treats every capture as hostile input. The defaults are: no
+outbound requests, no network inside parsers, no Docker socket in the services
+you talk to, and nothing sent to a model that it does not need.
+
+### Network egress policy
+
+New runs default to **Offline**. Choose a policy in **Settings** or for one run
+in **Analyze → Upload & configure**. The worker applies the stricter of the run
+policy and the saved policy.
+
+| Policy | Reverse DNS | OSINT | Cloud AI and subscription CLI | Local LLM |
+| --- | --- | --- | --- | --- |
+| **Offline** (default) | Skipped | Skipped | Blocked | Allowed |
+| **Intel only** | Allowed (bounded) | Allowed | Blocked | Allowed |
+| **Full** | Allowed (bounded) | Allowed | Allowed | Allowed |
+
+Each saved analysis records the effective policy and outbound request counts.
+Interactive WHOIS/RDAP lookups, provider tests, model discovery and
+subscription checks use the saved policy, then `PCAP_HUNTER_EGRESS_POLICY`, then
+**Offline**. **Intel only** allows WHOIS/RDAP, provider tests and local model
+probes. Cloud model discovery and subscription checks need **Full**.
+
+OSINT requests do not follow redirects, so a redirect cannot carry an API key
+to another origin. Response bodies are capped at 8 MiB, and WHOIS referrals must
+resolve to public addresses.
+
+### Isolated parsers and exports
+
+- **Capture analysis.** Each workbench or API capture is parsed in its own
+  disposable Docker container with networking disabled, a read-only root
+  filesystem and a read-only snapshot of the capture. TShark runs with `-n`,
+  Zeek with `ZEEK_DNS_FAKE=1`, and parser children get a scrubbed environment
+  and resource limits. If the container cannot start, the job fails; it never
+  falls back to host parsing. Enrichment and synthesis happen afterwards in the
+  trusted jobs service, as the policy allows.
+- **Supporting-capture exports.** A **Packet lineage** download (workbench or
+  Integrations API) is also handed to the jobs service. One network-disabled
+  container filters a read-only snapshot, removes PCAPNG process metadata,
+  recounts the packets and returns `supporting.zip` with `supporting.pcapng`
+  and `manifest.json`. Exports are limited to 10,000 packets and 32 MiB. The ZIP
+  can be collected once, by the request that asked for it, within 60 seconds of
+  completion. Delivery checks the current case, capture identity and, for the
+  API, the original full-scope credential again. Disconnecting cancels the
+  export. The jobs service keeps one worker for exports on top of its analysis
+  workers. Up to four exports can be outstanding at once, two per API key or
+  for the workbench. When that limit is reached, or the export worker does not
+  pick the request up within 10 seconds, the download returns
+  `503 supporting_export_busy`; try again shortly.
+  [Supporting PCAP export](docs/API.md#supporting-pcap-export)
+- **Agent captures** use a separate offline launcher and never run enrichment or synthesis.
+- **Who holds the Docker socket.** Only `pcap-hunter-jobs` and
+  `pcap-hunter-agent-worker` mount it. The UI, API and parser containers have
+  none. Those two services have Docker administration rights even with a
+  read-only socket mount, and parser containers share the host kernel.
+
+The saved receipt `capture_metrics.egress.capture_execution` records
+`container` or `in-process`, and isolated jobs record the snapshot's SHA-256 and
+size. Host development can opt into in-process parsing (see
+[Running the jobs service](#running-the-jobs-service)); the receipt then
+records `capture_metrics.egress.isolation` as `none`, shown in Reports under
+**Network egress**.
+
+### What reaches a model
+
+Report prompts are built from sanitized evidence. URLs keep their scheme, host,
+path and short readable parameter names. Credentials, query values, fragments
+and token-shaped parameter names are removed. Provider errors log only the
+error kind, status and request ID. Rendered reports defang links and replace
+images with `[image omitted]`, so opening a report cannot trigger outbound
+requests. Oversized or pathological narratives fall back to wrapped plain text.
+
+### Subscription CLI lockdown
+
+Subscription mode runs the signed-in Claude Code CLI only after `claude --help`
+confirms it supports the lockdown options. Each run uses `-p` with
+`--tools ""`, `--restricted`, `--safe-mode`, `--strict-mcp-config`,
+`--setting-sources ""`, `--disable-slash-commands` and
+`--no-session-persistence`, with claude.ai account connectors disabled
+(`ENABLE_CLAUDEAI_MCP_SERVERS=false`). It starts in an empty temporary directory with an allow-listed
+environment, so API-key variables such as `ANTHROPIC_API_KEY` and
+`OPENAI_API_KEY` are not passed. Only a single-turn result is accepted. Codex
+fails closed: no tool-free Codex profile is verified, so it refuses before
+receiving evidence. Details: [LLM subscription mode](#llm-subscription-mode).
+
+### Privacy view
+
+Add `?privacy=1` to any workbench address. The page then replaces IP addresses,
+hostnames, URLs, email addresses, MAC addresses, capture filenames, paths,
+hashes, case IDs, case titles and notes, organizations, cities, countries and
+the home location with numbered labels such as `[IP 01]`. Map coordinates are
+zeroed. The same value keeps the same label on every page for the session.
+Some views are hidden instead: the Full report, process identities, report
+citation details and agent credential creation. Privacy view is a display mode
+for screenshots and design handoffs; it does not change saved data, and edits
+made in it never save placeholders as settings.
+
+### Secrets and the browser
+
+Saved provider keys are encrypted with a random key in the
+`pcap-hunter-config-keys` volume and are write-only in the browser. Changing a
+provider's base URL to another host clears its key. The workbench sends strict
+security headers, including a CSP that forbids framing and remote loads.
+Keep the workbench and API on loopback.
+
+---
+
+## Upgrade notes
+
+Read [CHANGELOG.md](CHANGELOG.md) for the full list. Before any upgrade:
+
+1. **Back up first.** Suspend submissions, let queued and running agent jobs
+   finish, stop the writers and back up the data bind (`./data` by default)
+   together with the `pcap-hunter-home` and `pcap-hunter-config-keys` volumes.
+   The full order is under [Backups](#backups-and-restores).
+2. **Database migrations are automatic and one-way.** The case database is
+   upgraded in place when the new services start. This release moves it to
+   schema version 8, which adds a short-lived table for isolated export
+   results. A build that only knows an older schema refuses to open a newer
+   database (`UnsupportedSchemaVersion`). To roll back, restore the backup you
+   took before upgrading.
+3. **Run one broker version at a time.** Stop the old `pcap-hunter-jobs` and
+   `pcap-hunter-api` services before starting the new ones. `docker compose up -d`
+   does this when it recreates them. Deploy the UI, API and jobs service from the
+   same build, because they share the case database and the job protocol.
+4. **Use the new `docker-compose.yml`.** The jobs service now mounts the agent
+   input volume read-only so exports can read saved agent captures. Compose
+   also requires `DOCKER_GID` and has no root-group fallback.
+5. **Size for one more parser container.** Supporting-capture exports now run in
+   their own network-disabled container on a reserved export worker, so the jobs
+   service can run one container more than its analysis worker count (see
+   [Running the jobs service](#running-the-jobs-service)).
+6. **Expect some changed verdicts.** Captures whose only risk evidence was an
+   OSINT provider verdict now show LOW; the saved provider verdict is still in
+   **Investigate → Threat intel**.
+7. **Old bookmarks keep working.** Dashboard chart anchors and the old Analyze,
+   Investigate, Reports and Settings addresses redirect to the new sub-pages.
 
 ---
 
@@ -367,108 +587,56 @@ wrapped carved files. Full Zeek logs are temporary.
 
 ### Option A — Docker (recommended)
 
-The canonical build-and-verify path. The image bakes in tshark, zeek, the
-WeasyPrint libraries, and all Python runtime deps —
-nothing to install on the host but Docker itself.
-
-**Want to skip compiling Zeek and TShark locally?** Pull a signed, multi-arch
-(`linux/amd64` + `linux/arm64`) release image from GHCR with SLSA provenance and
-CycloneDX SBOM attestations: see **[Install the prebuilt PCAP Hunter image](docs/install-prebuilt-image.md)**.
-
-To build and run from source:
+Docker is the canonical build-and-verify path. Use the [Quick start](#quick-start)
+commands, or the [prebuilt image guide](docs/install-prebuilt-image.md) to pull a
+signed `linux/amd64` + `linux/arm64` release from GHCR with SLSA provenance and
+CycloneDX SBOM attestations.
 
 ```bash
-git clone https://github.com/ninedter/pcap-hunter.git
-cd pcap-hunter
-make docker-up        # build + start the v3 workbench → http://localhost:8501
-make docker-verify    # format + lint + full test suite INSIDE the image
-make docker-down      # stop compose services
+make docker-up        # build + start the workbench → http://localhost:8501
+make docker-verify    # format + lint + full test suite inside the image
+make docker-down      # stop Compose services
 ```
 
 Compose notes:
 
-- `./data` is mounted into the services, so PCAPs, carved files, saved Zeek
-  previews, and the case database live on the host. Put YARA rules under `./data/yara_rules`.
-  Set `PCAP_HUNTER_DATA_BIND` to use a different host data directory.
-- **Linux bind-mount ownership:** the container runs as unprivileged `uid 1000`
-  (`gid 1000`). On Linux hosts, `./data` (or the directory named by
-  `PCAP_HUNTER_DATA_BIND`) must exist and be writable by `uid 1000` before
-  starting Compose. If your host UID is not `1000`, run a privileged ownership
-  change such as `mkdir -p ./data && sudo chown -R 1000:1000 ./data` (or grant
-  equivalent write access to `uid 1000` on that bind path).
-- **Docker socket group (`DOCKER_GID`):** the jobs service and the agent
-  launcher join the Docker socket's group. Compose refuses to start without
-  `DOCKER_GID` instead of falling back to the root group. `make docker-up` looks
-  the group up from the image, so it needs no setup. `make docker-down` starts
-  no container and needs neither the group nor the image.
-  Before running `docker compose` yourself, export it: `0` on Docker Desktop,
-  or `export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"` with Docker
-  Engine on Linux. A `.env` file next to `docker-compose.yml` also works.
-- The workbench (`POST /api/ui/uploads`) and Integrations API capture upload
-  (`POST /api/v1/pcaps`) stream multipart request chunks **directly** into
-  destination files under `./data/api_uploads` by default (`/app/data/api_uploads`
-  in Compose). To override the destination, follow the
-  [Compose upload directory example](#customize-the-compose-upload-directory).
-  These routes need free space at the destination (`./data` or
-  `PCAP_HUNTER_DATA_BIND` with the default upload directory). Case-scoped
-  agent submissions (`POST /api/v1/agent/captures`) first parse the multipart
-  request through Starlette. Small uploads stay in memory and larger ones
-  spool to `TMPDIR` (`/app/upload-tmp` in Compose), so leave space in
-  `pcap-hunter-upload-tmp` for agent uploads and tool scratch files. The copy
-  into the upload directory is capped at the smaller of
-  `PCAP_HUNTER_API_MAX_PCAP_BYTES` and 100 MiB. The preceding spool can exceed
-  that cap. If limits, magic-byte validation, or queueing
-  fail, any files created for that batch are removed. The workbench accepts up
-  to 2 GiB per file by default, 5 GiB per batch, and 50 files.
-- Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` to disable automatic expiry
-  of **saved cases** in the Integrations API's hourly GC only. It does **not**
-  preserve raw per-run Zeek log directories, raw uploads, or carved files on
-  disk: persisted case evidence (analysis metadata, Zeek display samples,
-  JA3/JA3S records, correlations, timelines, and IOCs) stays in SQLite so
-  reopened analyses and refreshed reports do not depend on raw Zeek logs, while
-  isolated parser jobs discard full Zeek logs with their scratch storage.
-  A Zeek-enabled host run prunes its own output directories after 7 days.
-  Carved run directories older than 30 days are pruned on the next carve run
-  (and by API GC). Legacy loose files are outside
-  run-directory pruning; paths to removed carved files no longer resolve. Note
-  also that the hourly retention sweep runs only inside `pcap-hunter-api` — a
-  UI-only deployment has no hourly cleanup of old uploads, cached PDFs, or
-  finished jobs.
-- API keys saved in the UI persist in the `pcap-hunter-home` volume, encrypted
-  with a random key in the separate `pcap-hunter-config-keys` volume. On first
-  start after upgrading, the application copies an existing key from the home
-  volume, verifies it can decrypt saved credentials, then removes the old copy.
-  The pinned `hostname:` still supports migration of older machine-derived
-  ciphertext. Before backing up or restoring, suspend submissions. Keep
-  `pcap-hunter-api` and `pcap-hunter-agent-worker` running until all queued and
-  running agent jobs reach `done`, `failed`, or `cancelled`. The API broker
-  saves successful results to SQLite. Check job status through
-  `GET /api/v1/agent/jobs/{job_id}` with an agent key that has `jobs:read` for
-  the case. Then stop the UI, API, agent launcher, and any other writers. Let
-  `pcap-hunter-jobs` drain and stop. Keep the two named volumes together with
-  the database and captures on the data bind (`./data` by default). Restore
-  all of them before restarting services.
-- This release upgrades the cases database from schema v7 to v8. Older builds
-  refuse to open v8. Take a backup before upgrading and restore the v7 backup
-  to roll back. The v8 database temporarily holds up to four supporting ZIPs
-  of up to 33 MiB each. Backups of the database or its WAL can include those
-  packet bytes, even after results expire. Protect backups as capture evidence.
-- LM Studio running on the host is reachable from the container —
-  `LM_BASE_URL` defaults to `http://host.docker.internal:1234/v1`.
-- Subscription mode reaches a helper on the host at `http://host.docker.internal:28765`;
-  start it with `make subscription-bridge`. See [LLM subscription mode](#llm-subscription-mode).
-- A second compose service (`pcap-hunter-api`) serves the Integrations API on
-  port 8000 from the same image.
+- **Data directory.** `./data` is mounted at `/app/data`, so captures, carved
+  files, saved Zeek previews and the case database live on the host. Put YARA
+  rules under `./data/yara_rules`. Set `PCAP_HUNTER_DATA_BIND` to use another
+  host directory.
+- **Linux ownership.** Containers run as `uid 1000` (`gid 1000`). On Linux, the
+  data directory must exist and be writable by `uid 1000` before Compose starts,
+  for example `mkdir -p ./data && sudo chown -R 1000:1000 ./data`.
+- **Docker socket group (`DOCKER_GID`).** The jobs service and the agent
+  launcher join the socket's group. Compose refuses to start without
+  `DOCKER_GID`. `make docker-up` looks it up; `make docker-down` needs neither the
+  group nor the image. A `.env` file beside `docker-compose.yml` also works.
+- **Uploads.** The workbench (`POST /api/ui/uploads`) and API
+  (`POST /api/v1/pcaps`) stream uploads directly into `./data/api_uploads`
+  (`/app/data/api_uploads` in Compose). To use another directory, see
+  [Customize the Compose upload directory](#customize-the-compose-upload-directory).
+  Agent submissions (`POST /api/v1/agent/captures`) are parsed by Starlette
+  first: small ones stay in memory and larger ones spool to `TMPDIR`
+  (`/app/upload-tmp`, the `pcap-hunter-upload-tmp` volume). The copy into the
+  upload directory is capped at the smaller of `PCAP_HUNTER_API_MAX_PCAP_BYTES`
+  and 100 MiB, but the spool can be larger.
+- **Staging.** The jobs service stages one capture snapshot per active analysis
+  in the disk-backed `pcap-hunter-job-input-staging` volume and moves bounded
+  results through the `pcap-hunter-job-staging` tmpfs volume. Both are temporary.
+  Use Docker Engine API 1.47 or newer with the default seccomp profile.
+- **Saved data.** Compose sets `PCAP_HUNTER_PRESERVE_SAVED_DATA=1`, which only
+  stops the API's hourly clean-up from expiring saved cases. Raw uploads and
+  carved files keep their own retention windows (see [Data and retention](#data-and-retention)).
+- **LM Studio** on the host is reachable at `http://host.docker.internal:1234/v1` (`LM_BASE_URL`).
+- **Subscription mode** reaches the host helper at `http://host.docker.internal:28765`;
+  start it with `make subscription-bridge`.
+- **Integrations API.** `pcap-hunter-api` serves port 8000 from the same image.
 
 #### Customize the Compose upload directory
 
-Use a Compose override to give the UI and API the same absolute container
-path. A shell export or `.env` entry by itself leaves the stock Compose
-services on the default. The API uses this directory for cleanup, and the
-jobs service reads the absolute path saved with each job.
-
-Save this as `compose.uploads.yml` beside `docker-compose.yml`. The example
-reuses the `/app/data` bind mount shared by the UI, API, and jobs service.
+Give the UI and API the same absolute container path with a Compose override.
+An exported variable or `.env` entry alone leaves the stock services on the
+default. Save this as `compose.uploads.yml` beside `docker-compose.yml`:
 
 ```yaml
 services:
@@ -484,412 +652,371 @@ services:
 docker compose -f docker-compose.yml -f compose.uploads.yml up -d
 ```
 
-Use both files for subsequent Compose commands. If you choose a path outside
-`/app/data`, add a shared mount at that same container path on
-`pcap-hunter-ui`, `pcap-hunter-api`, and `pcap-hunter-jobs`. Give UID 1000
-write access to the upload directory and keep enough free space for captures.
-Include any separate upload mount in the data backup.
+Use both files for later Compose commands. For a path outside `/app/data`, add
+the same mount at the same container path on `pcap-hunter-ui`,
+`pcap-hunter-api` and `pcap-hunter-jobs`, give `uid 1000` write access, and
+include it in backups.
 
-### Option B — Standalone install (host development & optional legacy Streamlit UI)
+### Option B — Host install (development and the legacy UI)
 
-> **This is not the supported production path for the v3 workbench.** **Docker
-> (Option A)** — or a [prebuilt GHCR image](docs/install-prebuilt-image.md) — is
-> the supported way to run the React workbench shown in the visual tour.
-> For host development, use `make run-web` (needs
-> Node.js/npm on top of this install; see [Make targets](#make-targets)).
->
-> **Streamlit is an optional legacy extra:** the legacy Streamlit UI (`make run`,
-> `app/main.py` + `app/ui/`) is outside `requirements-runtime.txt` and the
-> production Docker image (`requirements-legacy.txt`). Core PDF/chart generation
-> lives in `app/reports/` (`charts.py` and `colors.py`) and does not require
-> Streamlit. For a runtime-only Python install, use
-> `python3 -m pip install -r requirements-runtime.txt` with the system
-> dependencies already installed. The `legacy` extra
-> (`pip install -e '.[legacy]'`) adds support for `make run`. Unused runtime packages
-> `matplotlib`, `pyshark`, and `scapy` are also removed from runtime
-> dependencies — packet parsing invokes `tshark` directly.
->
-> **Python:** 3.13 is the supported, tested version — the Docker image, CI and
-> the hash-pinned `requirements*.lock` files all target it. The standalone
-> developer installer uses the unpinned ranges in `requirements.txt`, which
-> includes runtime, development, and legacy dependencies.
+> This is not the supported way to run the workbench. Use Docker or a prebuilt
+> image. For host development, `make run-web` serves the same React workbench
+> and needs Node.js/npm on top of this install.
 
-All install logic lives in a single cross-platform script
-(`scripts/install.py`) that detects your OS and package manager, installs
-system binaries and Python packages, then verifies everything.
+`scripts/install.py` detects your OS and package manager, installs the system
+tools and Python packages, then checks everything:
 
 ```bash
 git clone https://github.com/ninedter/pcap-hunter.git
 cd pcap-hunter
 python3 scripts/install.py
-make run              # legacy Streamlit UI → http://localhost:8501
+make run-web          # React workbench on 127.0.0.1:8501, in-process parsing
 ```
-
-What it installs per platform:
 
 | Platform | Manager | System packages |
-|----------|---------|-----------------|
-| macOS | `brew` | `wireshark` (tshark + capinfos), `zeek`, `yara`, and `pango` + `glib` + `cairo` for WeasyPrint PDF export |
-| Linux | `apt-get` | `tshark`, `zeek`, `yara`, `libpcap0.8`, and the WeasyPrint runtime libs (`libpango-1.0-0`, `libpangocairo-1.0-0`, `libpangoft2-1.0-0`, `libharfbuzz0b`, `libcairo2`, `libgdk-pixbuf-2.0-0`, `shared-mime-info`, `fonts-dejavu-core`); non-apt distros get manual hints (dnf/pacman) |
-| Windows | `winget` → `choco` → `scoop` | Wireshark (winget/choco/scoop), YARA (choco/scoop); Zeek has no native Windows build — the installer points you to WSL2 or Docker |
+| --- | --- | --- |
+| macOS | `brew` | `wireshark` (tshark + capinfos), `zeek`, `yara`, and `pango` + `glib` + `cairo` for PDF export |
+| Linux | `apt-get` | `tshark`, `zeek`, `yara`, `libpcap0.8` and the WeasyPrint libraries (`libpango-1.0-0`, `libpangocairo-1.0-0`, `libpangoft2-1.0-0`, `libharfbuzz0b`, `libcairo2`, `libgdk-pixbuf-2.0-0`, `shared-mime-info`, `fonts-dejavu-core`); other distributions get dnf/pacman hints |
+| Windows | `winget` → `choco` → `scoop` | Wireshark and YARA. Zeek has no native Windows build; use Docker or WSL2 |
 
-It then pip-installs `requirements.txt` and runs the dependency checker.
-
-PDF reports embed vector charts as SVG and render them offline with WeasyPrint.
-
-Required Python runtime packages are verified by name (pandas,
-numpy, openai, anthropic, requests, cryptography,
-plotly, markdown, jinja2, fastapi, uvicorn); `streamlit` (only needed
-for the optional `legacy` extra / `make run` UI), `weasyprint`, and
-`yara-python` are optional — the app degrades gracefully without
-them.
-
-Prefer your platform's usual workflow? These wrappers all delegate to the same
-`install.py`:
+The installer pip-installs `requirements.txt` (runtime, development and legacy
+inputs). For a runtime-only install with the system tools already present, use
+`python3 -m pip install -r requirements-runtime.txt`. Python 3.13 is the
+supported version; the image, CI and hash-pinned locks target it.
+`weasyprint`, `yara-python` and `streamlit` are optional, and the app degrades
+without them.
 
 | Platform | Command |
-|----------|---------|
+| --- | --- |
 | macOS / Linux | `make install` |
-| Windows (PowerShell) | `.\scripts\install.ps1` (bootstraps Python first, then delegates) |
-| Any platform | `python3 scripts/install.py` |
+| Windows (PowerShell) | `.\scripts\install.ps1` |
+| Any | `python3 scripts/install.py` |
 
-### Installer flags
-
-```
+```text
 python3 scripts/install.py              # full install + verification
-python3 scripts/install.py --check-only # just run the dependency checker
-python3 scripts/install.py --skip-system # pip only
-python3 scripts/install.py --skip-python # system binaries only
-python3 scripts/install.py --dry-run    # preview commands without executing
-python3 scripts/install.py --yes        # non-interactive (assume yes)
+python3 scripts/install.py --check-only # dependency check only
+python3 scripts/install.py --skip-system # Python packages only
+python3 scripts/install.py --skip-python # system tools only
+python3 scripts/install.py --dry-run    # print commands without running them
+python3 scripts/install.py --yes        # non-interactive
 ```
 
-### Windows notes
+Check an install with `make doctor` (macOS/Linux) or
+`python3 scripts/install.py --check-only`. On Windows, run the full pipeline in
+Docker (`make docker-up`, or `docker compose up --build` with `DOCKER_GID=0` on
+Docker Desktop) or inside WSL2 Ubuntu.
 
-**Zeek has no native Windows build.** Native Windows installs will work for the
-tshark pipeline but skip the Zeek protocol-analysis stage. For the complete
-pipeline on Windows, use:
+**Legacy Streamlit UI.** `make run` starts the older Streamlit interface on a
+host with no Docker socket. It is an optional extra outside the runtime image:
+`pip install -e '.[legacy]'`. Its manual is [docs/en/USER_MANUAL.md](docs/en/USER_MANUAL.md).
 
-- **Docker** (simplest) — `make docker-up`, or `docker compose up --build` with `DOCKER_GID=0` set for Docker Desktop
-- **WSL2** — `wsl --install -d Ubuntu`, then run `python3 scripts/install.py` inside Ubuntu
-
-### Verifying your install
-
-```bash
-make doctor                              # macOS / Linux
-python3 scripts/install.py --check-only  # any OS (including Windows)
-```
-
-The app also runs this check at startup and shows a red banner at the top of every
-page if any required binary is missing — you'll never get a silently empty dashboard.
+**Offline CLI.** After `pip install -e .`, `pcap-hunter analyze capture.pcap`
+analyzes a capture without a server and writes JSON to stdout
+(`--packet-limit`, `--no-zeek`, `--no-carve`, `--case-id`). It needs a host with
+no Docker socket and does not save a case. `pcap-hunter web`, `pcap-hunter api`
+and `pcap-hunter agent-supervisor` start the services.
 
 ---
 
-## Quick Start
+## Operating the services
 
-```bash
-make docker-up   # v3 workbench in Docker (supported path) → http://localhost:8501
-```
+### Running the jobs service
 
-Open `http://localhost:8501` in your browser. Docker is the supported way to run
-the v3 workbench described in this README.
+Compose runs one `pcap-hunter-jobs` service for both the workbench and the API
+(`PCAP_HUNTER_JOBS_MODE=external`). A standalone server embeds the jobs service
+by default. To run the workbench and API as separate host processes, set
+`PCAP_HUNTER_JOBS_MODE=external` on both and run
+`PCAP_HUNTER_JOBS_MODE=external make run-jobs` once from the same checkout. All
+three must share the case database, capture paths and egress settings.
+Configure runtime credentials and subscription-bridge access on the jobs process.
 
-For a shared host or jump box, enable the optional UI launch token in the
-`pcap-hunter-ui` service: uncomment `PCAP_HUNTER_UI_AUTH: token` in
-`docker-compose.yml` (or set `PCAP_HUNTER_UI_TOKEN` to a chosen secret), then
-**recreate** the container with `docker compose up -d pcap-hunter-ui` (do not
-use `docker compose restart`, which keeps the old environment). Its startup log
-prints a `http://localhost:8501/?token=...` launch URL (or use
-`/?token=<your secret>` with `PCAP_HUNTER_UI_TOKEN`). Open that URL through a
-local port forward; the token is exchanged for an `HttpOnly`, `SameSite=Strict`
-browser cookie and removed from the address bar, after which `/api/ui/*` routes
-require the cookie. Exchanging the token does **not** consume it — the launch
-URL remains **reusable** while its secret is valid, so keep it private. With
-`PCAP_HUNTER_UI_AUTH=token`, the launch token rotates whenever `pcap-hunter-ui`
-restarts or is recreated; with `PCAP_HUNTER_UI_TOKEN`, it stays fixed until you
-change the env var and recreate the container with
-`docker compose up -d pcap-hunter-ui` (the session cookie secret rotates on
-every UI restart either way). The default is off for the loopback Docker quick
-start.
+Workers default to `PCAP_HUNTER_CAPTURE_EXECUTION=container`. A standalone
+Docker worker needs `PCAP_HUNTER_JOB_IMAGE` (a trusted local runtime image) and
+`PCAP_HUNTER_JOB_STAGING` (an existing private directory the Docker daemon can
+read). `PCAP_HUNTER_JOB_INPUT_STAGING` sets a separate input directory.
 
-The token-mode session cookie is shared across ports on the same hostname. Reserve the workbench hostname for trusted services. If you also run untrusted web services, give the workbench a dedicated hostname.
+Each analysis worker runs one parser container at a time, and one extra worker
+is reserved for supporting-capture exports. Size the Docker host for the worker
+count plus one container. The worker count is `PCAP_HUNTER_API_WORKERS`, or by
+default half the CPUs available to the jobs service, and no more than one per
+1.5 GiB of its memory limit.
 
-For host development or the optional legacy UI:
+`make run-web`, `make run-jobs`, `make run-api` and `make run-api-dev` set
+`PCAP_HUNTER_CAPTURE_EXECUTION=in-process` for host development. This allows a
+Docker socket only for Python running natively on macOS or Windows. On Linux,
+including inside containers, a configured or visible Docker socket blocks
+in-process parsing at startup and before every parser command. In-process mode
+logs a warning at startup and for each capture, and exports run locally too.
 
-```bash
-make run      # LEGACY Streamlit interface on a socket-free host, after python3 scripts/install.py
-make run-web  # v3 host development with in-process capture parsing
-```
+At the job deadline the worker stops the parser and can recover valid partial
+evidence from completed checkpoints. Abandoned containers and staging
+directories are reconciled by deployment and attempt. If the external service
+is down, submitted jobs stay in SQLite as **Waiting for jobs service** until a
+worker claims them.
 
----
+### Data and retention
 
-## Usage Guide
+**Settings → Data & retention** shows counts; the browser never deletes data. To
+delete a case, use `DELETE /api/v1/cases/{case_id}` on the Integrations API with
+a `full`-scope key. A running job blocks deletion with `409`.
 
-1. **Upload** — In **Analyze → Upload & configure**, drag in one or more `.pcap` / `.pcapng` files or add an allowed container path. Multiple files automatically enable batch correlation.
-2. **Configure** — Use **Settings** to choose an LLM provider, home location, OSINT providers, YARA rules, pipeline stages, API access, and retention policy.
-3. **Analyze** — Review the run setup and click **Analyze capture**.
-4. **Monitor** — Open **Analyze → Run queue** while the durable background process executes Packet Counting > Parsing + Zeek (parallel) > DNS / TLS / Beaconing / Carving (concurrent) > YARA > OSINT > LLM Report. Reloading the page does not discard the job.
-5. **Review** — Move from Dashboard and Findings into Evidence, Traffic, MITRE ATT&CK, Threat intelligence, Raw data, Reports, and Cases.
-6. **Export** — Download CSV/JSON data, PDF reports, STIX bundles, ATT&CK Navigator layers, or CEF syslog events.
+The Integrations API runs an hourly clean-up. It runs **only** in
+`pcap-hunter-api`, so a deployment without the API has no hourly clean-up of old
+uploads, cached PDFs or finished jobs.
 
-### Running the Jobs Service
+| Category | Variable | Default |
+| --- | --- | --- |
+| Saved cases | `PCAP_HUNTER_CASE_TTL_DAYS` | `0` (forever) |
+| Uploaded captures | `PCAP_HUNTER_CAPTURE_TTL_DAYS` (falls back to `PCAP_HUNTER_API_PCAP_TTL_DAYS`) | 7 days |
+| Carved files | `PCAP_HUNTER_CARVED_TTL_DAYS` (falls back to `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`) | 30 days |
+| Cached PDFs, finished jobs | `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`, `PCAP_HUNTER_API_JOB_TTL_DAYS` | 30 days |
+| Host Zeek run directories | fixed | 7 days |
 
-Compose runs one `pcap-hunter-jobs` service for both the workbench and Integrations
-API. A standalone host server defaults to `PCAP_HUNTER_JOBS_MODE=in-process`, which
-runs the same jobs service for that server. When running the workbench and API as
-separate host processes, set `PCAP_HUNTER_JOBS_MODE=external` on both and run
-`PCAP_HUNTER_JOBS_MODE=external make run-jobs` once from the same checkout. All three processes must use the same
-case database, capture paths, and trusted egress settings. Configure runtime
-credentials and subscription-bridge access on the jobs process.
+`0` keeps a category forever. Carve runs also prune expired carved directories,
+so set the same `PCAP_HUNTER_CARVED_TTL_DAYS` on `pcap-hunter-api` and
+`pcap-hunter-jobs`. Isolated jobs discard full Zeek logs at the end of each run;
+bounded samples, JA3/JA3S records, correlations, timelines and IOCs stay in SQLite.
 
-Workers default to `PCAP_HUNTER_CAPTURE_EXECUTION=container`. Each workbench or
-API capture analysis, including a workbench path submission, gets a disposable
-Docker parser container with networking disabled. Compose mounts the Docker
-socket on `pcap-hunter-jobs` and on the separate agent launcher. The UI, API
-and parser containers have no socket. The jobs service uses the disk-backed
-`pcap-hunter-job-input-staging` volume for one snapshot per active capture and
-the bounded `pcap-hunter-job-staging` tmpfs volume for parser results. Both are
-temporary. Compose requires `DOCKER_GID`, the socket's group; `make docker-up`
-sets it (see the Compose notes above). Use Docker Engine API 1.47 or newer with
-the default seccomp profile.
+### Backups and restores
 
-A standalone Docker worker needs `PCAP_HUNTER_JOB_IMAGE` set to a trusted local
-runtime image and `PCAP_HUNTER_JOB_STAGING` set to an existing private directory
-accessible to the local Docker daemon. Set `PCAP_HUNTER_JOB_INPUT_STAGING` to
-use a separate input directory. If the parser cannot start, the job fails
-without switching to host parsing.
+1. Suspend submissions.
+2. Keep `pcap-hunter-api` and `pcap-hunter-agent-worker` running until every
+   queued and running agent job is `done`, `failed` or `cancelled`. Check with
+   `GET /api/v1/agent/jobs/{job_id}` and an agent key that has `jobs:read`.
+3. Stop the UI, API, agent launcher and other writers. Let `pcap-hunter-jobs`
+   drain and stop (its stop grace period is 35 minutes).
+4. Back up the data bind and the `pcap-hunter-home` and `pcap-hunter-config-keys`
+   volumes together. Restore all three before starting any service.
 
-For host development, `make run-web`, `make run-jobs`, `make run-api` and
-`make run-api-dev` set `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`. For direct
-launches, set it on the jobs process or the server that embeds it. This opt-in
-allows a Docker socket only when Python runs natively on macOS or Windows. On
-Linux, including in Docker and Podman containers, the worker rejects in-process
-parsing when a Docker socket is configured or visible and rechecks before every
-parser command. Linux developers can use the default container mode or run
-in-process without Docker socket access. In-process mode logs a warning at
-startup and for each capture job. The legacy Streamlit analysis path and the
-offline `pcap-hunter analyze <capture.pcap>` command require a socket-free
-environment. The command writes JSON to stdout and does not save a case.
-Install the CLI with `pip install -e .`.
-
-The saved `capture_metrics.egress.capture_execution` receipt identifies
-`container` or `in-process` for workbench and API analyses. In-process jobs also
-record `capture_metrics.egress.isolation` as `none`, shown in Reports under
-**Network egress**. Isolated jobs record the capture snapshot's SHA-256 and byte
-count. At the job deadline, the worker stops the parser and can recover valid partial evidence from completed
-checkpoints. Abandoned containers and staging directories are reconciled by
-deployment and attempt.
-
-The result transfer sizes its row budgets from the requested packet limit,
-the capture size, per-flow sample limits, and the Zeek analysis row limit.
-Detector rows that fail validation are omitted and counted in the analysis
-warnings. A result that exceeds the worker's memory budget can fall back to an
-earlier valid checkpoint. Saved analyses retain bounded Zeek previews and derived
-JA3 evidence.
-
-If the external service is down, submitted jobs stay in SQLite and show
-**Waiting for jobs service** until a worker claims them. On a planned migration
-from an older deployment, stop the earlier web and API processes before
-starting the new services so their queues can be adopted safely.
-
-### Reviewing and Refreshing Reports
-
-Open **Reports → Full report** to read the same report as the PDF inside the workbench, with **Download PDF** beside it. Open **Reports → AI threat report** to view the saved narrative, evidence-coverage breakdown, and egress receipt. **Refresh** reloads saved state from the backend — it does **not** start a new LLM job. To generate a report with a different LLM provider, model, language, or egress policy, update **Settings → LLM & reports** (and save) before submitting a new analysis run. Deterministic evidence, PDFs, and structured exports remain available without an LLM.
-
-### Data Management
-
-**Settings → Data & retention** displays retained case, analysis, and IOC counts plus retention status; destructive cleanup is intentionally kept out of the browser workbench. For deliberate deletion, use the authenticated `DELETE /api/v1/cases/{case_id}` endpoint on the Integrations API (with a `full`-scope key).
-
-The Integrations API schedules an hourly garbage-collection sweep with separate
-retention windows (this hourly sweep runs **only** in the `pcap-hunter-api`
-service). A deployment with just the workbench and jobs service has no hourly
-cleanup of old uploads, cached PDFs or finished jobs. Saved cases default to forever (`PCAP_HUNTER_CASE_TTL_DAYS=0`); uploaded raw captures
-default to 7 days (`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`); carved files default to
-30 days (`PCAP_HUNTER_CARVED_TTL_DAYS=30`). Set any window to `0` to keep that
-category forever. `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` guards **only**
-saved-case expiry in API GC. Raw uploads and carved directories follow their own
-schedules. Isolated jobs discard raw Zeek logs at the end of the run.
-In-process Zeek runs prune local Zeek directories older than 7 days.
-Existing `PCAP_HUNTER_API_PCAP_TTL_DAYS` and `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`
-remain fallbacks when the corresponding new
-variable is unset. Cached PDFs and finished jobs retain their existing 30-day
-defaults. The same carved TTL also controls pruning when the next carve run
-starts, including the legacy fallback and `0` (no pruning). In Compose, set
-the same carved TTL on `pcap-hunter-api` and `pcap-hunter-jobs` so hourly
-cleanup and per-run pruning use the same value.
+The case database keeps up to four supporting-capture ZIPs (up to 33 MiB each)
+until they are collected or expire. A backup of the database or its WAL file can
+contain those packet bytes even after the downloads expire, so protect backups
+as capture evidence.
 
 ---
 
 ## Configuration
 
-- Defaults in `app/config.py` (thresholds, paths, URLs)
-- Persistent config in `~/.pcap_hunter_config.json` (managed by `ConfigManager`)
-- API keys encrypted at rest with a random key file; set
-  `PCAP_HUNTER_CONFIG_KEY_FILE` to place it outside the config directory, and
-  back up the config and key together
-- Environment-variable overrides: `OTX_KEY`, `VT_KEY`, `SHODAN_KEY`, etc.
-- LLM defaults: LM Studio at `http://localhost:1234/v1`
-- YARA rules: leave the directory blank to use `data/yara_rules/` when present
-- The v3 settings API rejects `cfg_zeek_bin` and `cfg_tshark_bin` with HTTP 422;
-  parser binaries are discovered by the runtime. The legacy Streamlit UI still
-  supports those local path settings.
-
-### Network egress policy and parser boundary
-
-New runs default to **Offline**. The run setup and Settings also offer **Intel only**
-(rDNS and OSINT) and **Full** (cloud AI as well). Offline still permits a local
-LLM endpoint. The saved analysis records the effective policy and outbound
-request counts.
-
-WHOIS/RDAP lookups, legacy OSINT provider tests, model discovery and subscription
-checks use the saved policy, then `PCAP_HUNTER_EGRESS_POLICY`, then **Offline**.
-**Intel only** permits WHOIS/RDAP, OSINT provider tests and local model probes.
-Cloud model discovery and subscription checks require **Full**.
-
-Capture analysis uses `tshark -n`, `ZEEK_DNS_FAKE=1`, a scrubbed parser
-environment and resource limits. By default the disposable analysis container
-has no network, regardless of the egress policy. Where allowed, PTR, OSINT and
-LLM requests run in the trusted jobs service. Agent capture jobs use their
-separate offline launcher and never perform enrichment or synthesis. Supporting
-PCAP exports use the same jobs service. Each download gets a fresh network-disabled
-container for filtering, process redaction and packet recount on a read-only snapshot. [Running the jobs service](#running-the-jobs-service) ·
-[Supporting PCAP export](docs/API.md#supporting-pcap-export)
+- Defaults: `app/config.py`. Saved settings: `~/.pcap_hunter_config.json`, managed by `ConfigManager`.
+- Saved keys are encrypted with a random key file. Set `PCAP_HUNTER_CONFIG_KEY_FILE`
+  to keep it outside the config directory, and back up both together.
+- Environment overrides for OSINT keys: `OTX_KEY`, `VT_KEY`, `ABUSEIPDB_KEY`, `GREYNOISE_KEY`, `SHODAN_KEY`.
+- LLM default: LM Studio at `http://localhost:1234/v1`.
+- YARA: leave the directory blank to use `data/yara_rules/` when it exists.
+- The settings API rejects `cfg_zeek_bin` and `cfg_tshark_bin` with HTTP 422;
+  the runtime finds the parsers itself.
 
 ### LLM subscription mode
 
-Anthropic reports can use your Claude subscription. Install Claude Code on the host and sign in.
-In **Settings → LLM & reports**, choose **Anthropic** and set **Authentication** to **Subscription**.
-Choose a model (such as `opus`, `sonnet` or `fable`) or leave it blank for the CLI default, then press
-**Check subscription**.
+Anthropic reports can use your Claude subscription. Install Claude Code on the
+host and sign in. In **Settings → LLM & reports**, choose **Anthropic**, set
+**Authentication** to **Subscription**, optionally enter a model alias (`opus`,
+`sonnet` or `fable`; blank uses the CLI default) and select
+**Check subscription**. Subscription reports need the **Full** egress policy.
 
-Codex subscription reports are unavailable until Codex supports a verified tool-free profile.
-On codex-cli 0.174.0, `unified_exec` stays enabled even when every listed feature is disabled.
-A ChatGPT subscription login still appears in the status check with `ready: false`.
+Codex subscription reports are unavailable until a tool-free Codex profile is
+verified. On codex-cli 0.174.0, `unified_exec` stays enabled even when every
+listed feature is disabled. A ChatGPT login still shows in the status check with
+`ready: false`.
 
-pcap-hunter never reads or stores subscription credentials; the CLI uses its own login (an exported
-`CLAUDE_CODE_OAUTH_TOKEN` is passed to the CLI untouched). A CLI signed in with an API key or a
-Console / cloud-provider login is refused, so subscription mode never bills an API account. On a
-headless host, run `claude setup-token` and export the `CLAUDE_CODE_OAUTH_TOKEN` it sets in the shell
-that starts the helper.
+PCAP Hunter never reads or stores subscription credentials; the CLI uses its
+own login, and an exported `CLAUDE_CODE_OAUTH_TOKEN` is passed through
+untouched. A CLI signed in with an API key or a Console or cloud-provider login
+is refused, so subscription mode never bills an API account. On a headless host,
+run `claude setup-token` and export the `CLAUDE_CODE_OAUTH_TOKEN` it prints in
+the shell that starts the helper.
 
-- **Docker:** run `make subscription-bridge` on the host. It starts a small helper at `127.0.0.1:28765`
-  that runs the CLI for the container. The container reaches it at `http://host.docker.internal:28765`
-  (the compose default).
-- **Native install:** no helper is needed; the CLI runs locally.
-- **Linux Docker:** `host.docker.internal` reaches the helper only if it listens on the Docker bridge
-  address: `make subscription-bridge ARGS="--host 172.17.0.1"`. This binds the helper to the Docker bridge
-  address instead of loopback; the bearer token is still required.
-- **Moved data directory:** if `PCAP_HUNTER_DATA_BIND` moves the data directory, start the helper with
+- **Docker:** run `make subscription-bridge` on the host. The helper listens on
+  `127.0.0.1:28765` and the containers reach it at `http://host.docker.internal:28765`.
+- **Host install:** no helper is needed; the CLI runs locally.
+- **Linux Docker:** bind the helper to the Docker bridge so `host.docker.internal`
+  reaches it: `make subscription-bridge ARGS="--host 172.17.0.1"`. The bearer
+  token is still required.
+- **Moved data directory:** with `PCAP_HUNTER_DATA_BIND`, start the helper with
   `make subscription-bridge ARGS="--token-file <data dir>/.subscription-bridge-token"`.
 
-Security model:
+The helper requires a bearer token stored in `data/.subscription-bridge-token`
+(created automatically, mode `0600`) and rejects any request with an `Origin`
+header, so a web page cannot call it. Update and restart the helper with the app.
 
-- Subscription reports require a verified tool-free CLI. Claude Code runs with an empty tool list
-  (`--tools ""`), strict MCP configuration and account connectors disabled. Update and restart the Docker host helper with the app.
-- Each run starts in an empty temporary directory, and API-key variables (`ANTHROPIC_API_KEY`,
-  `OPENAI_API_KEY`) are stripped, so the run uses the subscription.
-- The helper requires a bearer token stored in `data/.subscription-bridge-token` (created automatically,
-  mode `0600`). It rejects any request carrying an `Origin` header, so a web page in your browser cannot
-  call it.
+Variables: `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL` (Compose default
+`http://host.docker.internal:28765`; blank runs the CLI locally),
+`PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN` / `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE`,
+and `PCAP_HUNTER_CLAUDE_BIN` / `PCAP_HUNTER_CODEX_BIN`.
 
-Environment variables:
+Check each provider's terms:
 
-- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL` — compose default `http://host.docker.internal:28765`; blank or
-  unset runs the CLI locally with no helper.
-- `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN` and `PCAP_HUNTER_SUBSCRIPTION_BRIDGE_TOKEN_FILE` — token overrides.
-- `PCAP_HUNTER_CLAUDE_BIN` and `PCAP_HUNTER_CODEX_BIN` — CLI path overrides.
-
-Check each provider's terms before use:
-
-- Anthropic does not allow third-party apps to offer Claude.ai login, but does not prevent you from signing in to the
-  unmodified Claude Code with your own subscription ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+- Anthropic does not allow third-party apps to offer Claude.ai login, but does
+  not prevent you from signing in to the unmodified Claude Code with your own
+  subscription ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - OpenAI recommends API keys for automation ([Codex authentication](https://developers.openai.com/codex/auth)).
-- Gemini is intentionally not supported: Google's Gemini CLI terms forbid third-party use of its login
+- Gemini is not supported: its CLI terms forbid third-party use of its login
   ([terms](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md)).
 
-### Key Thresholds
+### Key thresholds
 
 | Setting | Default | Purpose |
-|---------|---------|---------|
-| DGA entropy | 4.0 bits | Shannon entropy threshold for DGA detection |
-| Fast flux | 10+ IPs | Minimum distinct IPs per domain |
-| Flow asymmetry | 10:1 + ≥1 MB | Exfil candidate threshold |
-| C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly match list |
-| TShark field-parse limit | 200,000 packets | Deep-parse cap |
-| Flow sample cap | 5,000 per flow | Sampled timestamps/lengths (true totals kept exact) |
-| Carved run-dir retention | 30 days | Expired `data/carved/` run dirs are pruned on the next carve run; `PCAP_HUNTER_CARVED_TTL_DAYS` overrides legacy `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS` (`0` keeps them) |
-| Host Zeek run-dir retention | 7 days | The next in-process Zeek run prunes expired local directories. Isolated jobs discard full logs at the end of each run. |
-| Subprocess timeouts | zeek 600 s; count 120 s; carve / TLS extract 300 s | Bounded external tool calls |
+| --- | --- | --- |
+| DGA entropy | 4.0 bits | DGA threshold |
+| Fast flux | 10+ IPs | Distinct addresses per domain |
+| Flow asymmetry | 10:1 and ≥ 1 MB | Exfiltration candidate |
+| C2 common ports | 4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337 | Port-anomaly list |
+| TShark field parsing | 200,000 packets | Default parse cap (`0` = unlimited) |
+| Zeek analysis rows | 200,000 per log | `dns`, `ssl`, `http`, `notice`, `files` |
+| Flow samples | 5,000 per flow | True totals stay exact |
+| Job deadline | 1,800 s | Partial results kept |
+| Subprocess timeouts | Zeek 600 s; parsing 900 s; counting 120 s; carving and TLS 300 s | Bounded tool calls |
+
+---
+
+## Integrations API
+
+A FastAPI service on port 8000 lets SOAR, SIEM and scripts submit captures,
+poll jobs, fetch cases and PDF reports, and pull IOC feeds (JSON, CSV and
+STIX 2.1). It shares the pipeline, jobs service, case database and settings with
+the workbench. Integration keys (`phk_`) are managed through authenticated admin
+endpoints such as `POST /api/v1/admin/keys`; bootstrap keys come from
+`PCAP_HUNTER_API_KEY` and `PCAP_HUNTER_FEED_KEY`. Uploads are streamed and
+validated before queueing, and a failed submission removes its files and
+provisional case. Agent uploads and JSON bodies are authenticated before they are read.
+
+```bash
+make run-api     # host development on 127.0.0.1:8000, in-process parsing
+make smoke-api   # end-to-end smoke test against the local API
+curl http://localhost:8000/healthz
+```
+
+In Compose, start it with the rest of the project, with `DOCKER_GID` exported
+(see [Quick start](#quick-start)).
+
+Reference: **[docs/API.md](docs/API.md)** (generated from OpenAPI) and
+**[docs/api/README.md](docs/api/README.md)** (SIEM and SOAR guides).
+
+---
+
+## Agent access
+
+**Settings → Agent access** creates an expiring `pha_` credential limited to
+selected cases and actions (seven days by default). Agents can page through
+saved evidence and flows, cite immutable snapshots, submit captures to an
+isolated offline worker and add investigation drafts for analyst review. Agent
+credentials cannot manage keys, change settings, delete cases or choose a model
+endpoint.
+
+A local stdio MCP adapter (`python -m app.agents.mcp`, official MCP Python SDK
+2.3.0) runs inside the API container and uses the same authenticated API. There
+is no remote MCP endpoint. See [Agent usage and setup](docs/AGENT_USAGE.md)
+([繁體中文](docs/zh-TW/AGENT_USAGE.md)) and the
+[implementation and release plan](docs/AGENTIC_RELEASE_PLAN.md).
+
+---
+
+## Architecture
+
+```text
+app/
+├── agents/       # Case-scoped agent routes, stdio MCP adapter, trusted launcher, spool
+├── analysis/     # Correlation, flow analysis, narration, capture visibility
+├── api/          # Integrations API: routers, key auth, rate limits, IOC feed, GC
+├── contracts/    # Versioned persistence blobs and Pydantic UI contracts
+├── database/     # SQLite connection, user_version migrations, focused stores
+├── detectors/    # Detector registry and analysis profiles
+├── llm/          # LLM clients, provider dispatch, subscription CLI and bridge
+├── pipeline/     # 10-stage pipeline; runner.py is the headless entry point
+├── reports/      # PDF and HTML report generation, SVG charts
+├── security/     # Egress policy, parser guards, sanitization, hardened HTTP
+├── services/     # Jobs service and worker, capture and export isolation, settings, paths, lineage
+├── threat_intel/ # MITRE ATT&CK mapping
+├── web/          # Workbench FastAPI app, launch token, built React assets
+├── ui/           # Optional legacy Streamlit interface
+├── utils/        # Export helpers, GeoIP, config, retention, STIX
+├── cli.py        # pcap-hunter command
+└── main.py       # Optional legacy Streamlit entry point
+
+web/              # React 19 + Vite workbench, unit tests and Playwright/axe smokes
+docker/           # Runtime verifier and native component manifest
+scripts/          # Installer, dependency check, smoke test, doc and benchmark tools
+tests/            # Python tests, API tests, acceptance scripts and fixtures
+```
+
+Compose runs four services from one image: `pcap-hunter-ui` (8501),
+`pcap-hunter-api` (8000), `pcap-hunter-jobs` and `pcap-hunter-agent-worker`.
 
 ---
 
 ## Development
 
-### Pre-commit gate — `make verify`
+Always run Python tests with `PYTHONPATH=.`.
 
 ```bash
-make verify     # format check + lint + full test suite
+make verify          # Ruff format check, Ruff + scoped mypy, full pytest with a 66% coverage floor
+make test            # pytest with coverage
+make test-pdf        # PDF and chart tests
+make lint            # ruff check . and mypy app/pipeline app/api
+make format          # ruff format .
+make docker-verify   # the same gate inside the image (build-shaped changes)
 ```
 
-The gate runs Ruff format and lint, mypy on `app/pipeline` and `app/api`
-with configured exclusions, and the full Python suite with a 66% coverage
-floor. The frontend lives in `web/`. The required CI check combines `quick`
-(lint, types, locks, docs and frontend checks) and `python-fast` (Python and API
-contracts). The separate native amd64 and arm64 jobs verify and scan the
-container. For build-backed verification, use `make docker-verify`, which
-builds and runs the Dockerfile's `test` stage.
+Frontend, from `web/`:
+
+```bash
+npm ci
+npm run dev           # Vite dev server
+npm run build:web     # production bundle (what the image ships)
+npm run test:ui       # node --test
+npm run test:unit     # Vitest + Testing Library
+npm run typecheck:ui  # generated OpenAPI types + TypeScript checkJs
+npm run test:e2e      # Playwright + axe against the FastAPI-served build
+```
+
+`make web-build` builds the bundle and copies it into `app/web/static/`;
+`make run-web` then serves it on `127.0.0.1:8501`.
+
+Use production-shaped test data: real dataclasses, DataFrames and verbatim tool
+output rather than simplified dictionaries. `tests/test_pdf_integration.py` shows
+the pattern. A new PDF section or chart needs matching integration and chart
+tests.
+
+### CI
+
+The required `test` check combines `quick` (locks, workflows, Ruff, mypy, doc
+links, rendered API docs and frontend build, unit tests and contract types) and
+`python-fast` (OpenAPI and contract drift plus the fast Python suite). Native
+amd64 and arm64 jobs build the image, run the full suite and isolation
+acceptance, and scan it with Trivy; HIGH and CRITICAL findings fail them.
+Corpus, benchmark and Playwright/axe jobs report separately.
 
 ### Container security maintenance
 
-The runtime uses signed packages from the public Wolfi repository. Debian is
-used only in the isolated Node build stage; its operating system is
-not copied into the runtime. TShark 5.0.0 and Zeek 9.0.1 LTS are compiled from
-checksum-pinned upstream sources. Native versions, source URLs and hashes are in
+The runtime uses signed packages from the public Wolfi repository; Debian is
+used only in the isolated Node build stage. TShark 5.0.0 and Zeek 9.0.1 LTS are
+compiled from checksum-pinned sources listed in
 [`docker/native-components.json`](docker/native-components.json).
-
-The image build checks TShark's linkage to the patched system XML library,
-component minimum versions and removed package families with
-`docker/verify_runtime.py`. Runtime Python/test/build dependencies
-have separate hash locks. Compilers and test dependencies stay outside runtime.
-
-CI scans the resolved runtime and retains a full scan, SBOM and native component
-manifest. All HIGH and CRITICAL matches, including unfixed matches, fail the
-native platform jobs and block release publication. The required PR check
-`test` depends only on `quick` and `python-fast`. Wolfi is a rolling
-container distribution, so rebuild and rescan before each release. A successful
-scan covers known advisories in its feeds, not every possible vulnerability.
-First native builds can take tens of minutes; BuildKit retains Zeek objects
-across interrupted builds. Local Docker instructions and the agent trust
-boundary are described in the agent guide. The jobs service and agent launcher
-have Docker administration access even with a read-only socket mount. Parser
-containers share the host kernel. [Agent guide](docs/AGENT_USAGE.md)
+`docker/verify_runtime.py` checks native versions and XML library linkage during
+every build. CI keeps the scan, SBOM and component manifest. Wolfi is a rolling
+distribution, so rebuild and rescan before each release. A clean scan covers
+known advisories only.
 
 ### Make targets
 
 | Target | What it does |
-|--------|--------------|
-| `make install` | Full install (system + python) + verification |
-| `make install-system` / `make install-python` | System binaries only / Python packages only |
-| `make check-deps` / `make doctor` | Verify all dependencies are present |
-| `make run` | Start the **legacy Streamlit** interface (checks deps first) |
-| `make web-build` | `npm ci` + `npm run build:web`, then copy `web/dist/client/` into `app/web/static/` (what the Dockerfile does) |
-| `make run-web` | `web-build`, then serve the v3 workbench with `uvicorn app.web.app:create_app --factory` on `127.0.0.1:8501` (development) |
-| `make test` | Run the test suite with coverage |
-| `make test-pdf` | Focused PDF + charts test suite |
-| `make verify` | Pre-commit gate: format + lint + full tests |
-| `make lint` / `make format` | Ruff check plus scoped mypy / Ruff format |
-| `make clean` | Remove caches |
-| `make docker-build` | Build the runtime image (`pcap-hunter:latest`) |
-| `make docker-up` | Build + start the v3 workbench container on :8501 (supported path) |
-| `make docker-down` | Stop compose services |
-| `make docker-verify` | Format + lint + full tests inside the image |
-| `make run-api` / `make run-api-dev` | Start the Integrations API on :8000 (dev adds --reload) |
-| `make run-jobs` | Run the shared jobs service for servers using external jobs mode |
-| `make smoke-api` | End-to-end smoke test against the local API |
-| `make subscription-bridge` | Run the host helper that lets the Docker workbench use your signed-in Claude Code subscription |
-| `make lock` | Recompile the three hash-pinned lock files with `uv` |
-| `make lock-check` | Recompile into a scratch copy and fail on any difference |
+| --- | --- |
+| `make install` / `install-system` / `install-python` | Full install, system tools only, Python packages only |
+| `make doctor` / `make check-deps` | Check dependencies |
+| `make run-web` | Build the frontend and serve the workbench on `127.0.0.1:8501` (in-process parsing) |
+| `make run-api` / `make run-api-dev` | Integrations API on `127.0.0.1:8000` (dev adds `--reload`) |
+| `make run-jobs` | Shared jobs service for external jobs mode |
+| `make run` | Legacy Streamlit UI |
+| `make web-build` | `npm ci` + `npm run build:web`, copied into `app/web/static/` |
+| `make test` / `make test-pdf` / `make verify` | Tests, PDF tests, pre-commit gate |
+| `make lint` / `make format` | Ruff + scoped mypy / Ruff format |
+| `make docker-build` / `make docker-up` / `make docker-down` | Build the image, start the workbench, stop Compose |
+| `make docker-verify` | Full gate inside the image |
+| `make smoke-api` | API smoke test |
+| `make subscription-bridge` | Host helper for Claude subscription reports from Docker |
+| `make lock` / `make lock-check` | Recompile the uv locks / fail on drift |
 | `make fix-permissions` | Grant macOS BPF capture permissions |
+| `make clean` | Remove caches |
 
 ### Dependency locks
 
@@ -897,71 +1024,63 @@ Container builds install only from three hash-pinned locks compiled by
 [`uv`](https://docs.astral.sh/uv/) for Python 3.13:
 
 | Lock | Compiled from | Used by |
-|------|---------------|---------|
+| --- | --- | --- |
 | `requirements.lock` | `requirements-runtime.txt` | runtime image |
-| `requirements-test.lock` | `requirements-runtime.txt` + `requirements-dev.txt` + `requirements-legacy.txt` | test image, CI quick checks (Ruff) |
-| `requirements-build.lock` | `requirements-build.txt` | build tools and hash-pinned uv for CI lock checks |
+| `requirements-test.lock` | runtime + `requirements-dev.txt` + `requirements-legacy.txt` | test image, CI |
+| `requirements-build.lock` | `requirements-build.txt` | build tools, hash-pinned uv |
 
-```bash
-make lock         # after editing a requirements-*.txt range: recompile all three
-make lock-check   # exit 1 if the committed locks differ from a fresh compile
-```
-
-Both need `uv` on `PATH`. `uv` keeps the versions already pinned in a lock
-unless the input ranges no longer allow them, so `make lock` gives a minimal
-diff; to deliberately move one package, run the command from the lock's header
-with `--upgrade-package <name>` added. Changing a lock is a build-shaped change —
-verify it with `make docker-verify`. `make lock-check` works in `tmp/lock-check/`
-(gitignored) and never touches the committed files.
+`make lock` recompiles them after you change an input range and keeps existing
+pins where allowed. To move one package, run the command in the lock's header
+with `--upgrade-package <name>`. `make lock-check` works in `tmp/lock-check/`
+and fails on any difference. Verify lock changes with `make docker-verify`.
 
 ### Regenerating doc screenshots
 
-The current README tour is captured from the real Docker-hosted React workbench
-with documentation privacy mode enabled. That mode replaces IP addresses,
-hostnames, case details, capture filenames, secrets, email addresses, local paths,
-and precise locations in the application before pixels are captured.
+The tour images come from the Docker-hosted workbench in privacy view. A
+separate data directory and Compose project keep local cases, saved settings,
+keys and caches out of the images. The docs stack uses port 8501, so stop any
+running instance first.
 
 ```bash
 DOCS_DATA="$(mktemp -d)"
 cp tests/fixtures/e2e_small.pcap "$DOCS_DATA/e2e_small.pcap"
-# On Linux, mktemp -d defaults to mode 0700; grant container uid 1000 access
-# (e.g. `sudo chown -R 1000:1000 "$DOCS_DATA"` or `chmod 0777 "$DOCS_DATA"` on a private temp dir):
-sudo chown -R 1000:1000 "$DOCS_DATA"
+# Linux only: give container uid 1000 access to the private directory.
+#   sudo chown -R 1000:1000 "$DOCS_DATA"
+export COMPOSE_PROJECT_NAME=pcap-hunter-docs   # fresh settings and key volumes
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
-# Capture each visual-tour route with ?privacy=1 at 1440 × 1000.
+# Open each tour page with ?privacy=1 in a 1440 × 1000 viewport and capture it.
+DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v   # removes only the docs project's volumes
 ```
 
-The isolated bind prevents local cases, keys, cache entries, or prior captures
-from appearing in the documentation. Verify every file in
-`docs/images/workbench-v3/` visually and run the repository's sensitive-value
-checks before committing it. `scripts/capture_screenshots.py` remains available
-for the legacy Streamlit user-manual image set.
+The Compose volumes have no fixed names, so this project gets its own
+`pcap-hunter-docs_*` volumes, and the jobs service names its staging volumes
+after `COMPOSE_PROJECT_NAME` too. Check with `docker volume ls` before you
+capture. Never run `down -v` without `-p pcap-hunter-docs`: in a shell without
+`COMPOSE_PROJECT_NAME` it would delete the normal deployment's volumes.
 
-### Testing discipline
-
-PCAP Hunter uses **production-shape test data**, not simplified inputs. See `tests/test_pdf_integration.py` for the canonical pattern — real `CorrelationSignal` dataclasses, real pandas DataFrames, and the nested dict shapes the pipeline actually produces. When adding a new PDF section or chart, extend the corresponding integration test.
+Privacy view hides the Full report and process identities, so those pages are
+not in the tour. It masks values by pattern, so single-label host names and
+free text written by a model can still slip through. No automated check covers
+these images: read every visible string in each image in
+`docs/images/workbench-v3/` before committing it.
+`scripts/capture_screenshots.py` is for the legacy Streamlit manual only.
 
 ---
 
 ## Documentation
 
-- **[v3 Workbench Manual (English)](docs/en/workbench-manual.md)** — end-user guide for the React workbench
-- **[v3 工作台使用手冊 (Traditional Chinese)](docs/zh-TW/workbench-manual.md)** — 繁體中文工作台使用手冊
-- **[Install the Prebuilt Image (English)](docs/install-prebuilt-image.md)** · **[預先建置映像檔安裝指南 (繁體中文)](docs/zh-TW/install-prebuilt-image.md)** — pull and verify multi-arch GHCR releases
-- **[Integrations API Reference](docs/API.md)** — OpenAPI-generated route/schema reference, authentication, configuration
-- **[API Integration Guides](docs/api/README.md)** — SIEM / SOAR integration recipes
-- **[Agent Usage & MCP Setup](docs/AGENT_USAGE.md)** · **[代理程式操作說明 (繁體中文)](docs/zh-TW/AGENT_USAGE.md)** — case-scoped credentials and local stdio MCP
-- **[Legacy Streamlit User Manual (English)](docs/en/USER_MANUAL.md)** · **[舊版使用手冊 (繁體中文)](docs/zh-TW/USER_MANUAL.md)** — optional legacy `make run` interface
-- **[中文說明 (Traditional Chinese README)](docs/zh-TW/README.md)** — 繁體中文版 README
+- **[Workbench manual (English)](docs/en/workbench-manual.md)** · **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)**
+- **[Install the prebuilt image](docs/install-prebuilt-image.md)** · **[預先建置映像檔安裝指南](docs/zh-TW/install-prebuilt-image.md)**
+- **[Integrations API reference](docs/API.md)** — routes, schemas, authentication, configuration
+- **[API integration guides](docs/api/README.md)** — SIEM and SOAR recipes
+- **[Agent usage and MCP setup](docs/AGENT_USAGE.md)** · **[代理程式操作說明](docs/zh-TW/AGENT_USAGE.md)**
+- **[Agentic implementation and release plan](docs/AGENTIC_RELEASE_PLAN.md)**
+- **[Legacy Streamlit manual](docs/en/USER_MANUAL.md)** · **[舊版使用手冊](docs/zh-TW/USER_MANUAL.md)**
+- **[Changelog](CHANGELOG.md)**
+- **[繁體中文 README](docs/zh-TW/README.md)**
 
 ---
 
 ## License
 
-[MIT License](LICENSE) — see file for details.
-
-### Agent threat hunting access
-
-Use **Settings → Agent access** to create an expiring credential limited to selected cases and actions. Agents can query the complete saved evidence/flow inventory, cite immutable snapshots, submit captures to an isolated offline worker, and append reviewable investigation drafts. Agent credentials cannot administer keys, change settings, delete cases, or choose external model endpoints.
-
-The local stdio MCP adapter uses the official SDK and the same authenticated API. See [Agent usage and setup](docs/AGENT_USAGE.md), [繁體中文操作說明](docs/zh-TW/AGENT_USAGE.md), and the [implementation/release plan](docs/AGENTIC_RELEASE_PLAN.md). Keep the workbench and API on loopback. The compose deployment preserves saved data and separates offline agent parsing from application credentials.
+[MIT License](LICENSE).

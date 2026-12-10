@@ -12,7 +12,7 @@ export PCAP_HUNTER_FEED_KEY="$(openssl rand -hex 32)"
 make run-api      # 啟動於 http://127.0.0.1:8000
 ```
 
-或使用 Docker：`docker compose up -d pcap-hunter-api`（綁定 `127.0.0.1:8000`；請先匯出上述金鑰環境變數）。
+或使用 Docker：`docker compose up -d pcap-hunter-api`（綁定 `127.0.0.1:8000`；請先匯出上述金鑰環境變數與 `DOCKER_GID`，做法見 [API 快速開始（英文）](../../API.md#quick-start)）。
 
 瀏覽自動產生的 API 文件：
 - Swagger UI：`http://127.0.0.1:8000/docs`

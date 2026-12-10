@@ -26,7 +26,9 @@ test.describe("workbench smokes", () => {
   test("bootstrap loads without serious accessibility violations", async ({ page }) => {
     await page.goto("/");
     await expect(page).toHaveTitle("PCAP Hunter");
-    await expect(page.getByRole("heading", { level: 1, name: "Analyze" })).toBeVisible();
+    // `/` opens Analyze → Upload & configure; the h1 is the sub-page name.
+    await expect(page).toHaveURL(/\/analyze\/upload$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
     await expect(page.getByText("Ready to analyze")).toBeVisible();
     await expect(page.getByRole("navigation", { name: "Primary navigation" })).toBeVisible();
     await expectNoSeriousAxeViolations(page, "analyze");
@@ -65,8 +67,8 @@ test.describe("workbench smokes", () => {
     expect(body.active_analysis_id).toBeTruthy();
     expect(body.dashboard.egress).toMatchObject({ capture_execution: "in-process", isolation: "none" });
     uploadedAnalysisId = body.active_analysis_id;
-    await page.goto("/reports");
-    await page.getByRole("tab", { name: "AI threat report" }).click();
+    await page.goto("/reports/ai-report");
+    await expect(page.getByRole("heading", { level: 1, name: "AI threat report" })).toBeVisible();
     await expect(page.getByText("In process · No container isolation")).toBeVisible();
   });
 
@@ -78,7 +80,8 @@ test.describe("workbench smokes", () => {
     await expect(verdict).toHaveText(/risk/i);
 
     const evidence = waitForEvidence(page, uploadedAnalysisId);
-    await page.getByRole("button", { name: "Investigate" }).click();
+    await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Investigate", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Evidence" })).toBeVisible();
     await expectSavedEvidence(page, await evidence);
   });
 
@@ -90,12 +93,14 @@ test.describe("workbench smokes", () => {
     await expectNoSeriousAxeViolations(page, "findings");
 
     const evidence = waitForEvidence(page, uploadedAnalysisId);
+    // A bare section path opens its first sub-page.
     await page.goto("/investigate");
+    await expect(page).toHaveURL(/\/investigate\/evidence$/);
     await expectSavedEvidence(page, await evidence);
     await expectNoSeriousAxeViolations(page, "investigate");
   });
 
-  test("the dashboard process map reorders levels and filters matching socket pairs", async ({ page }) => {
+  test("the process connections map reorders levels and filters matching socket pairs", async ({ page }) => {
     const client = "map-client.pcapng";
     const server = "map-server.pcapng";
     await test.step("Analyze two endpoint captures in one case", async () => {
@@ -120,8 +125,9 @@ test.describe("workbench smokes", () => {
       }
     });
 
-    await page.getByRole("button", { name: "Dashboard", exact: true }).click();
-    await page.getByRole("tab", { name: "Process connections" }).click();
+    // Process connections moved from the Dashboard's deep-dive tabs to its own Visualizations page.
+    await page.goto("/visualizations/process-connections");
+    await expect(page.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
     const map = page.getByRole("region", { name: "Process connection map" });
     const portGroup = map.getByRole("group", { name: `Port UDP 42000 on ${client}`, exact: true });
     const inventory = page.getByLabel("Matching socket pairs").getByRole("button");
@@ -155,19 +161,26 @@ test.describe("workbench smokes", () => {
     await test.step("Check accessibility of the process map and socket-pair list", async () => {
       const { violations } = await new AxeBuilder({ page }).include("#process-connections").analyze();
       expect(violations.filter(({ impact }) => impact === "serious" || impact === "critical")).toEqual([]);
-      await expectNoSeriousAxeViolations(page, "dashboard");
+      await expectNoSeriousAxeViolations(page, "visualizations");
     });
 
-    await test.step("Traffic profiling, Investigate traffic, and case IOCs have no serious accessibility violations", async () => {
+    await test.step("Traffic profiling pages, Investigate traffic, and case IOCs have no serious accessibility violations", async () => {
       const failures = [];
-      failures.push(await scanPreparedView(page, "dashboard", "Dashboard · Traffic profiling", async () => {
-        await page.getByRole("tablist", { name: "Dashboard visualization" }).getByRole("tab", { name: "Traffic profiling", exact: true }).click();
-        await expect(page.locator(".traffic-heatmap")).toBeVisible();
-      }));
+      // The old "Traffic profiling" tab is now three Visualizations pages.
+      for (const [slug, title, chart] of [
+        ["packet-sizes", "Packet sizes", "#packet-size-histogram"],
+        ["inter-arrival-times", "Inter-arrival times", "#inter-arrival-histogram"],
+        ["traffic-heatmap", "Traffic heatmap", ".traffic-heatmap"],
+      ]) {
+        failures.push(await scanPreparedView(page, "visualizations", `Visualizations · ${title}`, async () => {
+          await page.goto(`/visualizations/${slug}`);
+          await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
+          await expect(page.locator(chart)).toBeVisible();
+        }));
+      }
       failures.push(await scanPreparedView(page, "investigate", "Investigate · Traffic", async () => {
-        await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Investigate", exact: true }).click();
-        await expect(page.getByRole("heading", { level: 1, name: "Investigate" })).toBeVisible();
-        await page.getByRole("tablist", { name: "Investigation workspace" }).getByRole("tab", { name: "Traffic", exact: true }).click();
+        await page.goto("/investigate/traffic");
+        await expect(page.getByRole("heading", { level: 1, name: "Traffic" })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Communication replay", exact: true })).toBeVisible();
       }));
       const viewport = page.viewportSize();

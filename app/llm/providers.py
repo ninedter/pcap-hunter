@@ -155,7 +155,7 @@ def _is_opaque_key_name(name: str) -> bool:
     if len(alnum) >= 8 and digits > len(alnum) * 0.5:
         return True
     for segment in (part for part in re.split(r"[._-]+", name) if part):
-        if len(segment) >= 16 and _shannon_entropy(segment) >= 3.5:
+        if len(segment) >= 16 and _shannon_entropy(segment) >= 3.5 and not _is_word_like_cased(segment):
             ratio = common_bigram_ratio(segment)
             if ratio is None or ratio < 0.60:
                 return True

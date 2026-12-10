@@ -609,6 +609,15 @@ def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(
             "/?ipv6only=1&withCredentials=true&qwertzuiopasdfghjklm=secret&deadbeef=1",
             "/?ipv6only=[removed]&withCredentials=[removed]",
         ),
+        (
+            "/api/v1/pods?allowWatchBookmarks=true&watch=true",
+            "/api/v1/pods?allowWatchBookmarks=[removed]&watch=[removed]",
+        ),
+        (
+            "/?allowWatchBookmarks=1&ignoreDefaultVisibility=1",
+            "/?allowWatchBookmarks=[removed]&ignoreDefaultVisibility=[removed]",
+        ),
+        ("/?k9m2p7q4x8z3n6w1=1", "/"),
     ],
 )
 def test_request_target_keeps_flag_names_and_paths(target, expected):

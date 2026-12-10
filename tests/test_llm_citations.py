@@ -545,6 +545,79 @@ def test_cited_prompt_keeps_http_paths_and_parameter_names_but_not_query_values(
         # An unclosed IPv6 bracket defeats urlsplit: the path and parameter names stay, values and userinfo go.
         ("http://[::1/admin/export?token=FAKE-TOKEN&debug", "http://[::1/admin/export?token=[removed]&debug"),
         ("http://svc:FAKE-USERINFO@[bad/stage2?id=FAKE-ID#FAKE-FRAGMENT", "http://[bad/stage2?id=[removed]"),
+        ("/?AKIAIOSFODNN7EXAMPLE", "/"),
+        ("/?xkqj9vbn2wpl4z8m1r5t", "/"),
+        ("/?dG9rZW4tc2VjcmV0LXZhbHVl", "/"),
+        ("/?eyJhbGciOiJSUzI1NiJ9", "/"),
+        ("/?ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ", "/"),
+        ("/?AbCdEfGhIjKlMnOpQrSt", "/"),
+        ("/?qwertzuiopasdfghjklm", "/"),
+        ("/?token_9f8e7d6c5b4a3210", "/"),
+        ("/?debug&v2&json", "/?debug&v2&json"),
+        ("/?debug&AKIAIOSFODNN7EXAMPLE&v2&xkqj9vbn2wpl4z8m1r5t&json&token=secret", "/?debug&v2&json&token=[removed]"),
+        ("/?long_identifier_parameter=secret&dG9rZW4tc2VjcmV0LXZhbHVl", "/?long_identifier_parameter=[removed]"),
+        # Finding 2: short/medium tokens, mostly-digit IDs, and ordinary/camelCase flags
+        ("/?xkqjzvbnmwplr", "/"),
+        ("/?QWERTZUIOPASD", "/"),
+        ("/?a8f3k2m", "/"),
+        ("/?4111-1111-1111-1111", "/"),
+        ("/?123-45-6789", "/"),
+        (
+            "/?ipv6only&base64url&oauth2callback&withCredentials&showHiddenFiles&disablepagination",
+            "/?ipv6only&base64url&oauth2callback&withCredentials&showHiddenFiles&disablepagination",
+        ),
+        # Finding 3: rule boundary pairs (non-hex so each rule is independently exercised)
+        ("/?wxyz123", "/?wxyz123"),
+        ("/?wxyz1234", "/"),
+        ("/?there123", "/?there123"),
+        ("/?there12345", "/"),
+        ("/?THERE123", "/"),
+        ("/?tag_deadbee", "/?tag_deadbee"),
+        ("/?tag_deadbeef", "/"),
+        ("/?xkqjzvbn2", "/"),
+        ("/?qzxWvbKrtm", "/"),
+        ("/?zpailxnsrongjqm", "/"),
+        ("/?xkqjzvbnp", "/?xkqjzvbnp"),
+        ("/?xkqjzvbnpm", "/"),
+        ("/?GgHhJjKkGhg", "/?GgHhJjKkGhg"),
+        ("/?GgHhJjKkMmG", "/"),
+        ("/?abcd-efgh-ijkl-mnop", "/"),
+        # Flag-only camelCase (...Id/...Js), PascalCase, and ALL-CAPS rescues
+        (
+            "/?customerId&enableJsApi&Authorization&SAMLResponse&__EVENTVALIDATION&__VIEWSTATEGENERATOR&__EVENTARGUMENT",
+            "/?customerId&enableJsApi&Authorization&SAMLResponse&__EVENTVALIDATION&__VIEWSTATEGENERATOR&__EVENTARGUMENT",
+        ),
+        # Finding 4 (round 2): conservative key=value name check keeps ordinary names and drops 16+ char random keys
+        ("/?Authorization=Bearer&customerId=42", "/?Authorization=[removed]&customerId=[removed]"),
+        (
+            "/?customerId=1&merchantId=2&transactionId=3&workspaceId=4&categoryId=5&advertisingId=6&enableJsApi=1",
+            "/?customerId=[removed]&merchantId=[removed]&transactionId=[removed]&workspaceId=[removed]&categoryId=[removed]&advertisingId=[removed]&enableJsApi=[removed]",
+        ),
+        (
+            "/?Authorization=x&AWSAccessKeyId=x&X-Amz-Security-Token=x&SAMLRequest=x&SAMLResponse=x",
+            "/?Authorization=[removed]&AWSAccessKeyId=[removed]&X-Amz-Security-Token=[removed]&SAMLRequest=[removed]&SAMLResponse=[removed]",
+        ),
+        (
+            "/?__EVENTVALIDATION=x&__VIEWSTATEGENERATOR=x&__EVENTARGUMENT=x&es2015=1&b2b2c=1&x1y2=1",
+            "/?__EVENTVALIDATION=[removed]&__VIEWSTATEGENERATOR=[removed]&__EVENTARGUMENT=[removed]&es2015=[removed]&b2b2c=[removed]&x1y2=[removed]",
+        ),
+        ("/?xkqj9vbn2wpl4z8m1r5t=1", "/"),
+        ("/?qwertzuiopasdfghjklm=secret", "/"),
+        ("/?AKIAIOSFODNN7EXAMPLE=", "/"),
+        ("/?4111-1111-1111-1111=1", "/"),
+        (
+            "/?ipv6only=1&withCredentials=true&qwertzuiopasdfghjklm=secret&deadbeef=1",
+            "/?ipv6only=[removed]&withCredentials=[removed]",
+        ),
+        (
+            "/api/v1/pods?allowWatchBookmarks=true&watch=true",
+            "/api/v1/pods?allowWatchBookmarks=[removed]&watch=[removed]",
+        ),
+        (
+            "/?allowWatchBookmarks=1&ignoreDefaultVisibility=1",
+            "/?allowWatchBookmarks=[removed]&ignoreDefaultVisibility=[removed]",
+        ),
+        ("/?k9m2p7q4x8z3n6w1=1", "/"),
     ],
 )
 def test_request_target_keeps_flag_names_and_paths(target, expected):

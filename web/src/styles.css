@@ -1718,6 +1718,7 @@ button.table-row:hover { background: #f8fafc; }
 .endpoint-list code { border: 1px solid var(--soft-line); border-radius: 6px; padding: 7px 9px; background: #f6f8fb; color: #385778; font-size: 9px; }
 
 .retention-card { align-items: flex-start; }
+.retention-card > svg { flex: 0 0 auto; }
 .retention-card h2 { margin: 0 0 6px; font-size: 13px; }
 .retention-card p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .danger-zone > div { min-height: 66px; display: grid; grid-template-columns: 38px 1fr auto; align-items: center; gap: 10px; border-top: 1px solid var(--soft-line); }
@@ -2333,6 +2334,16 @@ button.table-row:hover { background: #f8fafc; }
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
+}
+
+/* A phone has no room beside the long environment-variable names: put the value under them. */
+@media (max-width: 560px) {
+  .retention-windows > div {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .retention-windows > div > span { white-space: normal; }
 }
 
 .map-loading-fallback {

@@ -41,7 +41,8 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
   const selectMapItem = (item) => {
     const primaryFlow = item.primaryFlow || item.members[0];
     if (primaryFlow) setSelectedIp(primaryFlow.ip);
-    if (aggregationLevel !== "city") {
+    // Privacy view never drills below continents, so selecting a marker leaves the view where it is.
+    if (!privateView && aggregationLevel !== "city") {
       setPosition({ coordinates: createCoordinates(item.coordinates[0], item.coordinates[1]), zoom: getNextMapZoom(aggregationLevel) });
     }
   };

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { DashboardScreen } from "../src/features/dashboard/DashboardScreen.jsx";
 import { resetPrivacyRegistry, sanitizeWorkbenchPayload } from "../src/privacy.js";
@@ -57,6 +57,29 @@ function markerPoints(map) {
 
 const apart = ([ax, ay], [bx, by]) => Math.hypot(ax - bx, ay - by) > 1;
 
+/** The map's current zoom factor, read from the zoomable group's transform. */
+function mapZoom(map) {
+  return Number(/scale\(([^)]+)\)/.exec(map.querySelector(".rsm-zoomable-group")?.getAttribute("transform") || "")?.[1]);
+}
+
+/** Wheel-zoom the map canvas, then let d3-zoom end the gesture (it waits 150 ms after the last wheel). */
+async function wheelZoom(map, deltaY) {
+  await act(async () => {
+    fireEvent.wheel(map.querySelector(".rsm-svg > g"), { deltaY, clientX: 400, clientY: 300 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+}
+
+async function pressEnterOn(map, label) {
+  const marker = [...map.querySelectorAll(".map-marker")].find((node) => node.getAttribute("aria-label").startsWith(`${label},`));
+  await act(async () => {
+    fireEvent.keyDown(marker, { key: "Enter" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+}
+
+const markerLabels = (map) => [...map.querySelectorAll(".map-marker .map-label")].map((node) => node.textContent).sort();
+
 it("plots privacy-view destinations on fixed continent points, not at 0,0 and not at their true positions", async () => {
   const masked = maskedDashboard();
   const zeroView = await renderMap(masked, { privacy: false });
@@ -114,7 +137,7 @@ it("hides the home anchor and its flow arcs in privacy view", async () => {
   expect(within(map).getByLabelText(/^World map showing/).getAttribute("aria-label")).not.toContain("Taipei");
 });
 
-it("leaves no true coordinate in the privacy-view map container or in any request", async () => {
+it("leaves no true coordinate in the privacy-view map container", async () => {
   const publicView = await renderMap({ home: HOME, map_flows: FLOWS }, { privacy: false });
   const trueTransforms = [...publicView.map.querySelectorAll("g[transform]")]
     .filter((node) => node.matches(".map-marker") || node.querySelector(":scope > .map-label.home"))
@@ -122,7 +145,7 @@ it("leaves no true coordinate in the privacy-view map container or in any reques
   expect(trueTransforms.length).toBeGreaterThan(1);
   publicView.unmount();
 
-  const { map, calls } = await renderMap({ home: HOME, map_flows: FLOWS }, { privacy: true });
+  const { map } = await renderMap({ home: HOME, map_flows: FLOWS }, { privacy: true });
   const html = map.innerHTML;
   for (const value of TRUE_COORDINATE_STRINGS) expect(html, value).not.toContain(value);
   for (const transform of trueTransforms) expect(html, transform).not.toContain(transform);
@@ -131,7 +154,26 @@ it("leaves no true coordinate in the privacy-view map container or in any reques
       for (const value of TRUE_COORDINATE_STRINGS) expect(element.getAttribute(attribute)).not.toContain(value);
     }
   }
-  for (const call of calls) for (const value of TRUE_COORDINATE_STRINGS) expect(call.url).not.toContain(value);
+});
+
+it("makes no network request from the privacy-view map, even while selecting and zooming", async () => {
+  const xhrOpen = vi.spyOn(XMLHttpRequest.prototype, "open");
+  const { map, fetchMock } = await renderMap({ home: HOME, map_flows: FLOWS }, { privacy: true });
+  for (const label of CONTINENTS) await pressEnterOn(map, label);
+  await wheelZoom(map, -800);
+  await pressEnterOn(map, "Europe");
+  await wheelZoom(map, 800);
+
+  // The map draws from bundled geometry: no fetch, no XHR, and nothing that loads a tile or image.
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(xhrOpen).not.toHaveBeenCalled();
+  expect(map.querySelectorAll("img, image, picture, source, iframe, object, embed, link, script, video, audio")).toHaveLength(0);
+  for (const element of map.querySelectorAll("*")) {
+    for (const attribute of ["src", "srcset", "href", "xlink:href", "poster"]) {
+      expect(element.getAttribute(attribute), `${element.tagName} ${attribute}`).toBeNull();
+    }
+  }
+  expect(map.innerHTML).not.toMatch(/url\(/i);
 });
 
 it("says in privacy view which destinations are not plotted and that the home anchor is hidden", async () => {
@@ -155,4 +197,27 @@ it("keeps the home anchor, arcs and zoom-detail copy outside privacy view", asyn
   expect(map).toHaveTextContent("Taipei → public destinations · zoom reveals continent, country, then city detail");
   expect(container.querySelector(".filter-count")).toHaveTextContent("9 mapped destinations · home anchor included");
   expect(within(map).queryByText("Not plotted · continent unknown")).toBeNull();
+});
+
+it("keeps the current zoom when a privacy-view marker is selected", async () => {
+  const { map } = await renderMap(maskedDashboard(), { privacy: true });
+  expect(mapZoom(map)).toBe(1);
+  await pressEnterOn(map, "Europe");
+  expect(mapZoom(map)).toBe(1);
+
+  await wheelZoom(map, -800);
+  const zoomed = mapZoom(map);
+  expect(zoomed).toBeGreaterThan(2.75);
+  await pressEnterOn(map, "Asia");
+  expect(mapZoom(map)).toBe(zoomed);
+  expect(markerLabels(map)).toEqual(CONTINENTS);
+  expect(map.querySelector(".map-marker.selected")?.getAttribute("aria-label")).toMatch(/^Asia,/);
+});
+
+it("still drills down from a continent marker outside privacy view", async () => {
+  const { map } = await renderMap({ home: HOME, map_flows: FLOWS }, { privacy: false });
+  expect(mapZoom(map)).toBe(1);
+  await pressEnterOn(map, "Europe");
+  expect(mapZoom(map)).toBe(1.9);
+  expect(markerLabels(map)).toContain("France");
 });

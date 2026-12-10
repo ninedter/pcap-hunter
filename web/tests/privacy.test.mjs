@@ -155,3 +155,97 @@ test("replacement labels stay stable across separate sanitizer calls until reset
   const afterReset = sanitizeWorkbenchPayload({ items: [{ value: "192.0.2.77" }] });
   assert.equal(afterReset.items[0].value, "[IP 01]");
 });
+
+const masked = (text) => sanitizeWorkbenchPayload({ text }).text;
+
+test("privacy sanitizer masks latitude/longitude pairs in free text", () => {
+  const cases = [
+    ["Beacon to 48.8566, 2.3522 every 60 s.", "Beacon to [COORDINATES] every 60 s."],
+    ["Home near 25.05,121.53 (rounded).", "Home near [COORDINATES] (rounded)."],
+    ["Endpoint at 48.8566 2.3522 in the report.", "Endpoint at [COORDINATES] in the report."],
+    ["lat/lon 48.8566/2.3522", "lat/lon [COORDINATES]"],
+    ["Sydney -33.8688, 151.2093", "Sydney [COORDINATES]"],
+    ["São Paulo (-23.5505, -46.6333)", "São Paulo ([COORDINATES])"],
+    ["GeoJSON order [2.3522, 48.8566]", "GeoJSON order [[COORDINATES]]"],
+    ["Signed +48.85, +2.35", "Signed [COORDINATES]"],
+    ["48.8566° N, 2.3522° E", "[COORDINATES]"],
+    ["48.8566°N 2.3522°E", "[COORDINATES]"],
+    ["33.87S 151.21E", "[COORDINATES]"],
+    ["N48.8566 E2.3522", "[COORDINATES]"],
+    ["Antimeridian 90.00, 180.00 and -90.00, -180.00", "Antimeridian [COORDINATES] and [COORDINATES]"],
+    ["Route 40.4168,-3.7038,48.8566,2.3522 end", "Route [COORDINATES],[COORDINATES] end"],
+    ["coords:48.85,2.35", "coords:[COORDINATES]"],
+  ];
+  for (const [input, expected] of cases) assert.equal(masked(input), expected, input);
+});
+
+test("privacy sanitizer masks labelled latitude and longitude values in free text", () => {
+  assert.equal(
+    masked('Saved home {"lat": 25.0478, "lon": 121.5319} for the map.'),
+    'Saved home {"lat": [COORDINATES], "lon": [COORDINATES]} for the map.',
+  );
+  assert.equal(
+    masked("Located at latitude 25.05 and longitude 121.53; lng=-3.70."),
+    "Located at latitude [COORDINATES] and longitude [COORDINATES]; lng=[COORDINATES].",
+  );
+});
+
+test("coordinate masking leaves version numbers, byte counts, percentages, timestamps, IPs and ports alone", () => {
+  const untouched = [
+    // Version numbers.
+    "Zeek 6.0.10, Suricata 7.0.11",
+    "OpenSSL 3.0.13 / 1.1.1w",
+    "TLS 1.2, 1.3 negotiated",
+    "Agent v1.25, v2.10",
+    "Supported versions 3.11, 3.12",
+    "User-Agent Chrome/120.0.6099.109 Safari/537.36",
+    // Byte counts.
+    "12.50 MB, 3.25 MB transferred",
+    "12.50MB 3.25MB",
+    "1,234.56 KB / 2,345.67 KB",
+    "sent 1,234.56, 2,345.67 bytes",
+    "1,048,576 bytes, 2,097,152 bytes",
+    // Percentages.
+    "CPU 12.50%, 30.25%",
+    "share 45.67 % / 12.34 %",
+    // Timestamps and durations.
+    "2026-12-10T02:00:00.123Z, 2026-12-10T02:00:01.456Z",
+    "first 02:00:00.12, last 02:00:01.34",
+    "epoch 1733812345.123456 1733812346.654321",
+    "window 10.12.2026 11.12.2026",
+    "durations 12.34s, 56.78s",
+    "durations 12.34 s, 56.78 s",
+    "elapsed 45.67 89.01 ms",
+    "rates 1.25, 2.50 Mbps; sizes 1.25/2.50 KB; 12.50, 30.25 %",
+  ];
+  for (const text of untouched) assert.equal(masked(text), text, text);
+
+  // IP addresses and port lists: tokenised as IPs or left alone, never read as coordinates.
+  for (const text of [
+    "Peers 192.168.1.10, 10.0.0.1 and 203.0.113.7/198.51.100.9",
+    "Subnets 10.0.0.1/24, 192.0.2.1/32",
+    "ports 443, 8443, 53/udp, 80/tcp 443/tcp",
+    "Ports 12345, 23456",
+  ]) {
+    const result = masked(text);
+    assert.equal(result.includes("[COORDINATES]"), false, `${text} → ${result}`);
+  }
+  assert.equal(masked("ports 443, 8443, 53/udp, 80/tcp 443/tcp"), "ports 443, 8443, 53/udp, 80/tcp 443/tcp");
+});
+
+test("coordinate masking reaches nested report narratives and claims but not structured numbers", () => {
+  const result = sanitizeWorkbenchPayload({
+    dashboard: {
+      report: "## Summary\nTraffic to Paris (48.8566, 2.3522) from the home at 25.05, 121.53.",
+      llm_report: { summary: "Paris 48.8566, 2.3522", claims: [{ statement: "Beacon to 48.8566/2.3522", evidence: [] }] },
+      packets: 128,
+      capture_summary: { duration_seconds: 12.34 },
+    },
+  });
+  const serialized = JSON.stringify(result);
+  for (const leaked of ["48.8566", "2.3522", "25.05", "121.53"]) assert.equal(serialized.includes(leaked), false, leaked);
+  assert.equal(result.dashboard.report, "## Summary\nTraffic to Paris ([COORDINATES]) from the home at [COORDINATES].");
+  assert.equal(result.dashboard.llm_report.claims[0].statement, "Beacon to [COORDINATES]");
+  assert.equal(result.dashboard.packets, 128);
+  assert.equal(result.dashboard.capture_summary.duration_seconds, 12.34);
+});

@@ -1,5 +1,6 @@
 import { expect, test as playwrightTest } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -262,6 +263,80 @@ test.describe("workbench smokes", () => {
     await menu.getByRole("link", { name: "MITRE ATT&CK", exact: true }).click();
     await expect(page).toHaveURL(/\/investigate\/mitre-attack\?privacy=1$/);
     await expectSubPage(page, "Investigate", "MITRE ATT&CK");
+  });
+
+  test("privacy view's map requests only app assets and the API, and its export holds no coordinates", async ({ page }) => {
+    const requests = [];
+    const sockets = [];
+    page.on("request", (request) => requests.push(request));
+    page.on("websocket", (socket) => sockets.push(socket.url()));
+    // The server's own bootstrap, with a geolocated capture's map, home and report text laid over it.
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: withGeolocatedCapture(await response.json()) });
+    });
+
+    await page.goto("/dashboard?privacy=1");
+    const map = page.locator("#world-flow-map");
+    const markers = map.locator(".map-marker");
+    await expect(markers).toHaveCount(3);
+    expect((await map.locator(".map-marker .map-label").allTextContents()).sort()).toEqual(["Asia", "Europe", "Oceania"]);
+
+    // Select every marker by pointer and by keyboard, then zoom in and select again.
+    const canvas = map.locator(".world-map-canvas");
+    await canvas.evaluate((element) => element.scrollIntoView({ block: "center" }));
+    for (const marker of await markers.all()) {
+      await marker.locator("circle").click();
+      await marker.focus();
+      await page.keyboard.press("Enter");
+      await expect(marker).toHaveClass(/\bselected\b/);
+      // Selecting a marker in privacy view neither zooms nor drills down.
+      expect(await mapZoom(map)).toBe(1);
+    }
+    const box = await canvas.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -700);
+    await expect.poll(() => mapZoom(map)).toBeGreaterThan(2);
+    const zoomed = await mapZoom(map);
+    await map.locator(".map-marker", { hasText: "Europe" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(map.locator(".map-marker.selected")).toHaveAttribute("aria-label", /^Europe,/);
+    // Privacy view keeps the analyst's zoom and stays grouped by continent.
+    await page.waitForTimeout(300);
+    expect(await mapZoom(map)).toBe(zoomed);
+    expect((await map.locator(".map-marker .map-label").allTextContents()).sort()).toEqual(["Asia", "Europe", "Oceania"]);
+    await page.mouse.wheel(0, 700);
+    await map.getByRole("button", { name: "Reset map" }).click();
+
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export dashboard" }).click();
+    const exported = await (await download).path();
+    const text = fs.readFileSync(exported, "utf8");
+    for (const value of GEO_TRUE_VALUES) expect(text.includes(value), `Dashboard JSON contains ${value}`).toBe(false);
+    expect(JSON.parse(text).dashboard.report).toContain("Paris ([COORDINATES])");
+
+    // Every request is an app asset or an expected API call, with no coordinate in its URL or body.
+    const origin = new URL(page.url()).origin;
+    const problems = [];
+    for (const request of requests) {
+      const url = new URL(request.url());
+      const label = `${request.method()} ${request.resourceType()} ${request.url()}`;
+      const body = request.postDataBuffer()?.toString("utf8") || "";
+      let href = url.href;
+      try { href = decodeURIComponent(href); } catch { /* keep the encoded form */ }
+      const sent = `${href}\n${body}`;
+      if (url.protocol === "blob:" && url.pathname.startsWith(origin)) continue; // The export's own download.
+      if (url.origin !== origin) problems.push(`other origin: ${label}`);
+      else if (!expectedPrivacyRequest(request, url)) problems.push(`unexpected: ${label}`);
+      if (COORDINATE_LIKE.test(sent)) problems.push(`coordinate-like value: ${label}`);
+      if (TILE_LIKE.test(url.pathname + url.search)) problems.push(`tile-like request: ${label}`);
+      for (const value of GEO_TRUE_VALUES) {
+        if (Object.values(request.headers()).some((header) => header.includes(value))) problems.push(`${value} in headers: ${label}`);
+      }
+    }
+    expect(requests.some((request) => new URL(request.url()).pathname === "/api/ui/bootstrap")).toBe(true);
+    expect(sockets).toEqual([]);
+    expect(problems, problems.join("\n")).toEqual([]);
   });
 
   test("back and forward move between sub-pages", async ({ page }) => {
@@ -527,6 +602,60 @@ test.describe("workbench smokes", () => {
     expect(failures, failures.join("\n\n")).toEqual([]);
   });
 });
+
+// A geolocated capture for the privacy-view map check: true positions in the structured fields and
+// in the report's free text, in the shapes the server sends (GeoJSON [lon, lat] per destination).
+const GEO_HOME = { lat: 25.0478, lon: 121.5319, city: "Taipei", country: "Taiwan", continent: "Asia" };
+const GEO_DESTINATIONS = [
+  ["203.0.113.10", "Paris", "France", "Europe", [2.3522, 48.8566], 40],
+  ["203.0.113.11", "Madrid", "Spain", "Europe", [-3.7038, 40.4168], 30],
+  ["198.51.100.20", "Tokyo", "Japan", "Asia", [139.6917, 35.6895], 20],
+  ["198.51.100.40", "Sydney", "Australia", "Oceania", [151.2093, -33.8688], 16],
+  ["192.0.2.80", "Unknown", "Unknown", "Unknown", [12.4964, 41.9028], 5],
+];
+/** Every printed form of a true coordinate in the fixture: as sent, and rounded to two places. */
+const GEO_TRUE_VALUES = [GEO_HOME.lat, GEO_HOME.lon, ...GEO_DESTINATIONS.flatMap((row) => row[4])]
+  .flatMap((value) => [String(value), value.toFixed(2)]);
+// The map pages send no decimal numbers at all, so any one with two or more places is suspect.
+const COORDINATE_LIKE = /[-+]?\d{1,3}\.\d{2,}/;
+const TILE_LIKE = /\/\d+\/\d+\/\d+(?:@\dx)?(?:\.\w+)?(?:$|\?)|[?&](?:z|x|y|zoom|bbox|lat|lon|lng|center|ll)=|(?:^|[/.])tiles?(?:[/.]|$)/i;
+
+function withGeolocatedCapture(bootstrap) {
+  const [paris, , tokyo] = GEO_DESTINATIONS.map((row) => row[4]);
+  return {
+    ...bootstrap,
+    analysis_complete: true,
+    jobs: [],
+    config: { ...bootstrap.config, cfg_home_lat: GEO_HOME.lat, cfg_home_lon: GEO_HOME.lon, cfg_home_city: GEO_HOME.city, cfg_home_country: GEO_HOME.country, cfg_home_continent: GEO_HOME.continent },
+    dashboard: {
+      ...bootstrap.dashboard,
+      home: GEO_HOME,
+      map_flows: GEO_DESTINATIONS.map(([ip, city, country, continent, coordinates, packets]) => ({
+        ip, city, country, continent, coordinates, packets, bytes: "1.0 KB", byte_count: 1024, protocols: ["TCP", "TLS"],
+        traffic_slices: [{ protocol: "TCP", packets, bytes: 1024, time: "02:00:00", ts: "2026-12-10T02:00:00Z" }],
+        status: "Review", assessed: true, assessment: "Review", color: "#ffbd59",
+      })),
+      map_flows_total: GEO_DESTINATIONS.length,
+      report: `## Summary\nThe host beaconed to Paris (${paris[1]}, ${paris[0]}) and Tokyo ${tokyo[1]}°N ${tokyo[0]}°E from ${GEO_HOME.lat.toFixed(2)}, ${GEO_HOME.lon.toFixed(2)}.`,
+    },
+  };
+}
+
+/** App documents, bundled assets (the logo is the only image) and the API calls a Dashboard makes. */
+function expectedPrivacyRequest(request, url) {
+  const type = request.resourceType();
+  if (type === "document") return request.method() === "GET" && url.pathname === "/dashboard";
+  if (type === "script" || type === "stylesheet") return request.method() === "GET" && /^\/assets\/[\w.-]+\.(?:js|css)$/.test(url.pathname);
+  if (type === "image") return request.method() === "GET" && url.pathname === "/assets/pcap-hunter-logo.svg";
+  if (type === "fetch" || type === "xhr") return request.method() === "GET" && ["/api/ui/bootstrap", "/api/ui/jobs"].includes(url.pathname);
+  return false;
+}
+
+/** The world map's zoom factor, from its zoomable group's transform. */
+async function mapZoom(map) {
+  const transform = await map.locator(".rsm-zoomable-group").getAttribute("transform");
+  return Number(/scale\(([^)]+)\)/.exec(transform || "")?.[1]);
+}
 
 function primaryNav(page) {
   return page.getByRole("navigation", { name: "Primary navigation" });

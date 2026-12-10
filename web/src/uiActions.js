@@ -24,21 +24,21 @@ export function isPrivateAddress(value = "") {
     || (first === 100 && second >= 64 && second <= 127);
 }
 
-export function getDashboardChartExport(view, data = {}) {
-  const definitions = {
-    paths: ["sankey-flow", data.sankey || { nodes: [], links: [] }],
-    network: ["network-graph", data.network || []],
-    profile: ["traffic-profile", {
-      packet_sizes: data.packet_sizes || [],
-      inter_arrivals: data.inter_arrivals || [],
-      heatmap: data.heatmap || [],
-    }],
-    timeline: ["attack-timeline", data.attack_timeline || []],
-  };
-  const [name, visualization] = definitions[view] || definitions.paths;
+/** Chart data exported by each visualization page, keyed by its sub-page slug. */
+const VISUALIZATION_EXPORTS = {
+  "sankey-flow": (data) => data.sankey || { nodes: [], links: [] },
+  "network-graph": (data) => data.network || [],
+  "packet-sizes": (data) => data.packet_sizes || [],
+  "inter-arrival-times": (data) => data.inter_arrivals || [],
+  "traffic-heatmap": (data) => data.heatmap || [],
+  "attack-timeline": (data) => data.attack_timeline || [],
+};
+
+export function getVisualizationExport(subPage, data = {}) {
+  if (!Object.hasOwn(VISUALIZATION_EXPORTS, subPage)) throw new Error(`No chart export for ${subPage}`);
   return {
-    filename: `pcap-hunter-${name}.json`,
-    content: JSON.stringify({ visualization: name, data: visualization }, null, 2),
+    filename: `pcap-hunter-${subPage}.json`,
+    content: JSON.stringify({ visualization: subPage, data: VISUALIZATION_EXPORTS[subPage](data || {}) }, null, 2),
   };
 }
 

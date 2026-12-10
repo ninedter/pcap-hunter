@@ -14,7 +14,6 @@ import { PageHeading } from "../../components/PageHeading.jsx";
 import { ChunkErrorBoundary } from "../../components/ChunkErrorBoundary.jsx";
 import { CaptureMetricCards } from "../../components/CaptureMetrics.jsx";
 import { describeCaptureWindow } from "../../dashboardGlance.js";
-import { FamiliarVisualizations } from "./FamiliarVisualizations.jsx";
 import { TrafficGlance } from "./TrafficGlance.jsx";
 
 const loadWorldFlowMap = () => import("./WorldFlowMap.jsx");
@@ -218,8 +217,6 @@ export function DashboardScreen({ workbench, onNavigate }) {
           </div>
         </div>}
       </section>
-      <FamiliarVisualizations data={dashboard} focusTarget={focusTarget} privateView={privateView}
-        activeCase={workbench.cases?.find(item => item.id === workbench.active_case_id)} />
     </div>
   );
 }

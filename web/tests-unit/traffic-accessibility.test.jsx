@@ -4,10 +4,10 @@ import { expect, it, vi } from "vitest";
 import { TrafficReplay } from "../src/TrafficReplay.jsx";
 import { ScrollableDataTable } from "../src/components/ScrollableDataTable.jsx";
 import { CaseDetail } from "../src/features/cases/CaseDetail.jsx";
-import { FamiliarVisualizations } from "../src/features/dashboard/FamiliarVisualizations.jsx";
 import { MitreWorkspace } from "../src/features/investigate/MitreWorkspace.jsx";
 import { ThreatIntelWorkspace } from "../src/features/investigate/ThreatIntelWorkspace.jsx";
 import { TrafficWorkspace } from "../src/features/investigate/TrafficWorkspace.jsx";
+import { TrafficHeatmap } from "../src/features/visualizations/TrafficHeatmap.jsx";
 import { completedAnalysis } from "./fixtures/bootstrap.js";
 
 const firstEvent = {
@@ -31,7 +31,7 @@ const evidence = {
 
 it("exposes the profiling heatmap as a single named image with a caption describing its scale", () => {
   const { dashboard } = completedAnalysis({ dashboard: { heatmap: Array.from({ length: 48 }, (_, i) => i % 6) } });
-  render(<FamiliarVisualizations data={dashboard} focusTarget="traffic-heatmap" />);
+  render(<TrafficHeatmap data={dashboard} />);
   const heatmap = screen.getByRole("img", { name: "Traffic timeline heatmap · sampled packet activity" });
   expect(heatmap).toHaveAccessibleDescription("Brighter cells indicate more sampled packets in that interval.");
   expect(heatmap.children).toHaveLength(48);

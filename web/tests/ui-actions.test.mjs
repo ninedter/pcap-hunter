@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   buildAttackNavigatorLayer,
   buildIocCsv,
-  getDashboardChartExport,
+  getVisualizationExport,
   isPrivateAddress,
 } from "../src/uiActions.js";
 
@@ -28,10 +28,33 @@ test("private-address filtering covers local IPv4 ranges", () => {
   assert.equal(isPrivateAddress("not-an-ip"), false);
 });
 
-test("dashboard chart export follows the selected visualization", () => {
-  const result = getDashboardChartExport("profile", { packet_sizes: [{ bucket: "64", count: 2 }], inter_arrivals: [], heatmap: [1] });
-  assert.equal(result.filename, "pcap-hunter-traffic-profile.json");
-  assert.deepEqual(JSON.parse(result.content).data.heatmap, [1]);
+test("visualization export is named after its sub-page and carries only that chart's data", () => {
+  const data = {
+    sankey: { nodes: [{ name: "10.0.0.8" }], links: [] },
+    network: [{ name: "10.0.0.8", size: 2 }],
+    packet_sizes: [{ bucket: "64", count: 2 }],
+    inter_arrivals: [{ bucket: "0.0", count: 1 }],
+    heatmap: [1, 5],
+    attack_timeline: [{ time: 1, severity: 3 }],
+  };
+  for (const [subPage, chart] of [
+    ["sankey-flow", data.sankey],
+    ["network-graph", data.network],
+    ["packet-sizes", data.packet_sizes],
+    ["inter-arrival-times", data.inter_arrivals],
+    ["traffic-heatmap", data.heatmap],
+    ["attack-timeline", data.attack_timeline],
+  ]) {
+    const result = getVisualizationExport(subPage, data);
+    assert.equal(result.filename, `pcap-hunter-${subPage}.json`);
+    assert.deepEqual(JSON.parse(result.content), { visualization: subPage, data: chart });
+  }
+});
+
+test("visualization export defaults missing chart data and refuses pages without a chart export", () => {
+  assert.deepEqual(JSON.parse(getVisualizationExport("sankey-flow", {}).content).data, { nodes: [], links: [] });
+  assert.deepEqual(JSON.parse(getVisualizationExport("traffic-heatmap", {}).content).data, []);
+  assert.throws(() => getVisualizationExport("process-connections", {}), /process-connections/);
 });
 
 test("ATT&CK Navigator export carries confidence, evidence, and limitations", () => {

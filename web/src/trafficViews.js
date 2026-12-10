@@ -17,19 +17,3 @@ export const trafficViewTools = [
 export function getTrafficViewTool(target) {
   return trafficViewTools.find((tool) => tool.target === target) || null;
 }
-
-// Temporary: removed with FamiliarVisualizations in a later task.
-const LEGACY_DASHBOARD_VIEWS = {
-  "sankey-flow": "paths",
-  "process-connections": "processes",
-  "network-graph": "network",
-  "attack-timeline": "timeline",
-  "packet-size-histogram": "profile",
-  "inter-arrival-histogram": "profile",
-  "traffic-heatmap": "profile",
-};
-
-/** @param {string} target */
-export function getDashboardViewForTarget(target) {
-  return Object.hasOwn(LEGACY_DASHBOARD_VIEWS, target) ? LEGACY_DASHBOARD_VIEWS[target] : "paths";
-}

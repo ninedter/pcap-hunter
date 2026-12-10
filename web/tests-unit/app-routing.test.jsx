@@ -69,7 +69,11 @@ describe("app shell routing", () => {
 
     expect(window.location.pathname).toBe("/analyze/upload");
     expect(window.history.length).toBe(entries);
-    expect(await screen.findByRole("heading", { level: 1, name: "Analyze" })).toBeVisible();
+    // Analyze is the eager screen, so this is its real heading: the sub-page name, with the
+    // section as a plain label above it.
+    const heading = await screen.findByRole("heading", { level: 1, name: "Upload & configure" });
+    expect(heading).toBeVisible();
+    expect(heading.previousElementSibling).toHaveTextContent("Analyze");
     await screen.findByText("Ready to analyze");
   });
 

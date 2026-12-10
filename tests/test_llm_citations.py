@@ -131,6 +131,67 @@ def test_invalid_json_retries_once_then_uses_deterministic_summary(tmp_path, mon
     assert report.claims == []
 
 
+_ENGLISH_REPORT_TEXT = {
+    "heading": "Model-generated claims linked to saved evidence.",
+    "citation": " (Evidence IDs: {ids})",
+    "insufficient": "Insufficient evidence to support model claims. Review the saved deterministic findings.",
+    "fallback": (
+        "The saved analysis contains 12 packets and 0 flows. Review deterministic findings. AI claims are unavailable."
+    ),
+    "no_saved_evidence": "Insufficient saved evidence for AI claims. Review the deterministic findings.",
+    "no_context_space": "Insufficient context space for saved evidence. Review the deterministic findings.",
+}
+_ZH_TW_REPORT_TEXT = {
+    "heading": "以下論點由模型產生，皆連結至已儲存的證據。",
+    "citation": "（證據 ID：{ids}）",
+    "insufficient": "證據不足以支持模型的論點。請檢視已儲存的確定性偵測結果。",
+    "fallback": "已儲存的分析包含：12 個封包、0 筆流量紀錄。請檢視確定性偵測結果。目前無法提供 AI 論點。",
+    "no_saved_evidence": "已儲存的證據不足，無法產生 AI 論點。請檢視確定性偵測結果。",
+    "no_context_space": "上下文空間不足，無法放入已儲存的證據。請檢視確定性偵測結果。",
+}
+
+
+@pytest.mark.parametrize(
+    ("language", "text"),
+    [
+        ("US English", _ENGLISH_REPORT_TEXT),
+        ("Japanese", _ENGLISH_REPORT_TEXT),
+        ("Traditional Chinese (zh-tw)", _ZH_TW_REPORT_TEXT),
+        ("Tradition Chinese (zh-tw)", _ZH_TW_REPORT_TEXT),
+    ],
+)
+def test_text_the_application_writes_into_a_cited_report_uses_the_report_language(
+    tmp_path, monkeypatch, language, text
+):
+    _, analysis, records, snapshot_id = _saved_evidence(tmp_path)
+    record_id = records[0]["id"]
+    statement = "IP 位址 198.51.100.7 在擷取檔中出現週期性連線。"
+    claim = {"statement": statement, "severity": "high", "confidence": "medium", "evidence_ids": [record_id]}
+
+    def run(raw, rows=records):
+        monkeypatch.setattr(providers, "_request_cited_json", lambda **_: raw)
+        return providers.synthesize_cited_report(
+            "lmstudio",
+            base_url="http://localhost:1234",
+            api_key="local",
+            model="test",
+            context={"packet_count": 12, "features": analysis.features},
+            evidence_records=rows,
+            snapshot_id=snapshot_id,
+            language=language,
+        )
+
+    resolved = run(json.dumps({"summary": "摘要", "claims": [{**claim, "techniques": []}]}))
+    assert resolved.summary == f"{text['heading']}\n\n- {statement}{text['citation'].format(ids=record_id)}"
+    assert (resolved.claims[0].severity, resolved.claims[0].evidence_ids) == ("high", [record_id])
+    unsupported = {**claim, "evidence_ids": ["fabricated-id"], "techniques": []}
+    assert run(json.dumps({"summary": "摘要", "claims": [unsupported]})).summary == text["insufficient"]
+    assert run("not JSON").summary == text["fallback"]
+    assert run("unused", rows=[]).summary == text["no_saved_evidence"]
+    monkeypatch.setattr(providers, "estimate_messages", lambda *_: 10**9)
+    assert run("unused").summary == text["no_context_space"]
+
+
 def test_severity_ranking_precedes_evidence_limit(tmp_path):
     repo = CaseRepository(db_path=str(tmp_path / "ranked.db"))
     analysis = Analysis(

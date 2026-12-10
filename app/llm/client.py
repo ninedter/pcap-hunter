@@ -1528,10 +1528,15 @@ def generate_report(
         # Translate title and instructions if available
         lang_data = t_map.get(title, {})
         display_title = lang_data.get("title", title)
-        display_instruction = lang_data.get("instruction", instruction)
+        if "guidance" in lang_data:
+            # Translated guidance adds to the English instruction, which keeps this
+            # section's evidence and analysis conditions.
+            display_instruction = f"{instruction}\n{lang_data['guidance']}"
+        else:
+            display_instruction = lang_data.get("instruction", instruction)
 
-        # Static translations replace the English instruction wholesale — and
-        # with it the embedded Risk Matrix table spec. Re-append it so every
+        # An "instruction" translation replaces the English instruction wholesale —
+        # and with it the embedded Risk Matrix table spec. Re-append it so every
         # language renders the matrix as a real table, not prose bullets.
         if title == "Risk Assessment" and "| Category |" not in display_instruction:
             display_instruction += (
@@ -1667,53 +1672,65 @@ def _strip_duplicate_heading(content: str, title_aliases: set[str]) -> str:
 
 
 def _get_translations() -> dict:
-    """Return section title/instruction translations for supported languages."""
+    """Return section titles and instructions for the non-English report languages.
+
+    A ``guidance`` entry is added after the English section instruction, which carries the
+    section's evidence and analysis conditions. An ``instruction`` entry replaces the English
+    instruction, and with it that evidence; only the older tables still use it.
+    """
     return {
         LANGUAGE_ZH_TW: {
             "Executive Summary": {
                 "title": "執行摘要",
-                "instruction": "撰寫「執行摘要」章節（3-5段落）。\n"
+                "guidance": "撰寫「執行摘要」章節（3-5段落）。\n"
                 "結構：\n"
-                "1. **流量概況**：根據協定分佈、主要通訊者及流量模式，描述網路類型。\n"
+                "1. **流量概況**：根據協定分佈、主要通訊者及流量模式摘要流量概況；除非證據明確顯示，不要推斷網路環境類型。\n"
                 "2. **整體風險**：明確陳述風險等級，並以證據為基礎說明原因。\n"
                 "3. **關鍵威脅**：摘要前 1-3 項發現（如有），引用具體 IP、分數及偵測數量。\n"
                 "4. **信心程度**：說明整體評估信心（高/中/低）及資料缺口。\n",
             },
             "Key Findings": {
                 "title": "主要發現",
-                "instruction": "撰寫「主要發現」章節。以編號清單呈現最重要的觀察結果。"
-                "每項發現須包含具體數值、信心等級（高/中/低），及適用的 MITRE ATT&CK 技術。\n",
+                "guidance": "撰寫「主要發現」章節。以編號清單呈現最重要的觀察結果。"
+                "每項發現須包含具體數值、信心等級（高/中/低），及 attack_mapping 中列出的 MITRE ATT&CK 技術（如有）。\n",
             },
             "Indicators & Evidence": {
                 "title": "指標與證據",
-                "instruction": "撰寫「指標與證據」章節。分類列出：IP 位址、網域、檔案雜湊、JA3 指紋、網路指標。"
+                "guidance": "撰寫「指標與證據」章節。分類列出：IP 位址、網域、檔案雜湊、JA3 指紋、網路指標。"
                 "使用 `程式碼格式` 標示 IOC 值。\n",
             },
             "OSINT Corroboration": {
                 "title": "OSINT 情報驗證",
-                "instruction": "撰寫「OSINT 情報驗證」章節。引用 VirusTotal 偵測率、GreyNoise 分類、"
+                "guidance": "撰寫「OSINT 情報驗證」章節。引用實際提供的 VirusTotal 偵測率、GreyNoise 分類、"
                 "AbuseIPDB 分數、Shodan 開放連接埠等資料。\n",
             },
             "Beaconing / C2 Analysis": {
                 "title": "信標 / C2 分析",
-                "instruction": "撰寫「信標 / C2 分析」章節。針對每個信標候選項說明來源→目的地流量、"
-                "信標分數、規律性，並交叉比對 OSINT 資料判斷真陽性或誤報。\n",
+                "guidance": "撰寫「信標 / C2 分析」章節。針對每個信標候選項說明來源→目的地流量、"
+                "信標分數、規律性，並交叉比對 OSINT 資料，判斷為真陽性、誤報，或證據不足，無法判定。\n",
             },
             "DNS & TLS Analysis": {
                 "title": "DNS 與 TLS 分析",
-                "instruction": "撰寫「DNS 與 TLS 分析」章節。討論 DGA 偵測、DNS 通道、快速變動網域、"
+                "guidance": "撰寫「DNS 與 TLS 分析」章節。討論 DGA 偵測、DNS 通道、快速變動網域、"
                 "自簽憑證及過期憑證的發現。\n",
             },
             "Risk Assessment": {
                 "title": "風險評估",
-                "instruction": "撰寫「風險評估」章節。明確說明整體風險等級（嚴重/高/中/低/清潔），"
-                "並根據證據提供風險矩陣與信心評估。\n",
+                "guidance": "撰寫「風險評估」章節。明確說明整體風險等級（嚴重/高/中/低/未發現可疑跡象），"
+                "並根據證據提供風險矩陣與信心評估。風險矩陣沿用指定的表格欄位結構，只翻譯儲存格內容。\n",
             },
             "Recommended Actions": {
                 "title": "建議處置行動",
-                "instruction": "撰寫「建議處置行動」章節。提供 5-7 個按優先順序排列的具體步驟，"
+                "guidance": "撰寫「建議處置行動」章節。提供 5-7 個按優先順序排列的具體步驟，"
                 "涵蓋圍堵、調查、強化及監控等類別。\n",
             },
+            "IOC Summary": {
+                "title": "IOC 摘要",
+                "guidance": "撰寫「IOC 摘要」章節。沿用指定的表格欄位結構，逐字引用指標值，表格前後不加其他文字。\n",
+            },
+            # Single-shot report sections; the chunked report does not have them.
+            "Threat Correlation": {"title": "威脅關聯分析"},
+            "Beaconing & Network": {"title": "信標與網路分析"},
         },
         LANGUAGE_ZH_CN: {
             "Executive Summary": {

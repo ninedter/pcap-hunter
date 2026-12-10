@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { getSection } from "../src/routes.js";
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { renderSettings } from "./settings-render.jsx";
+import { renderSettings } from "./render.jsx";
 
 const SETTINGS_PAGES = getSection("settings").subPages;
 const NEW_ENDPOINT = "http://lm.example:1234/v1";

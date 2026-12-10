@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { renderSettings } from "./settings-render.jsx";
+import { renderSettings } from "./render.jsx";
 
 
 const NEW_ENDPOINT = "http://lm.example:1234/v1";

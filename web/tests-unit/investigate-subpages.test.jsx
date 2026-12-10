@@ -26,9 +26,8 @@ function serveEvidence(call) {
 }
 
 /** Investigate with the real workbench hook; `show(subPage)` switches sub-pages without a remount. */
-async function renderInvestigate(subPage, props = {}) {
-  const view = await renderScreen(InvestigateScreen, { subPage, onOpenTrafficView: vi.fn(), ...props }, completedAnalysis(), serveEvidence);
-  return { ...view, show: (next) => view.rerender({ subPage: next }) };
+function renderInvestigate(subPage, props = {}) {
+  return renderScreen(InvestigateScreen, { subPage, onOpenTrafficView: vi.fn(), ...props }, completedAnalysis(), serveEvidence);
 }
 
 describe("investigate sub-pages", () => {

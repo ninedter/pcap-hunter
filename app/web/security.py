@@ -6,7 +6,7 @@ import logging
 import re
 import secrets
 from functools import partial
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from fastapi.exceptions import ResponseValidationError
 from pydantic import ValidationError
@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _SESSION_COOKIE = "pcap_hunter_ui_session"
+_TOKEN_PARAMETER = "token"
 
 # Content-Security-Policy for the built React workbench and its UI API.
 #
@@ -93,6 +94,71 @@ def _harden(response: Response, *, api: bool, report_document: bool = False) -> 
     return response
 
 
+def _names_token(part: bytes) -> bool:
+    """Whether one raw ``name=value`` query piece carries a token, however spelled.
+
+    The name is decoded the way Starlette's ``QueryParams`` decodes it, so an
+    encoded ``tok%65n`` counts, and it is compared without regard to case, so
+    ``Token``, ``TOKEN`` and ``%54oken`` count too. Only the exact lowercase
+    name signs in; any capitalisation is still treated as a credential and kept
+    out of logs and redirects.
+    """
+    return unquote_plus(part.partition(b"=")[0].decode("latin-1")).casefold() == _TOKEN_PARAMETER
+
+
+def _has_token_parameter(query_string: bytes) -> bool:
+    return any(_names_token(part) for part in query_string.split(b"&"))
+
+
+def _without_token_parameter(query_string: bytes) -> bytes:
+    """Return the query as sent, minus every token parameter in any spelling.
+
+    Every other parameter keeps its bytes and its place, including repeats and
+    percent-encoded values.
+    """
+    return b"&".join(part for part in query_string.split(b"&") if not _names_token(part))
+
+
+def query_without_token(request: Request) -> bytes:
+    """Return the request's query string as sent, without the launch token.
+
+    In token mode a handler's request already carries that query: every token
+    parameter, in any capitalisation, is gone and the rest is as sent. A
+    handler that passes the query on, such as a redirect, reads it here.
+    """
+    return request.scope.get("query_string", b"")
+
+
+# Where the middleware leaves the token-free query of a token-bearing request
+# for ``_HandlerQuery``. Uvicorn's access logger does not read this key.
+_HANDLER_QUERY = "pcap_hunter.handler_query"
+
+
+class _HandlerQuery:
+    """Give handlers the token-free query without putting it in the access log.
+
+    Uvicorn's access logger reads ``query_string`` from the scope dict the
+    server created, when the response starts. FastAPI binds endpoint arguments
+    from ``query_string`` in the scope it is called with. For a token-bearing
+    request the middleware empties the server's scope, so nothing in the query
+    is logged, and this wrapper calls the application with a copy of the scope
+    that carries every non-token parameter as sent. Any other request passes
+    through with the server's own scope, untouched.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and _HANDLER_QUERY in scope:
+            # Created here so the copy and the server's scope share one
+            # request.state, as they would without the copy.
+            scope.setdefault("state", {})
+            scope = {**scope, "query_string": scope[_HANDLER_QUERY]}
+            del scope[_HANDLER_QUERY]
+        await self.app(scope, receive, send)
+
+
 def _origin(value: str) -> tuple[str, str, int] | None:
     try:
         parsed = urlsplit(value)
@@ -119,7 +185,7 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
     """
 
     def __init__(self, app, *, launch_token: str | None = None):
-        super().__init__(app)
+        super().__init__(_HandlerQuery(app))
         self._launch_token = launch_token
         self._session_token = secrets.token_urlsafe(32) if launch_token else None
 
@@ -131,10 +197,18 @@ class LocalWorkbenchMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.scope["path"]
         api = path == "/api/ui" or path.startswith("/api/ui/")
-        token_values = request.query_params.getlist("token") if self._launch_token else []
-        if token_values:
-            # Uvicorn's access logger reads scope.query_string when it starts
-            # the response. Remove the credential before any response or log.
+        # Only the exact lowercase name signs in (below). Redaction is broader:
+        # a token parameter in any capitalisation is removed.
+        token_values = request.query_params.getlist(_TOKEN_PARAMETER) if self._launch_token else []
+        if self._launch_token and _has_token_parameter(request.scope["query_string"]):
+            # A token-bearing request is logged without its query: the server's
+            # scope, which Uvicorn's access logger reads when the response
+            # starts, is emptied before any response or log, so neither the
+            # token nor a second credential sent beside it is recorded.
+            # Handlers still receive every other parameter (an upload's
+            # egress_policy and include_llm, a redirect's privacy flag) as
+            # sent: _HandlerQuery calls them with a scope of their own.
+            request.scope[_HANDLER_QUERY] = _without_token_parameter(request.scope["query_string"])
             request.scope["query_string"] = b""
 
         def reject(detail: str, status_code: int) -> Response:

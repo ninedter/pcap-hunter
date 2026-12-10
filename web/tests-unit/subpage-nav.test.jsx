@@ -60,6 +60,23 @@ describe("phone sub-page picker", () => {
     },
   );
 
+  it("flags the sub-pages that need attention", () => {
+    const flags = new Set(["threat-intelligence", "map-location"]);
+    const { rerender } = render(<SubPageNav section="settings" subPage="llm" flags={flags} onNavigate={vi.fn()} />);
+
+    const nav = screen.getByRole("navigation", { name: "Settings pages" });
+    const flagged = within(nav).getAllByRole("img", { name: "Needs attention" }).map((icon) => icon.closest("a"));
+    expect(flagged.map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/threat-intelligence",
+      "/settings/map-location",
+    ]);
+    expect(within(nav).getByRole("link", { name: /^Map & location/ })).toHaveAccessibleName("Map & location Needs attention");
+    expect(within(nav).getByRole("link", { name: "LLM & reports" })).toHaveAttribute("aria-current", "page");
+
+    rerender(<SubPageNav section="settings" subPage="llm" flags={new Set()} onNavigate={vi.fn()} />);
+    expect(within(nav).queryByRole("img", { name: "Needs attention" })).toBeNull();
+  });
+
   it.each(["dashboard", "findings", "cases"])("renders nothing for %s, which has no sub-pages", (section) => {
     const { container } = render(<SubPageNav section={section} subPage={null} onNavigate={vi.fn()} />);
 

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
 import { AnalyzeScreen } from "../src/features/analyze/AnalyzeScreen.jsx";
-import { fileOf, renderScreen } from "./render.jsx";
+import { fileOf, renderScreen, renderWorkbench } from "./render.jsx";
 
 describe("run setup", () => {
   it("shows stages skipped by Offline policy and submits the chosen egress and AI toggle", async () => {
@@ -55,5 +55,18 @@ describe("run setup", () => {
     expect(upload.body).toBeInstanceOf(FormData);
     expect(upload.body.get("files")).toBeInstanceOf(File);
     expect(upload.body.get("files").name).toBe("sample.pcap");
+  });
+
+  it("Edit settings opens LLM & reports, which Run setup summarises, not the last Settings page", async () => {
+    window.history.replaceState(null, "", "/settings/runtime-logs");
+    const { user } = await renderWorkbench(buildBootstrap());
+    expect(await screen.findByRole("heading", { level: 1, name: "Runtime logs" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Analyze", exact: true }));
+    await screen.findByRole("heading", { level: 1, name: "Upload & configure" });
+    await user.click(screen.getByRole("button", { name: "Edit settings" }));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "LLM & reports" })).toBeVisible();
+    expect(window.location.pathname).toBe("/settings/llm");
   });
 });

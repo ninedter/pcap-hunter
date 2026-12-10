@@ -299,6 +299,62 @@ describe("app shell routing", () => {
     await waitFor(() => expect(back).toHaveFocus());
   });
 
+  it("the skip link leaves focus on main, with no route change and no new entry", async () => {
+    const mapFlows = { analysisId: "analysis-1", snapshotId: "s-1", endpoint: "9.9.9.9" };
+    renderAt("/investigate/raw-data", { mapFlows });
+    const heading = await screen.findByRole("heading", { level: 1, name: "Raw data" });
+    const main = document.getElementById("main-content");
+    const entries = window.history.length;
+
+    await userEvent.setup().click(screen.getByRole("link", { name: "Skip to main content" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+    expect(main).toHaveFocus();
+    expect(heading).not.toHaveFocus();
+    expect(probe.mounts.investigate).toBe(1);
+    expect(fullPath()).toBe("/investigate/raw-data");
+    expect(window.history.length).toBe(entries);
+    expect(window.history.state.mapFlows).toEqual(mapFlows);
+  });
+
+  it("a hash-only history move is not a route change", async () => {
+    const mapFlows = { analysisId: "analysis-1", snapshotId: "s-1", endpoint: "9.9.9.9" };
+    renderAt("/investigate/raw-data", { mapFlows });
+    const heading = await screen.findByRole("heading", { level: 1, name: "Raw data" });
+    const main = document.getElementById("main-content");
+    let popstates = 0;
+    const countPopstate = () => { popstates += 1; };
+    window.addEventListener("popstate", countPopstate);
+    try {
+      act(() => main.focus());
+
+      // A fragment move adds an entry with no state; the page on screen stays as it is.
+      act(() => { window.location.hash = "#main-content"; });
+      await waitFor(() => expect(popstates).toBe(1));
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      expect(main).toHaveFocus();
+      expect(heading).not.toHaveFocus();
+      expect(probe.mounts.investigate).toBe(1);
+
+      act(() => window.history.back());
+      await waitFor(() => expect(popstates).toBe(2));
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      expect(fullPath()).toBe("/investigate/raw-data");
+      expect(main).toHaveFocus();
+      expect(probe.mounts.investigate).toBe(1);
+      expect(window.history.state.mapFlows).toEqual(mapFlows);
+    } finally {
+      window.removeEventListener("popstate", countPopstate);
+    }
+
+    // A real sub-page change afterwards still focuses its heading and keeps the scope.
+    act(() => probe.props.investigate.onNavigate("investigate/traffic"));
+    const traffic = await screen.findByRole("heading", { level: 1, name: "Traffic" });
+    await waitFor(() => expect(traffic).toHaveFocus());
+    expect(probe.mounts.investigate).toBe(1);
+    expect(window.history.state.mapFlows).toEqual(mapFlows);
+  });
+
   it("privacy query survives navigation", async () => {
     renderAt("/investigate/evidence?privacy=1");
     const investigate = await screenProps("investigate", "evidence");
@@ -307,6 +363,20 @@ describe("app shell routing", () => {
 
     expect(fullPath()).toBe("/findings?privacy=1");
     await screenProps("findings");
+  });
+
+  it("a trailing slash is replaced once, so the current page's menu link adds no entry", async () => {
+    window.history.replaceState(null, "", "/findings");
+    const entries = window.history.length;
+    renderAt("/investigate/traffic/?privacy=1");
+    expect(fullPath()).toBe("/investigate/traffic?privacy=1");
+    expect(window.history.length).toBe(entries);
+    await screenProps("investigate", "traffic");
+
+    const menu = screen.getByRole("navigation", { name: "Primary navigation" });
+    fireEvent.click(within(menu).getByRole("link", { name: "Traffic" }));
+    expect(fullPath()).toBe("/investigate/traffic?privacy=1");
+    expect(window.history.length).toBe(entries);
   });
 
   it("a legacy view param is dropped once and never carried to later URLs", async () => {

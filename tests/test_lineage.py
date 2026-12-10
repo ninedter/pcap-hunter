@@ -1931,3 +1931,27 @@ def test_export_reports_storage_exhaustion_during_filtering(web_client, monkeypa
     response = client.post("/api/ui/analyses/analysis1/supporting.zip", json={"frames": [1]})
     assert response.status_code == 507
     assert response.json()["detail"] == "supporting_capture_storage_unavailable"
+
+
+@pytest.mark.parametrize("surface", ["jobs", "bootstrap", "status", "result"])
+def test_export_hidden_from_job_surfaces(surface, request, monkeypatch, tmp_path):
+    from app.database.models import Job, JobKind
+
+    ui = surface in {"jobs", "bootstrap"}
+    client, repo, pcap = request.getfixturevalue("web_client" if ui else "api_client")
+    visible = repo.create_job(Job(case_id="case1", pcap_path=str(pcap)))
+    hidden = repo.create_job(Job(case_id="case1", pcap_path=str(pcap), kind=JobKind.SUPPORTING_EXPORT))
+    if ui:
+        from app.utils import config_manager
+
+        monkeypatch.setattr(config_manager, "_config_manager", config_manager.ConfigManager(tmp_path / "settings.json"))
+        monkeypatch.setattr("app.web.app.get_repo", lambda: repo)
+        response = client.get(f"/api/ui/{surface}")
+        assert response.status_code == 200
+        assert [job["id"] for job in response.json()["jobs"]] == [visible]
+    else:
+        route = "/api/v1/jobs/" + hidden + ("/result" if surface == "result" else "")
+        response = client.get(route, headers={"Authorization": "Bearer MAIN"})
+        assert response.status_code == 404 and response.json()["detail"] == "job_not_found"
+        assert client.get("/api/v1/jobs/" + visible, headers={"Authorization": "Bearer MAIN"}).status_code == 200
+    assert repo.get_job(hidden) is not None

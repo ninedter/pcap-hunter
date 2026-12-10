@@ -176,6 +176,11 @@ class JobStore:
         finally:
             conn.close()
 
+    def get_public_job(self, job_id: str) -> Job | None:
+        """Resolve a user-facing job without exposing private download requests."""
+        job = self.get_job(job_id)
+        return job if job and job.kind != JobKind.SUPPORTING_EXPORT else None
+
     def list_jobs(
         self,
         *,
@@ -183,8 +188,8 @@ class JobStore:
         statuses: list[JobStatus] | None = None,
         limit: int = 100,
     ) -> list[Job]:
-        """List recent jobs, optionally scoped to a case and lifecycle states."""
-        clauses: list[str] = []
+        """List recent user-facing jobs, optionally scoped to a case and lifecycle states."""
+        clauses = ["kind != 'supporting_export'"]
         params: list[Any] = []
         if case_id:
             clauses.append("case_id = ?")
@@ -194,7 +199,7 @@ class JobStore:
             clauses.append(f"status IN ({placeholders})")  # noqa: S608 - placeholders only
             params.extend(status.value for status in statuses)
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         params.append(max(1, min(int(limit), 1000)))
         conn = self._get_conn()
         try:

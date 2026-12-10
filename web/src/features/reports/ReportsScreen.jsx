@@ -141,6 +141,9 @@ export function ReportsScreen({ workbench, subPage = null }) {
     || "No AI narrative has been generated for the active analysis. Deterministic findings and exports remain available.";
 
   const privacyMode = isPrivacyMode(window.location.search);
+  // Model-written prose can describe positions and people in forms no pattern recognises, so
+  // privacy view shows and exports none of it (the payload already carries only a placeholder).
+  const narrativeHidden = privacyMode && Boolean(dashboard.report);
   const reportUrl = (format) => !privacyMode && workbench.active_case_id && analysisId
     ? `/api/ui/cases/${encodeURIComponent(workbench.active_case_id)}/report.${format}?analysis_id=${encodeURIComponent(analysisId)}`
     : "";
@@ -155,12 +158,18 @@ export function ReportsScreen({ workbench, subPage = null }) {
     link.remove();
   };
 
+  const downloadMarkdown = () => downloadText("pcap-hunter-report.md", report, "text/markdown");
   const exportItems = [
-    /** @type {const} */ (["PDF report with dashboard", "Download a polished report with the narrative, KPIs, protocol charts, OSINT, and detector summaries.", downloadPdf]),
-    /** @type {const} */ (["Markdown investigation report", "Download the saved narrative exactly as generated.", () => downloadText("pcap-hunter-report.md", report, "text/markdown")]),
+    /** @type {const} */ (["PDF report with dashboard", privacyMode
+      ? "The PDF shows the narrative, capture IPs, hostnames and case details, so it is hidden in privacy view."
+      : "Download a polished report with the narrative, KPIs, protocol charts, OSINT, and detector summaries.", downloadPdf]),
+    /** @type {const} */ (["Markdown investigation report", privacyMode
+      ? "The saved narrative is hidden in privacy view."
+      : "Download the saved narrative exactly as generated.", downloadMarkdown]),
     /** @type {const} */ (["Analysis evidence · JSON", "Export dashboard metrics, evidence, flows, and detector summaries.", () => exportSaved("json")]),
     /** @type {const} */ (["IOC inventory · CSV", "Export the active evidence inventory for triage and handoff.", () => exportSaved("csv")]),
   ];
+  const exportDisabled = (action) => (action === downloadPdf && !pdfUrl) || (action === downloadMarkdown && privacyMode);
 
   return (
     <div className="screen">
@@ -212,9 +221,13 @@ export function ReportsScreen({ workbench, subPage = null }) {
                   <ul>{skippedByPolicy.map((item) => <li key={item}>{item}</li>)}</ul>
                 </div>
               )}
-              <Suspense fallback={<div role="status">Rendering report…</div>}>
-                <ReportMarkdown>{report}</ReportMarkdown>
-              </Suspense>
+              {narrativeHidden ? (
+                <p>The AI narrative is hidden in privacy view.</p>
+              ) : (
+                <Suspense fallback={<div role="status">Rendering report…</div>}>
+                  <ReportMarkdown>{report}</ReportMarkdown>
+                </Suspense>
+              )}
               {dashboard.llm_report && (
                 <ReportClaims
                   key={JSON.stringify([analysisId, dashboard.llm_report.snapshot_id, dashboard.llm_report.claims])}
@@ -265,7 +278,7 @@ export function ReportsScreen({ workbench, subPage = null }) {
             <article className="panel export-card" key={title}>
               <span><FileArrowDown size={25} weight="duotone" /></span>
               <div><h2>{title}</h2><p>{copy}</p></div>
-              <button type="button" className="button secondary" disabled={action === downloadPdf && !pdfUrl} onClick={action}>Download<DownloadSimple size={16} /></button>
+              <button type="button" className="button secondary" disabled={exportDisabled(action)} onClick={action}>Download<DownloadSimple size={16} /></button>
             </article>
           ))}
         </div>

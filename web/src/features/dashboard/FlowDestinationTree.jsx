@@ -4,10 +4,11 @@ import { CaretDown } from "@phosphor-icons/react";
 import { buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor } from "../../mapAggregation.js";
 import { groupedPlural } from "../../lib/plural.js";
 
-export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints = [] }) {
+export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints = [], unplotted = [] }) {
   const hierarchy = useMemo(() => buildMapFlowHierarchy(flows), [flows]);
   const [expandedGroups, setExpandedGroups] = useState(() => /** @type {Set<string>} */ (new Set()));
   const [otherLimit, setOtherLimit] = useState(8);
+  const [unplottedLimit, setUnplottedLimit] = useState(8);
   const selectedPath = useMemo(() => {
     if (!selected) return null;
     for (const continent of hierarchy) {
@@ -104,6 +105,14 @@ export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints 
     cityRows(country),
   ));
 
+  // A flat endpoint list outside the region hierarchy, shown a page at a time.
+  const endpointSection = (title, rows, limit, setLimit, context) => rows.length > 0 && <>
+    <div className="flow-list-title"><span>{title}</span><b>{rows.length}</b></div>
+    {rows.slice(0, limit).map(row => endpointButton(row, 0, row.ip, context(row)))}
+    {rows.length > limit && <button type="button" className="button secondary"
+      onClick={() => setLimit(n => n + 24)}>Show more endpoints</button>}
+  </>;
+
   return (
     <div className="flow-destination-list">
       <div className="flow-list-title"><span>Destinations by region</span><b>{flows.length}</b></div>
@@ -113,13 +122,10 @@ export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints 
         `${continent.countries.length} ${continent.countries.length === 1 ? "country" : "countries"}`,
         countryRows(continent),
       ))}
-      {otherEndpoints.length > 0 && <>
-        <div className="flow-list-title"><span>Other flow endpoints</span><b>{otherEndpoints.length}</b></div>
-        {otherEndpoints.slice(0, otherLimit).map(row => endpointButton(row, 0, row.ip,
-          `${row.flow_count} matching ${row.flow_count === 1 ? "flow" : "flows"}`))}
-        {otherEndpoints.length > otherLimit && <button type="button" className="button secondary"
-          onClick={() => setOtherLimit(n => n + 24)}>Show more endpoints</button>}
-      </>}
+      {endpointSection("Other flow endpoints", otherEndpoints, otherLimit, setOtherLimit,
+        row => `${row.flow_count} matching ${row.flow_count === 1 ? "flow" : "flows"}`)}
+      {endpointSection("Not plotted · continent unknown", unplotted, unplottedLimit, setUnplottedLimit,
+        row => groupedPlural(Number(row.packets), "packet"))}
     </div>
   );
 }

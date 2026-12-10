@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MAP_ASSESSMENT_COLORS, aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLevel, summarizeGroupAssessment } from "../src/mapAggregation.js";
+import { CONTINENT_POINTS, MAP_ASSESSMENT_COLORS, aggregateMapFlows, buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor, getMapAggregationLevel, placeFlowsByContinent, summarizeGroupAssessment } from "../src/mapAggregation.js";
 
 const flows = [
   { ip: "1", city: "Seattle", country: "United States", continent: "North America", coordinates: [-122.33, 47.61], packets: 120, protocols: ["TCP"], status: "Expected" },
@@ -118,4 +118,49 @@ test("aggregated groups carry the assessment and a neutral colour when unverifie
   assert.equal(hierarchy[0].assessment, "Review");
   const cities = hierarchy[0].countries[0].cities;
   assert.deepEqual(Object.fromEntries(cities.map((city) => [city.label, city.assessment])), { Seattle: "Expected", Portland: "Not assessed", Denver: "Review" });
+});
+
+test("privacy placement puts every destination on its continent's fixed point, whatever its own coordinates", () => {
+  const masked = [
+    { ip: "[IP 01]", continent: "Europe", coordinates: [0, 0], packets: 4 },
+    { ip: "[IP 02]", continent: "Europe", coordinates: [2.3522, 48.8566], packets: 3 },
+    { ip: "[IP 03]", continent: "Asia", coordinates: [0, 0], packets: 2 },
+  ];
+  const { placed, unplotted } = placeFlowsByContinent(masked);
+
+  assert.deepEqual(placed.map((flow) => flow.coordinates), [
+    CONTINENT_POINTS.get("Europe"),
+    CONTINENT_POINTS.get("Europe"),
+    CONTINENT_POINTS.get("Asia"),
+  ]);
+  assert.deepEqual(placed.map((flow) => [flow.ip, flow.packets]), [["[IP 01]", 4], ["[IP 02]", 3], ["[IP 03]", 2]]);
+  assert.deepEqual(unplotted, []);
+  for (const flow of placed) assert.notDeepEqual(flow.coordinates, [0, 0]);
+});
+
+test("privacy placement leaves destinations without a known continent unplotted", () => {
+  const flows = ["Unknown", "", undefined, "Other regions", "constructor", "toString"].map((continent, index) => (
+    { ip: `[IP ${index}]`, continent, coordinates: [0, 0] }
+  ));
+  const { placed, unplotted } = placeFlowsByContinent(flows);
+
+  assert.deepEqual(placed, []);
+  assert.deepEqual(unplotted.map((flow) => flow.ip), flows.map((flow) => flow.ip));
+});
+
+test("privacy placement does not change the masked flows other screens and exports use", () => {
+  const flow = { ip: "[IP 01]", continent: "Oceania", coordinates: [0, 0] };
+  placeFlowsByContinent([flow]);
+  assert.deepEqual(flow.coordinates, [0, 0]);
+  assert.throws(() => { CONTINENT_POINTS.get("Oceania")[0] = 1; });
+});
+
+test("continent points cover the seven GeoIP continents at distinct, non-null positions", () => {
+  assert.deepEqual([...CONTINENT_POINTS.keys()].sort(), ["Africa", "Antarctica", "Asia", "Europe", "North America", "Oceania", "South America"]);
+  const points = [...CONTINENT_POINTS.values()];
+  assert.equal(new Set(points.map((point) => point.join())).size, points.length);
+  for (const [longitude, latitude] of points) {
+    assert.ok(longitude >= -180 && longitude <= 180 && latitude >= -90 && latitude <= 90);
+    assert.notDeepEqual([longitude, latitude], [0, 0]);
+  }
 });

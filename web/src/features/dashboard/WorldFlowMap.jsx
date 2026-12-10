@@ -23,21 +23,27 @@ import { DestinationProcesses } from "./DestinationProcesses.jsx";
 import { FlowDestinationTree } from "./FlowDestinationTree.jsx";
 import { groupedPlural, pluralNoun } from "../../lib/plural.js";
 
-export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, onOpenFinding, analysisId = "", protocol = "", initialIp = "", autoFocus = false, otherEndpoints = [], processScope = null, processMap = null, onClearProcess = undefined }) {
+/**
+ * In privacy view (`privateView`) the caller has already placed `flows` on continent points and
+ * passes destinations it could not place as `unplottedFlows`; the map then stays at continent
+ * detail and draws no home anchor or arcs, so no position finer than a continent is shown.
+ */
+export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, onOpenFlows, onOpenFinding, analysisId = "", protocol = "", initialIp = "", autoFocus = false, otherEndpoints = [], unplottedFlows = [], privateView = false, processScope = null, processMap = null, onClearProcess = undefined }) {
   const sectionRef = useRef(/** @type {HTMLElement | null} */ (null));
   const [selectedIp, setSelectedIp] = useState(initialIp || flows[0]?.ip || "");
   const [position, setPosition] = useState({ coordinates: createCoordinates(0, 8), zoom: 1 });
-  const destinations = useMemo(() => flows.concat(otherEndpoints), [flows, otherEndpoints]);
+  const destinations = useMemo(() => flows.concat(otherEndpoints, unplottedFlows), [flows, otherEndpoints, unplottedFlows]);
   const selected = destinations.find((flow) => flow.ip === selectedIp) || destinations[0];
-  const homePoint = createCoordinates(home.lon || 0, home.lat || 0);
-  const aggregationLevel = getMapAggregationLevel(position.zoom);
+  const homePoint = privateView ? null : createCoordinates(home.lon || 0, home.lat || 0);
+  const aggregationLevel = privateView ? "continent" : getMapAggregationLevel(position.zoom);
   const visibleMapItems = useMemo(() => aggregateMapFlows(flows, aggregationLevel), [flows, aggregationLevel]);
   const activeMapItem = visibleMapItems.find((item) => item.members.some((flow) => flow.ip === selected?.ip));
 
   const selectMapItem = (item) => {
     const primaryFlow = item.primaryFlow || item.members[0];
     if (primaryFlow) setSelectedIp(primaryFlow.ip);
-    if (aggregationLevel !== "city") {
+    // Privacy view never drills below continents, so selecting a marker leaves the view where it is.
+    if (!privateView && aggregationLevel !== "city") {
       setPosition({ coordinates: createCoordinates(item.coordinates[0], item.coordinates[1]), zoom: getNextMapZoom(aggregationLevel) });
     }
   };
@@ -64,7 +70,8 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
             <p><strong>{processScope.name || "Process"} · PID {processScope.pid}</strong> · started {processScope.start_time}
               {" · section "}{processScope.section}{" · interface "}{processScope.interface}</p>
             <p>Endpoints observed in either direction. Traffic totals cover the matching flows.</p>
-          </> : <p>{home.city || "Home"} → public destinations · zoom reveals continent, country, then city detail</p>}
+          </> : privateView ? <p>Public destinations by continent · exact positions and the home anchor are hidden in privacy view</p>
+            : <p>{home.city || "Home"} → public destinations · zoom reveals continent, country, then city detail</p>}
         </div>
         <div className="map-actions">
           {processScope && <button type="button" className="button secondary" onClick={onClearProcess}>Clear process filter</button>}
@@ -76,7 +83,9 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
       <div className="world-map-layout">
         <div
           className="world-map-canvas"
-          aria-label={`World map showing network flow paths from ${home.city || "the home location"} to ${flows.length} ${pluralNoun(flows.length, "public destination")}, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}`}
+          aria-label={privateView
+            ? `World map showing ${flows.length} ${pluralNoun(flows.length, "public destination")}, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}; the home location is hidden in privacy view`
+            : `World map showing network flow paths from ${home.city || "the home location"} to ${flows.length} ${pluralNoun(flows.length, "public destination")}, ${getMapAggregationLabel(aggregationLevel).toLowerCase()}`}
         >
           <ComposableMap projection="geoEqualEarth" projectionConfig={{ scale: 180, center: createCoordinates(0, 1) }} width={960} height={560}>
             <ZoomableGroup center={position.coordinates} zoom={position.zoom} minZoom={1} maxZoom={4} onMoveEnd={setPosition}>
@@ -94,7 +103,7 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                   />
                 ))}
               </Geographies>
-              {visibleMapItems.map((item) => (
+              {homePoint && visibleMapItems.map((item) => (
                 <MapLine
                   key={`line-${item.key}`}
                   from={homePoint}
@@ -106,12 +115,14 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                   className={activeMapItem?.key === item.key ? "map-flow active" : "map-flow"}
                 />
               ))}
-              <Marker coordinates={homePoint}>
-                <circle r={7 / position.zoom} fill="#ff3942" stroke="#ffffff" strokeWidth={2.5 / position.zoom} />
-                <text y={-13 / position.zoom} textAnchor="middle" className="map-label home" style={{ fontSize: `${10 / position.zoom}px`, strokeWidth: 3 / position.zoom }}>
-                  {home.city || "Home"}
-                </text>
-              </Marker>
+              {homePoint && (
+                <Marker coordinates={homePoint}>
+                  <circle r={7 / position.zoom} fill="#ff3942" stroke="#ffffff" strokeWidth={2.5 / position.zoom} />
+                  <text y={-13 / position.zoom} textAnchor="middle" className="map-label home" style={{ fontSize: `${10 / position.zoom}px`, strokeWidth: 3 / position.zoom }}>
+                    {home.city || "Home"}
+                  </text>
+                </Marker>
+              )}
               {visibleMapItems.map((item) => {
                 const isActive = activeMapItem?.key === item.key;
                 const baseRadius = item.endpointCount > 1 ? Math.min(11, 7 + Math.log2(item.endpointCount)) : 5;
@@ -203,7 +214,7 @@ export function WorldFlowMap({ flows, home = { lat: 0, lon: 0, city: "Home" }, o
                 : <><strong>No public GeoIP matches</strong><span>The global canvas stays available; public destinations appear here when resolved.</span></>}
             </div>
           )}
-          <FlowDestinationTree flows={flows} otherEndpoints={otherEndpoints} selected={selected} onSelect={setSelectedIp} />
+          <FlowDestinationTree flows={flows} otherEndpoints={otherEndpoints} unplotted={unplottedFlows} selected={selected} onSelect={setSelectedIp} />
           {processScope && processMap.data?.partial && <p className="process-map-note">Retained process coverage is partial.</p>}
         </aside>
       </div>

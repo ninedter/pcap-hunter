@@ -1,11 +1,17 @@
 import { expect, test as playwrightTest } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js";
 import { SECTIONS } from "../src/routes.js";
 import { trafficViewTools } from "../src/trafficViews.js";
+import {
+  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, HTTP_ALERT_NAMES, REPRO_META_NUMBERS, REPRO_META_TEXT, RULE_DESCRIPTION,
+  identifiersOf, identifiersShown, isPart, joined, numberDifferences, qualifiedName, qualifiedString, qualifiedTag, reassemble, savedEvidence,
+  beaconRule, savedIdentifiers, savedIdentifiersR2, savedRepros, savedYaraIds, total,
+} from "../tests/helpers/saved-evidence.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
 const PHONE = { width: 390, height: 844 };
@@ -573,6 +579,606 @@ test.describe("workbench smokes", () => {
     await menu.getByRole("link", { name: "MITRE ATT&CK", exact: true }).click();
     await expect(page).toHaveURL(/\/investigate\/mitre-attack\?privacy=1$/);
     await expectSubPage(page, "Investigate", "MITRE ATT&CK");
+  });
+
+  test("privacy view's map requests only app assets and the API, and its export holds no coordinates", async ({ page }) => {
+    const requests = [];
+    const sockets = [];
+    page.on("request", (request) => requests.push(request));
+    page.on("websocket", (socket) => sockets.push(socket.url()));
+    // The server's own bootstrap, with a geolocated capture's map, home and report text laid over it.
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: withGeolocatedCapture(await response.json()) });
+    });
+
+    await page.goto("/dashboard?privacy=1");
+    const map = page.locator("#world-flow-map");
+    const markers = map.locator(".map-marker");
+    await expect(markers).toHaveCount(3);
+    expect((await map.locator(".map-marker .map-label").allTextContents()).sort()).toEqual(["Asia", "Europe", "Oceania"]);
+
+    // Select every marker by pointer and by keyboard, then zoom in and select again.
+    const canvas = map.locator(".world-map-canvas");
+    await canvas.evaluate((element) => element.scrollIntoView({ block: "center" }));
+    for (const marker of await markers.all()) {
+      await marker.locator("circle").click();
+      await marker.focus();
+      await page.keyboard.press("Enter");
+      await expect(marker).toHaveClass(/\bselected\b/);
+      // Selecting a marker in privacy view neither zooms nor drills down.
+      expect(await mapZoom(map)).toBe(1);
+    }
+    const box = await canvas.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -700);
+    await expect.poll(() => mapZoom(map)).toBeGreaterThan(2);
+    const zoomed = await mapZoom(map);
+    await map.locator(".map-marker", { hasText: "Europe" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(map.locator(".map-marker.selected")).toHaveAttribute("aria-label", /^Europe,/);
+    // Privacy view keeps the analyst's zoom and stays grouped by continent.
+    await page.waitForTimeout(300);
+    expect(await mapZoom(map)).toBe(zoomed);
+    expect((await map.locator(".map-marker .map-label").allTextContents()).sort()).toEqual(["Asia", "Europe", "Oceania"]);
+    await page.mouse.wheel(0, 700);
+    await map.getByRole("button", { name: "Reset map" }).click();
+
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export dashboard" }).click();
+    const exported = await (await download).path();
+    const text = fs.readFileSync(exported, "utf8");
+    for (const value of GEO_TRUE_VALUES) expect(text.includes(value), `Dashboard JSON contains ${value}`).toBe(false);
+    expect(JSON.parse(text).dashboard.report).toBe(NARRATIVE_REDACTED);
+
+    // Every request is an app asset or an expected API call, with no coordinate in its URL or body.
+    const origin = new URL(page.url()).origin;
+    const problems = [];
+    for (const request of requests) {
+      const url = new URL(request.url());
+      const label = `${request.method()} ${request.resourceType()} ${request.url()}`;
+      const body = request.postDataBuffer()?.toString("utf8") || "";
+      let href = url.href;
+      try { href = decodeURIComponent(href); } catch { /* keep the encoded form */ }
+      const sent = `${href}\n${body}`;
+      if (url.protocol === "blob:" && url.pathname.startsWith(origin)) continue; // The export's own download.
+      if (url.origin !== origin) problems.push(`other origin: ${label}`);
+      else if (!expectedPrivacyRequest(request, url)) problems.push(`unexpected: ${label}`);
+      if (COORDINATE_LIKE.test(sent)) problems.push(`coordinate-like value: ${label}`);
+      if (TILE_LIKE.test(url.pathname + url.search)) problems.push(`tile-like request: ${label}`);
+      for (const value of GEO_TRUE_VALUES) {
+        if (Object.values(request.headers()).some((header) => header.includes(value))) problems.push(`${value} in headers: ${label}`);
+      }
+    }
+    expect(requests.some((request) => new URL(request.url()).pathname === "/api/ui/bootstrap")).toBe(true);
+    expect(sockets).toEqual([]);
+    expect(problems, problems.join("\n")).toEqual([]);
+  });
+
+  test("privacy view withholds a saved narrative, an ATT&CK analyst note and YARA rule metadata from the pages and downloads", async ({ page }) => {
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: withSavedNarrative(await response.json()) });
+    });
+    const report = page.locator(".report-document");
+    const markdownDownload = page.locator("article.export-card", { has: page.getByRole("heading", { name: "Markdown investigation report" }) })
+      .getByRole("button", { name: /Download/ });
+    const techniqueEvidenceDownload = page.locator("article.export-card", { has: page.getByRole("heading", { name: "Technique evidence JSON" }) })
+      .getByRole("button", { name: /Download/ });
+
+    // Privacy view: the page says the narrative is hidden, and neither download carries it.
+    await page.goto("/reports/ai-report?privacy=1");
+    await expect(report.getByText("The AI narrative is hidden in privacy view.")).toBeVisible();
+    await expect(report.getByText("Claim statements and citation details are hidden in privacy view.")).toBeVisible();
+    const privatePage = await page.locator("body").innerText();
+    for (const fragment of NARRATIVE_FRAGMENTS) expect(privatePage.includes(fragment), `AI report page shows ${fragment}`).toBe(false);
+
+    await page.goto("/dashboard?privacy=1");
+    const privateDashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    for (const fragment of NARRATIVE_FRAGMENTS) expect(privateDashboard.includes(fragment), `Dashboard JSON contains ${fragment}`).toBe(false);
+    const { dashboard } = JSON.parse(privateDashboard);
+    expect(dashboard.report).toBe(NARRATIVE_REDACTED);
+    expect(dashboard.llm_report).toMatchObject({ outcome: "resolved", summary: NARRATIVE_REDACTED });
+    expect(dashboard.llm_report.claims[0]).toMatchObject({ statement: NARRATIVE_REDACTED, severity: "high" });
+    // The analyst's note on the hypothesis and the custom rule's metadata are withheld; the rest stays.
+    for (const fragment of RULE_TEXT_FRAGMENTS) expect(privateDashboard.includes(fragment), `Dashboard JSON contains ${fragment}`).toBe(false);
+    expect(dashboard.attack_mapping.techniques[0]).toMatchObject({ technique_id: "T1071.001", disposition: "confirmed", confidence: 0.7, analyst_note: "[NOTE REDACTED]" });
+    const [yaraRow] = dashboard.yara_results.results;
+    expect(yaraRow.matches).toHaveLength(1);
+    expect(yaraRow.matches[0]).toMatchObject({ rule_name: "Local_Beacon_Config", rule_tags: ["suspicious", "local"], meta: "[RULE METADATA REDACTED]" });
+    expect(dashboard.yara_results).toMatchObject({ scanned: 1, matched: 1 });
+
+    await page.goto("/investigate/mitre-attack?privacy=1");
+    await page.getByRole("tab", { name: "Exports" }).click();
+    const privateTechniques = await downloadedText(page, techniqueEvidenceDownload);
+    for (const fragment of RULE_TEXT_FRAGMENTS) expect(privateTechniques.includes(fragment), `Technique evidence JSON contains ${fragment}`).toBe(false);
+    expect(JSON.parse(privateTechniques).techniques[0]).toMatchObject({ technique_id: "T1071.001", disposition: "confirmed", analyst_note: "[NOTE REDACTED]" });
+
+    await page.goto("/reports/exports?privacy=1");
+    await expect(page.getByText("The saved narrative is hidden in privacy view.")).toBeVisible();
+    await expect(markdownDownload).toBeDisabled();
+
+    // Ordinary view: the same narrative appears unchanged on the page and in both downloads.
+    await page.goto("/reports/ai-report");
+    for (const sentence of NARRATIVE_SENTENCES) await expect(report.getByText(sentence, { exact: true }).first()).toBeVisible();
+    await expect(report.getByText(/hidden in privacy view/)).toHaveCount(0);
+
+    await page.goto("/dashboard");
+    const ordinaryDashboard = JSON.parse(await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }))).dashboard;
+    expect(ordinaryDashboard.report).toBe(SAVED_NARRATIVE);
+    expect(ordinaryDashboard.llm_report.claims[0].statement).toBe(NARRATIVE_SENTENCES[1]);
+    expect(ordinaryDashboard.attack_mapping.techniques[0].analyst_note).toBe(TECHNIQUE_NOTE);
+    expect(ordinaryDashboard.yara_results.results[0].matches[0].meta).toEqual(SAVED_RULE_META);
+
+    await page.goto("/investigate/mitre-attack");
+    await page.getByRole("tab", { name: "Exports" }).click();
+    expect(JSON.parse(await downloadedText(page, techniqueEvidenceDownload)).techniques[0].analyst_note).toBe(TECHNIQUE_NOTE);
+
+    await page.goto("/reports/exports");
+    expect(await downloadedText(page, markdownDownload)).toBe(SAVED_NARRATIVE);
+  });
+
+  test("privacy view withholds analyst and rule text from saved evidence downloads, whole or split into parts", async ({ page }) => {
+    // Records written by the real EvidenceStore.prepare: the same detector data saved whole, and saved
+    // in parts addressed by JSON Pointer (tests/test_privacy_evidence_fixture.py).
+    const saved = savedEvidence();
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = withSavedNarrative(await response.json());
+      const { attack_mapping, yara_results } = saved[form];
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, attack_mapping, yara_results },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const absent = (text, label) => {
+      for (const fragment of FREE_TEXT_FRAGMENTS) expect(text.includes(fragment), `${label} contains ${fragment}`).toBe(false);
+    };
+
+    const privateValues = {};
+    for (form of ["whole", "split"]) {
+      // Privacy view: neither evidence download carries the analyst's or the rule author's text.
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      absent(json, `Evidence JSON (${form})`);
+      absent(csv, `IOC CSV (${form})`);
+      const { items } = JSON.parse(json);
+      expect(items).toHaveLength(saved[form].evidence.length);
+      privateValues[form] = reassemble(items);
+      const [first, second] = privateValues[form]["attack_mapping/techniques"];
+      expect(first).toMatchObject({ technique_id: "T1071.001", confidence: 0.7, disposition: "[DISPOSITION REDACTED]", analyst_note: "[NOTE REDACTED]" });
+      expect(second).toMatchObject({ technique_id: "T1041", disposition: "confirmed" });
+      expect(privateValues[form]["yara/results"][0].matches[0]).toMatchObject({ rule_name: "Local_Beacon_Config", meta: "[RULE METADATA REDACTED]" });
+      for (const item of items.filter((entry) => isPart(entry.context))) expect(item.context.locator).toMatch(/^(?:\/(?:\d+|[a-z][a-z0-9_]*))*$/);
+      expect(csv).toContain("[DISPOSITION REDACTED]");
+
+      await page.goto("/dashboard?privacy=1");
+      const privateDashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+      absent(privateDashboard, `Dashboard JSON (${form})`);
+      // The sections this server's own pipeline saved all sit at positions the privacy schema knows.
+      expect(privateDashboard).not.toContain("[UNRECOGNISED VALUE REDACTED]");
+      expect(privateDashboard).not.toMatch(/\[KEY \d+\]/);
+      expect(JSON.parse(privateDashboard).dashboard.attack_mapping.techniques.map((item) => item.disposition)).toEqual(["[DISPOSITION REDACTED]", "confirmed"]);
+
+      // Ordinary view: the same records download exactly as saved.
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(saved[form].evidence);
+      for (const text of [ordinary.json, ordinary.csv]) {
+        expect(text).toContain(FREE_TEXT_DISPOSITION);
+        expect(text).toContain(RULE_DESCRIPTION);
+        expect(text).toContain(form === "split" ? "handover~1site 43.60, 1.44" : CUSTOM_META_KEY);
+      }
+    }
+    // A split record comes out of privacy view exactly like the whole one.
+    expect(privateValues.split).toEqual(privateValues.whole);
+    form = "whole";
+    await page.goto("/dashboard");
+    const ordinaryDashboard = JSON.parse(await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }))).dashboard;
+    expect(ordinaryDashboard.attack_mapping).toEqual(saved.whole.attack_mapping);
+    expect(ordinaryDashboard.yara_results).toEqual(saved.whole.yara_results);
+  });
+
+  test("privacy view keeps every count and redacts identifiers in rule names, on the re-review's records", async ({ page }) => {
+    // Records written by the real EvidenceStore.prepare (tests/test_privacy_evidence_fixture.py): rule
+    // metadata that looks like a stored text fragment, a rule named for the case and tagged with the
+    // sample hash, the HTTP detector's own count names, counts whose names differ only in case, and
+    // whole count maps with counts named "locator" and "data".
+    const saved = savedRepros();
+    const sections = ["attack_mapping", "yara_results", "dns_analysis"];
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, ...Object.fromEntries(sections.map((key) => [key, saved[form][key]])) },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const dashboardDownload = async (search) => {
+      await page.goto(`/dashboard${search}`);
+      return downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    };
+    const whole = (items, type, value) => items.find((item) => item.type === type && item.value === value && !isPart(item.context)).context;
+
+    for (form of ["whole", "split"]) {
+      const secrets = [saved[form].case_id, saved[form].sample_sha256, ...REPRO_META_NUMBERS, REPRO_META_TEXT];
+      const absent = (text, label) => {
+        for (const secret of secrets) expect(text.includes(secret), `${label} (${form}) contains ${secret}`).toBe(false);
+      };
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(saved[form].evidence);
+      for (const text of [ordinary.json, ordinary.csv]) for (const secret of secrets) expect(text).toContain(secret);
+
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      absent(json, "Evidence JSON");
+      absent(csv, "IOC CSV");
+      const { items } = JSON.parse(json);
+      expect(json).not.toContain("[UNRECOGNISED VALUE REDACTED]");
+      // 1. Rule metadata is withheld as a block, whatever its keys are called.
+      const [named, plain] = reassemble(items)["yara/results"][0].matches;
+      expect(named.meta).toBe("[RULE METADATA REDACTED]");
+      // 2. A rule name and a tag with a valid form still get the case-ID and hash redaction.
+      expect(named.rule_name).toMatch(/^\[ID \d{2}\]$/);
+      expect(named.rule_tags[0]).toMatch(/^\[HASH \d{2}\]$/);
+      expect(plain).toMatchObject({ rule_name: "LocalRule", rule_tags: ["suspicious"] });
+      // 3. The detector's own count names stay, and counts are never merged.
+      expect(whole(items, "http", "alerts")).toEqual(whole(saved[form].evidence, "http", "alerts"));
+      for (const name of HTTP_ALERT_NAMES) expect(csv).toContain(name);
+      expect(Object.keys(whole(items, "dns", "response_codes"))).toHaveLength(3);
+      expect(total(whole(items, "dns", "response_codes"))).toBe(11);
+      // 4. A whole count map with counts named "locator" and "data" keeps all of them.
+      expect(whole(items, "dns", "query_types")).toEqual({ A: 5, AAAA: 3, locator: 1, data: 2 });
+      expect(whole(items, "notice", "alerts")).toEqual({ locator: 1, data: 2 });
+      // No number, total or entry count differs from the ordinary download.
+      const differences = saved[form].evidence.flatMap((record, index) => {
+        const context = items[index].context;
+        if (isPart(record.context) !== isPart(context)) return [`${record.type}/${record.value}: whole and split confused`];
+        return isPart(context) ? numberDifferences(record.context.data, context.data, record.context.locator.slice(0, 24))
+          : numberDifferences(record.context, context, `${record.type}/${record.value}`);
+      });
+      expect(differences).toEqual([]);
+      const locators = (records) => new Set(records.filter((item) => item.value === "tactics_summary" && isPart(item.context)).map((item) => item.context.locator)).size;
+      expect(locators(items)).toBe(locators(saved[form].evidence));
+
+      const privateText = await dashboardDownload("?privacy=1");
+      absent(privateText, "Dashboard JSON");
+      const privateDashboard = JSON.parse(privateText).dashboard;
+      const ordinaryDashboard = JSON.parse(await dashboardDownload("")).dashboard;
+      for (const key of sections) {
+        expect(ordinaryDashboard[key]).toEqual(saved[form][key]);
+        expect(numberDifferences(ordinaryDashboard[key], privateDashboard[key], key)).toEqual([]);
+      }
+      expect(total(privateDashboard.dns_analysis.response_codes)).toBe(11);
+      expect(privateDashboard.dns_analysis.query_types).toEqual({ A: 5, AAAA: 3, locator: 1, data: 2 });
+      expect(privateDashboard.yara_results.results[0].matches[0].rule_name).toMatch(/^\[ID \d{2}\]$/);
+      expect(privateDashboard.yara_results.warnings).toEqual(["job_deadline"]);
+    }
+  });
+
+  test("privacy view masks the case ID and the sample hash inside a longer rule name and tag in every download", async ({ page }) => {
+    // Records written by the real EvidenceStore.prepare (tests/test_privacy_evidence_fixture.py): a rule
+    // whose name holds the active case ID and whose tag holds the sample's SHA-256, each between other
+    // identifier characters, beside an ordinary rule.
+    const saved = savedYaraIds();
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_case_id: saved[form].case_id,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, yara_results: saved[form].yara_results },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const dashboardDownload = async (search) => {
+      await page.goto(`/dashboard${search}`);
+      return downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    };
+    const namesOf = ([named, plain]) => [named.rule_name, named.rule_tags, named.strings[0].identifier, plain.rule_name, plain.rule_tags];
+
+    for (form of ["whole", "split"]) {
+      const { case_id: caseId, sample_sha256: sha256 } = saved[form];
+      const originals = [qualifiedName(caseId), qualifiedTag(sha256), qualifiedString(caseId)];
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(saved[form].evidence);
+      for (const text of [ordinary.json, ordinary.csv]) for (const original of originals) expect(text).toContain(original);
+      const ordinaryDashboard = JSON.parse(await dashboardDownload(""));
+      expect(ordinaryDashboard.case_id).toBe(caseId);
+      expect(ordinaryDashboard.dashboard.yara_results).toEqual(saved[form].yara_results);
+
+      // The dashboard's own case-ID and file-hash fields give the tokens.
+      const privateText = await dashboardDownload("?privacy=1");
+      const { case_id: caseToken, dashboard } = JSON.parse(privateText);
+      const [row] = dashboard.yara_results.results;
+      expect(caseToken).toMatch(/^\[ID \d{2}\]$/);
+      expect(row.file_hash).toMatch(/^\[HASH \d{2}\]$/);
+      const expected = [qualifiedName(caseToken), [qualifiedTag(row.file_hash), "local"], qualifiedString(caseToken), "LocalRule", ["suspicious"]];
+      expect(namesOf(row.matches)).toEqual(expected);
+
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      for (const [label, text] of [["Dashboard JSON", privateText], ["Evidence JSON", json], ["IOC CSV", csv]]) {
+        for (const secret of [caseId, sha256]) expect(text.includes(secret), `${label} (${form}) contains ${secret}`).toBe(false);
+      }
+      const [stored] = reassemble(JSON.parse(json).items)["yara/results"];
+      expect(stored.file_hash).toBe(row.file_hash);
+      expect(namesOf(stored.matches)).toEqual(expected);
+      for (const text of [qualifiedName(caseToken), qualifiedTag(row.file_hash), "LocalRule"]) expect(csv).toContain(text);
+    }
+  });
+
+  test("privacy view masks a case ID or file hash joined to other text on the Findings and Evidence pages and in every download", async ({ page }) => {
+    // Records and findings written by the real EvidenceStore.prepare and detector adapters
+    // (tests/test_privacy_evidence_fixture.py): one rule over two files, a notice message, an IOC context,
+    // a queried domain and count names that join the case ID or a file hash to other text. `reversed`
+    // lists the scan's second file first.
+    const saved = savedIdentifiers();
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      const { case_id, yara_results, dns_analysis } = saved[form];
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_case_id: case_id,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, yara_results, dns_analysis },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/findings*", async (route) => {
+      const analysisId = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-2));
+      await route.fulfill({ json: { analysis_id: analysisId, findings: saved[form].findings, detector_versions: {}, detection_profile_hash: null } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const dashboardDownload = async (search) => {
+      await page.goto(`/dashboard${search}`);
+      return downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    };
+    const findingsText = async (search) => {
+      await page.goto(`/findings${search}`);
+      await expect(page.getByRole("heading", { level: 3, name: /^YARA match/ }).first()).toBeVisible();
+      return page.locator("body").innerText();
+    };
+    const evidenceText = async (search) => {
+      await page.goto(`/investigate/evidence${search}`);
+      await expect(page.getByText(/^seen_in_/).first()).toBeVisible();
+      return page.locator("body").innerText();
+    };
+    const tagsOf = (rows) => rows.map((row) => [row.file_hash, row.matches[0].rule_name, row.matches[0].rule_tags]);
+
+    for (form of ["whole", "split", "reversed"]) {
+      const current = saved[form];
+      const { case_id: caseId, sample_sha256: sha256 } = current;
+      // Ordinary view: everything exactly as saved.
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(current.evidence);
+      for (const text of [ordinary.json, ordinary.csv]) expect(identifiersShown(text, current)).toEqual(identifiersOf(current));
+      const ordinaryDashboard = JSON.parse(await dashboardDownload(""));
+      expect(ordinaryDashboard.case_id).toBe(caseId);
+      expect(ordinaryDashboard.dashboard.yara_results).toEqual(current.yara_results);
+      expect(ordinaryDashboard.dashboard.dns_analysis).toEqual(current.dns_analysis);
+      const ordinaryFindings = await findingsText("");
+      expect(ordinaryFindings).toContain(`YARA match: ${joined.ruleName(caseId)}`);
+      expect(ordinaryFindings).toContain(joined.noticeMsg(caseId, sha256));
+      expect(await evidenceText("")).toContain(joined.iocContext(caseId, sha256));
+
+      // Privacy view: the dashboard's own case-ID and file-hash fields give the tokens.
+      const privateText = await dashboardDownload("?privacy=1");
+      const { case_id: caseToken, dashboard } = JSON.parse(privateText);
+      const rows = dashboard.yara_results.results;
+      const fileToken = (digest) => rows[current.yara_results.results.findIndex((row) => row.file_hash === digest)].file_hash;
+      const [first, second] = [fileToken(sha256), fileToken(current.second_sha256)];
+      expect(caseToken).toMatch(/^\[ID \d{2}\]$/);
+      for (const token of [first, second]) expect(token).toMatch(/^\[HASH \d{2}\]$/);
+      expect(first).not.toBe(second);
+      for (const row of rows) {
+        const [match] = row.matches;
+        expect(match.rule_name).toBe(joined.ruleName(caseToken));
+        // An MD5 no field holds stays one token; `sha256` + digest gets the second file's token.
+        expect(match.rule_tags[0]).toMatch(/^\[HASH \d{2}\]$/);
+        expect(match.rule_tags[1]).toBe(`sha256${second}`);
+        expect(match.rule_tags[3]).toBe(`ref_${current.meta_case_id}`);
+      }
+      expect(dashboard.dns_analysis.top_queried[0].domain.startsWith(`x_${caseToken}_[HOST `)).toBe(true);
+      expect(Object.values(dashboard.dns_analysis.query_types)).toEqual(Object.values(current.dns_analysis.query_types));
+      expect(Object.keys(dashboard.dns_analysis.query_types).filter((name) => /^\[KEY \d{2}\]$/.test(name))).toHaveLength(2);
+      expect(numberDifferences({ yara_results: current.yara_results, dns_analysis: current.dns_analysis }, { yara_results: dashboard.yara_results, dns_analysis: dashboard.dns_analysis })).toEqual([]);
+
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      const privateFindings = await findingsText("?privacy=1");
+      const privateEvidence = await evidenceText("?privacy=1");
+      for (const [label, text] of [["Dashboard JSON", privateText], ["Evidence JSON", json], ["IOC CSV", csv], ["Findings page", privateFindings], ["Evidence page", privateEvidence]]) {
+        expect(identifiersShown(text, current), `${label} (${form})`).toEqual([]);
+      }
+      const { items } = JSON.parse(json);
+      const records = reassemble(items);
+      expect(tagsOf(records["yara/results"])).toEqual(tagsOf(rows));
+      const [file] = records["files/records"];
+      expect([file.sha256, file.hash]).toEqual([first, first]);
+      expect(records["yara/results"][0].matches[0].rule_tags[2]).toBe(`t_${file.sha1}_u`);
+      expect(records["notice/notices"][0].msg).toBe(joined.noticeMsg(caseToken, first));
+      expect(items.find((item) => item.type === "domain").context).toBe(joined.iocContext(caseToken, first));
+      expect(records["dns/query_types"]).toEqual(dashboard.dns_analysis.query_types);
+      for (const text of [joined.ruleName(caseToken), `sha256${second}`, joined.noticeMsg(caseToken, first), joined.iocContext(caseToken, first)]) expect(csv).toContain(text);
+      expect(privateFindings).toContain(`YARA match: ${joined.ruleName(caseToken)}`);
+      expect(privateFindings).toContain(joined.noticeMsg(caseToken, first));
+      expect(privateEvidence).toContain(joined.iocContext(caseToken, first));
+    }
+  });
+
+  test("privacy view masks short and case-distinct case IDs and a Dashboard hash row, and keeps a software version, in every download", async ({ page }) => {
+    // Round-2 records of tests/test_privacy_evidence_fixture.py: a case `c7`, two cases whose IDs differ
+    // only in letter case, a user agent that is a software version, and the sample's SHA-256 as the
+    // Dashboard builder's own `Hash` row and inside a rule's matched bytes.
+    const saved = savedIdentifiersR2();
+    const summary = (id) => ({
+      id, title: "Case", description: "", status: "open", severity: "medium", tags: [], notes: [], analyses: [],
+      analysis_count: 1, ioc_count: 1, note_count: 0, created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z",
+    });
+    let form = "short";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = await response.json();
+      const { case_id, yara_results, dashboard_evidence } = saved[form];
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_case_id: case_id,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        // Every saved case, the earlier one first.
+        cases: [saved.short, saved.lower, saved.upper].map((item) => summary(item.case_id)),
+        dashboard: { ...bootstrap.dashboard, yara_results, evidence: dashboard_evidence, evidence_total: dashboard_evidence.length },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const downloads = async (search) => {
+      // A fresh page opens the Dashboard first, then the two evidence exports.
+      await page.goto(`/dashboard${search}`);
+      const dashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { dashboard, json, csv };
+    };
+    const ruleOf = (rows) => rows[0].matches[0];
+
+    for (form of ["short", "short_split", "lower", "upper"]) {
+      const current = saved[form];
+      const ordinary = await downloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(current.evidence);
+      const ordinaryDashboard = JSON.parse(ordinary.dashboard);
+      expect(ordinaryDashboard.case_id).toBe(current.case_id);
+      expect(ordinaryDashboard.dashboard.yara_results).toEqual(current.yara_results);
+      expect(ordinaryDashboard.dashboard.evidence).toEqual(current.dashboard_evidence);
+      for (const text of Object.values(ordinary)) expect(text).toContain(beaconRule(current.case_id));
+
+      const shown = await downloads("?privacy=1");
+      const { case_id: caseToken, dashboard } = JSON.parse(shown.dashboard);
+      const { items } = JSON.parse(shown.json);
+      const records = reassemble(items);
+      expect(caseToken, form).toMatch(/^\[ID \d{2}\]$/);
+      // The rule carries the active case's own token, whatever its length or letter case.
+      expect(ruleOf(dashboard.yara_results.results), form).toMatchObject({ rule_name: beaconRule(caseToken), rule_tags: ["doc7x"] });
+      expect(ruleOf(records["yara/results"]), form).toMatchObject({ rule_name: beaconRule(caseToken), rule_tags: ["doc7x"] });
+      // The Dashboard's `Hash` row gives the token of the digest in its context and in the matched bytes.
+      const [row] = dashboard.evidence;
+      expect(row.type).toBe("Hash");
+      expect(row.value).toMatch(/^\[HASH \d{2}\]$/);
+      expect(row.context).toBe(`sha256${row.value}`);
+      const matched = ruleOf(dashboard.yara_results.results).strings[0].data;
+      expect(matched).toContain(row.value);
+      const indicator = items.find((item) => item.type === "hash");
+      expect([indicator.value, indicator.context]).toEqual([row.value, row.context]);
+      expect(ruleOf(records["yara/results"]).strings[0].data).toBe(matched);
+      // A software version is not an address.
+      expect(records["http/suspicious_user_agents"][0].user_agent).toBe(current.user_agent);
+      expect(records["http/suspicious_user_agents"][0].src).toMatch(/^\[IP \d{2}\]$/);
+      expect(shown.csv).toContain(current.user_agent);
+      for (const [label, text] of [["Dashboard JSON", shown.dashboard], ["Evidence JSON", shown.json], ["IOC CSV", shown.csv]]) {
+        expect(text.includes(beaconRule(current.case_id)), `${label} (${form})`).toBe(false);
+        expect(text.toLowerCase().includes(current.sample_sha256), `${label} (${form})`).toBe(false);
+        expect(text, `${label} (${form})`).toContain(beaconRule(caseToken));
+        expect(text, `${label} (${form})`).toContain(`sha256${row.value}`);
+      }
+    }
   });
 
   test("back and forward move between sub-pages", async ({ page }) => {
@@ -1211,6 +1817,117 @@ test.describe("workbench smokes", () => {
     expect(failures, failures.join("\n\n")).toEqual([]);
   });
 });
+
+// A geolocated capture for the privacy-view map check: true positions in the structured fields and
+// in the report's free text, in the shapes the server sends (GeoJSON [lon, lat] per destination).
+const GEO_HOME = { lat: 25.0478, lon: 121.5319, city: "Taipei", country: "Taiwan", continent: "Asia" };
+const GEO_DESTINATIONS = [
+  ["203.0.113.10", "Paris", "France", "Europe", [2.3522, 48.8566], 40],
+  ["203.0.113.11", "Madrid", "Spain", "Europe", [-3.7038, 40.4168], 30],
+  ["198.51.100.20", "Tokyo", "Japan", "Asia", [139.6917, 35.6895], 20],
+  ["198.51.100.40", "Sydney", "Australia", "Oceania", [151.2093, -33.8688], 16],
+  ["192.0.2.80", "Unknown", "Unknown", "Unknown", [12.4964, 41.9028], 5],
+];
+/** Every printed form of a true coordinate in the fixture: as sent, and rounded to two places. */
+const GEO_TRUE_VALUES = [GEO_HOME.lat, GEO_HOME.lon, ...GEO_DESTINATIONS.flatMap((row) => row[4])]
+  .flatMap((value) => [String(value), value.toFixed(2)]);
+// The map pages send no decimal numbers at all, so any one with two or more places is suspect.
+const COORDINATE_LIKE = /[-+]?\d{1,3}\.\d{2,}/;
+const TILE_LIKE = /\/\d+\/\d+\/\d+(?:@\dx)?(?:\.\w+)?(?:$|\?)|[?&](?:z|x|y|zoom|bbox|lat|lon|lng|center|ll)=|(?:^|[/.])tiles?(?:[/.]|$)/i;
+
+function withGeolocatedCapture(bootstrap) {
+  const [paris, , tokyo] = GEO_DESTINATIONS.map((row) => row[4]);
+  return {
+    ...bootstrap,
+    analysis_complete: true,
+    jobs: [],
+    config: { ...bootstrap.config, cfg_home_lat: GEO_HOME.lat, cfg_home_lon: GEO_HOME.lon, cfg_home_city: GEO_HOME.city, cfg_home_country: GEO_HOME.country, cfg_home_continent: GEO_HOME.continent },
+    dashboard: {
+      ...bootstrap.dashboard,
+      home: GEO_HOME,
+      map_flows: GEO_DESTINATIONS.map(([ip, city, country, continent, coordinates, packets]) => ({
+        ip, city, country, continent, coordinates, packets, bytes: "1.0 KB", byte_count: 1024, protocols: ["TCP", "TLS"],
+        traffic_slices: [{ protocol: "TCP", packets, bytes: 1024, time: "02:00:00", ts: "2026-12-10T02:00:00Z" }],
+        status: "Review", assessed: true, assessment: "Review", color: "#ffbd59",
+      })),
+      map_flows_total: GEO_DESTINATIONS.length,
+      report: `## Summary\nThe host beaconed to Paris (${paris[1]}, ${paris[0]}) and Tokyo ${tokyo[1]}°N ${tokyo[0]}°E from ${GEO_HOME.lat.toFixed(2)}, ${GEO_HOME.lon.toFixed(2)}.`,
+    },
+  };
+}
+
+// The privacy sanitizer's placeholder for model- or analyst-written prose (src/privacy.js).
+const NARRATIVE_REDACTED = "[NARRATIVE REDACTED]";
+// Synthetic positions in a saved narrative: a compass-labelled decimal pair and its degrees-minutes form.
+const NARRATIVE_SENTENCES = [
+  "From 25.0478°N, 121.5319°E packets reached the collector.",
+  "From 25°02.87′N, 121°31.91′E packets reached the collector.",
+];
+const SAVED_NARRATIVE = `## Summary\n\n${NARRATIVE_SENTENCES.join("\n\n")}\n`;
+const NARRATIVE_FRAGMENTS = ["25.0478", "121.5319", "25°02.87", "121°31.91", "reached the collector"];
+// The re-review's synthetic analyst note on an ATT&CK hypothesis and a custom YARA rule's metadata.
+const TECHNIQUE_NOTE = "Private technique memo near 25.05, 121.53.";
+const SAVED_RULE_META = { description: "Local rule description near 48.8566, 2.3522.", site_contact_note: "Ask the Lyon office before sharing", severity: 3 };
+const RULE_TEXT_FRAGMENTS = ["Private technique memo", "25.05", "121.53", "Local rule description", "48.8566", "2.3522", "site_contact_note", "Lyon office"];
+
+function withSavedNarrative(bootstrap) {
+  return {
+    ...bootstrap,
+    analysis_complete: true,
+    jobs: [],
+    dashboard: {
+      ...bootstrap.dashboard,
+      report: SAVED_NARRATIVE,
+      llm_report: {
+        schema_version: 1, snapshot_id: "snapshot-1", outcome: "resolved", prompted_evidence_count: 1, dropped_claims: 0,
+        summary: NARRATIVE_SENTENCES[0],
+        claims: [{ statement: NARRATIVE_SENTENCES[1], severity: "high", confidence: "medium", techniques: ["T1071"], evidence_ids: [], evidence: [] }],
+      },
+      attack_mapping: {
+        attack_version: "16.1", mapping_schema_version: 2, kill_chain_phase: "command-and-control", overall_severity: "high",
+        tactics_summary: { "command-and-control": 1 },
+        techniques: [{
+          technique_id: "T1071.001", technique_name: "Web Protocols", tactic: "command-and-control", confidence: 0.7,
+          evidence: ["Beaconing detected with score 0.91"], analytic_id: null, data_components: ["Network Traffic Flow"],
+          limitations: ["Network evidence only."], references: [], disposition: "confirmed", analyst_note: TECHNIQUE_NOTE,
+        }],
+      },
+      yara_results: {
+        scanned: 1, matched: 1, errors: 0, rule_count: 1, yara_available: true, by_severity: { high: 1 }, warnings: [],
+        results: [{
+          file_path: "/srv/carved/payload.bin", file_hash: "", file_size: 6, severity: "high", has_matches: true, scan_time: 0.01, error: null,
+          matches: [{
+            rule_name: "Local_Beacon_Config", rule_tags: ["suspicious", "local"], meta: SAVED_RULE_META,
+            strings: [{ offset: 0, identifier: "$cfg", data: "6265616b6f6e" }], file_path: "/srv/carved/payload.bin", file_hash: "",
+          }],
+        }],
+      },
+    },
+  };
+}
+
+/** Click `trigger` and return the text of the file it downloads. */
+async function downloadedText(page, trigger) {
+  const download = page.waitForEvent("download");
+  await trigger.click();
+  return fs.readFileSync(await (await download).path(), "utf8");
+}
+
+/** App documents, bundled assets (the logo is the only image) and the API calls a Dashboard makes. */
+function expectedPrivacyRequest(request, url) {
+  const type = request.resourceType();
+  if (type === "document") return request.method() === "GET" && url.pathname === "/dashboard";
+  if (type === "script" || type === "stylesheet") return request.method() === "GET" && /^\/assets\/[\w.-]+\.(?:js|css)$/.test(url.pathname);
+  if (type === "image") return request.method() === "GET" && url.pathname === "/assets/pcap-hunter-logo.svg";
+  if (type === "fetch" || type === "xhr") return request.method() === "GET" && ["/api/ui/bootstrap", "/api/ui/jobs"].includes(url.pathname);
+  return false;
+}
+
+/** The world map's zoom factor, from its zoomable group's transform. */
+async function mapZoom(map) {
+  const transform = await map.locator(".rsm-zoomable-group").getAttribute("transform");
+  return Number(/scale\(([^)]+)\)/.exec(transform || "")?.[1]);
+}
 
 function primaryNav(page) {
   return page.getByRole("navigation", { name: "Primary navigation" });

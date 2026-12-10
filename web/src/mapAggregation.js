@@ -157,6 +157,38 @@ export function aggregateMapFlows(flows, level) {
   }).sort((left, right) => right.packets - left.packets);
 }
 
+/**
+ * One representative [longitude, latitude] per GeoIP continent. Privacy view
+ * plots destinations here so the map never shows a position finer than the
+ * continent, which the "Destinations by region" panel already names.
+ */
+export const CONTINENT_POINTS = new Map(/** @type {[string, readonly number[]][]} */ ([
+  ["North America", [-100, 45]],
+  ["South America", [-60, -15]],
+  ["Europe", [15, 50]],
+  ["Africa", [20, 5]],
+  ["Asia", [95, 40]],
+  ["Oceania", [135, -25]],
+  ["Antarctica", [0, -75]],
+]).map(([continent, point]) => [continent, Object.freeze(point)]));
+
+/**
+ * Privacy-view map placement: each flow moves to its continent's fixed point.
+ * Only the `continent` field is read, because masked coordinates are 0,0.
+ * Flows without a known continent are returned in `unplotted`. Inputs are not
+ * changed, so the masked payload stays as other screens and exports see it.
+ */
+export function placeFlowsByContinent(flows) {
+  const placed = [];
+  const unplotted = [];
+  for (const flow of flows || []) {
+    const point = CONTINENT_POINTS.get(flow?.continent);
+    if (point) placed.push({ ...flow, coordinates: [point[0], point[1]] });
+    else unplotted.push(flow);
+  }
+  return { placed, unplotted };
+}
+
 export function buildMapFlowHierarchy(flows) {
   return aggregateMapFlows(flows, "continent").map((continent) => ({
     ...continent,

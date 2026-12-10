@@ -6,6 +6,7 @@ import { PIPELINE_STAGES as pipelineStages, summarizeStageCoverage } from "../..
 import { describeMappedDestinations } from "../../verdict.js";
 import { isPrivacyMode } from "../../privacy.js";
 import { filterDashboardMapFlows, formatTrafficBytes } from "../../dashboardFilters.js";
+import { placeFlowsByContinent } from "../../mapAggregation.js";
 import { useProcessMap } from "./useProcessMap.js";
 import { getTrafficViewTool } from "../../trafficViews.js";
 import { downloadText } from "../../lib/download.js";
@@ -55,6 +56,11 @@ export function DashboardScreen({ workbench, onNavigate }) {
     }
     return { mapFlows: filterDashboardMapFlows(located, { query }), otherEndpoints: filterDashboardMapFlows(other, { query }) };
   }, [dashboard.map_flows, processScope, processMap.data, query, protocol]);
+  // Privacy view plots destinations by continent only; the masked payload itself is left as is.
+  const { placed: plottedFlows, unplotted: unplottedFlows } = useMemo(
+    () => privateView ? placeFlowsByContinent(mapFlows) : { placed: mapFlows, unplotted: [] },
+    [privateView, mapFlows],
+  );
   const topData = topMode === "IP" ? dashboard.top_ips : dashboard.top_domains;
   const issueCount = dashboard.yara_issues + dashboard.cert_issues;
   const clearDashboardFilters = () => { setQuery(""); setProtocol("All"); if (processScope) clearProcess(); };
@@ -129,7 +135,11 @@ export function DashboardScreen({ workbench, onNavigate }) {
         <button type="button" className="text-button" onClick={clearDashboardFilters}>Clear filters</button>
         <span className="filter-count">
           {processScope ? `${mapFlows.length} mapped · ${otherEndpoints.length} other flow ${pluralNoun(otherEndpoints.length, "endpoint")}`
-            : describeMappedDestinations(mapFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total) + " · home anchor included"}
+            : [
+              describeMappedDestinations(plottedFlows.length, (dashboard.map_flows || []).length, dashboard.map_flows_total),
+              unplottedFlows.length > 0 && `${unplottedFlows.length.toLocaleString()} without a known continent, not plotted`,
+              privateView ? "home anchor hidden" : "home anchor included",
+            ].filter(Boolean).join(" · ")}
         </span>
       </div>
       <ChunkErrorBoundary
@@ -142,12 +152,14 @@ export function DashboardScreen({ workbench, onNavigate }) {
         <Suspense fallback={<section className="panel world-map-panel map-loading-fallback" role="status">Loading global flow map…</section>}>
           <WorldFlowMapComponent
             key={processScope ? JSON.stringify([analysisId, processScope.instanceKey]) : "all"}
-            flows={mapFlows}
+            flows={plottedFlows}
+            unplottedFlows={unplottedFlows}
             otherEndpoints={otherEndpoints}
             processScope={processScope}
             processMap={processMap}
             onClearProcess={clearProcess}
-            home={dashboard.home}
+            home={privateView ? undefined : dashboard.home}
+            privateView={privateView}
             autoFocus={focusTarget === "world-flow-map" || Boolean(processScope)}
             analysisId={privateView ? "" : analysisId}
             protocol={protocol === "All" ? "" : protocol}

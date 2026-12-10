@@ -533,11 +533,35 @@ Add `?privacy=1` to any workbench address. The page then replaces IP addresses,
 hostnames, URLs, email addresses, MAC addresses, capture filenames, paths,
 hashes, case IDs, case titles and notes, organizations, cities, countries and
 the home location with numbered labels such as `[IP 01]`. Map coordinates are
-zeroed. The same value keeps the same label on every page for the session.
-Some views are hidden instead: the Full report, process identities, report
-citation details and agent credential creation. Privacy view is a display mode
-for screenshots and design handoffs; it does not change saved data, and edits
-made in it never save placeholders as settings.
+zeroed: the world map places each destination on one fixed point for its
+continent and leaves out the home anchor. The same value keeps the same label on
+every page for the session. Some views are hidden instead: the Full report and
+the PDF, the AI threat report's narrative and claim statements, the Markdown
+report download, process identities, report citation details and agent
+credential creation. Prose written by a model or an analyst is withheld whole,
+not masked by pattern, so **Export dashboard** writes `[NARRATIVE REDACTED]` in
+its place. The same holds for text an analyst or a rule author saved with the
+analysis: an ATT&CK hypothesis's analyst note becomes `[NOTE REDACTED]`, and a
+YARA match's rule metadata (its description, author and any custom keys) becomes
+`[RULE METADATA REDACTED]`, while the rule name, tags and match counts stay.
+Saved detector evidence is shown by its place in the saved schema: a field the
+schema does not list is withheld, an ATT&CK disposition other than `unreviewed`,
+`confirmed` or `dismissed` becomes `[DISPOSITION REDACTED]`, and a local path, a
+rule file name or a free-form key becomes one whole label. This applies equally
+to a large record that was saved in parts. Privacy view never changes a number,
+a total or how many entries a list or a count map has: names the pipeline itself
+writes (alert and severity names) stay as saved, and two different names never
+share a label. A case ID or a file hash (MD5, SHA-1 or SHA-256) that the
+analysis holds in a field of its own gets the same label wherever else it
+appears: in a rule name or tag, a finding's title, a notice message, an
+indicator's context or a DNS name, in any letter case and whatever characters
+stand around it, underscores and letters included. Only the ID or hash is
+replaced and the rest of the text stays; a count name that holds one becomes
+one whole label. Identifiers are taken only from the application's own ID and
+hash fields, never from free text or rule metadata.
+Privacy view is a display mode for screenshots and design handoffs;
+it does not change saved data, and edits made in it never save placeholders as
+settings.
 
 ### Secrets and the browser
 
@@ -1063,10 +1087,10 @@ capture. Never run `down -v` without `-p pcap-hunter-docs`: in a shell without
 `COMPOSE_PROJECT_NAME` it would delete the normal deployment's volumes.
 
 Privacy view hides the Full report and process identities, so those pages are
-not in the tour. It masks values by pattern, so single-label host names and
-free text written by a model can still slip through. No automated check covers
-these images: read every visible string in each image in
-`docs/images/workbench-v3/` before committing it.
+not in the tour. It withholds report narratives and claim statements, but masks
+other values by pattern, so single-label host names and other free text can
+still slip through. No automated check covers these images: read every visible
+string in each image in `docs/images/workbench-v3/` before committing it.
 `scripts/capture_screenshots.py` is for the legacy Streamlit manual only.
 
 ---

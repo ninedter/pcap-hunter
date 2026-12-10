@@ -47,8 +47,19 @@ def _epb_direction(options: memoryview, endian: str) -> int:
     return flags if flags in (1, 2) else 0
 
 
+# Custom Blocks. TShark 4.2 numbers each one as a frame of its own; TShark 5.0 does not.
+CUSTOM_BLOCKS = (0xBAD, 0x40000BAD)
+
+
 def _packets(data):
-    """Yield link type, wire length, captured bytes and direction in Wireshark frame order."""
+    """Yield link type, wire length, captured bytes and direction for each packet, in file order."""
+    for block in _blocks(data):
+        if block is not None:
+            yield block
+
+
+def _blocks(data):
+    """Yield each packet as in :func:`_packets`, and ``None`` for each Custom Block, in file order."""
     view = memoryview(data)
     offset = 0
     endian = ""
@@ -103,6 +114,8 @@ def _packets(data):
             if len(body) != 4 + ((cap + 3) & ~3):
                 raise ValueError
             yield link, wire, body[4 : 4 + cap], 0
+        elif kind in CUSTOM_BLOCKS:
+            yield None
         elif kind not in metadata:
             raise ValueError
 
@@ -271,9 +284,7 @@ def _index(analysis):
     records, partial, ip_counts = _observations(analysis)
     index = {}
     try:
-        for n, (link, wire, packet, direction) in enumerate(_packets(data), 1):
-            if n > MAX_FRAMES:
-                raise LineageError(413, "Compare captures up to 100,000 packets each.")
+        for n, (link, wire, packet, direction) in _frame_numbers(data, records):
             key = (link, wire, hashlib.sha256(packet).digest())
             obs = records.get(n)
             if obs:
@@ -285,6 +296,44 @@ def _index(analysis):
     except (ValueError, struct.error) as exc:
         raise LineageError(422, "Use a PCAPNG endpoint capture with supported packet blocks.") from exc
     return index, partial, ip_counts
+
+
+def _frame_numbers(data, records):
+    """Number each packet the way the TShark that saved ``records`` numbered it.
+
+    TShark 4.2 counts every Custom Block as a frame, so a packet after k of them is frame n + k.
+    TShark 5.0 counts packets only. Saved frames keep the analyzing TShark's numbers, because
+    lineage filters replay them as ``frame.number`` filters. The saved frames therefore select
+    the numbering here. The packet-only numbering applies unless only the Custom Block numbering
+    agrees with every saved frame's wire length and source socket.
+    """
+    packets: list[tuple[int, tuple[int, int, memoryview, int]]] = []
+    custom = 0
+    for block in _blocks(data):
+        if block is None:
+            custom += 1
+            continue
+        if len(packets) >= MAX_FRAMES:
+            raise LineageError(413, "Compare captures up to 100,000 packets each.")
+        packets.append((len(packets) + 1 + custom, block))
+    plain = list(enumerate((block for _, block in packets), 1))
+    if custom and not _agrees(plain, records) and _agrees(packets, records):
+        return packets
+    return plain
+
+
+def _agrees(numbered, records) -> bool:
+    """Whether every saved frame is a packet with the saved wire length, sent from one of its endpoints."""
+    found = 0
+    for n, (link, wire, packet, _) in numbered:
+        obs = records.get(n)
+        if obs is None:
+            continue
+        source = _source_socket(link, packet)
+        if obs.wire != wire or (source is not None and source not in obs.endpoints):
+            return False
+        found += 1
+    return found == len(records)
 
 
 def _attribute_sockets(ends, pairs, left_counts, right_counts):

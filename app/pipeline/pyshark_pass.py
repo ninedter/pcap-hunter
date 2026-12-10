@@ -206,8 +206,10 @@ def parse_pcap_pyshark(
                 else:
                     phase.set(0, f"Parsing {n:,} packets…")
 
-            stripped = line.strip()
-            if not stripped:
+            # Strip only the line ending. TShark 4.2 prints each pcapng Custom Block as a record
+            # with no time or address, and its leading empty fields must keep their columns.
+            stripped = line.rstrip("\r\n")
+            if not stripped.strip():
                 continue
             parts = stripped.split("\t")
             if len(parts) < min_fields:

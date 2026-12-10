@@ -50,7 +50,13 @@ async def supporting_capture(
 ) -> FileResponse:
     """Download the packets named by a validated filter, plus a manifest."""
     analysis = await run_in_threadpool(_analysis_or_404, repo, analysis_id, capture_sha256)
+
+    def recheck() -> str:
+        if not request.state.ui_session_valid():
+            raise HTTPException(401, detail="ui_auth_required")
+        return "ui"
+
     try:
-        return await supporting_download(request, repo, analysis, query, "ui", lambda: "ui", get_settings().queue_depth)
+        return await supporting_download(request, repo, analysis, query, "ui", recheck, get_settings().queue_depth)
     except LineageError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

@@ -84,7 +84,7 @@ def test_running_pool_rechecks_dispatcher_validated_mode(repo, monkeypatch, tmp_
     with jobs.JobsService(repo, max_workers=1) as service:
         isolated = enqueue(repo, capture)
         assert service.run_once()
-        pool = service._executor
+        pool = service._analysis._executor
         assert pool.submit(os.getenv, mode).result(timeout=30) == "container"
         pid = pool.submit(os.getpid).result(timeout=30)
         assert "PCAP_HUNTER_JOB_IMAGE" in repo.get_job(isolated).error_detail
@@ -94,7 +94,7 @@ def test_running_pool_rechecks_dispatcher_validated_mode(repo, monkeypatch, tmp_
             socket.touch()
         switched = enqueue(repo, capture)
         assert service.run_once()
-        assert service._executor is pool
+        assert service._analysis._executor is pool
         assert pool.submit(os.getpid).result(timeout=30) == pid
         assert pool.submit(os.getenv, mode).result(timeout=30) == "container"
 
@@ -429,7 +429,7 @@ def test_dispatch_selects_current_capture_mode_without_allowing_socket_fallback(
             return Future()
 
     service = jobs.JobsService(repo, 2)
-    service._executor = Executor()
+    service._analysis._executor = Executor()
     socket = False
     monkeypatch.setattr("app.security.capture_guard.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: socket)
@@ -491,3 +491,34 @@ def test_workbench_requires_recent_dispatcher_poll_even_when_queue_is_idle(repo,
     future = time.time() + 3600
     monkeypatch.setattr(jobs.time, "time", lambda: future)
     assert not healthy()
+
+
+@pytest.mark.parametrize("export_first", [False, True])
+def test_exports_and_analyses_have_independent_worker_slots(repo, monkeypatch, export_first):
+    from app.database.models import Job, JobKind
+
+    release = threading.Event()
+    monkeypatch.setattr(jobs, "ProcessPoolExecutor", lambda max_workers, **kw: ThreadPoolExecutor(max_workers))
+
+    def hold(job_id, *args):
+        assert release.wait(10)
+        repo.complete_job(job_id, b"{}")
+
+    case_id = repo.create_case(Case(title="Reserved slot"))
+
+    def enqueue_kind(export):
+        kind = JobKind.SUPPORTING_EXPORT if export else JobKind.ANALYSIS
+        return repo.create_job(Job(case_id=case_id, pcap_path=str(CAPTURE), kind=kind))
+
+    with jobs.JobsService(repo, max_workers=1) as service:
+        try:
+            first = enqueue_kind(export_first)
+            waiting = enqueue_kind(export_first)
+            assert service.run_once(execute=hold)
+            other = enqueue_kind(not export_first)
+            assert service.run_once(execute=hold)
+            assert repo.get_job(first).status == repo.get_job(other).status == JobStatus.RUNNING
+            assert repo.get_job(waiting).status == JobStatus.QUEUED
+            assert not service.run_once(execute=hold)
+        finally:
+            release.set()

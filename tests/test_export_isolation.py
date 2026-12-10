@@ -39,8 +39,8 @@ def case(tmp_path, monkeypatch):
     return repo, analysis, packet, staging
 
 
-def submit(repo, analysis):
-    return export_download._submit(repo, analysis, LineageQuery(frames=[1, 2]), "key-1", 10)
+def submit(repo, analysis, principal="key-1", depth=10):
+    return export_download._submit(repo, analysis, LineageQuery(frames=[1, 2]), principal, depth)
 
 
 def finish(repo, ticket, payload):
@@ -89,12 +89,30 @@ def test_change_after_publication_denies_download(case, change, monkeypatch):
 
 def test_capacity_includes_unclaimed_results_and_releases_slot(case):
     repo, analysis, _, _ = case
-    tickets = [submit(repo, analysis) for _ in range(export_store.MAX_OUTSTANDING)]
-    finish(repo, tickets[0], b"done")
+    first = submit(repo, analysis)
+    submit(repo, analysis)
+    finish(repo, first, b"done")
     with pytest.raises(LineageError, match="supporting_export_busy"):
         submit(repo, analysis)
-    export_store.abandon(repo, tickets[0])
+    submit(repo, analysis, "key-2")
+    submit(repo, analysis, "key-2")
+    with pytest.raises(LineageError, match="supporting_export_busy"):
+        submit(repo, analysis, "ui")
+    export_store.abandon(repo, first)
     assert submit(repo, analysis)
+
+
+def test_full_analysis_queue_and_full_export_queue_admit_independently(case):
+    from app.database.models import Job
+
+    repo, analysis, _, _ = case
+    export = submit(repo, analysis, depth=1)
+    assert repo.count_active_jobs() == 0
+    repo.create_job(Job(case_id=analysis.case_id, pcap_path=analysis.pcap_path), queue_depth=1)
+    with pytest.raises(LineageError, match="supporting_export_busy"):
+        submit(repo, analysis, "key-2", depth=1)
+    export_store.abandon(repo, export)
+    assert submit(repo, analysis, depth=1)
 
 
 class Engine:
@@ -195,13 +213,15 @@ def test_waiter_abandons_request_on_disconnect_or_timeout(case, disconnect, monk
     repo, analysis, _, _ = case
     request = Mock(is_disconnected=AsyncMock(return_value=disconnect))
     monkeypatch.setattr(export_download, "REQUEST_SECONDS", 0.01)
-    with pytest.raises(LineageError, match="supporting_export_failed"):
+    with pytest.raises(LineageError) as error:
         asyncio.run(
             export_download.supporting_download(
                 request, repo, analysis, LineageQuery(frames=[1]), "ui", lambda: "ui", 10
             )
         )
-    assert repo.list_jobs(case_id=analysis.case_id) == []
+    assert (error.value.status_code, error.value.detail) == (
+        (422, "supporting_export_failed") if disconnect else (503, "supporting_export_busy")
+    )
     with repo._get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM supporting_exports").fetchone()[0] == 0
 

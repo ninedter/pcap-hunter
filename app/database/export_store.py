@@ -13,6 +13,7 @@ from app.database.models import Analysis, Job
 from app.database.repository import CaseRepository
 
 MAX_OUTSTANDING = 4
+MAX_PER_PRINCIPAL = 2
 RESULT_TTL = 60
 
 
@@ -42,8 +43,10 @@ def admit(
         conn.execute(
             "DELETE FROM jobs WHERE id IN (SELECT job_id FROM supporting_exports WHERE expires<=?)", (time.time(),)
         )
-        repo._check_capacity(conn, 1, depth)
-        if conn.execute("SELECT COUNT(*) FROM supporting_exports").fetchone()[0] >= MAX_OUTSTANDING:
+        total, owned = conn.execute(
+            "SELECT COUNT(*), COUNT(CASE WHEN principal=? THEN 1 END) FROM supporting_exports", (principal,)
+        ).fetchone()
+        if total >= min(MAX_OUTSTANDING, depth) or owned >= MAX_PER_PRINCIPAL:
             raise JobCapacityError("supporting capture queue full")
         repo._insert_job(conn, job)
         ticket = ExportTicket(job.id, secret)

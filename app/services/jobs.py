@@ -120,26 +120,19 @@ def _init_worker() -> None:
     guard_worker_parser_commands()
 
 
-class JobsService:
-    """Own the process pool and submit at most one claimed job per worker slot."""
+class _WorkerPool:
+    """Claim only the jobs this pool has capacity to execute immediately."""
 
-    def __init__(self, repo: CaseRepository, max_workers: int) -> None:
+    def __init__(self, repo: CaseRepository, max_workers: int, *, exports_only: bool) -> None:
         self._repo = repo
         self._max_workers = max_workers
+        self._exports_only = exports_only
         self._executor: ProcessPoolExecutor | None = None
-        self._active: dict[Future, JobLease] = {}
-        self._next_sweep = 0.0
-        self._closed = False
-
-    def __enter__(self) -> JobsService:
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        self.shutdown()
+        self.active: dict[Future, JobLease] = {}
 
     def _reap(self) -> None:
         broken = False
-        for future, lease in list(self._active.items()):
+        for future, lease in list(self.active.items()):
             if not future.done():
                 continue
             error = future.exception()
@@ -149,7 +142,7 @@ class JobsService:
                 self._fail(lease, "worker_crashed", "The worker exited before finishing this job. Resubmit to retry.")
             else:
                 self._fail(lease, "worker_incomplete", "The worker returned without recording a job outcome.")
-            del self._active[future]
+            del self.active[future]
         if broken and self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
@@ -159,17 +152,14 @@ class JobsService:
             lease.job_id, code, detail, from_status=JobStatus.RUNNING, owner_token=lease.token
         )
 
-    def run_once(self, *, execute: JobExecution = _worker_run) -> bool:
-        """Claim available work and submit the job body through the execution seam."""
-        if self._closed:
-            raise RuntimeError("Jobs service has already shut down")
+    def dispatch(self, execute: JobExecution) -> bool:
         self._reap()
-        slots = self._max_workers - len(self._active)
+        slots = self._max_workers - len(self.active)
         if not slots:
             return False
 
         submitted = False
-        for job in self._repo.list_dispatchable_jobs(slots):
+        for job in self._repo.list_dispatchable_jobs(slots, exports_only=self._exports_only):
             lease = claim_job(self._repo, job.id, expected_owner=job.owner_token)
             if lease is None:
                 continue
@@ -202,9 +192,39 @@ class JobsService:
             except Exception:
                 self._fail(lease, "worker_start_failed", "The job could not start. Resubmit to retry.")
                 raise
-            self._active[future] = lease
+            self.active[future] = lease
             submitted = True
         return submitted
+
+    def shutdown(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        self._reap()
+
+
+class JobsService:
+    """Dispatch analyses and supporting exports into independently bounded worker pools."""
+
+    def __init__(self, repo: CaseRepository, max_workers: int) -> None:
+        self._repo = repo
+        self._analysis = _WorkerPool(repo, max_workers, exports_only=False)
+        self._exports = _WorkerPool(repo, 1, exports_only=True)
+        self._next_sweep = 0.0
+        self._closed = False
+
+    def __enter__(self) -> JobsService:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.shutdown()
+
+    def run_once(self, *, execute: JobExecution = _worker_run) -> bool:
+        if self._closed:
+            raise RuntimeError("Jobs service has already shut down")
+        submitted_analysis = self._analysis.dispatch(execute)
+        submitted_export = self._exports.dispatch(execute)
+        return submitted_analysis or submitted_export
 
     def serve(self, stop: threading.Event) -> None:
         """Poll with bounded idle backoff, stopping intake before draining the pool."""
@@ -225,16 +245,16 @@ class JobsService:
                     expire_exports(self._repo)
                     _recover_capture_workers()
                     self._next_sweep = time.monotonic() + JOB_SWEEP_INTERVAL_SECONDS
-                interval = MIN_POLL_SECONDS if worked or self._active else min(interval * 2, MAX_POLL_SECONDS)
+                busy = worked or self._analysis.active or self._exports.active
+                interval = MIN_POLL_SECONDS if busy else min(interval * 2, MAX_POLL_SECONDS)
                 stop.wait(interval)
 
     def shutdown(self) -> None:
-        """Stop claiming jobs and wait for workers and their subprocesses to finish."""
         self._closed = True
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
-        self._reap()
+        try:
+            self._analysis.shutdown()
+        finally:
+            self._exports.shutdown()
 
 
 # Multiple lifespan users in the same server process share one service per database.

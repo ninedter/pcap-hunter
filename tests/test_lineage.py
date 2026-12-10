@@ -1800,7 +1800,7 @@ def test_workbench_rejects_free_text_filters_and_extra_fields(web_client, route)
 
 
 @pytest.mark.parametrize("surface", ["ui", "v1"])
-def test_container_export_obeys_shared_queue_before_any_serving_parser(surface, request, monkeypatch):
+def test_container_export_obeys_configured_depth_before_any_serving_parser(surface, request, monkeypatch):
     client, repo, pcap = request.getfixturevalue("web_client" if surface == "ui" else "api_client")
     monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(pcap.parent))
     analysis = repo.get_analysis("analysis1")
@@ -1955,3 +1955,130 @@ def test_export_hidden_from_job_surfaces(surface, request, monkeypatch, tmp_path
         assert response.status_code == 404 and response.json()["detail"] == "job_not_found"
         assert client.get("/api/v1/jobs/" + visible, headers={"Authorization": "Bearer MAIN"}).status_code == 200
     assert repo.get_job(hidden) is not None
+
+
+@pytest.mark.parametrize("surface", ["ui", "v1"])
+@pytest.mark.parametrize("failure", ["wait", "mode"])
+def test_export_configuration_and_queue_wait_return_service_errors(surface, failure, request, monkeypatch):
+    from app.services import export_download
+
+    client, repo, pcap = request.getfixturevalue("web_client" if surface == "ui" else "api_client")
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(pcap.parent))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "unsupported" if failure == "mode" else "container")
+    monkeypatch.setattr(export_download, "QUEUE_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(export_download, "REQUEST_SECONDS", 1)
+    resp = client.post(
+        f"/api/{surface}/analyses/analysis1/supporting.zip",
+        json={"frames": [1]},
+        headers={"Authorization": "Bearer MAIN"},
+    )
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == ("supporting_export_busy" if failure == "wait" else "capture_execution_unavailable")
+    with repo._get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM supporting_exports").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("surface", ["ui", "v1"])
+@pytest.mark.parametrize("handoff", ["ok", "moved", "foreign_ticket"])
+def test_container_export_http_handoff(surface, handoff, request, monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from app.database import export_store
+    from app.services import capture_job, export_download
+    from app.services.job_worker import _worker_run
+    from app.services.jobs import claim_job
+    from tests.test_export_isolation import Engine
+
+    if surface == "ui":
+        monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", "fixture-launch")
+    client, repo, capture = request.getfixturevalue("web_client" if surface == "ui" else "api_client")
+    if surface == "ui":
+        assert client.get("/", params={"token": "fixture-launch"}, follow_redirects=False).status_code == 303
+    capture.write_bytes(_pcapng(1))
+    analysis = repo.get_analysis("analysis1")
+    analysis.pcap_hash = _sha256(capture.read_bytes())
+    repo.save_analysis(analysis)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(capture.parent))
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    monkeypatch.setenv("PCAP_HUNTER_JOB_IMAGE", "test-image")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    monkeypatch.setenv("PCAP_HUNTER_JOB_STAGING", str(staging))
+    engine = Engine("success", lambda: None)
+    monkeypatch.setattr(capture_job, "_docker", lambda: engine)
+    _install_export_fake(monkeypatch)
+    submit = export_store.admit
+    foreign_ticket = None
+
+    def run_then_handoff(*args):
+        nonlocal foreign_ticket
+        ticket = submit(*args)
+        job = repo.get_job(ticket.job_id)
+        lease = claim_job(repo, job.id, expected_owner=None)
+        _worker_run(job.id, str(repo._db_path), job.pcap_path, json.loads(job.options_json), lease=lease)
+        assert repo.get_job(job.id).status.value == "done"
+        if handoff == "moved":
+            repo.create_case(Case(id="other", title="Other case"))
+            repo.save_analysis(replace(analysis, case_id="other"))
+        if handoff == "foreign_ticket":
+            _, own_job, bound_analysis, _, depth, expires = args
+            foreign_ticket = submit(repo, replace(own_job, id=""), bound_analysis, "other-key", depth, expires)
+            foreign_lease = claim_job(repo, foreign_ticket.job_id, expected_owner=None)
+            leased = CaseRepository(str(repo._db_path), job_lease=foreign_lease)
+            assert export_store.publish_export(leased, foreign_ticket.job_id, b"another private archive", 100)
+        return ticket
+
+    receive = export_download._receive
+
+    def collect(repo, ticket, analysis, principal):
+        return receive(repo, foreign_ticket or ticket, analysis, principal)
+
+    monkeypatch.setattr(export_download, "_receive", collect)
+    monkeypatch.setattr(export_store, "admit", run_then_handoff)
+    response = client.post(
+        f"/api/{surface}/analyses/analysis1/supporting.zip",
+        json={"frames": [1]},
+        headers={"Authorization": "Bearer MAIN"},
+    )
+    assert len(engine.specs) == len(engine.removed) == 1
+    if handoff == "ok":
+        assert response.status_code == 200
+        assert response.headers["content-disposition"] == 'attachment; filename="supporting.zip"'
+        assert response.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+            assert sorted(bundle.namelist()) == ["manifest.json", "supporting.pcapng"]
+            assert bundle.read("supporting.pcapng") == _pcapng(1)
+            assert json.loads(bundle.read("manifest.json"))["capture_sha256"] == analysis.pcap_hash
+    else:
+        assert response.status_code == 403 and response.json()["detail"] == "supporting_export_scope_changed"
+        assert "content-disposition" not in response.headers
+    if foreign_ticket:
+        assert export_store.redeem(repo, foreign_ticket, analysis, "other-key", 100) == b"another private archive"
+
+
+def test_ui_export_revalidates_launch_session_before_delivery(request, monkeypatch):
+    from app.database import export_store
+    from app.services.jobs import claim_job
+    from app.web.security import LocalWorkbenchMiddleware
+
+    monkeypatch.setenv("PCAP_HUNTER_UI_TOKEN", "fixture-launch")
+    client, repo, _ = request.getfixturevalue("web_client")
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "container")
+    assert client.get("/", params={"token": "fixture-launch"}, follow_redirects=False).status_code == 303
+    middleware = client.app.middleware_stack
+    while not isinstance(middleware, LocalWorkbenchMiddleware):
+        middleware = middleware.app
+    submit = export_store.admit
+
+    def finish_then_rotate(*args):
+        ticket = submit(*args)
+        lease = claim_job(repo, ticket.job_id, expected_owner=None)
+        leased = CaseRepository(str(repo._db_path), job_lease=lease)
+        assert export_store.publish_export(leased, ticket.job_id, b"private-data", 100)
+        middleware._session_token = "rotated-session"
+        return ticket
+
+    monkeypatch.setattr(export_store, "admit", finish_then_rotate)
+    response = client.post("/api/ui/analyses/analysis1/supporting.zip", json={"frames": [1]})
+    assert response.status_code == 401 and response.json()["detail"] == "ui_auth_required"
+    assert b"private-data" not in response.content

@@ -34,6 +34,8 @@ from app.services.lineage import (
     open_contained_capture,
 )
 
+QUEUE_WAIT_SECONDS = 10
+
 # Legacy records lack a source digest. Bound that pre-admission I/O in each serving process too.
 _legacy_hash_slots = threading.BoundedSemaphore(export_store.MAX_OUTSTANDING)
 
@@ -135,16 +137,25 @@ async def supporting_download(
     recheck: Callable[[], str],
     depth: int,
 ) -> FileResponse:
-    if capture_execution() == "in-process":
+    try:
+        mode = capture_execution()
+    except ValueError as exc:
+        raise LineageError(503, "capture_execution_unavailable") from exc
+    if mode == "in-process":
         path = await run_in_threadpool(_local_download, repo, analysis, query, recheck, principal)
     else:
-        ticket = await run_in_threadpool(_submit, repo, analysis, query, principal, depth)
         deadline = time.monotonic() + REQUEST_SECONDS
+        ticket = await run_in_threadpool(_submit, repo, analysis, query, principal, depth)
+        queue_deadline = time.monotonic() + QUEUE_WAIT_SECONDS
         try:
-            while time.monotonic() < deadline and not await request.is_disconnected():
+            while time.monotonic() < deadline:
+                if await request.is_disconnected():
+                    raise LineageError(422, "supporting_export_failed")
                 job = await run_in_threadpool(repo.get_job, ticket.job_id)
                 if job is None or job.status == JobStatus.CANCELLED:
                     raise LineageError(422, "supporting_export_failed")
+                if job.status == JobStatus.QUEUED and time.monotonic() >= queue_deadline:
+                    raise LineageError(503, "supporting_export_busy")
                 if job.status == JobStatus.DONE:
                     current_principal = await run_in_threadpool(recheck)
                     path = await run_in_threadpool(_receive, repo, ticket, analysis, current_principal)
@@ -156,7 +167,7 @@ async def supporting_download(
                     raise LineageError(503, "supporting_export_failed")
                 await asyncio.sleep(0.15)
             else:
-                raise LineageError(422, "supporting_export_failed")
+                raise LineageError(503, "supporting_export_busy")
         finally:
             with CancelScope(shield=True):
                 await run_in_threadpool(export_store.abandon, repo, ticket)

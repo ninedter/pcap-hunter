@@ -2,7 +2,8 @@
 // report evidence coverage. Everything here is derived from the bootstrap
 // payload so the UI never asserts a result the analysis did not produce.
 
-import { plural } from "./lib/plural.js";
+// verdict.js always grouped its counts ("1,234 packets"), so it keeps the grouped form.
+import { groupedPlural as plural } from "./lib/plural.js";
 import { getLlmFieldKeys } from "./llmSettings.js";
 
 const RISK_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };

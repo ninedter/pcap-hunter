@@ -75,9 +75,21 @@ describe("traffic", () => {
       replay={{ returned_event_count: 1, sampled_event_count: 1 }}
     />);
     const scope = screen.getByRole("region", { name: "Current capture scope" });
-    expect(scope).toHaveTextContent("Time range unavailable · 1 second");
+    // Exact text: a substring match would also accept "1 seconds".
+    expect(within(scope).getByText("Time range unavailable · 1 second", { selector: "small" })).toBeVisible();
     expect(scope).toHaveTextContent("Parsed byte total unavailable · 1 parsed packet ·");
     expect(scope).toHaveTextContent(/1 returned replay event from 1 sampled event(?!s)/);
+  });
+
+  it("picks the duration noun from the digits shown", () => {
+    for (const seconds of [0.94, 0.95, 0.96, 1, 1.04, 1.05, 1.5]) {
+      const { unmount } = render(<CaptureScope summary={{ duration_seconds: seconds, first_seen: null, last_seen: null }} />);
+      const shown = seconds.toLocaleString(undefined, { maximumFractionDigits: 1 });
+      const expected = `Time range unavailable · ${shown} ${shown === "1" ? "second" : "seconds"}`;
+      // Whitespace normalized as Testing Library does, so a non-breaking space before the unit still matches.
+      expect(document.querySelector(".capture-scope-head small").textContent.replace(/\s+/g, " ")).toBe(expected);
+      unmount();
+    }
   });
 
   it("counts one protocol and one smaller protocol in the singular", () => {

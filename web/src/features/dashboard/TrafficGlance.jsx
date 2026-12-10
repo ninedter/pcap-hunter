@@ -4,7 +4,7 @@ import { ArrowRight, Broadcast, GlobeHemisphereWest, Stack } from "@phosphor-ico
 import { formatTrafficBytes } from "../../dashboardFilters.js";
 import { OTHER_PROTOCOLS, summarizeCountries, summarizeHosts, summarizeProtocolMix } from "../../dashboardGlance.js";
 import { ChartEmptyState } from "../../components/ChartEmptyState.jsx";
-import { plural } from "../../lib/plural.js";
+import { pluralNoun } from "../../lib/plural.js";
 
 const percentLabel = (value) => `${value >= 10 ? Math.round(value) : value.toFixed(1)}%`;
 
@@ -75,7 +75,7 @@ export function TrafficGlance({ dashboard, activeProtocol = "All", activeQuery =
                 })}
               </ul>
               <button type="button" className="glance-more" onClick={onOpenProtocolBreakdown}>
-                All {plural((dashboard?.protocol_distribution || []).length, "protocol")} in Investigate <ArrowRight size={14} aria-hidden="true" />
+                All {(dashboard?.protocol_distribution || []).length} {pluralNoun((dashboard?.protocol_distribution || []).length, "protocol")} in Investigate <ArrowRight size={14} aria-hidden="true" />
               </button>
             </>
           ) : (

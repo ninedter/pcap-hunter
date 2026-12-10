@@ -4,7 +4,7 @@ import { ArrowRight } from "@phosphor-icons/react";
 import { Cell, Pie, PieChart, ResponsiveContainer } from "recharts";
 import { formatTrafficBytes } from "../dashboardFilters.js";
 import { ChartEmptyState } from "./ChartEmptyState.jsx";
-import { plural } from "../lib/plural.js";
+import { pluralNoun } from "../lib/plural.js";
 
 export function ProtocolByteDistribution({
   protocols = [],
@@ -70,8 +70,8 @@ export function ProtocolByteDistribution({
           <div className="protocol-byte-list-wrap">
             <p className="protocol-byte-summary" aria-live="polite">
               {showAll || rows.length <= initialRows.length
-                ? `${plural(rows.length, "protocol")} ranked by parsed bytes`
-                : `Top ${plural(initialRows.length, "protocol")} by parsed bytes · ${plural(rows.length - initialRows.length, "smaller protocol")} available`}
+                ? `${rows.length} ${pluralNoun(rows.length, "protocol")} ranked by parsed bytes`
+                : `Top ${initialRows.length} ${pluralNoun(initialRows.length, "protocol")} by parsed bytes · ${rows.length - initialRows.length} ${pluralNoun(rows.length - initialRows.length, "smaller protocol")} available`}
             </p>
             <div className="protocol-byte-list" id={listId}>
               {visibleRows.map((row) => {

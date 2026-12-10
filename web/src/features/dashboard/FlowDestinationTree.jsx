@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CaretDown } from "@phosphor-icons/react";
 import { buildMapFlowHierarchy, getFlowAssessment, getFlowAssessmentColor } from "../../mapAggregation.js";
-import { plural } from "../../lib/plural.js";
+import { groupedPlural } from "../../lib/plural.js";
 
 export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints = [] }) {
   const hierarchy = useMemo(() => buildMapFlowHierarchy(flows), [flows]);
@@ -93,7 +93,7 @@ export function FlowDestinationTree({ flows, selected, onSelect, otherEndpoints 
       city,
       2,
       `${city.protocols.length} ${city.protocols.length === 1 ? "protocol" : "protocols"}`,
-      city.members.map((flow) => endpointButton(flow, 3, flow.ip, plural(flow.packets, "packet"))),
+      city.members.map((flow) => endpointButton(flow, 3, flow.ip, groupedPlural(flow.packets, "packet"))),
     );
   });
 

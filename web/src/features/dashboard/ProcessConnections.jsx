@@ -5,7 +5,7 @@ import { responseJson } from "../../workbench.js";
 import { LineageDialog } from "../investigate/LineageDialog.jsx";
 import { ProcessGraphMap } from "./processGraph/ProcessGraphMap.jsx";
 import { capturePairLinks, rowKeysForSelection, selectedLinks } from "./processGraph/model.js";
-import { plural, pluralNoun } from "../../lib/plural.js";
+import { pluralNoun } from "../../lib/plural.js";
 import "./processConnections.css";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiCapturePairs"]} Comparison */
@@ -240,10 +240,10 @@ function Results({ result, left, right }) {
         </span>
       </div>
       {result.partial && <p role="status">Saved frame or process coverage is partial.</p>}
-      {result.rows.length < result.total && <p>Showing the {plural(result.rows.length, "busiest socket pair")}.</p>}
+      {result.rows.length < result.total && <p>Showing the {result.rows.length} {pluralNoun(result.rows.length, "busiest socket pair")}.</p>}
       {!result.total ? (
         <p role="status">
-          No unique matching TCP or UDP packets within {plural(Number(result.clock_window_seconds) || 0, "second")}. Check the capture windows,
+          No unique matching TCP or UDP packets within {result.clock_window_seconds} {pluralNoun(result.clock_window_seconds, "second")}. Check the capture windows,
           link types and saved frame coverage.
         </p>
       ) : (
@@ -333,7 +333,7 @@ function Results({ result, left, right }) {
                 <h3>{current.transport} connection evidence</h3>
                 <p className="pair-address">{current.endpoints.map(address).join(" ↔ ")}</p>
                 <p>
-                  {current.paired} of {plural(current.matched, "matching packet")} {current.paired === 1 ? "carries" : "carry"} a PID in both captures.
+                  {current.paired} of {current.matched} {pluralNoun(current.matched, "matching packet")} {current.paired === 1 ? "carries" : "carry"} a PID in both captures.
                 </p>
                 {current.examples.map((ex) => (
                   <div className="pair-diagram" key={ex.left_frame}>

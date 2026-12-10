@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { filterTrafficReplayEvents, formatExactReplayTimestamp, formatReplayBytes, formatReplayTime, getReplayMarkerIndexes, getReplayPlaybackPlan, getReplayTimelinePositions, getTrafficReplayCoverage, getTrafficReplayControlState, normalizeTrafficReplayEvents } from "./trafficReplay.js";
 import "./trafficReplay.css";
+import { pluralNoun } from "./lib/plural.js";
 
 const speeds = [0.5, 1, 2, 4];
 
@@ -69,7 +70,7 @@ export function TrafficReplay({ replay, communications = [], filters = {}, onFil
         </svg>
       </div>
       <div className="traffic-replay__timeline-label">Compressed chronological timeline · select a dot to seek</div>
-      <div className="traffic-replay__timeline-scroll"><div className={`traffic-replay__stage ${grid ? "is-grid" : ""}`} style={{ width: `${zoom * 100}%` }} role="group" tabIndex={0} onKeyDown={onTimelineKeyDown} aria-label={`${visibleEvents.length} chronological communication events. Use left and right arrows to step; space plays or pauses.`}>
+      <div className="traffic-replay__timeline-scroll"><div className={`traffic-replay__stage ${grid ? "is-grid" : ""}`} style={{ width: `${zoom * 100}%` }} role="group" tabIndex={0} onKeyDown={onTimelineKeyDown} aria-label={`${visibleEvents.length} chronological communication ${pluralNoun(visibleEvents.length, "event")}. Use left and right arrows to step; space plays or pauses.`}>
         {["internal", "external", "special"].map((lane) => <div className="traffic-replay__lane" key={lane}><strong>{lane === "internal" ? "Internal addresses" : lane === "external" ? "External addresses" : "Group / special / unknown addresses"}</strong><div className="traffic-replay__track">{visibleEvents.map((event, index) => event.lane === lane && markerIndexes.has(index) && <button key={event.id} type="button" className={`traffic-replay__event ${index === cursor ? "is-selected" : ""}`} style={{ "--event-position": `${timelinePositions[index]}%` }} onClick={() => choose(index)} onMouseEnter={() => setHovered(event)} onMouseLeave={() => setHovered(null)} aria-label={`${formatReplayTime(event)}: ${event.source_address} port ${event.source_port ?? "unknown"} to ${event.destination_address} port ${event.destination_port ?? "unknown"}, ${event.protocol}`}><span /></button>)}</div></div>)}
       </div></div>
       <div className="traffic-replay__detail" aria-live={playing ? "off" : "polite"}><strong title={formatReplayTime(active)}>{formatExactReplayTimestamp(active)}</strong><span>{active.source_address}:{active.source_port ?? "—"} ({active.sourceLane}) → {active.destination_address}:{active.destination_port ?? "—"} ({active.destinationLane})</span><span>{active.protocol}{active.transport && active.transport !== active.protocol ? ` · ${active.transport}` : ""} · {formatReplayBytes(active.bytes)} · {active.packets.toLocaleString()} packet{active.packets === 1 ? "" : "s"}</span><code>Flow {active.flow_id}</code></div>

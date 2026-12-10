@@ -10,7 +10,7 @@ import { SEVERITY_COLORS, normalizeSeverity, summarizeFindings } from "./finding
 import { SuppressionDialog } from "./SuppressionDialog.jsx";
 import { FindingProcessBreakdown, processInstanceKey, summarizeFindingProcesses } from "./FindingProcessBreakdown.jsx";
 import { FindingProcessEvidence, FrameSet } from "./FindingProcessEvidence.jsx";
-import { plural } from "../../lib/plural.js";
+import { pluralNoun } from "../../lib/plural.js";
 
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiFinding"]} Finding */
 /** @typedef {import("../../generated/ui-api").components["schemas"]["UiWorkbenchFindingsResponse"]} FindingsResponse */
@@ -230,7 +230,7 @@ export function DetectorFindings({ analysisId, onOpenMap = undefined, onDisposit
                 );
               })}
             </ul>
-            {summary.byDetector.length > 6 && <p className="findings-overview-note">{summary.byDetector.length - 6} more detectors in the list below.</p>}
+            {summary.byDetector.length > 6 && <p className="findings-overview-note">{summary.byDetector.length - 6} more {pluralNoun(summary.byDetector.length - 6, "detector")} in the list below.</p>}
           </div>
           {!privateView && processes?.instances && <FindingProcessBreakdown
             rows={processRows} selectedKey={activeProcess?.key || ""} limited={processes.instances_limited}
@@ -239,7 +239,7 @@ export function DetectorFindings({ analysisId, onOpenMap = undefined, onDisposit
       )}
       {!loading && !error && chartFiltered && (
         <p className="findings-filter-note">
-          Showing {visible.length} of {plural(statusScoped.length, "finding")}
+          Showing {visible.length} of {statusScoped.length} {pluralNoun(statusScoped.length, "finding")}
           {severityFilter && ` · ${severityFilter} severity`}{detectorFilter && ` · ${detectorFilter}`}
           {activeProcess && ` · ${activeProcess.name || "Process"} · PID ${activeProcess.pid}`}
           {activeProcess?.instance_key && processes?.snapshot_id && onOpenMap && <>{" "}<button type="button" className="button secondary"

@@ -2,7 +2,7 @@
 import { ArrowsLeftRight, ChartLine, Copy, GlobeHemisphereWest } from "@phosphor-icons/react";
 import { formatTrafficBytes } from "../dashboardFilters.js";
 import { ChartEmptyState } from "./ChartEmptyState.jsx";
-import { plural } from "../lib/plural.js";
+import { groupedPlural, pluralNoun } from "../lib/plural.js";
 
 /** @param {{ summary?: Record<string, any>, replay?: Record<string, any> }} props */
 export function CaptureScope({ summary = {}, replay = {} }) {
@@ -18,16 +18,20 @@ export function CaptureScope({ summary = {}, replay = {} }) {
   const parsedLabel = parsedBytes
     ? formatTrafficBytes(parsedBytes)
     : parsedPackets
-      ? `Parsed byte total unavailable · ${plural(parsedPackets, "parsed packet")}`
+      ? `Parsed byte total unavailable · ${groupedPlural(parsedPackets, "parsed packet")}`
       : "No parsed flow traffic";
   const sampleLabel = returnedEvents || sampledEvents
-    ? `${plural(returnedEvents, "returned replay event")} from ${plural(sampledEvents, "sampled event")}`
+    ? `${groupedPlural(returnedEvents, "returned replay event")} from ${groupedPlural(sampledEvents, "sampled event")}`
     : "No replay sample events";
   const asDate = (value) => new Date(typeof value === "number" ? value * 1000 : value);
   const hasTimeRange = summary.first_seen !== null && summary.first_seen !== undefined && summary.last_seen !== null && summary.last_seen !== undefined;
   const durationSeconds = Number(summary.duration_seconds);
   const timeRange = hasTimeRange ? `${asDate(summary.first_seen).toLocaleString()} – ${asDate(summary.last_seen).toLocaleString()}` : "Time range unavailable";
-  const duration = Number.isFinite(durationSeconds) ? plural(Math.round(durationSeconds * 10) / 10, "second") : "Duration unavailable";
+  // The noun follows the digits shown: 0.95 and 1.04 both display "1". Math.round matches the
+  // formatter's half-up rounding here; toFixed would not (0.95 → "0.9").
+  const duration = Number.isFinite(durationSeconds)
+    ? `${durationSeconds.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${pluralNoun(Math.round(durationSeconds * 10) / 10, "second")}`
+    : "Duration unavailable";
 
   return (
     <section className="capture-scope panel" aria-label="Current capture scope">

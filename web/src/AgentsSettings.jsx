@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { isPrivacyMode } from "./privacy.js";
 import { SettingsHeader } from "./features/settings/SettingsShared.jsx";
+import { pluralNoun } from "./lib/plural.js";
 
 const readPermissions = ["cases:read", "evidence:read", "jobs:read"];
 const permissionLabels = {
@@ -58,7 +59,7 @@ export default function AgentsSettings({ cases }) {
       <button className="button primary" disabled={busy || !name.trim() || !permissions.length || (!grants.length && !permissions.includes("captures:submit"))}>{busy ? "Working…" : "Create agent credential"}</button>
     </form>}
     {key && !privateView && <section className="settings-card" aria-live="polite"><h2>Copy this credential now</h2><p>It is shown once. Store it in your agent host’s secret settings.</p><code className="agent-key">{key}</code><div className="field-actions"><button type="button" className="button secondary" onClick={async () => { try { await navigator.clipboard.writeText(key); setCopied(true); } catch { setError("Select and copy the credential directly."); } }}>{copied ? "Copied" : "Copy credential"}</button><button type="button" className="button secondary" onClick={() => setKey("")}>Hide credential</button></div></section>}
-    <section className="settings-card"><h2>Existing agents</h2>{items.map((item, i) => <article className="agent-entry" key={item.id}><div><strong>{privateView ? `Agent ${i + 1}` : item.name}</strong><p>{item.case_ids.length} case grants · {item.permissions.join(", ")}</p><small>Expires {new Date(item.expires_at).toLocaleString()} · {item.revoked ? "Revoked" : "Active"}</small></div><button type="button" className="button secondary" disabled={busy || Boolean(item.revoked)} onClick={() => revoke(item.id)}>Revoke access</button></article>)}{!items.length && <p>No agent credentials have been created.</p>}</section>
+    <section className="settings-card"><h2>Existing agents</h2>{items.map((item, i) => <article className="agent-entry" key={item.id}><div><strong>{privateView ? `Agent ${i + 1}` : item.name}</strong><p>{item.case_ids.length} case {pluralNoun(item.case_ids.length, "grant")} · {item.permissions.join(", ")}</p><small>Expires {new Date(item.expires_at).toLocaleString()} · {item.revoked ? "Revoked" : "Active"}</small></div><button type="button" className="button secondary" disabled={busy || Boolean(item.revoked)} onClick={() => revoke(item.id)}>Revoke access</button></article>)}{!items.length && <p>No agent credentials have been created.</p>}</section>
     <section className="settings-card"><h2>Connect your agent</h2><p>Use the authenticated API on port 8000, or the local stdio MCP adapter in the API container. Supply the credential as <code>PCAP_HUNTER_AGENT_KEY</code>. Full setup and tool examples are in <code>docs/AGENT_USAGE.md</code>.</p></section>
   </div>;
 }

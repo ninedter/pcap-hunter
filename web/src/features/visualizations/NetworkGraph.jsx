@@ -2,7 +2,7 @@
 import { useId } from "react";
 import { CartesianGrid, Cell, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis, ZAxis } from "recharts";
 import { ChartEmptyState } from "../../components/ChartEmptyState.jsx";
-import { plural } from "../../lib/plural.js";
+import { pluralNoun } from "../../lib/plural.js";
 
 export function NetworkGraph({ data }) {
   const titleId = useId();
@@ -38,7 +38,7 @@ export function NetworkGraph({ data }) {
           <div key={node.name}>
             <span className={node.private ? "home" : ""} />
             <strong>{node.name}</strong>
-            <small>{plural(Number(node.size) || 0, "weighted connection")}</small>
+            <small>{node.size} {pluralNoun(node.size, "weighted connection")}</small>
           </div>
         ))}
       </div>

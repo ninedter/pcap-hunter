@@ -1,4 +1,4 @@
-import { plural } from "./lib/plural.js";
+import { groupedPlural } from "./lib/plural.js";
 
 export const getReplayLane = (scope) => {
   const value = String(scope || "").toLowerCase();
@@ -169,14 +169,14 @@ export function getTrafficReplayCoverage(replay = {}, eventCount = null) {
   const sampledFlows = numericOrNull(meta.sampled_flow_count);
   const totalFlows = numericOrNull(meta.total_flow_count);
   const packetsBelong = (count) => `${count === 1 ? "belongs" : "belong"} to sampled flows`;
-  const packetEvidence = representedPackets !== null || totalPackets !== null ? totalPackets !== null && representedPackets !== null ? `; ${representedPackets.toLocaleString()} of ${plural(totalPackets, "parsed packet")} ${packetsBelong(representedPackets)}` : representedPackets !== null ? `; ${plural(representedPackets, "parsed packet")} ${packetsBelong(representedPackets)}` : `; ${plural(totalPackets, "parsed packet")} total` : "";
-  const flowEvidence = (state) => sampledFlows !== null || totalFlows !== null ? sampledFlows !== null && totalFlows !== null ? `; ${sampledFlows.toLocaleString()} of ${plural(totalFlows, "flow")} ${state}` : sampledFlows !== null ? `; ${plural(sampledFlows, "sampled flow")}` : `; ${plural(totalFlows, "total flow")}` : "";
+  const packetEvidence = representedPackets !== null || totalPackets !== null ? totalPackets !== null && representedPackets !== null ? `; ${representedPackets.toLocaleString()} of ${groupedPlural(totalPackets, "parsed packet")} ${packetsBelong(representedPackets)}` : representedPackets !== null ? `; ${groupedPlural(representedPackets, "parsed packet")} ${packetsBelong(representedPackets)}` : `; ${groupedPlural(totalPackets, "parsed packet")} total` : "";
+  const flowEvidence = (state) => sampledFlows !== null || totalFlows !== null ? sampledFlows !== null && totalFlows !== null ? `; ${sampledFlows.toLocaleString()} of ${groupedPlural(totalFlows, "flow")} ${state}` : sampledFlows !== null ? `; ${groupedPlural(sampledFlows, "sampled flow")}` : `; ${groupedPlural(totalFlows, "total flow")}` : "";
   const filterEvidence = eventCount !== null && eventCount !== returned ? `${eventCount.toLocaleString()} ${eventCount === 1 ? "matches" : "match"} active filters; ` : "";
-  if (meta.truncated) return `${filterEvidence}${plural(returned, "returned replay event")} from ${plural(sampled, "sampled event")}; results are truncated${packetEvidence}${flowEvidence("sampled")}`;
-  if (String(meta.coverage || "").toLowerCase() === "sampled") return `${filterEvidence}Sampled replay coverage: ${plural(returned, "returned event")} from ${plural(sampled, "sampled event")}${packetEvidence}${flowEvidence("sampled")}`;
-  if (String(meta.coverage || "").toLowerCase() === "complete") return `${filterEvidence}Complete replay coverage: ${plural(returned, "replay event")}${packetEvidence}${flowEvidence("represented")}`;
-  if (String(meta.coverage || "").toLowerCase() === "unavailable") return `${filterEvidence}Replay coverage unavailable; ${plural(returned, "replay event")} shown${packetEvidence}${flowEvidence("sampled")}`;
-  return `${filterEvidence}${plural(returned, "replay event")} shown${packetEvidence}`;
+  if (meta.truncated) return `${filterEvidence}${groupedPlural(returned, "returned replay event")} from ${groupedPlural(sampled, "sampled event")}; results are truncated${packetEvidence}${flowEvidence("sampled")}`;
+  if (String(meta.coverage || "").toLowerCase() === "sampled") return `${filterEvidence}Sampled replay coverage: ${groupedPlural(returned, "returned event")} from ${groupedPlural(sampled, "sampled event")}${packetEvidence}${flowEvidence("sampled")}`;
+  if (String(meta.coverage || "").toLowerCase() === "complete") return `${filterEvidence}Complete replay coverage: ${groupedPlural(returned, "replay event")}${packetEvidence}${flowEvidence("represented")}`;
+  if (String(meta.coverage || "").toLowerCase() === "unavailable") return `${filterEvidence}Replay coverage unavailable; ${groupedPlural(returned, "replay event")} shown${packetEvidence}${flowEvidence("sampled")}`;
+  return `${filterEvidence}${groupedPlural(returned, "replay event")} shown${packetEvidence}`;
 }
 
 export function formatReplayTime(event) {

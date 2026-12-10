@@ -6,7 +6,7 @@ import { PageHeading } from "../../components/PageHeading.jsx";
 import { ScrollableDataTable } from "../../components/ScrollableDataTable.jsx";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Notice } from "../../components/Notice.jsx";
-import { plural, pluralNoun } from "../../lib/plural.js";
+import { pluralNoun } from "../../lib/plural.js";
 
 export function CaseDetail({ item, workbench, onBack }) {
   const tabsId = useId();
@@ -78,9 +78,9 @@ export function CaseDetail({ item, workbench, onBack }) {
               <File size={21} />
               <div>
                 <strong>{analysis.name}</strong>
-                <span>{plural(analysis.packet_count, "packet")} · {plural(analysis.flow_count, "flow")} · analyzed {new Date(analysis.analyzed_at).toLocaleString()}</span>
+                <span>{analysis.packet_count} {pluralNoun(analysis.packet_count, "packet")} · {analysis.flow_count} {pluralNoun(analysis.flow_count, "flow")} · analyzed {new Date(analysis.analyzed_at).toLocaleString()}</span>
               </div>
-              <span>{plural(analysis.ioc_count, "IOC")}</span>
+              <span>{analysis.ioc_count} {pluralNoun(analysis.ioc_count, "IOC")}</span>
               <button
                 type="button"
                 className="button secondary"

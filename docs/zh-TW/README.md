@@ -188,14 +188,14 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
   逐層展開，展開順序可調整。每個擷取檔上限為 64 MiB 與 100,000 個封包。隱私檢視會
   隱藏此頁面的行程身分。
 - **Packet sizes** 與 **Inter-arrival times** 是每個封包位元組數與封包間隔秒數的分布。
-- **Traffic heatmap** 顯示取樣封包的活動分布，每列與每格皆標示取樣封包涵蓋的時間範圍；若該範圍短於整份擷取檔，圖表下方會加上說明，而未保存時間範圍的舊版分析則顯示中性的區間標籤。
-- **Attack timeline** 依擷取分鐘與嚴重程度排列分析觀察結果。時間軸為空，不代表什麼事都沒發生。
+- **Traffic heatmap** 顯示取樣封包的活動分布，時間以取樣封包涵蓋的範圍計算：每列標示該列的時間範圍；滑鼠移到各格上會顯示該格的時間範圍。若取樣封包涵蓋的範圍短於整份擷取檔，圖表下方會加上說明。未保存時間範圍的舊版分析，若保存的取樣足以重建時間範圍就會重建，無法重建時才顯示中性的區間標籤。
+- **Attack timeline** 依嚴重程度將分析觀察結果繪製在配合擷取時長縮放的時間軸上，單位為秒、分鐘、小時或天。時間軸為空，不代表什麼事都沒發生。
 
 ![Visualizations 的 Sankey flow 子頁面：已遮蔽的用戶端節點經由 DNS 與 TCP 服務流向已遮蔽的目的地](../images/workbench-v3/04-visualizations-sankey-flow.png)
 
 ![Visualizations 的 Network graph 子頁面：12 台已遮蔽的主機以節點呈現，節點大小代表連線數，本機主機為紅色](../images/workbench-v3/05-visualizations-network-graph.png)
 
-![Visualizations 的 Traffic heatmap 子頁面：取樣封包活動方格圖，每列與每格標示取樣封包涵蓋的時間範圍](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
+![Visualizations 的 Traffic heatmap 子頁面：取樣封包活動方格圖，每列標示該列在取樣封包涵蓋範圍內的時間範圍](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
 ![Visualizations 的 Attack timeline 子頁面：依對應發現判定的一筆中嚴重程度觀察結果，繪製在配合擷取時長縮放的時間軸上](../images/workbench-v3/07-visualizations-attack-timeline.png)
 

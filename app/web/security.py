@@ -23,6 +23,7 @@ _TOKEN_PARAMETER = "token"
 # RFC 3986 query characters kept as sent when the sign-in redirect echoes
 # non-token parameters into Location, plus "%" so existing percent-escapes stay
 # intact. Everything else (control characters, "#", "\", non-ASCII) is encoded.
+# app/web/app.py imports it for the query it echoes into its own redirects.
 _LOCATION_QUERY_SAFE = "/!$&'()*+,;=:@%?"
 
 # Content-Security-Policy for the built React workbench and its UI API.

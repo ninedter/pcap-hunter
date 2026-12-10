@@ -88,7 +88,7 @@ from app.utils.network_utils import _validate_domain, get_whois_info, is_public_
 from app.web.agent_routes import router as local_agent_router
 from app.web.lineage_routes import router as lineage_router
 from app.web.process_pair_routes import router as process_pair_router
-from app.web.security import LocalWorkbenchMiddleware, query_without_token
+from app.web.security import _LOCATION_QUERY_SAFE, LocalWorkbenchMiddleware, query_without_token
 from app.web.state import build_workbench_state, public_config, serialize_jobs
 
 logger = logging.getLogger(__name__)
@@ -100,7 +100,6 @@ STATIC_DIR = pathlib.Path(__file__).with_name("static")
 _LOCATION_PATH_SAFE = "/!$&'()*+,;=:@"
 # A path or query echoed as received keeps its own percent-escapes, so "%" stays.
 _LOCATION_RAW_PATH_SAFE = _LOCATION_PATH_SAFE + "%"
-_LOCATION_QUERY_SAFE = _LOCATION_RAW_PATH_SAFE + "?"
 # The separators the route reads as the leading "/" of the decoded path: a
 # literal slash, or an encoded one that decodes to it.
 _LEADING_SEPARATORS = re.compile(rb"^(?:/|%2[fF])+")

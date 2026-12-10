@@ -499,10 +499,14 @@ class JobStore:
     def job_stage_outcomes(self, job_ids: list[str]) -> dict[str, dict[str, str]]:
         """How each stage of a job's current attempt ended, as its worker recorded it.
 
-        The worker writes a stage's outcome in the same statement that publishes
-        the stage's completion, and a claim or reclaim empties the record, so it
-        only ever describes the attempt that holds the job. Nothing is matched
-        against saved analyses or their times.
+        OSINT and the AI report write their outcome in the same statement that
+        publishes the stage's completion. YARA does so only when the worker runs
+        the scan in-process or publishes a deadline skip. The seven pipeline
+        stages, and YARA under container execution, get theirs together when the
+        pipeline returns, so until then a stage can be counted complete with no
+        outcome recorded. A claim or reclaim empties the record, so it only ever
+        describes the attempt that holds the job. Nothing is matched against
+        saved analyses or their times.
 
         Returns:
             ``{job_id: {stage_key: "done" | "skipped" | reason code}}`` for every job that
@@ -950,8 +954,10 @@ class JobStore:
             stage: Display name of the stage.
             progress_message: Text shown with the completed stage.
             outcomes: How the stage ended, by stage key: ``"done"``, ``"skipped"`` or a skip
-                reason code. Written in the same statement as the completion, so no reader
-                sees the stage counted as complete without how it ended.
+                reason code. When given, it is written in the same statement as the
+                completion, so no reader sees this stage counted as complete without how
+                it ended. Callers that omit it (the pipeline stages, and YARA's relayed
+                container completion) leave the outcome to a later write.
         """
         guard, lease_params = self._job_write_guard(job_id)
         merge = f", {_MERGE_OUTCOMES_SQL}" if outcomes else ""

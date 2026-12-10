@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { timelineAxis } from "../src/lib/timelineAxis.js";
+import { formatTimelineTime, timelineAxis } from "../src/lib/timelineAxis.js";
 
 // Rows as app/web/state.py (_attack_timeline_chart_rows) builds them: `time` is minutes from capture start.
 const event = (time, severity = 3) => ({ time, severity, size: severity + 1, severity_label: "high" });
@@ -88,4 +88,34 @@ test("rows without a plottable time are left out, and the input rows are not cha
   assert.deepEqual(axis.points.map((point) => point.x), [30, 60]);
   assert.equal(axis.points[0].severity_label, "high");
   assert.deepEqual(rows, before);
+});
+
+test("hours-axis tooltips show at most two decimals, and nearby events keep distinct positions", () => {
+  // 60 and 60.2 minutes into a 5-hour capture: 1 h and 1.00333… h; 100 minutes is 1.666… h.
+  const axis = timelineAxis([event(60), event(60.2), event(100)], 5 * 3600);
+  assert.equal(axis.unit, "h");
+  const [first, second, third] = axis.points.map((point) => point.x);
+  assert.equal(first, 1);
+  assert.ok(second > first, `60.2 min must plot after 60 min, got ${second}`);
+  assert.equal(formatTimelineTime(third, axis.unit), "1.67 h");
+  assert.equal(formatTimelineTime(1.5, axis.unit), "1.5 h");
+  assert.equal(formatTimelineTime(first, axis.unit), "1 h");
+});
+
+test("days-axis tooltips show at most two decimals, and nearby events keep distinct positions", () => {
+  // 1,440 and 1,445 minutes into a 3-day capture: 1 day and 1.00347… days; 25 hours is 1.041666… days.
+  const axis = timelineAxis([event(1440), event(1445), event(25 * 60), event(36 * 60)], 3 * 86400);
+  assert.equal(axis.unit, "days");
+  const [first, second, third, fourth] = axis.points.map((point) => point.x);
+  assert.equal(first, 1);
+  assert.ok(second > first, `1,445 min must plot after 1,440 min, got ${second}`);
+  assert.equal(formatTimelineTime(first, axis.unit), "1 day");
+  assert.equal(formatTimelineTime(second, axis.unit), "1 day");
+  assert.equal(formatTimelineTime(third, axis.unit), "1.04 days");
+  assert.equal(formatTimelineTime(fourth, axis.unit), "1.5 days");
+});
+
+test("seconds and minutes tooltips keep the cleaned value", () => {
+  assert.equal(formatTimelineTime(4.2, "s"), "4.2 s");
+  assert.equal(formatTimelineTime(12.5, "min"), "12.5 min");
 });

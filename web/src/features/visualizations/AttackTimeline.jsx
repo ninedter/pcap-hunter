@@ -2,8 +2,7 @@
 import { useId } from "react";
 import { CartesianGrid, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis, ZAxis } from "recharts";
 import { ChartEmptyState } from "../../components/ChartEmptyState.jsx";
-import { pluralNoun } from "../../lib/plural.js";
-import { timelineAxis } from "../../lib/timelineAxis.js";
+import { formatTimelineTime, timelineAxis } from "../../lib/timelineAxis.js";
 
 /** Marker areas in px², smallest to largest severity. @type {[number, number]} */
 const MARKER_AREA = [90, 360];
@@ -14,7 +13,7 @@ export function AttackTimeline({ data }) {
   const titleId = useId();
   const liveTimeline = data?.attack_timeline || [];
   const axis = timelineAxis(liveTimeline, data?.capture_summary?.duration_seconds);
-  const formatTime = (value) => `${value} ${axis.unit === "days" ? pluralNoun(value, "day") : axis.unit}`;
+  const formatTime = (value) => formatTimelineTime(value, axis.unit);
   return (
     <section className="panel visualization-panel dashboard-view-target" id="attack-timeline" tabIndex={-1} aria-labelledby={titleId}>
       <div className="chart-heading roomy">

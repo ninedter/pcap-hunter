@@ -1,3 +1,5 @@
+import { PIPELINE_STAGE_KEYS, STAGE_SKIP_REASON_LABELS } from "./progress.js";
+
 /**
  * Where every value of a saved detector section sits, and what privacy view may show there.
  *
@@ -202,6 +204,61 @@ export const SECTIONS = {
     })),
   },
   ja3: { malware_ja3: list(row("src dst ja3 ja3_client", EVIDENCE)) },
+};
+
+// The workbench also carries fields outside the saved detector sections. An overlay gives
+// those fields schema rules and leaves all other fields on the normal workbench redaction path.
+const overlay = (fields) => ({ kind: "overlay", fields });
+const vocabulary = (values) => ({ kind: "scalar", values: new Set(values) });
+const stageKeys = Object.values(PIPELINE_STAGE_KEYS);
+const recordedStages = list(vocabulary([
+  ...stageKeys.flatMap(key => [key, `${key}_skipped`]), "http_analysis", "zeek_notice", "zeek_files",
+]));
+const skipReason = vocabulary(Object.keys(STAGE_SKIP_REASON_LABELS));
+
+// Fixed codes emitted by the pipeline, job worker and analysis service. Derived warnings can
+// include external text, so an unlisted warning still takes the ordinary text redaction path.
+const pipelineWarnings = list(vocabulary([
+  "pcap_count_unavailable", "pyshark_failed", "pyshark_no_data", "pyshark_lines_skipped", "pyshark_timeout",
+  "zeek_failed", "zeek_no_logs", "zeek_rows_capped", "zeek_bad_lines", "zeek_log_scrub_failed",
+  "dns_analysis_failed", "tls_certs_failed", "tls_certs_timeout", "beacon_failed", "carve_failed", "carve_timeout",
+  "carve_truncated", "http_analysis_failed", "http_analysis_truncated", "zeek_notice_failed", "zeek_files_failed",
+  "job_deadline", "parser_result_incomplete", "yara_failed", "yara_rules_staging_incomplete",
+  "yara_rule_compile_failed", "yara_budget_exceeded", "osint_not_configured", "osint_failed", "rdns_coverage_limited",
+  "llm_not_configured", "llm_failed", "llm_snapshot_mismatch", "llm_legacy_live_settings",
+  "cloud_llm_blocked_by_egress_policy", "llm_env_key_withheld_base_url_changed", "analysis_persistence_failed",
+  "correlation_unavailable", "attack_timeline_unavailable", "attack_mapping_unavailable", "ja3_unavailable",
+  "detector_evidence_chunked_with_locators",
+]));
+
+const policy = vocabulary(["offline", "intel-only", "full"]);
+const egress = overlay({ policy, capture_execution: vocabulary(["container", "in-process"]), isolation: vocabulary(["none"]) });
+const flows = list(overlay({ lineage: overlay({ transport: vocabulary(["tcp", "udp"]) }) }));
+
+export const WORKBENCH_FIELDS = {
+  jobs: list(overlay({
+    status: vocabulary(["queued", "running", "done", "failed", "cancelled"]),
+    stage: vocabulary(Object.keys(PIPELINE_STAGE_KEYS)),
+    stages: recordedStages,
+    skip_reasons: row("", Object.fromEntries(stageKeys.map(key => [key, skipReason]))),
+  })),
+  config: overlay({ cfg_egress_policy: policy }),
+  dashboard: overlay({
+    stages: recordedStages, warnings: pipelineWarnings, egress, report_egress: egress,
+    capture_summary: overlay({ byte_coverage: vocabulary(["complete", "partial", "unknown"]) }),
+    traffic_replay: overlay({ coverage: vocabulary(["complete", "sampled", "unavailable"]) }),
+    llm_report: overlay({
+      outcome: vocabulary(["resolved", "insufficient_evidence", "fallback"]),
+      claims: list(overlay({ severity: vocabulary(["low", "medium", "high", "critical"]), confidence: vocabulary(["low", "medium", "high"]) })),
+    }),
+  }),
+  // Evidence pages and the assembled evidence download.
+  warnings: pipelineWarnings,
+  coverage: overlay({
+    pipeline_stages: recordedStages,
+    process_info: overlay({ reader: vocabulary(["available", "darwin_only", "unsupported", "unannotated_format"]) }),
+  }),
+  items: flows, raw_flows: flows,
 };
 
 /** Every label the table shows exactly as saved. */

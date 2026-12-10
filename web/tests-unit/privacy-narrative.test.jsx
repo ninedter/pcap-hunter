@@ -178,3 +178,23 @@ it("replaces a whole email address with one token on the Evidence page and in bo
   expectWholeToken(evidenceJson, "Evidence JSON");
   expect(JSON.parse(evidenceJson).items[0].context).toBe(REDACTED);
 });
+
+it("preserves pipeline warning codes in Dashboard JSON and evidence JSON", async () => {
+  const warnings = ["dns_analysis_failed", "http_analysis_failed", "http_analysis_truncated", "job_deadline"];
+  const bootstrap = completedAnalysis({ dashboard: { warnings } });
+  const serve = (call) => call.url.includes("/evidence")
+    ? jsonResponse({ ...evidencePage({ items: [] }), warnings }) : undefined;
+
+  window.history.replaceState(null, "", "/dashboard?privacy=1");
+  const dashboard = await renderScreen(DashboardScreen, {}, bootstrap);
+  await dashboard.user.click(screen.getByRole("button", { name: "Export dashboard" }));
+  const dashboardJson = JSON.parse(await downloaded("pcap-hunter-dashboard.json"));
+  dashboard.unmount();
+
+  window.history.replaceState(null, "", "/reports/exports?privacy=1");
+  const reports = await renderScreen(ReportsScreen, { subPage: "exports" }, bootstrap, serve);
+  await reports.user.click(within(exportCard("Analysis evidence · JSON")).getByRole("button", { name: /Download/ }));
+  const evidenceJson = JSON.parse(await downloaded("pcap-hunter-evidence.json"));
+  expect.soft(dashboardJson.dashboard.warnings).toEqual(warnings);
+  expect(evidenceJson.warnings).toEqual(warnings);
+});

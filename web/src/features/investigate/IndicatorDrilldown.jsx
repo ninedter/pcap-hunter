@@ -6,6 +6,7 @@ import { collectIndicatorContext, isIpIndicator, isPrivateAddress, mergeIndicato
 import { lineageQueryFromRecord } from "../../lib/lineage.js";
 import { LineageDialog } from "./LineageDialog.jsx";
 import { WhoisDialog } from "./WhoisDialog.jsx";
+import { plural } from "../../lib/plural.js";
 
 const TYPE_LABELS = { ip: "IP address", domain: "Domain", url: "URL", hash: "File hash", ja3: "JA3 fingerprint", mac: "MAC address" };
 
@@ -108,10 +109,10 @@ export function IndicatorDrilldown({ analysisId, indicator, dashboard, lookupWho
     const location = context.location;
     facts.push(["Location", location ? [location.city, location.country].filter(Boolean).join(", ") || "Mapped destination" : isPrivate ? "Internal network" : "Not mapped", location?.continent || (isPrivate ? "Private address range" : "Outside the top mapped destinations")]);
     if (context.volume) {
-      facts.push(["Traffic volume", formatTrafficBytes(context.volume.bytes), `${Number(context.volume.packets || 0).toLocaleString()} packets · ${Number(context.volume.flow_count || 0).toLocaleString()} flows`]);
+      facts.push(["Traffic volume", formatTrafficBytes(context.volume.bytes), `${plural(Number(context.volume.packets || 0), "packet")} · ${plural(Number(context.volume.flow_count || 0), "flow")}`]);
       facts.push(["Sent / received", `↑ ${formatTrafficBytes(context.volume.sent_bytes)} · ↓ ${formatTrafficBytes(context.volume.received_bytes)}`, "Bytes as source vs. destination"]);
     } else if (location) {
-      facts.push(["Traffic volume", location.bytes || formatTrafficBytes(location.byte_count), `${Number(location.packets || 0).toLocaleString()} packets to this destination`]);
+      facts.push(["Traffic volume", location.bytes || formatTrafficBytes(location.byte_count), `${plural(Number(location.packets || 0), "packet")} to this destination`]);
     }
     if (flows.state === "ready") {
       facts.push(["Saved flows", (flows.outbound + flows.inbound).toLocaleString(), `${flows.outbound.toLocaleString()} as source · ${flows.inbound.toLocaleString()} as destination`]);
@@ -299,7 +300,7 @@ export function FlowDrilldown({ analysisId, flow, onClose, onSelectIndicator }) 
             {" · "}{proc.count} {proc.count === 1 ? "frame" : "frames"}{" · "}
             <button type="button" className="link-button" aria-haspopup="dialog"
               onClick={() => setLineageRecord({ lineage: { frames: proc.frames, frames_sampled: proc.count > proc.frames.length } })}>
-              View {proc.frames.length === proc.count ? "frames" : `${proc.frames.length} sampled frames`}
+              View {proc.frames.length === proc.count ? "frames" : plural(proc.frames.length, "sampled frame")}
             </button>
           </li>
         ))}</ul>

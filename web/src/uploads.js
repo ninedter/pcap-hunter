@@ -1,6 +1,8 @@
 // Client-side capture upload checks. These mirror the limits advertised in the
 // upload panel; the server remains the authority.
 
+import { plural } from "./lib/plural.js";
+
 export const CAPTURE_EXTENSIONS = [".pcap", ".pcapng"];
 export const MAX_CAPTURE_FILES = 50;
 export const MAX_CAPTURE_FILE_BYTES = 1024 ** 3;
@@ -65,7 +67,7 @@ export function validateCaptureFiles(incoming, existing = [], limits = {}, displ
     if (!hasCaptureExtension(name)) reason = "not a .pcap or .pcapng file";
     else if (size === 0) reason = "the file is empty";
     else if (size > maxFileBytes) reason = `${formatFileSize(size)} exceeds the ${formatFileSize(maxFileBytes)} per-file limit`;
-    else if (queuedCount >= maxFiles) reason = `the batch already holds ${maxFiles} files`;
+    else if (queuedCount >= maxFiles) reason = `the batch already holds ${plural(maxFiles, "file")}`;
     else if (queuedBytes + size > maxTotalBytes) reason = `adding it would exceed the ${formatFileSize(maxTotalBytes)} batch limit`;
 
     if (reason) {

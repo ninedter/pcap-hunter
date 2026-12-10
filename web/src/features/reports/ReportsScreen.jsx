@@ -25,6 +25,7 @@ import { EgressReceipt } from "../../components/EgressControls.jsx";
 
 import { isPrivacyMode } from "../../privacy.js";
 import { ReportClaims } from "./ReportClaims.jsx";
+import { plural } from "../../lib/plural.js";
 
 const ReportMarkdown = lazy(() => import("../../ReportMarkdown.jsx"));
 
@@ -191,7 +192,7 @@ export function ReportsScreen({ workbench, subPage = null }) {
                 <span className="eyebrow">Saved with the active analysis</span>
                 <h2>PCAP analysis report</h2>
                 <p>
-                  {workbench.active_capture_name || "Selected capture"} · {dashboard.packets} packets · {dashboard.flows} flows · {indicators.total.toLocaleString()} indicators
+                  {workbench.active_capture_name || "Selected capture"} · {plural(Number(dashboard.packets) || 0, "packet")} · {plural(Number(dashboard.flows) || 0, "flow")} · {plural(indicators.total, "indicator")}
                   {indicators.capped ? ` (${indicators.loaded.toLocaleString()} loaded in the workbench)` : ""}
                 </p>
               </div>

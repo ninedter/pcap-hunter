@@ -4,6 +4,7 @@ import { ArrowRight, Copy, FolderSimple, MagnifyingGlass, Plus, Target, WarningC
 import { PageHeading } from "../../components/PageHeading.jsx";
 import { Notice } from "../../components/Notice.jsx";
 import { CaseDetail } from "./CaseDetail.jsx";
+import { plural } from "../../lib/plural.js";
 
 export function CasesScreen({ workbench, onNavigate }) {
   const [detailId, setDetailId] = useState("");
@@ -102,7 +103,7 @@ export function CasesScreen({ workbench, onNavigate }) {
             <div>
               <small>{item.id}</small>
               <h2>{item.title}</h2>
-              <p>{item.analysis_count} captures · {item.ioc_count} IOCs</p>
+              <p>{plural(item.analysis_count, "capture")} · {plural(item.ioc_count, "IOC")}</p>
             </div>
             <span className={`severity-tag ${item.severity}`}>{item.severity}</span>
             <span className="case-status">{item.status.replaceAll("_", " ")}</span>

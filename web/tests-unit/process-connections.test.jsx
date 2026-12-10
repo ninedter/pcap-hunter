@@ -221,3 +221,34 @@ it("marks a local socket inferred from capture traffic", async () => {
   expect(within(detail).getByText(`Local socket 100.76.22.44:5353 ${note}`)).toBeInTheDocument();
   expect(within(detail).getByText(`Local socket 100.118.168.99:5353 ${note}`)).toBeInTheDocument();
 });
+
+function stubPairs(overrides) {
+  vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({
+    left_sha256: "a".repeat(64), right_sha256: "b".repeat(64), clock_window_seconds: 2,
+    total: 0, paired_total: 0, matched: 0, partial: false, rows: [], ...overrides,
+  })));
+}
+
+it("counts one socket pair, one matching packet and the one busiest pair in the singular", async () => {
+  const one = { ...rows[0], matched: 1, paired: 1 };
+  stubPairs({ total: 2, paired_total: 1, matched: 1, rows: [one] });
+  render(<ProcessConnections item={item} />);
+  await screen.findByLabelText("Matching socket pairs");
+  const metrics = document.querySelector(".pair-metrics");
+  expect(within(metrics).getByText(/unique matching/)).toHaveTextContent(/^1 unique matching packet$/);
+  expect(screen.getByText("Showing the 1 busiest socket pair.")).toBeVisible();
+  expect(screen.getByText("1 of 1 matching packet carries a PID in both captures.")).toBeVisible();
+});
+
+it("reads a single socket pair total in the singular", async () => {
+  stubPairs({ total: 1, paired_total: 1, matched: 4, rows: [rows[0]] });
+  render(<ProcessConnections item={item} />);
+  await screen.findByLabelText("Matching socket pairs");
+  expect(within(document.querySelector(".pair-metrics")).getByText(/socket pair/)).toHaveTextContent(/^1 socket pair$/);
+});
+
+it("names a one-second clock window when nothing matches", async () => {
+  stubPairs({ clock_window_seconds: 1 });
+  render(<ProcessConnections item={item} />);
+  expect(await screen.findByText(/No unique matching TCP or UDP packets within 1 second\. Check/)).toBeVisible();
+});

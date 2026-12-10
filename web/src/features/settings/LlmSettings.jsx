@@ -11,6 +11,7 @@ import {
 import { Notice } from "../../components/Notice.jsx";
 import { Toggle } from "../../components/Toggle.jsx";
 import { FieldFeedback, SettingsHeader } from "./SettingsShared.jsx";
+import { plural } from "../../lib/plural.js";
 
 // Releases before the label was corrected saved this misspelling; the backend still accepts it.
 /** @type {Record<string, string>} */
@@ -247,7 +248,7 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
             <div id="llm-model-discovery-status" className="llm-discovery-status" aria-live="polite">
               {discovery.status === "success" && (
                 <Notice>
-                  Model list loaded from {providerLabel}. Choose one of {discovery.models.length} available models or enter a custom model name.
+                  Model list loaded from {providerLabel}. Choose one of {plural(discovery.models.length, "available model")} or enter a custom model name.
                 </Notice>
               )}
               {discovery.status === "empty" && (

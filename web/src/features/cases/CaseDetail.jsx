@@ -6,6 +6,7 @@ import { PageHeading } from "../../components/PageHeading.jsx";
 import { ScrollableDataTable } from "../../components/ScrollableDataTable.jsx";
 import { SegmentedTabs, TabPanel } from "../../components/SegmentedTabs.jsx";
 import { Notice } from "../../components/Notice.jsx";
+import { plural, pluralNoun } from "../../lib/plural.js";
 
 export function CaseDetail({ item, workbench, onBack }) {
   const tabsId = useId();
@@ -51,9 +52,9 @@ export function CaseDetail({ item, workbench, onBack }) {
         description={`${item.id} · ${item.status.replaceAll("_", " ")} · ${item.severity} severity · updated ${new Date(item.updated_at).toLocaleString()}`}
       />
       <div className="case-meta">
-        <span><strong>{item.analysis_count}</strong> captures</span>
-        <span><strong>{item.ioc_count}</strong> IOCs</span>
-        <span><strong>{item.note_count}</strong> notes</span>
+        <span><strong>{item.analysis_count}</strong> {pluralNoun(item.analysis_count, "capture")}</span>
+        <span><strong>{item.ioc_count}</strong> {pluralNoun(item.ioc_count, "IOC")}</span>
+        <span><strong>{item.note_count}</strong> {pluralNoun(item.note_count, "note")}</span>
         <span><strong>Tags</strong> {(item.tags || []).join(" · ") || "none"}</span>
       </div>
       <SegmentedTabs
@@ -77,9 +78,9 @@ export function CaseDetail({ item, workbench, onBack }) {
               <File size={21} />
               <div>
                 <strong>{analysis.name}</strong>
-                <span>{analysis.packet_count} packets · {analysis.flow_count} flows · analyzed {new Date(analysis.analyzed_at).toLocaleString()}</span>
+                <span>{plural(analysis.packet_count, "packet")} · {plural(analysis.flow_count, "flow")} · analyzed {new Date(analysis.analyzed_at).toLocaleString()}</span>
               </div>
-              <span>{analysis.ioc_count} IOCs</span>
+              <span>{plural(analysis.ioc_count, "IOC")}</span>
               <button
                 type="button"
                 className="button secondary"

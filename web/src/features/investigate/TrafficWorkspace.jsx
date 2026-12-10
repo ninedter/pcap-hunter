@@ -8,6 +8,7 @@ import { getScrollBehavior } from "../../lib/motion.js";
 import { CaptureMetricCards, CaptureScope, EndpointRanking } from "../../components/CaptureMetrics.jsx";
 import { ProtocolByteDistribution } from "../../components/ProtocolByteDistribution.jsx";
 import { TrafficOverview } from "../../components/TrafficOverview.jsx";
+import { plural } from "../../lib/plural.js";
 
 export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initialIp = "" }) {
   const [filterMode, setFilterMode] = useState(() => (
@@ -157,7 +158,7 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
               </label>
             </>
           )}
-          <span>{scopedReplay.events.length} replay events · {scopedReplay.endpointCount} endpoints</span>
+          <span>{plural(scopedReplay.events.length, "replay event")} · {plural(scopedReplay.endpointCount, "endpoint")}</span>
         </div>
       )}
       <ProtocolByteDistribution

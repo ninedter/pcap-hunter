@@ -15,6 +15,7 @@ import { ChunkErrorBoundary } from "../../components/ChunkErrorBoundary.jsx";
 import { CaptureMetricCards } from "../../components/CaptureMetrics.jsx";
 import { describeCaptureWindow } from "../../dashboardGlance.js";
 import { TrafficGlance } from "./TrafficGlance.jsx";
+import { plural } from "../../lib/plural.js";
 
 const loadWorldFlowMap = () => import("./WorldFlowMap.jsx");
 
@@ -161,9 +162,9 @@ export function DashboardScreen({ workbench, onNavigate }) {
       <CaptureMetricCards summary={captureSummary} fallback={dashboard} />
       <section className="detection-status" aria-label="Detection status">
         <span><ShieldCheck size={16} /> Risk {dashboard.risk}</span>
-        <span><Bell size={16} /> {dashboard.alerts} alerts</span>
-        <span><Pulse size={16} /> {dashboard.beacons} beacons</span>
-        <span><CheckCircle size={16} /> {issueCount} YARA / certificate issues</span>
+        <span><Bell size={16} /> {plural(Number(dashboard.alerts) || 0, "alert")}</span>
+        <span><Pulse size={16} /> {plural(Number(dashboard.beacons) || 0, "beacon")}</span>
+        <span><CheckCircle size={16} /> {plural(Number(issueCount) || 0, "YARA / certificate issue")}</span>
       </section>
       <TrafficGlance
         dashboard={dashboard}

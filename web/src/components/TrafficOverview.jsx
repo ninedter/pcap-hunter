@@ -18,13 +18,14 @@ import {
 } from "recharts";
 import { formatTimelineTick, isMultiDayTimeline } from "../dashboardFilters.js";
 import { ChartEmptyState } from "./ChartEmptyState.jsx";
+import { plural } from "../lib/plural.js";
 
-function ChartTooltip({ active = false, payload = [], label = "" } = {}) {
+export function ChartTooltip({ active = false, payload = [], label = "" } = {}) {
   if (!active || !payload?.length) return null;
   return (
     <div className="chart-tooltip">
       <strong>{label}</strong>
-      <span>{payload[0].value} flows</span>
+      <span>{plural(Number(payload[0].value) || 0, "flow")}</span>
     </div>
   );
 }
@@ -154,7 +155,7 @@ export function TrafficOverview({
                         <b>{item.value}</b>
                       </button>
                     ) : (
-                      <div key={item.name} title={`${item.name}: ${item.value} flows`}>
+                      <div key={item.name} title={`${item.name}: ${plural(item.value, "flow")}`}>
                         <span className="legend-dot" style={{ background: item.color }} />
                         <span className="legend-name">{item.name}</span>
                         <b>{item.value}</b>

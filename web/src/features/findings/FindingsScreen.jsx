@@ -20,6 +20,7 @@ import { deriveFindingsVerdict, describeEgressSkippedStages, summarizeIndicatorC
 import { PageHeading } from "../../components/PageHeading.jsx";
 import { DetectorFindings } from "./DetectorFindings.jsx";
 import { SearchPanel } from "./SearchPanel.jsx";
+import { plural } from "../../lib/plural.js";
 
 const verdictIcons = { high: ShieldWarning, medium: Warning, low: CheckCircle, neutral: Pulse, error: WarningCircle };
 
@@ -53,7 +54,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
       </button>
       <PageHeading
         title="Findings"
-        description={`${workbench.active_capture_name ? `${workbench.active_capture_name} · ` : ""}${workbench.analysis_complete ? "Analysis complete" : "Waiting for analysis"} · ${summarizeStageCoverage(dashboard.stages).available} stages recorded`}
+        description={`${workbench.active_capture_name ? `${workbench.active_capture_name} · ` : ""}${workbench.analysis_complete ? "Analysis complete" : "Waiting for analysis"} · ${plural(summarizeStageCoverage(dashboard.stages).available, "stage")} recorded`}
         actions={(
           <button type="button" className="button secondary" onClick={() => onNavigate("reports")}>
             <FileText size={17} /> Open report
@@ -121,7 +122,7 @@ export function FindingsScreen({ onNavigate, workbench }) {
           <article className="recommended-row">
             <span className="step-icon"><GlobeHemisphereWest size={23} /></span>
             <div className="step-copy">
-              <h3>Enrich the {indicators.total.toLocaleString()} observed indicators</h3>
+              <h3>Enrich the {plural(indicators.total, "observed indicator")}</h3>
               <p>
                 Configured providers and missing coverage stay visibly distinct.
                 {indicators.capped ? ` Threat intel lists the first ${indicators.loaded.toLocaleString()} loaded here.` : ""}

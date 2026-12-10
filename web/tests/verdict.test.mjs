@@ -188,3 +188,10 @@ test("the worker heartbeat explains degraded tool health", () => {
   assert.equal(systemHealthLabel({ healthy: false, tools: tools(null) }), "Worker status unknown");
   assert.equal(systemHealthLabel({ healthy: false, tools: tools(false) }), "Worker heartbeat stale");
 });
+
+test("verdict and run setup read a count of one in the singular", () => {
+  assert.match(verdict({ ...clean, packets: 1, flows: 1 }).detail, /\b1 packet and 1 flow were analyzed\./);
+  const setup = describeRunSetup({ cfg_egress_policy: "full", cfg_pyshark_limit: 1, cfg_osint_top_ips: 1 });
+  assert.equal(setup.rows.find((row) => row.label === "Profile").value, "Fast triage · first 1 packet");
+  assert.equal(setup.rows.find((row) => row.label === "OSINT").value, "Top 1 public IP");
+});

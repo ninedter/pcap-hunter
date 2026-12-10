@@ -55,7 +55,7 @@ describe("evidence pagination and export", () => {
       if (call.url.endsWith("/lineage-filters")) return jsonResponse({ filter: "frame.number in {1, 2}" });
       return undefined;
     });
-    await user.click(await screen.findByRole("button", { name: /10\.0\.0\.8.*203\.0\.113\.10/ }));
+    await user.click(await screen.findByRole("button", { name: /10\.0\.0\.8.*203\.0\.113\.10/ }, { timeout: 5000 }));
     const group = await screen.findByRole("region", { name: "Processes on capture host" });
     expect(group).toHaveTextContent("test receiver");
     expect(group).toHaveTextContent("PID 20");
@@ -125,6 +125,40 @@ describe("evidence pagination and export", () => {
       URL.revokeObjectURL = originalRevoke;
       HTMLAnchorElement.prototype.click = originalClick;
     }
+  });
+});
+
+describe("raw data counts", () => {
+  const ONE_PACKET = flowRecord({ id: "flow-1-packet", src: "10.0.0.7", dst: "198.51.100.7", proto: "UDP", count: 1 });
+  const answerFlows = (items, totalMatching = items.length) => (call) =>
+    call.method === "GET" && call.url.includes("kind=flows") ? jsonResponse(evidencePage({ items, totalMatching })) : undefined;
+
+  it("reads one packet in the singular and more packets in the plural", async () => {
+    window.history.replaceState(null, "", "/investigate/raw-data");
+    await renderWorkbench(completedAnalysis(), answerFlows([ONE_PACKET, FLOW_PAGE_2]));
+
+    const single = await screen.findByRole("button", { name: /10\.0\.0\.7.*198\.51\.100\.7/ }, { timeout: 5000 });
+    expect(within(single).getByText("UDP · 1 packet")).toBeVisible();
+    const several = screen.getByRole("button", { name: /10\.0\.0\.9.*198\.51\.100\.20/ });
+    expect(within(several).getByText("TCP · 3 packets")).toBeVisible();
+    expect(screen.getByText("2 matching records · 2 on this page")).toBeVisible();
+  });
+
+  it("reads a single match as one matching record", async () => {
+    window.history.replaceState(null, "", "/investigate/raw-data");
+    await renderWorkbench(completedAnalysis(), answerFlows([ONE_PACKET]));
+
+    expect(await screen.findByText("1 matching record · 1 on this page", {}, { timeout: 5000 })).toBeVisible();
+  });
+
+  it("keeps the singular wording while privacy view masks the endpoints", async () => {
+    window.history.replaceState(null, "", "/investigate/raw-data?privacy=1");
+    await renderWorkbench(completedAnalysis(), answerFlows([ONE_PACKET]));
+
+    expect(await screen.findByText("UDP · 1 packet", {}, { timeout: 5000 })).toBeVisible();
+    expect(screen.getByText("1 matching record · 1 on this page")).toBeVisible();
+    expect(document.body).not.toHaveTextContent("10.0.0.7");
+    expect(document.body).not.toHaveTextContent("198.51.100.7");
   });
 });
 

@@ -21,8 +21,7 @@
 [Unreleased](../../CHANGELOG.md#unreleased) 一節；以較早版本標記建置的發佈映像檔
 不包含這些變更。
 
-<!-- ![PCAP Hunter Dashboard 的隱私檢視畫面](../images/workbench-v3/03-dashboard.png) -->
-<!-- SCREENSHOT: capture 03-dashboard.png per README-screenshot-plan.md -->
+![PCAP Hunter Dashboard 的隱私檢視畫面](../images/workbench-v3/03-dashboard.png)
 
 > 本儲存庫的截圖都在工作台的隱私檢視中擷取。截圖前，位址、主機名稱、案件內容、
 > 擷取檔名、機密、電子郵件、本機路徑與精確位置都會替換成 `[IP 01]`、
@@ -173,8 +172,7 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
 有記錄行程資訊，選擇地圖上的目的地會顯示其流量所見的擷取主機行程。擷取檔大小、
 解析的流量位元組數與重播樣本大小是不同的量測值，會分別標示。
 
-<!-- ![Dashboard](../images/workbench-v3/03-dashboard.png) -->
-<!-- SCREENSHOT: capture 03-dashboard.png per README-screenshot-plan.md -->
+![Dashboard：擷取摘要與篩選列位於世界地圖上方，地圖依洲別歸納九個公開目的地，右側為所選目的地與依區域分組的目的地樹狀清單](../images/workbench-v3/03-dashboard.png)
 
 ### Visualizations — 視覺化
 

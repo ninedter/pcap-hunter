@@ -23,8 +23,7 @@ This README follows the current source. Changes that are not in a tagged release
 yet are listed under [Unreleased](CHANGELOG.md#unreleased) in the changelog;
 release images built from earlier tags do not include them.
 
-<!-- ![PCAP Hunter Dashboard in privacy view](docs/images/workbench-v3/03-dashboard.png) -->
-<!-- SCREENSHOT: capture 03-dashboard.png per README-screenshot-plan.md -->
+![PCAP Hunter Dashboard in privacy view](docs/images/workbench-v3/03-dashboard.png)
 
 > Screenshots in this repository are taken in the workbench's privacy view. It
 > replaces addresses, hostnames, case details, capture filenames, secrets, email
@@ -192,8 +191,7 @@ capture-host processes seen on its flows, when the capture recorded them.
 Capture size, parsed flow bytes and replay sample sizes are different measures
 and are labeled separately.
 
-<!-- ![Dashboard](docs/images/workbench-v3/03-dashboard.png) -->
-<!-- SCREENSHOT: capture 03-dashboard.png per README-screenshot-plan.md -->
+![Dashboard: capture summary and filters above the world map, which groups nine public destinations by continent, with the selected destination and the destinations-by-region tree on the right](docs/images/workbench-v3/03-dashboard.png)
 
 ### Visualizations
 

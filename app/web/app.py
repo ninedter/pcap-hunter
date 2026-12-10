@@ -89,7 +89,7 @@ from app.web.agent_routes import router as local_agent_router
 from app.web.lineage_routes import router as lineage_router
 from app.web.process_pair_routes import router as process_pair_router
 from app.web.security import LocalWorkbenchMiddleware, query_without_token
-from app.web.state import build_workbench_state, public_config, serialize_jobs
+from app.web.state import build_workbench_state, public_config, serialize_jobs, ui_case_times
 
 logger = logging.getLogger(__name__)
 
@@ -612,7 +612,7 @@ def create_app() -> FastAPI:
         case = get_repo().get_case(case_id)
         if case is None:
             raise HTTPException(status_code=404, detail="case_not_found")
-        return case_payload(case)
+        return ui_case_times(case_payload(case))
 
     @app.get(
         "/api/ui/analyses/{analysis_id}/findings",

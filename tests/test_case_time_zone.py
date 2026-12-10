@@ -20,11 +20,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from app.contracts.ui import UiCaseSummary
-from app.database.models import Analysis, Case
+from app.api.deps import get_repo
+from app.api.routers.cases import case_payload
+from app.contracts.ui import UiCaseDetail, UiCaseSummary
+from app.database.models import Analysis, Case, Job
 from app.database.repository import CaseRepository
-from app.web.state import build_workbench_state
+from app.web import app as web_app
+from app.web.state import ui_time
 
 FIXTURE = Path(__file__).parent / "fixtures" / "case_time_zone.json"
 # The moments from the docs stack report: the case was updated two seconds before the analysis was saved.
@@ -63,13 +67,42 @@ def set_zone():
     time.tzset()
 
 
+def _client(monkeypatch, repo: CaseRepository) -> TestClient:
+    """The workbench app serving ``repo``."""
+    monkeypatch.setattr(web_app, "get_repo", lambda: repo)
+    app = web_app.create_app()
+    app.dependency_overrides[get_repo] = lambda: repo
+    return TestClient(app, base_url="http://localhost")
+
+
+def _ui_case(client: TestClient, case_id: str) -> tuple[dict, dict]:
+    """The case's bootstrap ``cases`` row and its ``/api/ui/cases/{id}`` detail, both read over HTTP."""
+    bootstrap = client.get("/api/ui/bootstrap")
+    assert bootstrap.status_code == 200
+    row = next(item for item in bootstrap.json()["cases"] if item["id"] == case_id)
+    UiCaseSummary.model_validate(row)
+    detail = client.get(f"/api/ui/cases/{case_id}")
+    assert detail.status_code == 200
+    UiCaseDetail.model_validate(detail.json())
+    return row, detail.json()
+
+
+def _assert_detail_matches_row(row: dict, detail: dict) -> None:
+    """The UI case detail names every time exactly as the bootstrap row does."""
+    assert (detail["created_at"], detail["updated_at"]) == (row["created_at"], row["updated_at"])
+    assert [(n["created_at"], n["updated_at"]) for n in detail["notes"]] == [
+        (n["created_at"], n["updated_at"]) for n in row["notes"]
+    ]
+    assert [a["analyzed_at"] for a in detail["analyses"]] == [a["analyzed_at"] for a in row["analyses"]]
+
+
 def _local(moment: datetime) -> str:
     """``moment`` as the naive local wall-clock text ``datetime.now().isoformat()`` stores."""
     return moment.astimezone().replace(tzinfo=None).isoformat()
 
 
-def _case_row(tmp_path: Path, zone: str) -> dict:
-    """The bootstrap ``cases`` row for one case, written and read by a server running in ``zone``."""
+def _case_row(tmp_path: Path, zone: str, monkeypatch) -> tuple[dict, dict, dict]:
+    """One case written and read by a server in ``zone``: bootstrap row, UI detail and v1 detail payload."""
     repo = CaseRepository(str(tmp_path / f"cases-{zone.replace('/', '-')}.db"))
     repo.create_case(Case(id="case-tz", title="Sample case", tags=["dns"]))
     repo.save_analysis(
@@ -85,24 +118,26 @@ def _case_row(tmp_path: Path, zone: str) -> dict:
         conn.commit()
         stored = conn.execute("SELECT updated_at FROM cases WHERE id='case-tz'").fetchone()[0]
     assert "+" not in stored and not stored.endswith("Z"), "the stored case time stays naive local text"
-    row = next(item for item in build_workbench_state(repo)["cases"] if item["id"] == "case-tz")
-    UiCaseSummary.model_validate(row)
-    return row
+    row, detail = _ui_case(_client(monkeypatch, repo), "case-tz")
+    return row, detail, case_payload(repo.get_case("case-tz"))
 
 
-def test_case_note_and_analysis_times_are_utc_with_offset_in_every_server_zone(tmp_path, set_zone):
-    rows = {}
+def test_case_note_and_analysis_times_are_utc_with_offset_in_every_server_zone(tmp_path, set_zone, monkeypatch):
+    rows, details = {}, {}
     for zone in ZONES:
         set_zone(zone)
-        rows[zone] = _case_row(tmp_path, zone)
+        rows[zone], details[zone], v1 = _case_row(tmp_path, zone, monkeypatch)
+        # The Integrations API v1 case detail keeps the stored text (documented contract).
+        assert v1["updated_at"] == _local(UPDATED) and v1["notes"][0]["created_at"] == _local(NOTED), zone
 
     row = rows["UTC"]
     assert row["created_at"] == row["updated_at"] == "2026-12-10T19:21:52.123456+00:00"
     assert row["notes"][0]["created_at"] == "2026-12-10T19:22:30+00:00"
     assert row["analyses"][0]["analyzed_at"] == "2026-12-10T19:21:54.456789+00:00"
-    # A server writing and reading in another zone names the same instants.
-    for zone in ZONES[1:]:
+    # A server writing and reading in another zone names the same instants, in both UI routes.
+    for zone in ZONES:
         assert rows[zone] == row, zone
+        _assert_detail_matches_row(row, details[zone])
 
     expected = json.loads(FIXTURE.read_text()) if FIXTURE.exists() else None
     if os.environ.get("UPDATE_CASE_TIME_ZONE"):
@@ -111,10 +146,66 @@ def test_case_note_and_analysis_times_are_utc_with_offset_in_every_server_zone(t
     assert row == expected, "regenerate with UPDATE_CASE_TIME_ZONE=1 after an intended change"
 
 
-def test_legacy_naive_analysis_time_reads_as_the_server_local_time_it_was_written_in(tmp_path, set_zone):
+def test_legacy_naive_analysis_time_reads_as_the_server_local_time_it_was_written_in(tmp_path, set_zone, monkeypatch):
     set_zone("Asia/Taipei")
     repo = CaseRepository(str(tmp_path / "cases.db"))
     repo.create_case(Case(id="legacy", title="Legacy analysis"))
     repo.save_analysis(Analysis(id="old", case_id="legacy", analyzed_at=datetime(2026, 10, 1, 9, 30)))
-    row = next(item for item in build_workbench_state(repo)["cases"] if item["id"] == "legacy")
+    row, detail = _ui_case(_client(monkeypatch, repo), "legacy")
     assert row["analyses"][0]["analyzed_at"] == "2026-10-01T01:30:00+00:00"
+    _assert_detail_matches_row(row, detail)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "0001-01-01T00:00:00",  # naive: New York's offset would move it before year 1
+        "0001-01-01T00:30:00+01:00",  # carries an offset; UTC would also be before year 1
+    ],
+)
+def test_a_time_that_cannot_be_converted_is_sent_unchanged_and_never_fails_the_request(
+    tmp_path, set_zone, monkeypatch, stored
+):
+    set_zone("America/New_York")
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="edge", title="Boundary row"))
+    repo.add_note("edge", "boundary note")
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE cases SET created_at=?, updated_at=? WHERE id='edge'", (stored, stored))
+        conn.execute("UPDATE notes SET created_at=? WHERE case_id='edge'", (stored,))
+        conn.commit()
+    row, detail = _ui_case(_client(monkeypatch, repo), "edge")
+    assert row["created_at"] == row["updated_at"] == row["notes"][0]["created_at"] == stored
+    _assert_detail_matches_row(row, detail)
+
+
+def test_an_offset_is_never_rewritten_and_unreadable_text_is_kept():
+    assert ui_time("2026-12-11T03:21:54+08:00") == "2026-12-11T03:21:54+08:00"
+    assert ui_time(datetime.fromisoformat("2026-12-11T03:21:54+08:00")) == "2026-12-11T03:21:54+08:00"
+    assert ui_time("not a time") == "not a time"
+    assert ui_time(None) is None
+
+
+def test_the_repeated_dst_hour_reads_as_its_first_occurrence(set_zone):
+    """Documented limit: both 05:30Z and 06:30Z were stored as 01:30 on New York's 2026 fall-back night."""
+    set_zone("America/New_York")
+    first, second = datetime(2026, 11, 1, 5, 30, tzinfo=UTC), datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+    assert _local(first) == _local(second) == "2026-11-01T01:30:00"
+    assert ui_time(_local(second)) == "2026-11-01T05:30:00+00:00"
+    # An hour either side is unambiguous.
+    assert ui_time("2026-11-01T00:30:00") == "2026-11-01T04:30:00+00:00"
+    assert ui_time("2026-11-01T02:30:00") == "2026-11-01T07:30:00+00:00"
+
+
+def test_job_submission_time_reaches_the_ui_in_utc(tmp_path, set_zone, monkeypatch):
+    set_zone("Asia/Taipei")
+    repo = CaseRepository(str(tmp_path / "cases.db"))
+    repo.create_case(Case(id="case-job", title="capture.pcap"))
+    repo.create_job(Job(id="job-1", case_id="case-job", pcap_path="/data/capture.pcap"))
+    with repo._get_conn() as conn:
+        conn.execute("UPDATE jobs SET submitted_at='2026-12-11T03:21:50' WHERE id='job-1'")
+        conn.commit()
+    client = _client(monkeypatch, repo)
+    for payload in (client.get("/api/ui/jobs").json(), client.get("/api/ui/bootstrap").json()):
+        job = next(item for item in payload["jobs"] if item["id"] == "job-1")
+        assert job["submitted_at"] == "2026-12-10T19:21:50+00:00"

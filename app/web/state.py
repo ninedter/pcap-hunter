@@ -362,12 +362,13 @@ def ui_time(value: datetime | str | None) -> str | None:
     server's zone, which is UTC in the Docker image. Sent without an offset, a browser in another
     zone reads that text as its own local time, so a naive value is read here in the server's
     zone and sent as UTC with ``+00:00``. A value that already carries an offset (new
-    ``analyzed_at`` values) is returned exactly as stored, and one that cannot be converted
-    (unparsable text, or a year the conversion cannot represent) is returned unchanged, so one odd
-    row never fails the request. Limit: a host install in a zone with daylight saving time stores
-    the repeated autumn hour twice as the same naive text; that hour is read as its first
-    occurrence and the second cannot be recovered. The Docker image runs in UTC, so its naive
-    values are unambiguous.
+    ``analyzed_at`` values) is returned exactly as stored, and one this function cannot convert
+    (text it cannot parse, or a year the conversion cannot represent) is returned unchanged
+    instead of raising. A stored case or note time the database reader cannot parse at all fails
+    before it reaches this function and is outside that guarantee. Limit: a host install in a
+    zone with daylight saving time stores the repeated autumn hour twice as the same naive text;
+    that hour is read as its first occurrence and the second cannot be recovered. The Docker
+    image runs in UTC, so its naive values are unambiguous.
     """
     if value is None:
         return None

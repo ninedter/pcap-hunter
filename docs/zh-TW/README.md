@@ -478,6 +478,10 @@ Full report 與 PDF、AI threat report 的文字報告與主張內容、Markdown
 分析人員或規則作者隨分析保存的文字也一樣：ATT&CK 假設的分析人員註記會變成
 `[NOTE REDACTED]`，YARA 比對結果的規則中繼資料（說明、作者及任何自訂欄位）會變成
 `[RULE METADATA REDACTED]`，規則名稱、標籤與比對數量則保留。
+已保存的偵測證據會依其在保存結構中的位置決定顯示方式：結構未列出的欄位一律隱藏；
+ATT&CK 處置狀態若不是 `unreviewed`、`confirmed` 或 `dismissed`，會變成
+`[DISPOSITION REDACTED]`；本機路徑、規則檔名或自由輸入的鍵名則整個換成一個標籤。
+分段保存的大型紀錄也適用相同規則。
 隱私檢視是供截圖與設計交付使用的顯示模式，不會修改已儲存的資料；在此模式下編輯設定也
 不會把替代標籤存成設定值。
 

@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js";
 import { SECTIONS } from "../src/routes.js";
 import { trafficViewTools } from "../src/trafficViews.js";
+import {
+  CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, RULE_DESCRIPTION, isPart, reassemble, savedEvidence,
+} from "../tests/helpers/saved-evidence.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
 const PHONE = { width: 390, height: 844 };
@@ -400,6 +403,88 @@ test.describe("workbench smokes", () => {
 
     await page.goto("/reports/exports");
     expect(await downloadedText(page, markdownDownload)).toBe(SAVED_NARRATIVE);
+  });
+
+  test("privacy view withholds analyst and rule text from saved evidence downloads, whole or split into parts", async ({ page }) => {
+    // Records written by the real EvidenceStore.prepare: the same detector data saved whole, and saved
+    // in parts addressed by JSON Pointer (tests/test_privacy_evidence_fixture.py).
+    const saved = savedEvidence();
+    let form = "whole";
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      const bootstrap = withSavedNarrative(await response.json());
+      const { attack_mapping, yara_results } = saved[form];
+      await route.fulfill({ response, json: {
+        ...bootstrap,
+        active_analysis_id: bootstrap.active_analysis_id || "analysis-fixture",
+        dashboard: { ...bootstrap.dashboard, attack_mapping, yara_results },
+      } });
+    });
+    await page.route("**/api/ui/analyses/*/evidence?*", async (route) => {
+      const url = new URL(route.request().url());
+      const items = url.searchParams.get("kind") === "flows" ? [] : saved[form].evidence;
+      await route.fulfill({ json: {
+        schema_version: "1", analysis_id: decodeURIComponent(url.pathname.split("/").at(-2)), snapshot_id: "snapshot-fixture",
+        items, returned_count: items.length, total_matching: items.length, next_cursor: null,
+        coverage: {
+          saved_evidence: "complete", packet_parse: "complete", packet_count: 1, flow_count: 0, sampled_packets: false,
+          pipeline_stages: [], parser_limit: null, provenance: "legacy_saved_analysis",
+        },
+        warnings: saved[form].warnings, untrusted_data: true,
+      } });
+    });
+    const exportButton = (title) => page.locator("article.export-card", { has: page.getByRole("heading", { name: title }) })
+      .getByRole("button", { name: /Download/ });
+    const evidenceDownloads = async (search) => {
+      await page.goto(`/reports/exports${search}`);
+      const json = await downloadedText(page, exportButton("Analysis evidence · JSON"));
+      const csv = await downloadedText(page, exportButton("IOC inventory · CSV"));
+      return { json, csv };
+    };
+    const absent = (text, label) => {
+      for (const fragment of FREE_TEXT_FRAGMENTS) expect(text.includes(fragment), `${label} contains ${fragment}`).toBe(false);
+    };
+
+    const privateValues = {};
+    for (form of ["whole", "split"]) {
+      // Privacy view: neither evidence download carries the analyst's or the rule author's text.
+      const { json, csv } = await evidenceDownloads("?privacy=1");
+      absent(json, `Evidence JSON (${form})`);
+      absent(csv, `IOC CSV (${form})`);
+      const { items } = JSON.parse(json);
+      expect(items).toHaveLength(saved[form].evidence.length);
+      privateValues[form] = reassemble(items);
+      const [first, second] = privateValues[form]["attack_mapping/techniques"];
+      expect(first).toMatchObject({ technique_id: "T1071.001", confidence: 0.7, disposition: "[DISPOSITION REDACTED]", analyst_note: "[NOTE REDACTED]" });
+      expect(second).toMatchObject({ technique_id: "T1041", disposition: "confirmed" });
+      expect(privateValues[form]["yara/results"][0].matches[0]).toMatchObject({ rule_name: "Local_Beacon_Config", meta: "[RULE METADATA REDACTED]" });
+      for (const item of items.filter((entry) => isPart(entry.context))) expect(item.context.locator).toMatch(/^(?:\/(?:\d+|[a-z][a-z0-9_]*))*$/);
+      expect(csv).toContain("[DISPOSITION REDACTED]");
+
+      await page.goto("/dashboard?privacy=1");
+      const privateDashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+      absent(privateDashboard, `Dashboard JSON (${form})`);
+      // The sections this server's own pipeline saved all sit at positions the privacy schema knows.
+      expect(privateDashboard).not.toContain("[UNRECOGNISED VALUE REDACTED]");
+      expect(privateDashboard).not.toMatch(/\[KEY \d+\]/);
+      expect(JSON.parse(privateDashboard).dashboard.attack_mapping.techniques.map((item) => item.disposition)).toEqual(["[DISPOSITION REDACTED]", "confirmed"]);
+
+      // Ordinary view: the same records download exactly as saved.
+      const ordinary = await evidenceDownloads("");
+      expect(JSON.parse(ordinary.json).items).toEqual(saved[form].evidence);
+      for (const text of [ordinary.json, ordinary.csv]) {
+        expect(text).toContain(FREE_TEXT_DISPOSITION);
+        expect(text).toContain(RULE_DESCRIPTION);
+        expect(text).toContain(form === "split" ? "handover~1site 43.60, 1.44" : CUSTOM_META_KEY);
+      }
+    }
+    // A split record comes out of privacy view exactly like the whole one.
+    expect(privateValues.split).toEqual(privateValues.whole);
+    form = "whole";
+    await page.goto("/dashboard");
+    const ordinaryDashboard = JSON.parse(await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }))).dashboard;
+    expect(ordinaryDashboard.attack_mapping).toEqual(saved.whole.attack_mapping);
+    expect(ordinaryDashboard.yara_results).toEqual(saved.whole.yara_results);
   });
 
   test("back and forward move between sub-pages", async ({ page }) => {

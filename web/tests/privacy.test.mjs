@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 
 import { NARRATIVE_REDACTED, isPrivacyMode, resetPrivacyRegistry, sanitizeWorkbenchPayload } from "../src/privacy.js";
+import { CUSTOM_META_KEY, FREE_TEXT_DISPOSITION, FREE_TEXT_FRAGMENTS, isPart, reassemble, savedEvidence } from "./helpers/saved-evidence.mjs";
 
 beforeEach(() => resetPrivacyRegistry());
 
@@ -128,7 +129,7 @@ test("privacy sanitizer tokenises case tags, descriptions, and OSINT organizatio
         { value: "203.0.113.9", organization: "Contoso Hosting Ltd" },
         { value: "203.0.113.10", organization: "No organization data" },
       ],
-      yara_results: { tags: ["trojan"] },
+      yara_results: { results: [{ matches: [{ rule_name: "Site_Trojan", rule_tags: ["trojan"] }] }] },
     },
   });
   const serialized = JSON.stringify(result);
@@ -141,7 +142,7 @@ test("privacy sanitizer tokenises case tags, descriptions, and OSINT organizatio
   assert.match(result.dashboard.osint_rows[0].organization, /^\[ORG \d{2}\]$/);
   assert.equal(result.dashboard.osint_rows[0].organization, result.dashboard.osint_rows[1].organization);
   assert.equal(result.dashboard.osint_rows[2].organization, "No organization data");
-  assert.deepEqual(result.dashboard.yara_results.tags, ["trojan"]);
+  assert.deepEqual(result.dashboard.yara_results.results[0].matches[0].rule_tags, ["trojan"]);
 });
 
 test("replacement labels stay stable across separate sanitizer calls until reset", () => {
@@ -330,13 +331,157 @@ test("privacy sanitizer withholds the note and rule metadata in saved evidence r
   assert.equal(contexts[5].data, "[RULE METADATA REDACTED]");
   assert.equal(contexts[6].data[0].meta, "[RULE METADATA REDACTED]");
   assert.deepEqual(contexts[6].data[0].rule_tags, ["suspicious", "local"]);
-  // A locator into the metadata names the rule author's key, so it is tokenised like any path.
+  // A locator into the metadata names the rule author's key, so it stops at the withheld block.
   assert.equal(contexts[7].data, "[RULE METADATA REDACTED]");
-  assert.match(contexts[7].locator, /^\[PATH \d{2}\]$/);
+  assert.equal(contexts[7].locator, "/0/matches/0/meta");
+  assert.equal(contexts[4].locator, "/0/matches/0/meta");
 });
 
 test("privacy sanitizer leaves other metadata, such as the traffic replay's, untouched", () => {
   const meta = { coverage: "sampled", returned_event_count: 40, truncated: false };
   const result = sanitizeWorkbenchPayload({ dashboard: { traffic_replay: { events: [], meta } } });
   assert.deepEqual(result.dashboard.traffic_replay.meta, meta);
+});
+
+// Saved evidence records, whole and split into parts: one decision by position in the saved schema.
+
+const record = (type, value, context) => ({ schema_version: 1, id: "0f1e2d3c4b5a69788796a5b4c3d2e1f0", type, value, context, severity: "observed" });
+const contextOf = (type, value, context) => sanitizeWorkbenchPayload({ items: [record(type, value, context)] }).items[0];
+
+function expectNoFreeText(value, label) {
+  const serialized = JSON.stringify(value);
+  for (const fragment of FREE_TEXT_FRAGMENTS) assert.equal(serialized.includes(fragment), false, `${label} contains ${fragment}`);
+}
+
+test("the saved-evidence fixture really carries the free text, whole and split", () => {
+  const { whole, split } = savedEvidence();
+  for (const [label, saved] of [["whole", whole], ["split", split]]) {
+    const serialized = JSON.stringify(saved.evidence);
+    assert.ok(serialized.includes(FREE_TEXT_DISPOSITION), `${label} disposition`);
+    assert.ok(serialized.includes("43.60, 1.44"), `${label} metadata key`);
+  }
+  const locators = split.evidence.filter((item) => isPart(item.context)).map((item) => item.context.locator);
+  assert.ok(locators.includes("/0/disposition"));
+  assert.ok(locators.includes("/0/matches/0/meta/handover~1site 43.60, 1.44"));
+  assert.equal(whole.evidence.some((item) => isPart(item.context)), false);
+});
+
+test("privacy sanitizer withholds a split-off disposition and a metadata key in the locator", () => {
+  const { split } = savedEvidence();
+  const result = sanitizeWorkbenchPayload({ items: split.evidence });
+  expectNoFreeText(result, "sanitised split evidence");
+  const parts = result.items.filter((item) => isPart(item.context));
+  const at = (type, locator) => parts.filter((item) => item.type === type && item.context.locator === locator).map((item) => item.context.data);
+  assert.deepEqual(at("attack_mapping", "/0/disposition"), ["[DISPOSITION REDACTED]"]);
+  assert.deepEqual(at("attack_mapping", "/1/disposition"), ["confirmed"], "a disposition the workbench offers stays");
+  assert.deepEqual(at("attack_mapping", "/0/technique_id"), ["T1071.001"]);
+  assert.deepEqual(at("attack_mapping", "/0/confidence"), [0.7]);
+  // Every part of the rule metadata is addressed at the block, never at the author's key.
+  const meta = at("yara", "/0/matches/0/meta");
+  assert.equal(meta.length, 6);
+  assert.deepEqual([...new Set(meta)], ["[RULE METADATA REDACTED]"]);
+  assert.deepEqual(at("yara", "/0/matches/0/rule_name"), ["Local_Beacon_Config"]);
+  // A locator is made of schema field names and list indexes only.
+  for (const item of parts) assert.match(item.context.locator, /^(?:\/(?:\d+|[a-z][a-z0-9_]*))*$/, item.context.locator);
+  // Each fragment of the long note is withheld, and its place in the sequence stays.
+  const fragments = at("attack_mapping", "/0/analyst_note");
+  assert.ok(fragments.length > 1);
+  fragments.forEach((fragment, index) => assert.deepEqual(fragment, { text_fragment: "[NOTE REDACTED]", part: index + 1, parts: fragments.length }));
+});
+
+test("privacy sanitizer gives a whole record and its split form the same redaction", () => {
+  const { whole, split } = savedEvidence();
+  const wholeResult = sanitizeWorkbenchPayload({ items: whole.evidence });
+  expectNoFreeText(wholeResult, "sanitised whole evidence");
+  const wholeValues = reassemble(wholeResult.items);
+  const splitValues = reassemble(sanitizeWorkbenchPayload({ items: split.evidence }).items);
+  assert.deepEqual(splitValues, wholeValues);
+  const [first, second] = wholeValues["attack_mapping/techniques"];
+  assert.deepEqual(
+    [first.technique_id, first.disposition, first.analyst_note, second.disposition, second.analyst_note],
+    ["T1071.001", "[DISPOSITION REDACTED]", "[NOTE REDACTED]", "confirmed", "[NOTE REDACTED]"],
+  );
+  const [match] = wholeValues["yara/results"][0].matches;
+  assert.deepEqual({ name: match.rule_name, tags: match.rule_tags, meta: match.meta }, { name: "Local_Beacon_Config", tags: ["suspicious", "local"], meta: "[RULE METADATA REDACTED]" });
+  assert.deepEqual(wholeValues["yara/by_severity"], { high: 1 });
+  assert.equal(wholeValues["yara/matched"], 1);
+  // The same sections carried whole in the workbench payload get the same decision.
+  const dashboard = sanitizeWorkbenchPayload({ dashboard: { attack_mapping: whole.attack_mapping, yara_results: whole.yara_results } }).dashboard;
+  expectNoFreeText(dashboard, "sanitised dashboard sections");
+  assert.deepEqual(dashboard.attack_mapping.techniques, wholeValues["attack_mapping/techniques"]);
+  assert.deepEqual(dashboard.yara_results.results, wholeValues["yara/results"]);
+});
+
+test("privacy sanitizer never shows part of a key that the saved schema leaves free", () => {
+  const key = CUSTOM_META_KEY;
+  // The name of a count: one token, the same in a whole record and in a part's locator.
+  const whole = contextOf("yara", "by_severity", { high: 1, [key]: 2 });
+  const [token] = Object.keys(whole.context).filter((name) => name !== "high");
+  assert.match(token, /^\[KEY \d{2}\]$/);
+  assert.deepEqual(whole.context, { high: 1, [token]: 2 });
+  const part = contextOf("yara", "by_severity", { locator: "/handover~1site 43.60, 1.44", data: 2 });
+  assert.deepEqual(part.context, { locator: `/${token}`, data: 2 });
+  assert.deepEqual(contextOf("attack_mapping", "tactics_summary", { locator: "/command-and-control", data: 3 }).context, { locator: "/command-and-control", data: 3 });
+  // A field the schema does not have: the key becomes a token and the value is withheld.
+  const unknown = contextOf("attack_mapping", "techniques", [{ technique_id: "T1041", [key]: "Ask at the desk" }]);
+  expectNoFreeText(unknown, "unknown field");
+  assert.equal(unknown.context[0].technique_id, "T1041");
+  assert.deepEqual(Object.values(unknown.context[0]), ["T1041", "[UNRECOGNISED VALUE REDACTED]"]);
+  const unknownPart = contextOf("attack_mapping", "techniques", { locator: "/0/handover~1site 43.60, 1.44", data: "Ask at the desk" });
+  assert.deepEqual(unknownPart.context, { locator: `/0/${token}`, data: "[UNRECOGNISED VALUE REDACTED]" });
+  // A section key the schema does not have: the record's value is that key.
+  const section = contextOf("yara", key, "Ask at the desk");
+  assert.deepEqual([section.value, section.context], [token, "[UNRECOGNISED VALUE REDACTED]"]);
+  expectNoFreeText(contextOf("yara", key, { locator: "/0", data: "Toulouse" }), "unknown section part");
+  // A pointer that runs past a scalar, or text that is not a pointer.
+  assert.deepEqual(contextOf("attack_mapping", "techniques", { locator: "/0/tactic/site 43.60, 1.44", data: "x" }).context, { locator: "/0/tactic", data: "[UNRECOGNISED VALUE REDACTED]" });
+  assert.deepEqual(contextOf("attack_mapping", "techniques", { locator: "site 43.60, 1.44", data: "x" }).context, { locator: "[LOCATOR REDACTED]", data: "[UNRECOGNISED VALUE REDACTED]" });
+  assert.deepEqual(contextOf("attack_mapping", "techniques", { locator: "/first/disposition", data: "confirmed" }).context, { locator: "", data: "[UNRECOGNISED VALUE REDACTED]" });
+});
+
+test("privacy sanitizer keeps rule identifiers only in their fixed form and tokenises local paths and file names whole", () => {
+  const match = (overrides) => ({ rule_name: "Local_Beacon_Config", rule_tags: ["local"], strings: [{ offset: 1, identifier: "$cfg", data: "00" }], meta: {}, ...overrides });
+  const yara = sanitizeWorkbenchPayload({ dashboard: { yara_results: {
+    error: "Invalid directory: /Users/april/Site 43.60, 1.44/rules",
+    warnings: ["yara_rule_compile_failed", "Checked at site 43.60, 1.44"],
+    rule_errors: ["rule file limit reached", "Meet_at_gate_25.05N_121.53E.yar"],
+    results: [{
+      file_path: "/Users/april/Site 43.60, 1.44/carved/payload.bin", error: "File is empty", severity: "high",
+      matches: [match({}), match({ rule_name: "handover site 43.60, 1.44", rule_tags: ["near 43.60"], strings: [{ offset: 1, identifier: "$ site 43.60", data: "00" }] })],
+    }],
+  } } }).dashboard.yara_results;
+  const serialized = JSON.stringify(yara);
+  for (const fragment of ["april", "43.60", "1.44", "Site", "Meet_at_gate", "25.05N", "handover"]) assert.equal(serialized.includes(fragment), false, fragment);
+  assert.equal(yara.error, "[ERROR DETAIL REDACTED]");
+  assert.equal(yara.warnings[0], "yara_rule_compile_failed");
+  assert.match(yara.warnings[1], /^\[WARNING \d{2}\]$/);
+  assert.equal(yara.rule_errors[0], "rule file limit reached");
+  assert.match(yara.rule_errors[1], /^\[RULE FILE \d{2}\]$/);
+  const [row] = yara.results;
+  assert.match(row.file_path, /^\[PATH \d{2}\]$/);
+  assert.equal(row.error, "File is empty");
+  assert.deepEqual([row.matches[0].rule_name, row.matches[0].rule_tags, row.matches[0].strings[0].identifier], ["Local_Beacon_Config", ["local"], "$cfg"]);
+  assert.match(row.matches[1].rule_name, /^\[RULE \d{2}\]$/);
+  assert.match(row.matches[1].rule_tags[0], /^\[RULE \d{2}\]$/);
+  assert.match(row.matches[1].strings[0].identifier, /^\[RULE STRING \d{2}\]$/);
+});
+
+test("privacy sanitizer withholds a fragment of structured text, which patterns cannot match across the cut", () => {
+  // An address cut in two by the 16 384-character fragment size would otherwise show both halves.
+  const first = contextOf("notice", "notices", { locator: "/0/msg", data: { text_fragment: "Scan from 203.0.", part: 1, parts: 2 } });
+  const second = contextOf("notice", "notices", { locator: "/0/msg", data: { text_fragment: "113.10 seen", part: 2, parts: 2 } });
+  assert.deepEqual(first.context, { locator: "/0/msg", data: { text_fragment: "[TEXT PART REDACTED]", part: 1, parts: 2 } });
+  assert.deepEqual(second.context.data, { text_fragment: "[TEXT PART REDACTED]", part: 2, parts: 2 });
+  // The same field saved whole keeps its ordinary pattern redaction.
+  const whole = contextOf("notice", "notices", [{ msg: "Scan from 203.0.113.10 seen", src: "203.0.113.10" }]);
+  assert.match(whole.context[0].msg, /^Scan from \[IP \d{2}\] seen$/);
+  assert.equal(whole.context[0].src, whole.context[0].msg.slice(10, 17));
+});
+
+test("privacy sanitizer keeps an indicator row's one-line context and withholds anything else there", () => {
+  const row = contextOf("ip", "203.0.113.10", "Observed in saved capture");
+  assert.match(row.value, /^\[IP \d{2}\]$/);
+  assert.equal(row.context, "Observed in saved capture");
+  assert.equal(contextOf("ja3", "e7d705a3286e19ea42f587b344ee6865", "Known client").context, "Known client");
+  assert.equal(contextOf("ip", "203.0.113.10", { locator: "/site 43.60, 1.44", data: "Toulouse" }).context, "[UNRECOGNISED VALUE REDACTED]");
 });

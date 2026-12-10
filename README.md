@@ -549,6 +549,11 @@ its place. The same holds for text an analyst or a rule author saved with the
 analysis: an ATT&CK hypothesis's analyst note becomes `[NOTE REDACTED]`, and a
 YARA match's rule metadata (its description, author and any custom keys) becomes
 `[RULE METADATA REDACTED]`, while the rule name, tags and match counts stay.
+Saved detector evidence is shown by its place in the saved schema: a field the
+schema does not list is withheld, an ATT&CK disposition other than `unreviewed`,
+`confirmed` or `dismissed` becomes `[DISPOSITION REDACTED]`, and a local path, a
+rule file name or a free-form key becomes one whole label. This applies equally
+to a large record that was saved in parts.
 Privacy view is a display mode for screenshots and design handoffs;
 it does not change saved data, and edits made in it never save placeholders as
 settings.

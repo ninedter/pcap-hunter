@@ -164,8 +164,11 @@ function NavSection({ section, current, route, open, onToggle, onNavigate, flags
 export function Sidebar({ route, onNavigate, flags, system, version }) {
   const readyTools = (system?.tools || []).filter((tool) => tool.ready).map((tool) => tool.name);
   const sidebarRef = useRef(/** @type {HTMLElement | null} */ (null));
-  // Arrow-opened sections belong to the section they were opened from.
+  // Arrow-opened sections belong to the section they were opened from. A section change clears
+  // them (state adjusted during render, so no effect and no flash), so coming back to that
+  // section later does not bring them back.
   const [opened, setOpened] = useState(() => ({ section: route.section, ids: new Set() }));
+  if (opened.section !== route.section) setOpened({ section: route.section, ids: new Set() });
   const openIds = opened.section === route.section ? opened.ids : new Set();
   const toggle = (/** @type {string} */ id) => {
     setOpened((previous) => {

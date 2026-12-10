@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -95,6 +98,30 @@ describe("accordion sidebar", () => {
     expect(screen.getByRole("button", { name: "Show Visualizations pages" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("button", { name: "Show Investigate pages" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("button", { name: /Reports pages/ })).not.toBeInTheDocument();
+
+    // Coming back (Back, or the section button) does not bring them back.
+    rerender({ section: "investigate", subPage: "traffic" });
+    for (const id of ["visualizations", "settings"]) {
+      expect(document.getElementById(`nav-sub-${id}`)).not.toBeVisible();
+    }
+    expect(screen.getByRole("button", { name: "Show Visualizations pages" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Show Settings pages" })).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("the current section's caret lets clicks through to its button", () => {
+    // Unit tests run with `css: false`, so load the menu's own stylesheet for this check.
+    const style = document.createElement("style");
+    style.textContent = readFileSync(join(import.meta.dirname, "../src/components/sidebar.css"), "utf8");
+    document.head.append(style);
+    try {
+      renderSidebar({ section: "investigate", subPage: "traffic" });
+      const caret = document.querySelector(".nav-caret");
+      expect(caret).toHaveAttribute("aria-hidden", "true");
+      // The caret is painted over the button's right edge; it must never swallow the click.
+      expect(getComputedStyle(caret).pointerEvents).toBe("none");
+    } finally {
+      style.remove();
+    }
   });
 
   it("section button navigates to the bare section", async () => {

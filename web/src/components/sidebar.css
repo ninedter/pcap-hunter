@@ -130,7 +130,8 @@
 .nav-toggle svg { transition: rotate 150ms ease; }
 .nav-toggle[aria-expanded="true"] svg,
 .nav-caret { rotate: 90deg; }
-.nav-caret { right: 10px; color: var(--red); }
+/* Painted over the section button's right edge: let clicks through to the button. */
+.nav-caret { right: 10px; color: var(--red); pointer-events: none; }
 
 .nav-sublist {
   display: flex;

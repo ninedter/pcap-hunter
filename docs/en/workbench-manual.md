@@ -2,7 +2,7 @@
 
 > [繁體中文](../zh-TW/workbench-manual.md) · The [Streamlit manual](USER_MANUAL.md) describes the legacy `make run` interface.
 
-The v3 workbench is the React interface served on port 8501. Its main areas are **Analyze**, **Dashboard**, **Findings**, **Investigate**, **Reports**, **Cases**, and **Settings**. Packet analysis and saved evidence are available offline without an LLM or OSINT key. Treat every detector result as a lead to verify against its source traffic.
+The v3 workbench is the React interface served on port 8501. Its left menu lists **Analyze**, **Dashboard**, **Visualizations**, **Findings**, **Investigate**, **Reports**, **Cases**, and **Settings**; [Find your way around](#find-your-way-around) lists their pages. Packet analysis and saved evidence are available offline without an LLM or OSINT key. Treat every detector result as a lead to verify against its source traffic.
 
 ## Start the workbench
 
@@ -34,14 +34,35 @@ The token-mode session cookie is shared across ports on the same hostname. Reser
 
 For host development with Python 3.13, the application dependencies, Node.js/npm, and native tools installed, use `make run-web`. It builds and serves the same React workbench at `127.0.0.1:8501` and explicitly enables capture parsing in the worker process. `make run` starts the legacy Streamlit UI on a socket-free host (an optional `legacy` extra outside `requirements-runtime.txt` and the runtime image; install with `pip install -e '.[legacy]'`). See the [README installation guide](../../README.md#installation) for setup details.
 
+## Find your way around
+
+The left menu lists the sections. **Dashboard**, **Findings**, and **Cases** are single pages. The other sections are split into pages, and every page has its own address, so a refresh, Back and Forward, or a copied link returns to the same view. This manual names a page as **Section → Page**, for example **Investigate → Traffic**.
+
+| Section | Pages and addresses |
+| --- | --- |
+| **Analyze** | Upload & configure `/analyze/upload` · Run queue `/analyze/run-queue` |
+| **Dashboard** | One page: `/dashboard` |
+| **Visualizations** | Sankey flow `/visualizations/sankey-flow` · Network graph `/visualizations/network-graph` · Process connections `/visualizations/process-connections` · Packet sizes `/visualizations/packet-sizes` · Inter-arrival times `/visualizations/inter-arrival-times` · Traffic heatmap `/visualizations/traffic-heatmap` · Attack timeline `/visualizations/attack-timeline` |
+| **Findings** | One page: `/findings` |
+| **Investigate** | Evidence `/investigate/evidence` · Traffic `/investigate/traffic` · MITRE ATT&CK `/investigate/mitre-attack` · Threat intel `/investigate/threat-intel` · Raw data `/investigate/raw-data` |
+| **Reports** | Full report `/reports/full-report` · AI threat report `/reports/ai-report` · Exports `/reports/exports` |
+| **Cases** | One page: `/cases` |
+| **Settings** (foot of the menu) | LLM & reports `/settings/llm` · Threat intelligence `/settings/threat-intelligence` · Analysis pipeline `/settings/analysis-pipeline` · Tools & YARA `/settings/tools-yara` · Map & location `/settings/map-location` · API access `/settings/api-access` · Agent access `/settings/agent-access` · Data & retention `/settings/data-retention` · Runtime logs `/settings/runtime-logs` |
+
+- **Menu:** The section you are in stays open, with the current page highlighted. Select the arrow beside another section to see its pages without leaving the page you are on. Select a section's name to return to the page you last used there in this browser tab, or to its first page. The gear in the header opens Settings the same way. While Settings is open, its menu rows flag any page that needs attention.
+- **Narrow screens:** At 820 px wide or less, the menu becomes a row of icons at the top of the window, and the pages of the current section appear as a scrolling row of links at the top of the page.
+- **What is kept:** Moving between pages of one section keeps that section's state, such as unsaved Settings changes or the analysis selected in Investigate. A page's own content reloads when you return to it.
+- **Tabs that remain:** A case's **Analyses**, **Notes**, and **IOCs**, and the **Findings**, **Coverage & gaps**, and **Exports** views inside **Investigate → MITRE ATT&CK**, are still tabs on their page.
+- **Older links:** A link to a Dashboard chart, such as `/dashboard#sankey-flow`, opens its **Visualizations** page; `/dashboard#world-flow-map` and `/dashboard#top-10-analysis` stay on the Dashboard. `/analyze?view=runs` opens **Analyze → Run queue**, and `/investigate`, `/reports`, `/settings`, or `/visualizations` opens that section's first page. A query string in the address, such as `?privacy=1` for privacy view, is kept on every page you open.
+
 ## First run with the bundled capture
 
 The repository includes a small, fully synthetic sample at [`tests/fixtures/e2e_small.pcap`](../../tests/fixtures/e2e_small.pcap). It has example DNS, HTTP, short TCP sessions, and periodic UDP traffic; it has no TLS handshake. The sample is a file in your checkout, **not** a path inside the runtime Docker image.
 
 1. Open **Analyze → Upload & configure** and choose that file from your computer. The file picker can read the checkout even though the Docker container cannot.
 2. Keep the default **Offline** network policy and turn off **Generate AI threat report** for a first run without a model. No OSINT keys are needed for local packet analysis; skipped enrichment appears clearly as a policy/coverage note.
-3. Select **Analyze capture**. The workbench opens **Run queue** and shows each job's stage, progress, and any failure. You can reload the page or return later; the background job and completed case are saved independently of the browser.
-4. When it finishes, select **Review findings**, then inspect **Dashboard**, **Investigate → Evidence**, **Traffic**, and **Cases**. Expected empty TLS or enrichment sections are normal for this synthetic file; do not read them as a clean verdict for other captures.
+3. Select **Analyze capture**. The workbench opens **Analyze → Run queue** and shows each job's stage, progress, and any failure. You can reload the page or return later; the background job and completed case are saved independently of the browser.
+4. When it finishes, select **Review findings**, then inspect **Dashboard**, the **Visualizations** pages, **Investigate → Evidence**, **Investigate → Traffic**, and **Cases**. Expected empty TLS or enrichment sections are normal for this synthetic file; do not read them as a clean verdict for other captures.
 
 ![Analyze upload and run setup in the v3 workbench](../images/workbench-v3/01-analyze.png)
 
@@ -73,7 +94,7 @@ On **Dashboard**, select a destination on the world map or in the region list. U
 
 ### Compare processes across endpoint captures
 
-Upload the two endpoint PCAPNGs in the same Analyze batch with packet parsing enabled. Open **Dashboard → Deep-Dive Visualization → Process connections** and choose the two recordings. The map starts with each capture as a machine node with its processes beneath it, and a link joins the processes that exchanged matching packets. Link width counts distinct socket pairs. Use **Expand** and **Collapse** on a node to drill down, by default through machine → process → IP → port → PID. The drill-down order controls above the map move a level earlier or later, drag its chip, or show and hide it, so you can start from IP addresses instead of processes.
+Upload the two endpoint PCAPNGs in the same Analyze batch with packet parsing enabled. Open **Visualizations → Process connections** and choose the two recordings. The map starts with each capture as a machine node with its processes beneath it, and a link joins the processes that exchanged matching packets. Link width counts distinct socket pairs. Use **Expand** and **Collapse** on a node to drill down, by default through machine → process → IP → port → PID. The drill-down order controls above the map move a level earlier or later, drag its chip, or show and hide it, so you can start from IP addresses instead of processes.
 
 Drag nodes to arrange them and drag the background to pan. A plain scroll wheel scrolls the page; ⌘/Ctrl + scroll or a trackpad pinch zooms the map. **Reset layout** restores the default order, visibility and positions. The order, expansion and layout are saved in this browser for this pair of captures. Select a node or a link to filter the socket-pair list below to the sockets behind it, and select the item again or **Clear** to remove the filter. Select a socket pair to inspect the individual PIDs, and a frame number to open Packet lineage for that file.
 
@@ -107,7 +128,7 @@ On-demand WHOIS/RDAP lookups, model loading and subscription checks use the save
 
 By default, each workbench or API capture analysis uses its own disposable Docker container with networking disabled, a read-only root and a read-only snapshot of the capture. TShark runs with `-n`. Zeek receives `ZEEK_DNS_FAKE=1` and parser children run with restricted environments and resource limits. The jobs service performs any policy-permitted enrichment and synthesis after parsing. An unavailable parser container fails the job. Agent captures use their separate offline launcher.
 
-For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation. Only native macOS and Windows Python processes may use this mode with a Docker socket. On Linux, including in containers, a configured or visible Docker socket blocks in-process parsing at startup and before each parser command. Use the default container mode or run without Docker socket access on Linux. The jobs service logs a warning at startup and for each capture job. The saved receipt records `capture_metrics.egress.isolation` as `none`. The Reports screen shows it under **Network egress**.
+For host development, `PCAP_HUNTER_CAPTURE_EXECUTION=in-process` explicitly enables parsing without container isolation. Only native macOS and Windows Python processes may use this mode with a Docker socket. On Linux, including in containers, a configured or visible Docker socket blocks in-process parsing at startup and before each parser command. Use the default container mode or run without Docker socket access on Linux. The jobs service logs a warning at startup and for each capture job. The saved receipt records `capture_metrics.egress.isolation` as `none`. **Reports → AI threat report** shows it under **Network egress**.
 
 ### Packet-depth profiles, job deadlines, and coverage
 
@@ -136,21 +157,23 @@ The queue displays these ten stages. Packet parsing and Zeek run in parallel aft
 
 ## Review results
 
-### Dashboard and Findings
+### Dashboard, Visualizations, and Findings
 
-**Findings** shows the current risk summary, stage count, policy-skipped stage notes, detector findings with a severity and detector breakdown that filters the list, and links into coverage, enrichment, traffic, and the saved report. **Dashboard** opens with the aggregated world flow map, then capture metrics, risk and detector status, **Traffic at a glance** (protocol share of parsed bytes, destination countries, and the busiest hosts' sent/received split), top IP/domain views, and topology, timeline, and profiling charts. Select a protocol or country to filter the map; select a host or a Top 10 row to open its drill-down in Investigate. Cross-indicator correlations (including IPv6, JA3, fast-flux, TLS, YARA, and DNS signals) and the attack timeline are persisted with every saved analysis so Dashboard, Findings, and PDF reports agree.
+**Findings** shows the current risk summary, stage count, policy-skipped stage notes, detector findings with a severity and detector breakdown that filters the list, and links into coverage, enrichment, traffic, and the saved report. **Dashboard** opens with the aggregated world flow map, then capture metrics, risk and detector status, **Traffic at a glance** (protocol share of parsed bytes, destination countries, and the busiest hosts' sent/received split), and the Top 10 IP/domain views. Select a protocol or country to filter the map; select a host or a Top 10 row to open its drill-down in Investigate. Cross-indicator correlations (including IPv6, JA3, fast-flux, TLS, YARA, and DNS signals) and the attack timeline are persisted with every saved analysis so Dashboard, Visualizations, Findings, and PDF reports agree.
 
-Map, protocol, and country selections filter the map; clear the filter to return to the full visual summary. Capture-file size, parsed flow bytes, and replay-sample lengths are different measures and are labeled separately. Dashboard chart and summary downloads are JSON data, not packet exports.
+**Visualizations** gives each deep-dive chart its own full-width page: **Sankey flow**, **Network graph**, **Process connections**, **Packet sizes**, **Inter-arrival times**, **Traffic heatmap**, and **Attack timeline**. Each page has **Export current chart**, except Process connections, which has its own controls ([Compare processes across endpoint captures](#compare-processes-across-endpoint-captures)). An empty attack timeline is not evidence that nothing happened; use Findings and Investigate for detections. The Dashboard's map, protocol, and country selections do not filter these pages.
+
+Map, protocol, and country selections filter the map; clear the filter to return to the full visual summary. Capture-file size, parsed flow bytes, and replay-sample lengths are different measures and are labeled separately. Dashboard and Visualizations chart and summary downloads are JSON data, not packet exports.
 
 ### Evidence, traffic, and threat intelligence
 
-In **Investigate**, choose **Saved analysis** to inspect an older completed run; the default is the latest. **Evidence** searches the complete *saved* inventory by exact indicator value and type (including IPs, domains, URLs, JA3 fingerprints, and file hashes from carved HTTP payloads and Zeek `files.log`), with 100 records per page, total match counts, and next/previous pages. Select a record to open its drill-down beside the list: location, traffic volume and sent/received bytes, threat-intel verdict, detections that name it, the busiest related saved flows (select a peer to drill into it), and actions for traffic replay, WHOIS/RDAP, packet lineage, and copying the value. Selecting a flow in **Raw data** opens a flow drill-down with each endpoint one click away. **Raw data** provides the saved flow inventory, Zeek log samples (including `notice.log`, `http.log`, and `files.log` when present), and persisted JA3/JA3S records with exact source-IP and protocol filters. Reopened analyses use persisted JA3 evidence. The default isolated job keeps Zeek summaries and samples in SQLite and discards the complete raw logs. The complete saved inventory can still reflect a partial packet parse; a no-match result does not prove absence from the original capture.
+In **Investigate**, choose **Saved analysis** to inspect an older completed run; the default is the latest, and the choice stays as you move between Investigate pages. **Investigate → Evidence** searches the complete *saved* inventory by exact indicator value and type (including IPs, domains, URLs, JA3 fingerprints, and file hashes from carved HTTP payloads and Zeek `files.log`), with 100 records per page, total match counts, and next/previous pages. Select a record to open its drill-down beside the list: location, traffic volume and sent/received bytes, threat-intel verdict, detections that name it, the busiest related saved flows (select a peer to drill into it), and actions for traffic replay, WHOIS/RDAP, packet lineage, and copying the value. Selecting a flow in **Raw data** opens a flow drill-down with each endpoint one click away. **Raw data** provides the saved flow inventory, Zeek log samples (including `notice.log`, `http.log`, and `files.log` when present), and persisted JA3/JA3S records with exact source-IP and protocol filters. Reopened analyses use persisted JA3 evidence. The default isolated job keeps Zeek summaries and samples in SQLite and discards the complete raw logs. The complete saved inventory can still reflect a partial packet parse; a no-match result does not prove absence from the original capture.
 
-**Traffic** opens with the all-capture traffic overview (protocol flow counts, top talkers, and traffic over time), then shows parsed protocol bytes beside a bounded replay of retained packet samples. Filter replay by IP, protocol, time range, or private-address exclusion; play, pause, step, and inspect events. The sample and truncation labels explain why replay totals can differ from capture totals. **Threat intel** shows configured provider status separately from observed-only or enriched IOC rows. Select an IP or domain for a WHOIS/RDAP lookup; that interactive lookup itself may use the network.
+**Investigate → Traffic** opens with the all-capture traffic overview (protocol flow counts, top talkers, and traffic over time), then shows parsed protocol bytes beside a bounded replay of retained packet samples. Filter replay by IP, protocol, time range, or private-address exclusion; play, pause, step, and inspect events. The sample and truncation labels explain why replay totals can differ from capture totals. Under **Additional traffic views**, each link opens the matching **Visualizations** page, or the Dashboard's world map or Top 10, and moves keyboard focus there. **Investigate → Threat intel** shows configured provider status separately from observed-only or enriched IOC rows. Select an IP or domain for a WHOIS/RDAP lookup; that interactive lookup itself may use the network.
 
 ### ATT&CK hypotheses and notes
 
-**MITRE ATT&CK → Findings** lists network-derived technique hypotheses, confidence, and any recorded disposition. Open a row for supporting evidence and limitations; use **Coverage & gaps** to judge missing inputs or policy-skipped stages. The workbench currently **displays** dispositions but has no control to change one. Record your validation, false-positive reasoning, and decision in **Cases → Notes**. Do not treat network evidence alone as proof of endpoint execution.
+**Investigate → MITRE ATT&CK** opens on its **Findings** tab, which lists network-derived technique hypotheses, confidence, and any recorded disposition. Open a row for supporting evidence and limitations; use the **Coverage & gaps** tab to judge missing inputs or policy-skipped stages. The workbench currently **displays** dispositions but has no control to change one. Record your validation, false-positive reasoning, and decision in **Cases → Notes**. Do not treat network evidence alone as proof of endpoint execution.
 
 ### Packet lineage and detector dispositions
 
@@ -185,7 +208,7 @@ In Docker Compose, `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` protects **saved cases in
 
 ## Reports and exports
 
-**Reports → Full report** (the default tab) shows the same report as the PDF as a page in the workbench, with **Download PDF** beside it. **Open in new tab** opens it on its own page, which you can also print, and **Re-render** rebuilds it from the latest saved data. Like the PDF, it uses the latest analysis in the case. The page runs no scripts, makes no network requests, and is hidden in privacy view because it shows capture IPs and case details.
+**Reports → Full report** (the first Reports page) shows the same report as the PDF as a page in the workbench, with **Download PDF** beside it. **Open in new tab** opens it on its own page, which you can also print, and **Re-render** rebuilds it from the latest saved data. Like the PDF, it uses the latest analysis in the case. The page runs no scripts, makes no network requests, and is hidden in privacy view because it shows capture IPs and case details.
 
 **Reports → AI threat report** displays the saved narrative, if generated, with evidence coverage and egress labels. When the model returns a validated cited report, use the citations to check it against the saved evidence. External links in rendered reports are defanged and embedded images are replaced with `[image omitted]` so report content cannot trigger outbound browser requests. **Refresh** reloads saved state; it does not start a new LLM job. Without a narrative, deterministic evidence and exports remain available.
 

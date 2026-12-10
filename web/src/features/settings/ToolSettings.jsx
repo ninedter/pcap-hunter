@@ -9,12 +9,11 @@ export function ToolSettings({ config, onChange, system }) {
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="Tools & YARA"
         description="Review detected analysis tools and configure YARA rules."
         badge={systemHealthLabel(system)}
       />
       <section className="settings-card">
-        <h3>Detected tools</h3>
+        <h2>Detected tools</h2>
         <div className="binary-row" style={{ gridTemplateColumns: "1fr 85px" }}>
           <span>
             <HardDrives size={22} />
@@ -31,7 +30,7 @@ export function ToolSettings({ config, onChange, system }) {
         </div>
       </section>
       <section className="settings-card">
-        <h3>YARA rules</h3>
+        <h2>YARA rules</h2>
         <label>
           Rules directory
           <input

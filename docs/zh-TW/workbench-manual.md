@@ -2,7 +2,7 @@
 
 > [English](../en/workbench-manual.md) · [Streamlit 舊版手冊](USER_MANUAL.md)說明的是 `make run` 介面。
 
-第 3 版工作台是透過 8501 連接埠提供的 React 介面，主要區域包含 **Analyze**、**Dashboard**、**Findings**、**Investigate**、**Reports**、**Cases** 與 **Settings**。即使完全離線、沒有 LLM 或 OSINT 金鑰，仍可執行封包分析並保存證據。請將每項偵測結果視為調查線索，並回查原始流量加以驗證。
+第 3 版工作台是透過 8501 連接埠提供的 React 介面，左側選單列出 **Analyze**、**Dashboard**、**Visualizations**、**Findings**、**Investigate**、**Reports**、**Cases** 與 **Settings**；各區段的頁面請見[介面導覽](#介面導覽)。即使完全離線、沒有 LLM 或 OSINT 金鑰，仍可執行封包分析並保存證據。請將每項偵測結果視為調查線索，並回查原始流量加以驗證。
 
 ## 啟動工作台
 
@@ -34,14 +34,35 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 若要在主機上開發，須先備妥 Python 3.13、應用程式相依套件、Node.js/npm 與原生分析工具，再執行 `make run-web`。這會建置並於 `127.0.0.1:8501` 提供相同的 React 工作台，並明確啟用工作行程內的擷取解析。`make run` 可在沒有 Docker socket 的主機啟動舊版 Streamlit 介面（屬於 `requirements-runtime.txt` 與執行階段映像檔之外的選用 `legacy` 套件組，需以 `pip install -e '.[legacy]'` 安裝）。安裝細節請參閱 [README 安裝說明](README.md#安裝)。
 
+## 介面導覽
+
+左側選單列出各個區段。**Dashboard**、**Findings** 與 **Cases** 各為單一頁面；其他區段分成多個頁面，每個頁面都有自己的網址，因此重新整理、上一頁／下一頁或複製的連結都會回到同一個畫面。本手冊以 **區段 → 頁面** 表示頁面，例如 **Investigate → Traffic**。
+
+| 區段 | 頁面與網址 |
+| --- | --- |
+| **Analyze** | Upload & configure `/analyze/upload` · Run queue `/analyze/run-queue` |
+| **Dashboard** | 單一頁面：`/dashboard` |
+| **Visualizations** | Sankey flow `/visualizations/sankey-flow` · Network graph `/visualizations/network-graph` · Process connections `/visualizations/process-connections` · Packet sizes `/visualizations/packet-sizes` · Inter-arrival times `/visualizations/inter-arrival-times` · Traffic heatmap `/visualizations/traffic-heatmap` · Attack timeline `/visualizations/attack-timeline` |
+| **Findings** | 單一頁面：`/findings` |
+| **Investigate** | Evidence `/investigate/evidence` · Traffic `/investigate/traffic` · MITRE ATT&CK `/investigate/mitre-attack` · Threat intel `/investigate/threat-intel` · Raw data `/investigate/raw-data` |
+| **Reports** | Full report `/reports/full-report` · AI threat report `/reports/ai-report` · Exports `/reports/exports` |
+| **Cases** | 單一頁面：`/cases` |
+| **Settings**（選單底部） | LLM & reports `/settings/llm` · Threat intelligence `/settings/threat-intelligence` · Analysis pipeline `/settings/analysis-pipeline` · Tools & YARA `/settings/tools-yara` · Map & location `/settings/map-location` · API access `/settings/api-access` · Agent access `/settings/agent-access` · Data & retention `/settings/data-retention` · Runtime logs `/settings/runtime-logs` |
+
+- **選單：** 目前所在的區段會保持展開，並醒目標示目前的頁面。選取其他區段旁的箭頭，即可查看該區段的頁面，而不會離開目前的頁面。選取區段名稱會回到您在此瀏覽器分頁中最後使用的該區段頁面；若尚未使用過，則開啟第一個頁面。頁首的齒輪圖示也以相同方式開啟 Settings。開啟 Settings 時，選單會標示需要處理的頁面。
+- **窄螢幕：** 畫面寬度在 820 px 以下時，選單會變成視窗頂端的一排圖示，目前區段的頁面則以可橫向捲動的連結列顯示在頁面上方。
+- **保留的狀態：** 在同一區段的頁面之間切換時，會保留該區段的狀態，例如尚未儲存的 Settings 變更，或在 Investigate 選取的分析。頁面本身的內容會在您返回時重新載入。
+- **仍為分頁的項目：** 案件的 **Analyses**、**Notes** 與 **IOCs**，以及 **Investigate → MITRE ATT&CK** 內的 **Findings**、**Coverage & gaps** 與 **Exports**，仍是頁面內的分頁。
+- **舊連結：** 指向 Dashboard 圖表的連結（例如 `/dashboard#sankey-flow`）會開啟對應的 **Visualizations** 頁面；`/dashboard#world-flow-map` 與 `/dashboard#top-10-analysis` 仍會留在 Dashboard。`/analyze?view=runs` 會開啟 **Analyze → Run queue**；`/investigate`、`/reports`、`/settings` 或 `/visualizations` 會開啟該區段的第一個頁面。網址中的查詢字串（例如隱私檢視的 `?privacy=1`）在開啟任何頁面時都會保留。
+
 ## 使用內附擷取檔完成第一次分析
 
 儲存庫內附一個完全由合成資料組成的小型樣本：[`tests/fixtures/e2e_small.pcap`](../../tests/fixtures/e2e_small.pcap)。其中有範例 DNS、HTTP、短暫 TCP 連線及週期性 UDP 流量，但沒有 TLS 握手。此檔案位於您下載的儲存庫中，**不在**執行時的 Docker 映像檔內。
 
 1. 開啟 **Analyze → Upload & configure**，從電腦選取該檔案。瀏覽器的檔案選擇器可讀取本機儲存庫，即使容器內沒有該檔案也可以上傳。
 2. 維持預設的 **Offline** 對外連線政策，並在第一次未設定模型時先關閉 **Generate AI threat report**。本機封包分析不需要 OSINT 金鑰；被政策略過的情資階段會清楚標示為政策或涵蓋範圍說明。
-3. 選取 **Analyze capture**。工作台會切換到 **Run queue**，顯示每個工作的階段、進度及失敗原因。重新整理頁面或稍後再回來，不會中止背景工作；完成的分析會另外存入案件。
-4. 完成後選取 **Review findings**，再查看 **Dashboard**、**Investigate → Evidence**、**Traffic** 與 **Cases**。此合成樣本沒有 TLS 握手，也不一定有情資結果，因此相關區塊可能是空的；這不代表其他擷取檔沒有威脅。
+3. 選取 **Analyze capture**。工作台會切換到 **Analyze → Run queue**，顯示每個工作的階段、進度及失敗原因。重新整理頁面或稍後再回來，不會中止背景工作；完成的分析會另外存入案件。
+4. 完成後選取 **Review findings**，再查看 **Dashboard**、**Visualizations** 各頁面、**Investigate → Evidence**、**Investigate → Traffic** 與 **Cases**。此合成樣本沒有 TLS 握手，也不一定有情資結果，因此相關區塊可能是空的；這不代表其他擷取檔沒有威脅。
 
 ![v3 工作台的上傳與執行設定畫面](../images/workbench-v3/01-analyze.png)
 
@@ -73,7 +94,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ### 比對兩台端點的程序
 
-在 **Analyze** 同批上傳兩台端點的 PCAPNG，並啟用封包解析。開啟 **Dashboard → Deep-Dive Visualization → Process connections**，選取兩份擷取檔。地圖一開始會將每份擷取檔顯示為一個主機節點，其下是各自的程序，並以連線串起有相符封包往來的程序，連線寬度表示通訊端組合數。使用節點上的 **Expand**（展開）與 **Collapse**（收合）逐層深入，預設順序為主機 → 程序 → IP → 連接埠 → PID。地圖上方的深入檢視順序控制項可將某一層級往前或往後移動、拖曳其標籤，或顯示與隱藏該層級，例如改從 IP 位址開始檢視。
+在 **Analyze** 同批上傳兩台端點的 PCAPNG，並啟用封包解析。開啟 **Visualizations → Process connections**，選取兩份擷取檔。地圖一開始會將每份擷取檔顯示為一個主機節點，其下是各自的程序，並以連線串起有相符封包往來的程序，連線寬度表示通訊端組合數。使用節點上的 **Expand**（展開）與 **Collapse**（收合）逐層深入，預設順序為主機 → 程序 → IP → 連接埠 → PID。地圖上方的深入檢視順序控制項可將某一層級往前或往後移動、拖曳其標籤，或顯示與隱藏該層級，例如改從 IP 位址開始檢視。
 
 可拖曳節點調整位置，拖曳背景平移畫面。單純捲動滑鼠滾輪會捲動頁面；按住 ⌘/Ctrl 並捲動滾輪，或在觸控板上雙指縮放，才會縮放地圖。**Reset layout**（重設版面配置）會還原預設順序、顯示狀態與節點位置。順序、展開狀態與版面配置會依這組擷取檔儲存在此瀏覽器中。點選節點或連線，即可將下方的通訊端組合清單篩選為該項目對應的通訊端；再點選一次，或按 **Clear**（清除），即可取消篩選。選取通訊端組合後，可查看各程序的 PID，並點選封包編號開啟該檔案的 **Packet lineage**。
 
@@ -108,7 +129,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析子程序的環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。代理程式擷取分析使用獨立的離線啟動器。
 
-在主機上開發時，可明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`，啟用無容器隔離的行程內解析。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。分析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → Network egress**。
+在主機上開發時，可明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`，啟用無容器隔離的行程內解析。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。分析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → AI threat report** 的 **Network egress** 區塊。
 
 ### 封包深度設定、工作期限與涵蓋範圍
 
@@ -137,21 +158,23 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ## 檢視結果
 
-### 儀表板與發現
+### 儀表板、視覺化與發現
 
-**Findings** 顯示目前的風險摘要、已記錄階段數量、因對外連線政策略過的階段提示、偵測發現（附可篩選清單的嚴重程度與偵測器分布圖），以及前往涵蓋範圍、情資、流量和已保存報告的連結。**Dashboard** 最上方是彙總的世界流向地圖，其後依序為擷取指標、風險與偵測狀態、**Traffic at a glance**（各通訊協定占已解析位元組的比例、目的地國家，以及流量最大主機的傳送／接收比例）、熱門 IP／網域，以及拓樸、時間軸和流量特徵圖表。選取通訊協定或國家可篩選地圖；選取主機或 Top 10 項目會在 Investigate 開啟其深入檢視。跨指標關聯結果（包含 IPv6、JA3、fast flux、TLS、YARA 與 DNS 訊號）與攻擊時間軸會隨每筆分析持久化保存，使 Dashboard、Findings 與 PDF 報告內容一致。
+**Findings** 顯示目前的風險摘要、已記錄階段數量、因對外連線政策略過的階段提示、偵測發現（附可篩選清單的嚴重程度與偵測器分布圖），以及前往涵蓋範圍、情資、流量和已保存報告的連結。**Dashboard** 最上方是彙總的世界流向地圖，其後依序為擷取指標、風險與偵測狀態、**Traffic at a glance**（各通訊協定占已解析位元組的比例、目的地國家，以及流量最大主機的傳送／接收比例），以及 Top 10 IP／網域。選取通訊協定或國家可篩選地圖；選取主機或 Top 10 項目會在 Investigate 開啟其深入檢視。跨指標關聯結果（包含 IPv6、JA3、fast flux、TLS、YARA 與 DNS 訊號）與攻擊時間軸會隨每筆分析持久化保存，使 Dashboard、Visualizations、Findings 與 PDF 報告內容一致。
 
-地圖、通訊協定與國家的選取項目會篩選地圖；清除篩選後可回到完整的視覺摘要。擷取檔大小、已解析流的位元組數及重播樣本長度是不同的數值，畫面會分別標示。儀表板圖表與摘要下載的是 JSON 資料，不是封包檔。
+**Visualizations** 讓每張深入分析圖表各有一個全寬頁面：**Sankey flow**、**Network graph**、**Process connections**、**Packet sizes**、**Inter-arrival times**、**Traffic heatmap** 與 **Attack timeline**。每個頁面都有 **Export current chart**，唯獨 Process connections 使用自己的控制項（請見[比對兩台端點的程序](#比對兩台端點的程序)）。攻擊時間軸是空的，不代表沒有發生任何事；請到 Findings 與 Investigate 查看偵測結果。Dashboard 的地圖、通訊協定與國家選取項目不會篩選這些頁面。
+
+地圖、通訊協定與國家的選取項目會篩選地圖；清除篩選後可回到完整的視覺摘要。擷取檔大小、已解析流的位元組數及重播樣本長度是不同的數值，畫面會分別標示。儀表板與視覺化頁面的圖表及摘要下載的是 JSON 資料，不是封包檔。
 
 ### 證據、流量與威脅情資
 
-在 **Investigate** 使用 **Saved analysis** 選取較早完成的分析；預設顯示最新分析。**Evidence** 可依指標值與類型完全比對查詢*已保存的完整清單*（包含 IP、網域、URL、JA3 指紋，以及酬載提取與 Zeek `files.log` 的檔案雜湊），每頁顯示 100 筆，並提供符合筆數與前後翻頁。選取紀錄後，清單旁會開啟深入檢視：地理位置、流量與傳送／接收位元組、威脅情資判定、提及該指標的偵測、最相關的已保存流量（選取對端可繼續深入檢視），以及流量重播、WHOIS/RDAP、封包溯源與複製數值等動作。在 **Raw data** 選取流量，會開啟流量深入檢視，兩端點皆可一鍵深入檢視。**Raw data** 提供已保存的流量清單、Zeek 記錄樣本（包含出現時的 `notice.log`、`http.log` 與 `files.log`）與持久化保存的 JA3／JA3S 紀錄，並可依來源 IP 與通訊協定完全比對篩選。重新開啟分析時使用已儲存的 JA3 證據。預設的隔離工作會在 SQLite 保留 Zeek 摘要與樣本，並在工作結束時丟棄完整記錄。即使已保存清單完整，原始封包也可能只經過部分解析；查無資料不能證明原始擷取檔沒有該項活動。
+在 **Investigate** 使用 **Saved analysis** 選取較早完成的分析；預設顯示最新分析，在 Investigate 各頁面之間切換時會保留此選擇。**Investigate → Evidence** 可依指標值與類型完全比對查詢*已保存的完整清單*（包含 IP、網域、URL、JA3 指紋，以及酬載提取與 Zeek `files.log` 的檔案雜湊），每頁顯示 100 筆，並提供符合筆數與前後翻頁。選取紀錄後，清單旁會開啟深入檢視：地理位置、流量與傳送／接收位元組、威脅情資判定、提及該指標的偵測、最相關的已保存流量（選取對端可繼續深入檢視），以及流量重播、WHOIS/RDAP、封包溯源與複製數值等動作。在 **Raw data** 選取流量，會開啟流量深入檢視，兩端點皆可一鍵深入檢視。**Raw data** 提供已保存的流量清單、Zeek 記錄樣本（包含出現時的 `notice.log`、`http.log` 與 `files.log`）與持久化保存的 JA3／JA3S 紀錄，並可依來源 IP 與通訊協定完全比對篩選。重新開啟分析時使用已儲存的 JA3 證據。預設的隔離工作會在 SQLite 保留 Zeek 摘要與樣本，並在工作結束時丟棄完整記錄。即使已保存清單完整，原始封包也可能只經過部分解析；查無資料不能證明原始擷取檔沒有該項活動。
 
-**Traffic** 最上方是整份擷取檔的流量總覽（各通訊協定流量數、主要通訊端與流量時間軸），其下將已解析的通訊協定位元組數，與有上限的封包樣本重播並列。可以依 IP、通訊協定、時間範圍或排除私有位址來篩選重播，並播放、暫停、逐筆查看事件。樣本數與截斷標示可解釋重播總量為何不同於整份擷取檔。**Threat intel** 將供應商設定狀態與僅觀測到、或已取得情資的指標分開顯示。選取 IP 或網域可查詢 WHOIS/RDAP；這項互動查詢本身可能使用網路。
+**Investigate → Traffic** 最上方是整份擷取檔的流量總覽（各通訊協定流量數、主要通訊端與流量時間軸），其下將已解析的通訊協定位元組數，與有上限的封包樣本重播並列。可以依 IP、通訊協定、時間範圍或排除私有位址來篩選重播，並播放、暫停、逐筆查看事件。樣本數與截斷標示可解釋重播總量為何不同於整份擷取檔。**Additional traffic views** 中的每個連結會開啟對應的 **Visualizations** 頁面，或 Dashboard 的世界地圖或 Top 10，並將鍵盤焦點移到該處。**Investigate → Threat intel** 將供應商設定狀態與僅觀測到、或已取得情資的指標分開顯示。選取 IP 或網域可查詢 WHOIS/RDAP；這項互動查詢本身可能使用網路。
 
 ### ATT&CK 假設與案件註記
 
-**MITRE ATT&CK → Findings** 列出從網路證據推得的技術假設、信心分數及已有的處置狀態。開啟一列可查看支持證據與限制；在 **Coverage & gaps** 檢查缺少哪些輸入資料或因政策略過的階段。目前工作台**只顯示**處置狀態，沒有編輯控制項。請到 **Cases → Notes** 記下驗證、誤報判斷及處理決定。單憑網路證據不能證明端點執行了某項技術。
+**Investigate → MITRE ATT&CK** 開啟時顯示 **Findings** 分頁，列出從網路證據推得的技術假設、信心分數及已有的處置狀態。開啟一列可查看支持證據與限制；在 **Coverage & gaps** 分頁檢查缺少哪些輸入資料或因政策略過的階段。目前工作台**只顯示**處置狀態，沒有編輯控制項。請到 **Cases → Notes** 記下驗證、誤報判斷及處理決定。單憑網路證據不能證明端點執行了某項技術。
 
 ### 封包溯源與偵測處置
 
@@ -186,7 +209,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ## 報告與匯出
 
-**Reports → Full report**（預設分頁）會在工作台中以網頁呈現與 PDF 相同的報告，旁邊提供 **Download PDF**。**Open in new tab** 會在獨立頁面開啟報告，也可以從該頁列印；**Re-render** 會依最新的已保存資料重新產生。此頁與 PDF 相同，使用該案件最新的一筆分析。頁面不執行任何指令碼、不發出網路請求；因含有擷取檔 IP 與案件資訊，隱私檢視模式下會隱藏。
+**Reports → Full report**（Reports 的第一個頁面）會在工作台中以網頁呈現與 PDF 相同的報告，旁邊提供 **Download PDF**。**Open in new tab** 會在獨立頁面開啟報告，也可以從該頁列印；**Re-render** 會依最新的已保存資料重新產生。此頁與 PDF 相同，使用該案件最新的一筆分析。頁面不執行任何指令碼、不發出網路請求；因含有擷取檔 IP 與案件資訊，隱私檢視模式下會隱藏。
 
 **Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。若模型回傳通過驗證的引用式報告，可依引用項目查對已儲存的證據。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。
 

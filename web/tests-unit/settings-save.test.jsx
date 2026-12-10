@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { buildBootstrap } from "./fixtures/bootstrap.js";
 import { jsonResponse } from "./fetch.js";
-import { renderWorkbench } from "./render.jsx";
+import { renderSettings } from "./render.jsx";
 
 
 const NEW_ENDPOINT = "http://lm.example:1234/v1";
@@ -22,7 +22,7 @@ describe("settings save", () => {
     const bootstrap = buildBootstrap();
     bootstrap.config.configured_providers.cfg_openai_key = true;
     const bodies = [];
-    const { user } = await renderWorkbench(bootstrap, async (call) => {
+    const { user, show } = await renderSettings(bootstrap, async (call) => {
       if (call.method !== "PUT" || new URL(call.url, "http://127.0.0.1").pathname !== "/api/ui/settings") return undefined;
       expect(call.init.headers["Content-Type"]).toBe("application/json");
       const body = JSON.parse(call.body);
@@ -52,12 +52,10 @@ describe("settings save", () => {
       return jsonResponse({ saved: true, cleared_keys: [], notice: "" });
     });
 
-    await user.click(screen.getByRole("button", { name: "Open settings" }));
-    await screen.findByRole("heading", { name: "Settings" });
     expect(screen.getByRole("heading", { name: "LLM & reports" })).toBeVisible();
     expect(screen.getByPlaceholderText("Configured · enter a new value to replace")).toBeVisible();
 
-    await user.click(screen.getByRole("button", { name: /Threat intelligence/ }));
+    show("threat-intelligence");
     const topIps = screen.getByRole("spinbutton", { name: /Top public IPs to enrich/ });
     await user.clear(topIps);
     await user.type(topIps, String(INVALID_TOP_IPS));
@@ -72,7 +70,7 @@ describe("settings save", () => {
     const corrected = screen.getByRole("spinbutton", { name: /Top public IPs to enrich/ });
     await user.clear(corrected);
     await user.type(corrected, String(CORRECTED_TOP_IPS));
-    await user.click(screen.getByRole("button", { name: /LLM & reports/ }));
+    show("llm");
     const endpoint = screen.getByRole("textbox", { name: "OpenAI-compatible base URL" });
     await user.clear(endpoint);
     await user.type(endpoint, NEW_ENDPOINT);
@@ -86,7 +84,7 @@ describe("settings save", () => {
     expect(screen.getByPlaceholderText("Paste API key")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Load saved" }));
     expect(screen.getByRole("textbox", { name: "OpenAI-compatible base URL" })).toHaveValue(NEW_ENDPOINT);
-    await user.click(screen.getByRole("button", { name: /Threat intelligence/ }));
+    show("threat-intelligence");
     expect(screen.getByRole("spinbutton", { name: /Top public IPs to enrich/ })).toHaveValue(CORRECTED_TOP_IPS);
 
     expect(bodies).toHaveLength(2);

@@ -53,7 +53,7 @@ describe("evidence drill-down", () => {
     expect(flowCalls.map((call) => new URL(call.url, "http://127.0.0.1").searchParams.get("limit"))).toEqual(["25", "25"]);
 
     await user.click(within(panel).getByRole("button", { name: "Open in traffic replay" }));
-    expect(await screen.findByRole("tab", { name: "Traffic", selected: true })).toBeVisible();
+    expect(await screen.findByRole("heading", { level: 1, name: "Traffic" })).toBeVisible();
     expect(await screen.findByLabelText("Filter traffic by IP", {}, { timeout: 5_000 })).toHaveValue(IP);
   });
 
@@ -91,7 +91,7 @@ describe("full report", () => {
     const { user } = await renderWorkbench(completedAnalysis());
     await user.click(screen.getByRole("button", { name: "Reports" }));
 
-    expect(await screen.findByRole("tab", { name: "Full report", selected: true })).toBeVisible();
+    expect(await screen.findByRole("heading", { level: 1, name: "Full report" })).toBeVisible();
     const frame = screen.getByTitle("Full analysis report");
     expect(frame.getAttribute("src")).toBe("/api/ui/cases/case-1/report.html?analysis_id=analysis-1");
     expect(frame.getAttribute("sandbox")).toBe("");

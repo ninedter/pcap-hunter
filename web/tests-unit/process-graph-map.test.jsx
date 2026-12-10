@@ -114,7 +114,8 @@ it("starts with machines and their processes", () => {
   expect(canvas.getAllByText("Python")).toHaveLength(2);
   expect(screen.queryByText("100.76.22.44")).toBeNull();
   expect(screen.getByText("Showing 8 nodes and 3 process links")).toHaveAttribute("aria-live", "polite");
-  expect(screen.getByRole("heading", { name: "Drill-down order" })).toBeInTheDocument();
+  // One level under Process connections' h2 title.
+  expect(screen.getByRole("heading", { level: 3, name: "Drill-down order" })).toBeInTheDocument();
 });
 
 it("leaves the plain wheel to the page and zooms with Ctrl/⌘ + wheel or a pinch", async () => {

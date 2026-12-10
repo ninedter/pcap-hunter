@@ -26,7 +26,6 @@ export function PipelineSettings({ config, onChange }) {
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="Analysis pipeline"
         description="Choose packet depth before a run is submitted. Every listed detector remains part of the pipeline."
         badge="10 stages enabled"
       />
@@ -63,7 +62,7 @@ export function PipelineSettings({ config, onChange }) {
         </label>
       </section>
       <section className="settings-card">
-        <h3>Pipeline stages</h3>
+        <h2>Pipeline stages</h2>
         <p className="settings-section-copy">
           Local deterministic stages are always enabled in this build. OSINT enrichment and cloud AI reports also follow the selected network egress policy.
           If a required tool, input, or policy permission is unavailable, the result is reported as a visibility gap.

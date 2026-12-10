@@ -143,8 +143,7 @@ it("gives Top 10 IP and domain buttons accessible names starting with their visi
   expect(computeAccessibleName(ipButton).startsWith("192.0.2.10 42")).toBe(true);
 
   await user.click(ipButton);
-  expect(onNavigate).toHaveBeenCalledWith("investigate", {
-    investigateTab: "evidence",
+  expect(onNavigate).toHaveBeenCalledWith("investigate/evidence", {
     evidenceQuery: "192.0.2.10",
     evidenceFocus: "192.0.2.10",
   });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { getSection } from "../src/routes.js";
 import { CLEARED_KEY_MESSAGE, SETTINGS_FIELDS, mapSettingsErrors, parseSettingsSaveResult, settingsFieldFeedback } from "../src/settingsFeedback.js";
 
 // Shapes produced by PUT /api/ui/settings in app/web/app.py.
@@ -40,7 +41,7 @@ test("errors spanning sections report every section once", () => {
       { field: "cfg_pyshark_limit", message: "must be a whole number" },
     ],
   });
-  assert.deepEqual(mapped.sections, ["intel", "pipeline"]);
+  assert.deepEqual(mapped.sections, ["threat-intelligence", "analysis-pipeline"]);
   assert.equal(mapped.fields.cfg_vt_key, "Is not a valid key value.");
 });
 
@@ -70,7 +71,7 @@ test("malformed, duplicate, and unknown error entries are handled", () => {
   });
   assert.deepEqual(Object.keys(mapped.fields), ["cfg_tshark_bin", "cfg_future_option"]);
   assert.equal(mapped.items[1].label, "cfg_future_option");
-  assert.deepEqual(mapped.sections, ["tools"]);
+  assert.deepEqual(mapped.sections, ["tools-yara"]);
   assert.match(mapped.summary, /these 2 fields/);
 });
 
@@ -118,11 +119,18 @@ test("subscription authentication and model fields have labels in the LLM sectio
 });
 
 test("network egress policy errors map to the Threat intelligence section", () => {
-  assert.deepEqual(SETTINGS_FIELDS.cfg_egress_policy, { label: "Default network egress policy", section: "intel" });
+  assert.deepEqual(SETTINGS_FIELDS.cfg_egress_policy, { label: "Default network egress policy", section: "threat-intelligence" });
   const mapped = mapSettingsErrors({
     detail: "Settings were not saved.",
     errors: [{ field: "cfg_egress_policy", message: "must be offline, enrichment_only, or full" }],
   });
-  assert.deepEqual(mapped.sections, ["intel"]);
+  assert.deepEqual(mapped.sections, ["threat-intelligence"]);
   assert.equal(mapped.items[0].label, "Default network egress policy");
+});
+
+test("every field's section is a Settings sub-page slug", () => {
+  const slugs = new Set(getSection("settings").subPages.map((page) => page.id));
+  for (const [field, { section }] of Object.entries(SETTINGS_FIELDS)) {
+    assert.ok(slugs.has(section), `${field} → ${section}`);
+  }
 });

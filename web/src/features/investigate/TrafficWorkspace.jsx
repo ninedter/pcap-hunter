@@ -49,8 +49,8 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
 
   const shortcuts = [
     /** @type {const} */ (["Cross-file correlation", "Review shared indicators across captures", ShareNetwork, "evidence", "Evidence"]),
-    /** @type {const} */ (["Beacon candidates", `${data.beacons || 0} candidate${data.beacons === 1 ? "" : "s"} detected`, Pulse, "mitre", "MITRE ATT&CK"]),
-    /** @type {const} */ (["Flow anomalies", "Inspect exact packets, ports, and timestamps", Waveform, "raw", "Raw data"]),
+    /** @type {const} */ (["Beacon candidates", `${data.beacons || 0} candidate${data.beacons === 1 ? "" : "s"} detected`, Pulse, "mitre-attack", "MITRE ATT&CK"]),
+    /** @type {const} */ (["Flow anomalies", "Inspect exact packets, ports, and timestamps", Waveform, "raw-data", "Raw data"]),
   ];
 
   const selectProtocol = (value) => {
@@ -214,7 +214,7 @@ export function TrafficWorkspace({ data, onOpenTrafficView, onChangeTab, initial
               type="button"
               key={tool.target}
               onClick={() => onOpenTrafficView(tool.target)}
-              aria-label={`Open ${tool.label} on the dashboard`}
+              aria-label={`Open ${tool.label}`}
             >
               <ChartLine size={19} />{tool.label}<ArrowRight size={16} />
             </button>

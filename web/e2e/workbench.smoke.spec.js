@@ -4,6 +4,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { allowlistedContrastNode, contrastFingerprint } from "./axe-allowlist.js";
+import { SECTIONS } from "../src/routes.js";
+import { trafficViewTools } from "../src/trafficViews.js";
+
+const DESKTOP = { width: 1440, height: 900 };
+const PHONE = { width: 390, height: 844 };
+
+// Every page in the route table: each sub-page, plus the single-page sections.
+const ALL_PAGES = SECTIONS.flatMap((section) => (section.subPages.length
+  ? section.subPages.map((sub) => ({ section, path: `/${section.id}/${sub.id}`, title: sub.label }))
+  : [{ section, path: `/${section.id}`, title: section.label }]));
 
 const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures");
 const tinyPcap = path.join(fixtures, "tiny.pcap");
@@ -26,7 +36,9 @@ test.describe("workbench smokes", () => {
   test("bootstrap loads without serious accessibility violations", async ({ page }) => {
     await page.goto("/");
     await expect(page).toHaveTitle("PCAP Hunter");
-    await expect(page.getByRole("heading", { level: 1, name: "Analyze" })).toBeVisible();
+    // `/` opens Analyze → Upload & configure; the h1 is the sub-page name.
+    await expect(page).toHaveURL(/\/analyze\/upload$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Upload & configure" })).toBeVisible();
     await expect(page.getByText("Ready to analyze")).toBeVisible();
     await expect(page.getByRole("navigation", { name: "Primary navigation" })).toBeVisible();
     await expectNoSeriousAxeViolations(page, "analyze");
@@ -65,8 +77,8 @@ test.describe("workbench smokes", () => {
     expect(body.active_analysis_id).toBeTruthy();
     expect(body.dashboard.egress).toMatchObject({ capture_execution: "in-process", isolation: "none" });
     uploadedAnalysisId = body.active_analysis_id;
-    await page.goto("/reports");
-    await page.getByRole("tab", { name: "AI threat report" }).click();
+    await page.goto("/reports/ai-report");
+    await expect(page.getByRole("heading", { level: 1, name: "AI threat report" })).toBeVisible();
     await expect(page.getByText("In process · No container isolation")).toBeVisible();
   });
 
@@ -78,7 +90,8 @@ test.describe("workbench smokes", () => {
     await expect(verdict).toHaveText(/risk/i);
 
     const evidence = waitForEvidence(page, uploadedAnalysisId);
-    await page.getByRole("button", { name: "Investigate" }).click();
+    await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Investigate", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Evidence" })).toBeVisible();
     await expectSavedEvidence(page, await evidence);
   });
 
@@ -90,12 +103,14 @@ test.describe("workbench smokes", () => {
     await expectNoSeriousAxeViolations(page, "findings");
 
     const evidence = waitForEvidence(page, uploadedAnalysisId);
+    // A bare section path opens its first sub-page.
     await page.goto("/investigate");
+    await expect(page).toHaveURL(/\/investigate\/evidence$/);
     await expectSavedEvidence(page, await evidence);
     await expectNoSeriousAxeViolations(page, "investigate");
   });
 
-  test("the dashboard process map reorders levels and filters matching socket pairs", async ({ page }) => {
+  test("the process connections map reorders levels and filters matching socket pairs", async ({ page }) => {
     const client = "map-client.pcapng";
     const server = "map-server.pcapng";
     await test.step("Analyze two endpoint captures in one case", async () => {
@@ -120,8 +135,9 @@ test.describe("workbench smokes", () => {
       }
     });
 
-    await page.getByRole("button", { name: "Dashboard", exact: true }).click();
-    await page.getByRole("tab", { name: "Process connections" }).click();
+    // Process connections moved from the Dashboard's deep-dive tabs to its own Visualizations page.
+    await page.goto("/visualizations/process-connections");
+    await expect(page.getByRole("heading", { level: 1, name: "Process connections" })).toBeVisible();
     const map = page.getByRole("region", { name: "Process connection map" });
     const portGroup = map.getByRole("group", { name: `Port UDP 42000 on ${client}`, exact: true });
     const inventory = page.getByLabel("Matching socket pairs").getByRole("button");
@@ -155,19 +171,26 @@ test.describe("workbench smokes", () => {
     await test.step("Check accessibility of the process map and socket-pair list", async () => {
       const { violations } = await new AxeBuilder({ page }).include("#process-connections").analyze();
       expect(violations.filter(({ impact }) => impact === "serious" || impact === "critical")).toEqual([]);
-      await expectNoSeriousAxeViolations(page, "dashboard");
+      await expectNoSeriousAxeViolations(page, "visualizations");
     });
 
-    await test.step("Traffic profiling, Investigate traffic, and case IOCs have no serious accessibility violations", async () => {
+    await test.step("Traffic profiling pages, Investigate traffic, and case IOCs have no serious accessibility violations", async () => {
       const failures = [];
-      failures.push(await scanPreparedView(page, "dashboard", "Dashboard · Traffic profiling", async () => {
-        await page.getByRole("tablist", { name: "Dashboard visualization" }).getByRole("tab", { name: "Traffic profiling", exact: true }).click();
-        await expect(page.locator(".traffic-heatmap")).toBeVisible();
-      }));
+      // The old "Traffic profiling" tab is now three Visualizations pages.
+      for (const [slug, title, chart] of [
+        ["packet-sizes", "Packet sizes", "#packet-size-histogram"],
+        ["inter-arrival-times", "Inter-arrival times", "#inter-arrival-histogram"],
+        ["traffic-heatmap", "Traffic heatmap", ".traffic-heatmap"],
+      ]) {
+        failures.push(await scanPreparedView(page, "visualizations", `Visualizations · ${title}`, async () => {
+          await page.goto(`/visualizations/${slug}`);
+          await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
+          await expect(page.locator(chart)).toBeVisible();
+        }));
+      }
       failures.push(await scanPreparedView(page, "investigate", "Investigate · Traffic", async () => {
-        await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Investigate", exact: true }).click();
-        await expect(page.getByRole("heading", { level: 1, name: "Investigate" })).toBeVisible();
-        await page.getByRole("tablist", { name: "Investigation workspace" }).getByRole("tab", { name: "Traffic", exact: true }).click();
+        await page.goto("/investigate/traffic");
+        await expect(page.getByRole("heading", { level: 1, name: "Traffic" })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Communication replay", exact: true })).toBeVisible();
       }));
       const viewport = page.viewportSize();
@@ -188,10 +211,13 @@ test.describe("workbench smokes", () => {
       }
       try {
         failures.push(await scanPreparedView(page, "settings", "Settings · Runtime logs", async () => {
-          // Settings sits below the primary navigation landmark in the sidebar.
-          await page.getByRole("button", { name: "Settings", exact: true }).click();
-          await page.getByRole("complementary", { name: "Settings sections" }).getByRole("button", { name: /Runtime logs/ }).click();
-          await expect(page.getByRole("heading", { name: "Runtime logs", exact: true })).toBeVisible();
+          // Settings sits in the menu foot inside Primary navigation; its sections are sub-page links.
+          const menu = page.getByRole("navigation", { name: "Primary navigation" });
+          await menu.getByRole("button", { name: "Settings", exact: true }).click();
+          await expect(page).toHaveURL(/\/settings\/[a-z-]+$/);
+          await menu.getByRole("link", { name: "Runtime logs" }).click();
+          await expect(page).toHaveURL(/\/settings\/runtime-logs$/);
+          await expect(page.getByRole("heading", { level: 1, name: "Runtime logs" })).toBeVisible();
           await page.setViewportSize({ width: 390, height: viewport.height });
           const log = page.locator(".logs-card pre");
           await expect.poll(() => log.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
@@ -204,7 +230,301 @@ test.describe("workbench smokes", () => {
       expect(messages, messages.join("\n\n")).toEqual([]);
     });
   });
+
+  test("deep link opens the sub-page directly", async ({ page }) => {
+    await page.goto("/investigate/traffic?privacy=1");
+    await expectSubPage(page, "Investigate", "Traffic");
+    // The query survives: no redirect and no rewrite of a valid sub-page URL.
+    await expect(page).toHaveURL(/\/investigate\/traffic\?privacy=1$/);
+    await expect(page).toHaveTitle("PCAP Hunter");
+    const menu = primaryNav(page);
+    await expect(menu.getByRole("button", { name: "Investigate", exact: true })).toHaveAttribute("aria-current", "true");
+    await expect(menu.getByRole("link", { name: "Traffic", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(menu.getByRole("link", { name: "Raw data", exact: true })).toHaveAttribute("href", "/investigate/raw-data?privacy=1");
+
+    // A refresh lands on the same view, and so does every later sub-page navigation's query.
+    await page.reload();
+    await expectSubPage(page, "Investigate", "Traffic");
+    await expect(page).toHaveURL(/\/investigate\/traffic\?privacy=1$/);
+    // The skip link focuses main in place: no `#main-content` entry that would drop the page's pivots.
+    const entries = await page.evaluate(() => window.history.length);
+    await page.getByRole("link", { name: "Skip to main content" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#main-content")).toBeFocused();
+    await expect(page).toHaveURL(/\/investigate\/traffic\?privacy=1$/);
+    expect(await page.evaluate(() => window.history.length)).toBe(entries);
+    await expectSubPage(page, "Investigate", "Traffic");
+    await menu.getByRole("link", { name: "MITRE ATT&CK", exact: true }).click();
+    await expect(page).toHaveURL(/\/investigate\/mitre-attack\?privacy=1$/);
+    await expectSubPage(page, "Investigate", "MITRE ATT&CK");
+  });
+
+  test("back and forward move between sub-pages", async ({ page }) => {
+    const menu = primaryNav(page);
+    await page.goto("/investigate/evidence");
+    await expectSubPage(page, "Investigate", "Evidence");
+    await menu.getByRole("link", { name: "Traffic", exact: true }).click();
+    await expect(page).toHaveURL(/\/investigate\/traffic$/);
+    await expectSubPage(page, "Investigate", "Traffic");
+    // A sub-page navigation moves keyboard focus to the new page's heading.
+    await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+    await menu.getByRole("link", { name: "Threat intel", exact: true }).click();
+    await expect(page).toHaveURL(/\/investigate\/threat-intel$/);
+    await expectSubPage(page, "Investigate", "Threat intel");
+    // Crossing into another section is one more entry.
+    await menu.getByRole("button", { name: "Visualizations", exact: true }).click();
+    await expect(page).toHaveURL(/\/visualizations\/sankey-flow$/);
+    await expectSubPage(page, "Visualizations", "Sankey flow");
+
+    for (const [step, url, section, title] of [
+      ["back", /\/investigate\/threat-intel$/, "Investigate", "Threat intel"],
+      ["back", /\/investigate\/traffic$/, "Investigate", "Traffic"],
+      ["back", /\/investigate\/evidence$/, "Investigate", "Evidence"],
+      ["forward", /\/investigate\/traffic$/, "Investigate", "Traffic"],
+      ["forward", /\/investigate\/threat-intel$/, "Investigate", "Threat intel"],
+      ["forward", /\/visualizations\/sankey-flow$/, "Visualizations", "Sankey flow"],
+    ]) {
+      await test.step(`${step} to ${title}`, async () => {
+        if (step === "back") await page.goBack();
+        else await page.goForward();
+        await expect(page).toHaveURL(url);
+        await expectSubPage(page, section, title);
+        await expect(menu.getByRole("link", { name: title, exact: true })).toHaveAttribute("aria-current", "page");
+      });
+    }
+  });
+
+  test("legacy links redirect to their sub-pages without a Back bounce", async ({ page }) => {
+    await page.goto("/findings");
+    await expect(page.getByRole("heading", { level: 1, name: "Findings" })).toBeVisible();
+    for (const [legacy, url, section, title] of [
+      ["/dashboard#sankey-flow", /\/visualizations\/sankey-flow$/, "Visualizations", "Sankey flow"],
+      ["/dashboard?privacy=1#packet-size-histogram", /\/visualizations\/packet-sizes\?privacy=1$/, "Visualizations", "Packet sizes"],
+      ["/dashboard#dashboard-deep-dives", /\/visualizations\/sankey-flow$/, "Visualizations", "Sankey flow"],
+      ["/?view=runs", /\/analyze\/run-queue$/, "Analyze", "Run queue"],
+      ["/analyze?view=runs&privacy=1", /\/analyze\/run-queue\?privacy=1$/, "Analyze", "Run queue"],
+      ["/visualizations", /\/visualizations\/sankey-flow$/, "Visualizations", "Sankey flow"],
+      ["/settings", /\/settings\/llm$/, "Settings", "LLM & reports"],
+      ["/investigate/no-such-page", /\/investigate\/evidence$/, "Investigate", "Evidence"],
+      // A valid page under an untidy path, or still carrying the legacy `view` param, is tidied.
+      ["/investigate/traffic/", /\/investigate\/traffic$/, "Investigate", "Traffic"],
+      ["/investigate//raw-data?privacy=1", /\/investigate\/raw-data\?privacy=1$/, "Investigate", "Raw data"],
+      ["/investigate/traffic?view=dashboard&privacy=1", /\/investigate\/traffic\?privacy=1$/, "Investigate", "Traffic"],
+    ]) {
+      await test.step(`${legacy} redirects`, async () => {
+        await page.goto(legacy);
+        await expect(page).toHaveURL(url);
+        await expectSubPage(page, section, title);
+        // The redirect replaced the legacy entry, so Back leaves for the previous page.
+        await page.goBack();
+        await expect(page).toHaveURL(/\/findings$/);
+        await expect(page.getByRole("heading", { level: 1, name: "Findings" })).toBeVisible();
+      });
+    }
+    // Dashboard anchors that stay on the Dashboard are kept.
+    await page.goto("/dashboard#top-10-analysis");
+    await expect(page).toHaveURL(/\/dashboard#top-10-analysis$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Dashboard" })).toBeVisible();
+  });
+
+  test("the menu keeps the current section open and opens others with their arrow", async ({ page }) => {
+    const menu = primaryNav(page);
+    await page.goto("/investigate/evidence");
+    await expectSubPage(page, "Investigate", "Evidence");
+    await menu.getByRole("link", { name: "Traffic", exact: true }).click();
+    await expectSubPage(page, "Investigate", "Traffic");
+
+    const investigatePages = menu.locator("#nav-sub-investigate");
+    const reportsPages = menu.locator("#nav-sub-reports");
+    await expect(investigatePages).toBeVisible();
+    await expect(menu.getByRole("button", { name: "Investigate", exact: true })).toHaveAttribute("aria-current", "true");
+    // The current section is always open, so it has no arrow to close it.
+    await expect(menu.getByRole("button", { name: /Investigate pages$/ })).toHaveCount(0);
+
+    const reportsArrow = menu.getByRole("button", { name: "Show Reports pages" });
+    await expect(reportsArrow).toHaveAttribute("aria-expanded", "false");
+    await expect(reportsArrow).toHaveAttribute("aria-controls", "nav-sub-reports");
+    await expect(reportsPages).toBeHidden();
+    await reportsArrow.click();
+    const reportsOpen = menu.getByRole("button", { name: "Hide Reports pages" });
+    await expect(reportsOpen).toHaveAttribute("aria-expanded", "true");
+    await expect(reportsPages).toBeVisible();
+    await expect(reportsPages.getByRole("link")).toHaveText(["Full report", "AI threat report", "Exports"]);
+    // The arrow never navigates, and opening another section leaves the current one open.
+    await expect(page).toHaveURL(/\/investigate\/traffic$/);
+    await expect(investigatePages).toBeVisible();
+    // A second arrow click closes it again.
+    await reportsOpen.click();
+    await expect(reportsPages).toBeHidden();
+    await reportsArrow.click();
+    await expect(reportsPages).toBeVisible();
+
+    // Moving to another section closes the arrow-opened list and the old current section.
+    await menu.getByRole("button", { name: "Findings", exact: true }).click();
+    await expect(page).toHaveURL(/\/findings$/);
+    await expect(menu.getByRole("button", { name: "Findings", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(reportsPages).toBeHidden();
+    await expect(investigatePages).toBeHidden();
+    await expect(menu.getByRole("button", { name: "Show Reports pages" })).toHaveAttribute("aria-expanded", "false");
+    await expect(menu.getByRole("button", { name: "Show Investigate pages" })).toHaveAttribute("aria-expanded", "false");
+
+    // The section name returns to the sub-page last shown in this tab.
+    await menu.getByRole("button", { name: "Investigate", exact: true }).click();
+    await expect(page).toHaveURL(/\/investigate\/traffic$/);
+    await expectSubPage(page, "Investigate", "Traffic");
+
+    // Expanded Settings keeps the current row in sight on a laptop-height window.
+    await page.setViewportSize({ width: 1280, height: 720 });
+    try {
+      await page.goto("/settings/runtime-logs");
+      await expectSubPage(page, "Settings", "Runtime logs");
+      const settingsPages = menu.locator("#nav-sub-settings");
+      await expect(settingsPages.getByRole("link")).toHaveCount(9);
+      await expect(menu.getByRole("link", { name: "Runtime logs", exact: true })).toHaveAttribute("aria-current", "page");
+      await expect(menu.getByRole("link", { name: "Runtime logs", exact: true })).toBeInViewport();
+      // The header gear reopens the last Settings sub-page.
+      await menu.getByRole("button", { name: "Findings", exact: true }).click();
+      await expect(page).toHaveURL(/\/findings$/);
+      await page.getByRole("button", { name: "Open settings" }).click();
+      await expect(page).toHaveURL(/\/settings\/runtime-logs$/);
+      await expectSubPage(page, "Settings", "Runtime logs");
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
+  test("phone width offers a scrolling sub-page picker", async ({ page }) => {
+    await page.setViewportSize(PHONE);
+    try {
+      await page.goto("/investigate/evidence");
+      await expectSubPage(page, "Investigate", "Evidence");
+      const picker = page.getByRole("navigation", { name: "Investigate pages" });
+      await expect(picker).toBeVisible();
+      await expect(picker.getByRole("link")).toHaveText(["Evidence", "Traffic", "MITRE ATT&CK", "Threat intel", "Raw data"]);
+      await expect(picker.getByRole("link", { name: "Evidence", exact: true })).toHaveAttribute("aria-current", "page");
+      // The menu's own sub-lists give way to the picker on a phone.
+      await expect(page.locator("#nav-sub-investigate")).toBeHidden();
+      for (const link of await picker.getByRole("link").all()) {
+        const box = await link.boundingBox();
+        expect(box?.height, `${await link.innerText()} touch target height`).toBeGreaterThanOrEqual(44);
+        expect(box?.width, `${await link.innerText()} touch target width`).toBeGreaterThanOrEqual(44);
+      }
+      // The row scrolls on its own; the page itself never scrolls sideways.
+      expect(await picker.evaluate((nav) => nav.scrollWidth > nav.clientWidth)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
+      const rawData = picker.getByRole("link", { name: "Raw data", exact: true });
+      await rawData.click();
+      await expect(page).toHaveURL(/\/investigate\/raw-data$/);
+      await expectSubPage(page, "Investigate", "Raw data");
+      await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+      await expect(rawData).toHaveAttribute("aria-current", "page");
+      await expect(rawData).toBeInViewport();
+      await expect(picker.getByRole("link", { name: "Evidence", exact: true })).not.toHaveAttribute("aria-current", "page");
+
+      // Settings is reached by the header gear on a phone and gets its own picker.
+      await page.getByRole("button", { name: "Open settings" }).click();
+      await expect(page).toHaveURL(/\/settings\/[a-z-]+$/);
+      await expect(page.getByRole("navigation", { name: "Settings pages" }).getByRole("link")).toHaveCount(9);
+
+      // A single-page section has no picker.
+      await page.goto("/cases");
+      await expect(page.getByRole("heading", { level: 1, name: "Cases" })).toBeVisible();
+      await expect(page.getByRole("navigation", { name: /pages$/ })).toHaveCount(0);
+
+      // The picker belongs to the ≤ 820 px layout only.
+      await page.goto("/reports/exports");
+      await expectSubPage(page, "Reports", "Exports");
+      await page.setViewportSize({ width: 820, height: PHONE.height });
+      await expect(page.getByRole("navigation", { name: "Reports pages" })).toBeVisible();
+      await page.setViewportSize({ width: 821, height: PHONE.height });
+      await expect(page.getByRole("navigation", { name: "Reports pages" })).toBeHidden();
+      await expect(primaryNav(page).locator("#nav-sub-reports")).toBeVisible();
+    } finally {
+      await page.setViewportSize(DESKTOP);
+    }
+  });
+
+  test("additional traffic views open their pages and move focus there", async ({ page }) => {
+    const failures = [];
+    for (const tool of trafficViewTools) {
+      try {
+        await page.goto("/investigate/traffic");
+        await expect(page.getByRole("heading", { name: "Additional traffic views", exact: true })).toBeVisible();
+        await page.getByRole("button", { name: `Open ${tool.label}`, exact: true }).click();
+        if (tool.route === "dashboard") {
+          await expect(page).toHaveURL(new RegExp(`/dashboard#${tool.target}$`));
+          await expect(page.getByRole("heading", { level: 1, name: "Dashboard" })).toBeVisible();
+          await expect.poll(() => page.evaluate((id) => {
+            const target = document.getElementById(id);
+            return Boolean(target && target.contains(document.activeElement));
+          }, tool.target)).toBe(true);
+        } else {
+          const subPage = tool.route.split("/")[1];
+          const label = SECTIONS.find((section) => section.id === "visualizations").subPages.find((sub) => sub.id === subPage).label;
+          await expect(page).toHaveURL(new RegExp(`/${tool.route}$`));
+          await expectSubPage(page, "Visualizations", label);
+          await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+        }
+      } catch (error) {
+        failures.push(`${tool.label}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    expect(failures, failures.join("\n\n")).toEqual([]);
+  });
+
+  test("every page has no serious accessibility violations at desktop and 390 px", async ({ page }) => {
+    // 29 pages × 2 widths, each loaded fresh and scanned.
+    test.setTimeout(900_000);
+    expect(ALL_PAGES).toHaveLength(29);
+    const failures = [];
+    for (const [width, viewport] of [["desktop 1440", DESKTOP], ["phone 390", PHONE]]) {
+      await page.setViewportSize(viewport);
+      for (const target of ALL_PAGES) {
+        const label = `${width} ${target.path}`;
+        let result;
+        try {
+          await page.goto(target.path);
+          await expect(page).toHaveURL(new RegExp(`${escapeRegExp(target.path)}$`));
+          await expect(page.getByRole("heading", { level: 1, name: target.title, exact: true })).toBeVisible();
+          await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
+          if (viewport === PHONE && target.section.subPages.length) {
+            const picker = page.getByRole("navigation", { name: `${target.section.label} pages` });
+            await expect(picker.getByRole("link", { name: target.title, exact: true })).toHaveAttribute("aria-current", "page");
+          }
+          await waitForSettledPage(page);
+          const counts = await expectNoSeriousAxeViolations(page, target.section.id);
+          result = `0 serious/critical · ${counts.other.length} moderate/minor${counts.other.length ? ` (${counts.other.join(", ")})` : ""}`;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          failures.push(`${label}\n${message}`);
+          result = "FAILED";
+        }
+        // Printed as it goes, so a stalled scan shows where it stalled.
+        console.log(`axe sweep · ${label}: ${result}`);
+      }
+    }
+    await page.setViewportSize(DESKTOP);
+    expect(failures, failures.join("\n\n")).toEqual([]);
+  });
 });
+
+function primaryNav(page) {
+  return page.getByRole("navigation", { name: "Primary navigation" });
+}
+
+/** The single h1 is the sub-page name; the section name sits above it as plain text. */
+async function expectSubPage(page, section, title) {
+  await expect(page.getByRole("heading", { level: 1, name: title, exact: true })).toBeVisible();
+  await expect(page.locator("#main-content .page-section-label")).toHaveText(section);
+}
+
+/** Wait out lazy chunks and data loads, so axe scans the settled page rather than a placeholder. */
+async function waitForSettledPage(page) {
+  const main = page.locator("#main-content");
+  await expect(main.locator('[aria-busy="true"]')).toHaveCount(0, { timeout: 30_000 });
+  await expect(main.getByText(/^Loading\b.*…$/)).toHaveCount(0, { timeout: 30_000 });
+}
 
 function waitForEvidence(page, analysisId) {
   return page.waitForResponse((response) => {
@@ -245,8 +565,40 @@ async function scanPreparedView(page, screen, label, prepare) {
   }
 }
 
+/**
+ * A frame that forbids scripts, such as the Full report's sandbox="" frame. Axe runs inside each
+ * frame it scans and never returns from one where scripts cannot run, so such a frame is left out
+ * of the page's scan and its document is scanned on a page of its own.
+ */
+const SCRIPT_FREE_FRAME = 'iframe[sandbox]:not([sandbox~="allow-scripts"])';
+
 async function expectNoSeriousAxeViolations(page, label) {
-  const results = await new AxeBuilder({ page }).analyze();
+  const results = await new AxeBuilder({ page }).exclude(SCRIPT_FREE_FRAME).analyze();
+  const counts = await expectNoBlockingViolations(page, label, results);
+  for (const frame of await page.locator(SCRIPT_FREE_FRAME).all()) {
+    // Left out of the scan, the frame element still needs the name axe's frame-title rule asks for.
+    await expect(frame, `${label}: a script-free frame needs a title`).toHaveAttribute("title", /\S/);
+    const src = await frame.getAttribute("src");
+    if (!src) continue;
+    const response = await page.request.get(new URL(src, page.url()).href);
+    const html = await response.text();
+    expect(response.ok(), `${label}: ${src}\n${html.slice(0, 500)}`).toBeTruthy();
+    // The same markup and inline styles, without the frame's script-free sandbox.
+    const framePage = await page.context().newPage();
+    try {
+      await framePage.setViewportSize(page.viewportSize() || DESKTOP);
+      await framePage.setContent(html);
+      const frameResults = await new AxeBuilder({ page: framePage }).analyze();
+      const frameCounts = await expectNoBlockingViolations(framePage, `${label} · frame ${src}`, frameResults);
+      counts.other.push(...frameCounts.other.map((id) => `frame ${id}`));
+    } finally {
+      await framePage.close();
+    }
+  }
+  return counts;
+}
+
+async function expectNoBlockingViolations(page, label, results) {
   const blocking = [];
   for (const violation of results.violations) {
     if (violation.impact !== "serious" && violation.impact !== "critical") continue;
@@ -264,4 +616,6 @@ async function expectNoSeriousAxeViolations(page, label) {
     return `${violation.id} (${violation.impact}): ${violation.help}\n${nodes}`;
   }).join("\n");
   expect(blocking, `${label}\n${detail}`).toEqual([]);
+  // The moderate and minor rules that did not block, by id, for the sweep's summary.
+  return { other: results.violations.filter(({ impact }) => impact !== "serious" && impact !== "critical").map(({ id }) => id) };
 }

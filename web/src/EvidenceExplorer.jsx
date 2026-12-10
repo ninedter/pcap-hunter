@@ -27,7 +27,7 @@ function indicatorFromRecord(record) {
   return { value: String(record.value ?? ""), type: String(record.type || inferIndicatorType(record.value)), severity: record.severity, context: record.context, record };
 }
 
-export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined, onNavigate = undefined }) {
+export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenTraffic = undefined, onNavigate = undefined, onScopeCleared = undefined }) {
   const analysisId = workbench.activeResourceId?.();
   const privateView = isPrivacyMode(window.location.search);
   const [requestedScope] = useState(() => window.history.state?.mapFlows);
@@ -35,12 +35,12 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
   const scope = !privateView && !clearedScope && kind === "flows" && requestedScope?.analysisId === analysisId ? requestedScope : null;
   const savedFrame = window.history.state?.frameReturn;
   const restore = scope && savedFrame?.analysisId === analysisId && savedFrame.snapshotId === scope.snapshotId ? savedFrame : null;
-  function navigateFromFrame(screen, state, frame) {
+  function navigateFromFrame(target, state, frame) {
     if (!scope || !onNavigate) return;
     window.history.replaceState({ ...window.history.state, frameReturn: {
       ...frame, analysisId, snapshotId: scope.snapshotId, query, cursor, previous,
     } }, "");
-    onNavigate(screen, state);
+    onNavigate(target, state);
   }
   function dismissFrameReturn() {
     if (window.history.state?.frameReturn) {
@@ -120,6 +120,7 @@ export default function EvidenceExplorer({ workbench, kind = "evidence", onOpenT
       window.history.replaceState(rest, "");
       setClearedScope(true);
       setFocus(null);
+      onScopeCleared?.();
     }
     setValue(""); setType(""); setQuery({ value: "", type: "" }); setCursor(null); setPrevious([]);
   }

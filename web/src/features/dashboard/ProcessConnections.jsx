@@ -447,9 +447,9 @@ function Compare({ item }) {
 export function ProcessConnections({ item, privateView }) {
   return (
     <section className="process-connections dashboard-view-target" id="process-connections" tabIndex={-1}>
-      <h3>
+      <h2>
         <PlugsConnected size={22} /> Cross-host process connections
-      </h3>
+      </h2>
       {privateView ? (
         <p>Process identities are hidden in privacy view.</p>
       ) : !item || item.analyses.length < 2 ? (

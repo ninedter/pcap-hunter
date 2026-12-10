@@ -83,7 +83,6 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="LLM & reports"
         description="Choose how the optional AI report is generated. Deterministic analysis remains available without an LLM."
         badge="Optional"
       />
@@ -268,7 +267,7 @@ export function LlmSettings({ config, onChange, discoverModels, checkSubscriptio
         )}
       </section>
       <section className="settings-card">
-        <h3>Report output</h3>
+        <h2>Report output</h2>
         <div className="form-grid two">
           <label>
             Report language

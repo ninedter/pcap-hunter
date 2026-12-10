@@ -11,7 +11,6 @@ export function DataSettings({ cases = [], preserveSavedData = false }) {
   return (
     <div className="settings-stack">
       <SettingsHeader
-        title="Data & retention"
         description="Understand local pipeline pruning and optional Integrations API cleanup."
         badge={retention.badge}
       />
@@ -19,13 +18,13 @@ export function DataSettings({ cases = [], preserveSavedData = false }) {
         <div className="retention-card">
           <ClockCounterClockwise size={25} weight="duotone" />
           <div>
-            <h3>{retention.heading}</h3>
+            <h2>{retention.heading}</h2>
             <p>{retention.summary}</p>
           </div>
         </div>
       </section>
       <section className="settings-card">
-        <h3>Local pipeline pruning</h3>
+        <h2>Local pipeline pruning</h2>
         <p className="settings-section-copy">
           Runs during analysis in every deployment (including UI-only) and uses the worker process environment.
         </p>
@@ -42,7 +41,7 @@ export function DataSettings({ cases = [], preserveSavedData = false }) {
         </div>
       </section>
       <section className="settings-card">
-        <h3>Integrations API hourly cleanup (when Integrations API is running)</h3>
+        <h2>Integrations API hourly cleanup (when Integrations API is running)</h2>
         <p className="settings-section-copy">
           Scheduled hourly only by the Integrations API service using that process&apos;s environment variables. UI-only deployments do not run this sweep.
         </p>
@@ -64,7 +63,7 @@ export function DataSettings({ cases = [], preserveSavedData = false }) {
         <article><strong>{iocs}</strong><span>IOCs retained</span></article>
       </div>
       <section className="settings-card">
-        <h3>Safe data management</h3>
+        <h2>Safe data management</h2>
         <p>Destructive cleanup is intentionally kept out of the browser workbench. Use the authenticated administration API so deletion remains scoped and auditable.</p>
       </section>
     </div>

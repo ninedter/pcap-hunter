@@ -2,7 +2,9 @@
   padding: clamp(16px, 3vw, 32px);
   color: var(--ink);
 }
-.process-connections h3 {
+/* The title is an h2 under the page h1; the selected pair's heading is an h3 under it. */
+.process-connections > h2,
+.pair-detail h3 {
   display: flex;
   align-items: center;
   gap: 8px;

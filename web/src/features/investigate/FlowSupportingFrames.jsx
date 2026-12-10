@@ -27,7 +27,7 @@ function frameEvidence(flow) {
   });
 }
 
-/** @param {{ flow: FlowRecord, recordId?: string, onSelectFlow?: () => void, onNavigate?: (screen: string, state: object, source: {flowId: string, frame: number, index: number}) => void, restore?: {frame: number, index: number}, onDismiss?: () => void }} props */
+/** @param {{ flow: FlowRecord, recordId?: string, onSelectFlow?: () => void, onNavigate?: (target: string, state: object, source: {flowId: string, frame: number, index: number}) => void, restore?: {frame: number, index: number}, onDismiss?: () => void }} props */
 export function FlowSupportingFrames({ flow, recordId, onSelectFlow, onNavigate, restore, onDismiss }) {
   const frames = useMemo(() => frameEvidence(flow), [flow]);
   const [expanded, setExpanded] = useState(false);

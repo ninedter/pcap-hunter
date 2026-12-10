@@ -17,11 +17,11 @@ export function FieldFeedback({ field }) {
   );
 }
 
-export function SettingsHeader({ title, description, badge = undefined }) {
+/** Sub-page summary and status badge under the page heading, which already names the sub-page. */
+export function SettingsHeader({ description, badge = undefined }) {
   return (
     <div className="settings-header">
       <div>
-        <h2>{title}</h2>
         <p>{description}</p>
       </div>
       {badge && <span className="settings-badge">{badge}</span>}

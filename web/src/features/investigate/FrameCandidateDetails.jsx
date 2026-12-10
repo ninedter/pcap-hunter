@@ -24,7 +24,7 @@ export function FrameCandidateDetails({ flow, frame, candidate, onNavigate }) {
   const { name, pid, start_time, section, interface: iface } = candidate;
   const label = [name || "Name unavailable", pid != null && `PID ${pid}`].filter(Boolean).join(" · ");
   const scope = { analysisId, snapshotId, instanceKey: data?.instance_key, name, pid, start_time, section, interface: iface };
-  const go = (screen, state) => onNavigate(screen, state, { flowId: flow.id, frame, index: candidate.index });
+  const go = (target, state) => onNavigate(target, state, { flowId: flow.id, frame, index: candidate.index });
   function openFinding(findingId) {
     go("findings", {
       findingFilters: { analysisId, process: processInstanceKey(candidate) },
@@ -52,7 +52,7 @@ export function FrameCandidateDetails({ flow, frame, candidate, onNavigate }) {
         <h4>Flow endpoints</h4>
         {data.endpoints.length > 0 && <p>Endpoints observed in either direction.</p>}
         {data.endpoints.length > 0 && <ul>{data.endpoints.map(endpoint => <li key={endpoint.ip}>
-          <button type="button" className="link-button" onClick={() => go("investigate", { investigateTab: "raw",
+          <button type="button" className="link-button" onClick={() => go("investigate/raw-data", {
             mapFlows: { analysisId, snapshotId, instanceKey: scope.instanceKey, name: label, startTime: start_time,
               section, interface: iface, endpoint: endpoint.ip },
           })}>{endpoint.ip} · {endpoint.flow_count} matching {endpoint.flow_count === 1 ? "flow" : "flows"}</button>

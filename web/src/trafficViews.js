@@ -1,19 +1,19 @@
+// @ts-check
+// `route` is a navigate target: "dashboard" or "visualizations/<sub-page>".
+/** @type {Array<{ label: string, target: string, route: string }>} */
 export const trafficViewTools = [
-  { label: "World map", target: "world-flow-map", dashboardView: null },
-  { label: "Top 10 IPs & domains", target: "top-10-analysis", dashboardView: null },
-  { label: "Sankey flow", target: "sankey-flow", dashboardView: "paths" },
-  { label: "Process connections", target: "process-connections", dashboardView: "processes" },
-  { label: "Network graph", target: "network-graph", dashboardView: "network" },
-  { label: "Attack timeline", target: "attack-timeline", dashboardView: "timeline" },
-  { label: "Packet size histogram", target: "packet-size-histogram", dashboardView: "profile" },
-  { label: "Inter-arrival histogram", target: "inter-arrival-histogram", dashboardView: "profile" },
-  { label: "Traffic heatmap", target: "traffic-heatmap", dashboardView: "profile" },
+  { label: "World map", target: "world-flow-map", route: "dashboard" },
+  { label: "Top 10 IPs & domains", target: "top-10-analysis", route: "dashboard" },
+  { label: "Sankey flow", target: "sankey-flow", route: "visualizations/sankey-flow" },
+  { label: "Process connections", target: "process-connections", route: "visualizations/process-connections" },
+  { label: "Network graph", target: "network-graph", route: "visualizations/network-graph" },
+  { label: "Attack timeline", target: "attack-timeline", route: "visualizations/attack-timeline" },
+  { label: "Packet size histogram", target: "packet-size-histogram", route: "visualizations/packet-sizes" },
+  { label: "Inter-arrival histogram", target: "inter-arrival-histogram", route: "visualizations/inter-arrival-times" },
+  { label: "Traffic heatmap", target: "traffic-heatmap", route: "visualizations/traffic-heatmap" },
 ];
 
+/** @param {string} target */
 export function getTrafficViewTool(target) {
   return trafficViewTools.find((tool) => tool.target === target) || null;
-}
-
-export function getDashboardViewForTarget(target) {
-  return getTrafficViewTool(target)?.dashboardView || "paths";
 }

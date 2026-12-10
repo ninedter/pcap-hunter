@@ -16,7 +16,7 @@ const FORBIDDEN_EAGER_PATTERNS = [
   /node_modules\/topojson/,
   /src\/features\/dashboard\/DashboardScreen\.jsx$/,
   /src\/features\/dashboard\/WorldFlowMap\.jsx$/,
-  /src\/features\/dashboard\/FamiliarVisualizations\.jsx$/,
+  /src\/features\/visualizations\//,
   /src\/components\/TrafficOverview\.jsx$/,
   /src\/components\/ProtocolByteDistribution\.jsx$/,
 ];
@@ -106,6 +106,10 @@ test("fresh Vite build keeps chart, map, and dashboard modules out of the entry 
   assert.ok(
     normalizedLazy.some((id) => /src\/features\/dashboard\/DashboardScreen\.jsx$/.test(id)),
     "DashboardScreen must be emitted in a lazy chunk",
+  );
+  assert.ok(
+    normalizedLazy.some((id) => /src\/features\/visualizations\/VisualizationsScreen\.jsx$/.test(id)),
+    "VisualizationsScreen must be emitted in a lazy chunk",
   );
   assert.ok(
     normalizedLazy.some((id) => /src\/features\/dashboard\/WorldFlowMap\.jsx$/.test(id)),

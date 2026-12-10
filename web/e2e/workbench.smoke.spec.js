@@ -313,7 +313,7 @@ test.describe("workbench smokes", () => {
     const exported = await (await download).path();
     const text = fs.readFileSync(exported, "utf8");
     for (const value of GEO_TRUE_VALUES) expect(text.includes(value), `Dashboard JSON contains ${value}`).toBe(false);
-    expect(JSON.parse(text).dashboard.report).toContain("Paris ([COORDINATES])");
+    expect(JSON.parse(text).dashboard.report).toBe(NARRATIVE_REDACTED);
 
     // Every request is an app asset or an expected API call, with no coordinate in its URL or body.
     const origin = new URL(page.url()).origin;
@@ -337,6 +337,48 @@ test.describe("workbench smokes", () => {
     expect(requests.some((request) => new URL(request.url()).pathname === "/api/ui/bootstrap")).toBe(true);
     expect(sockets).toEqual([]);
     expect(problems, problems.join("\n")).toEqual([]);
+  });
+
+  test("privacy view withholds a saved narrative from the AI report page and both downloads", async ({ page }) => {
+    await page.route("**/api/ui/bootstrap*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: withSavedNarrative(await response.json()) });
+    });
+    const report = page.locator(".report-document");
+    const markdownDownload = page.locator("article.export-card", { has: page.getByRole("heading", { name: "Markdown investigation report" }) })
+      .getByRole("button", { name: /Download/ });
+
+    // Privacy view: the page says the narrative is hidden, and neither download carries it.
+    await page.goto("/reports/ai-report?privacy=1");
+    await expect(report.getByText("The AI narrative is hidden in privacy view.")).toBeVisible();
+    await expect(report.getByText("Claim statements and citation details are hidden in privacy view.")).toBeVisible();
+    const privatePage = await page.locator("body").innerText();
+    for (const fragment of NARRATIVE_FRAGMENTS) expect(privatePage.includes(fragment), `AI report page shows ${fragment}`).toBe(false);
+
+    await page.goto("/dashboard?privacy=1");
+    const privateDashboard = await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }));
+    for (const fragment of NARRATIVE_FRAGMENTS) expect(privateDashboard.includes(fragment), `Dashboard JSON contains ${fragment}`).toBe(false);
+    const { dashboard } = JSON.parse(privateDashboard);
+    expect(dashboard.report).toBe(NARRATIVE_REDACTED);
+    expect(dashboard.llm_report).toMatchObject({ outcome: "resolved", summary: NARRATIVE_REDACTED });
+    expect(dashboard.llm_report.claims[0]).toMatchObject({ statement: NARRATIVE_REDACTED, severity: "high" });
+
+    await page.goto("/reports/exports?privacy=1");
+    await expect(page.getByText("The saved narrative is hidden in privacy view.")).toBeVisible();
+    await expect(markdownDownload).toBeDisabled();
+
+    // Ordinary view: the same narrative appears unchanged on the page and in both downloads.
+    await page.goto("/reports/ai-report");
+    for (const sentence of NARRATIVE_SENTENCES) await expect(report.getByText(sentence, { exact: true }).first()).toBeVisible();
+    await expect(report.getByText(/hidden in privacy view/)).toHaveCount(0);
+
+    await page.goto("/dashboard");
+    const ordinaryDashboard = JSON.parse(await downloadedText(page, page.getByRole("button", { name: "Export dashboard" }))).dashboard;
+    expect(ordinaryDashboard.report).toBe(SAVED_NARRATIVE);
+    expect(ordinaryDashboard.llm_report.claims[0].statement).toBe(NARRATIVE_SENTENCES[1]);
+
+    await page.goto("/reports/exports");
+    expect(await downloadedText(page, markdownDownload)).toBe(SAVED_NARRATIVE);
   });
 
   test("back and forward move between sub-pages", async ({ page }) => {
@@ -639,6 +681,40 @@ function withGeolocatedCapture(bootstrap) {
       report: `## Summary\nThe host beaconed to Paris (${paris[1]}, ${paris[0]}) and Tokyo ${tokyo[1]}°N ${tokyo[0]}°E from ${GEO_HOME.lat.toFixed(2)}, ${GEO_HOME.lon.toFixed(2)}.`,
     },
   };
+}
+
+// The privacy sanitizer's placeholder for model- or analyst-written prose (src/privacy.js).
+const NARRATIVE_REDACTED = "[NARRATIVE REDACTED]";
+// Synthetic positions in a saved narrative: a compass-labelled decimal pair and its degrees-minutes form.
+const NARRATIVE_SENTENCES = [
+  "From 25.0478°N, 121.5319°E packets reached the collector.",
+  "From 25°02.87′N, 121°31.91′E packets reached the collector.",
+];
+const SAVED_NARRATIVE = `## Summary\n\n${NARRATIVE_SENTENCES.join("\n\n")}\n`;
+const NARRATIVE_FRAGMENTS = ["25.0478", "121.5319", "25°02.87", "121°31.91", "reached the collector"];
+
+function withSavedNarrative(bootstrap) {
+  return {
+    ...bootstrap,
+    analysis_complete: true,
+    jobs: [],
+    dashboard: {
+      ...bootstrap.dashboard,
+      report: SAVED_NARRATIVE,
+      llm_report: {
+        schema_version: 1, snapshot_id: "snapshot-1", outcome: "resolved", prompted_evidence_count: 1, dropped_claims: 0,
+        summary: NARRATIVE_SENTENCES[0],
+        claims: [{ statement: NARRATIVE_SENTENCES[1], severity: "high", confidence: "medium", techniques: ["T1071"], evidence_ids: [], evidence: [] }],
+      },
+    },
+  };
+}
+
+/** Click `trigger` and return the text of the file it downloads. */
+async function downloadedText(page, trigger) {
+  const download = page.waitForEvent("download");
+  await trigger.click();
+  return fs.readFileSync(await (await download).path(), "utf8");
 }
 
 /** App documents, bundled assets (the logo is the only image) and the API calls a Dashboard makes. */

@@ -44,51 +44,6 @@ function containsIpv6Suffix(value) {
   return false;
 }
 
-const COORDINATES_PLACEHOLDER = "[COORDINATES]";
-
-// One latitude or longitude: a signed decimal with at least two decimal places, optionally with a
-// degree sign and a hemisphere letter on either side ("48.8566", "-33.87", "48.85° N", "N48.85").
-// The value must end the number: not "12.34%", "12.34MB", "12.34s" or the "1.10" of "1.10.2".
-const COORDINATE_VALUE = String.raw`(?:[NSEW]\s?)?([-+]?\d{1,3}\.\d{2,})(?:\s?°)?(?:\s?[NSEW](?![A-Za-z]))?(?![\w%°]|\.\d)`;
-// Two values separated by a comma, a slash or spaces. The first may not continue a word, a number,
-// a dotted value or a clock time ("v1.25", "6.0.10", "1733812345.12", "02:00:00.12").
-const COORDINATE_PAIR = new RegExp(String.raw`(?<![\w.+\-°]|\d:)${COORDINATE_VALUE}(?:\s*[,/]\s*|\s+)${COORDINATE_VALUE}`, "g");
-// A value named as a latitude or longitude, as in `"lat": 25.05` or "longitude 121.53".
-const LABELED_COORDINATE = /\b(lat|latitude|lon|lng|longitude)(["']?\s*[:=]?\s*)[-+]?\d{1,3}(?:\.\d+)?(?!\d|\.\d)/gi;
-const THOUSANDS_PREFIX = /(?:^|[^\d.])\d{1,3}(?:,\d{3})*,$/;
-const VERSION_PREFIX = /\b(?:v|ver\.?|versions?|releases?|builds?)\s*[:#]?\s*$/i;
-// A unit after the pair makes it a measurement: "45.67 89.01 ms", "1.25, 2.50 KB", "12.50, 30.25 %".
-const UNIT_SUFFIX = /^\s?(?:%|(?:[KMGT]i?B|bytes?|B|[KMG]?bps|ms|µs|us|ns|s|secs?|seconds?|mins?|minutes?|hours?|days?|pkts?|packets?|frames?)\b)/i;
-
-function isCoordinatePair(match, text) {
-  const [first, second] = [Math.abs(Number(match[1])), Math.abs(Number(match[2]))];
-  // A latitude (up to 90) and a longitude (up to 180), in either order.
-  if (first > 180 || second > 180 || Math.min(first, second) > 90) return false;
-  const before = text.slice(Math.max(0, match.index - 32), match.index);
-  // "1,234.56, 2,345.67" is a pair of grouped byte counts, not coordinates.
-  if (/^[+-]?\d{3}\./.test(match[0]) && THOUSANDS_PREFIX.test(before)) return false;
-  if (UNIT_SUFFIX.test(text.slice(match.index + match[0].length, match.index + match[0].length + 16))) return false;
-  return !VERSION_PREFIX.test(before);
-}
-
-/** Replace latitude/longitude pairs and labelled latitude or longitude values in free text. */
-function maskCoordinates(text) {
-  let result = "";
-  let copied = 0;
-  COORDINATE_PAIR.lastIndex = 0;
-  for (let match = COORDINATE_PAIR.exec(text); match; match = COORDINATE_PAIR.exec(text)) {
-    if (!isCoordinatePair(match, text)) {
-      // Retry one character on, so a real pair that starts inside a rejected match is still found.
-      COORDINATE_PAIR.lastIndex = match.index + 1;
-      continue;
-    }
-    result += text.slice(copied, match.index) + COORDINATES_PLACEHOLDER;
-    copied = COORDINATE_PAIR.lastIndex;
-  }
-  result += text.slice(copied);
-  return result.replace(LABELED_COORDINATE, (_, label, separator) => `${label}${separator}${COORDINATES_PLACEHOLDER}`);
-}
-
 const LABELS = {
   url: "URL",
   email: "EMAIL",
@@ -137,13 +92,22 @@ export function resetPrivacyRegistry() {
 
 const ORGANIZATION_PLACEHOLDERS = new Set(["no organization data", "no enrichment data"]);
 
+/**
+ * Privacy view keeps none of the prose a model or an analyst wrote: the report narrative and the AI
+ * summary and claim statements. Prose can describe a place, a person or an event in forms no
+ * pattern recognises, so it is withheld whole rather than redacted by pattern.
+ */
+export const NARRATIVE_REDACTED = "[NARRATIVE REDACTED]";
+
+function isNarrative(key, path) {
+  return key === "report" || (path.includes("llm_report") && (key === "summary" || key === "statement"));
+}
+
 export function sanitizeWorkbenchPayload(payload) {
   const tokenFor = sharedTokenFor;
 
   const redactString = (value) => {
     let redacted = value.replace(PATTERNS.url, (match) => tokenFor("URL", match));
-    // Report narratives and claims can quote positions that the structured fields hide.
-    redacted = maskCoordinates(redacted);
     redacted = redacted.replace(IPV6_CANDIDATE, (match) => {
       const candidate = match.replace(/[.,;!?]+$/, "");
       const suffix = match.slice(candidate.length);
@@ -174,6 +138,8 @@ export function sanitizeWorkbenchPayload(payload) {
       if (isSecretKey(key) && value) return "[SECRET REDACTED]";
       if (/^(?:active_)?(?:case|analysis|job|run)_id$/.test(key) || (inCases && key === "id")) return tokenFor("ID", value);
       if (path.includes("notes") && key === "content") return "[NOTE REDACTED]";
+      if (isNarrative(key, path)) return value ? NARRATIVE_REDACTED : value;
+      if (key === "suppression_reason") return value ? "[REASON REDACTED]" : value;
       // Capture filenames are free text ("ACME Corp breach.pcap"): replace the whole name.
       if (key === "active_capture_name" || (path.includes("evidence") && key === "source") ||
           ((path.includes("jobs") || path.includes("analyses")) && key === "name")) return privateCaptureName(value);

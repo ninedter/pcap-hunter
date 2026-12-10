@@ -144,7 +144,7 @@ it("replaces the empty domain table with a capture-scoped message", async () => 
   expect(document.querySelector(".top-table-head")).toBeNull();
 });
 
-it("explains that the citation details are hidden while the narrative remains visible", async () => {
+it("explains that the narrative, claim statements and citation details are hidden in privacy view", async () => {
   window.history.replaceState(null, "", "/?privacy=1");
   await renderScreen(
     ReportsScreen,
@@ -156,8 +156,9 @@ it("explains that the citation details are hidden while the narrative remains vi
       },
     }),
   );
-  expect(await screen.findByText("Saved claim")).toBeVisible();
-  expect(screen.getByText("Citation details are hidden in privacy view.")).toBeVisible();
+  expect(await screen.findByText("The AI narrative is hidden in privacy view.")).toBeVisible();
+  expect(screen.getByText("Claim statements and citation details are hidden in privacy view.")).toBeVisible();
+  expect(screen.queryByText("Saved claim")).not.toBeInTheDocument();
 });
 
 it("keeps a partially edited masked endpoint out of the settings request", async () => {

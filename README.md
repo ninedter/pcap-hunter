@@ -538,11 +538,16 @@ Add `?privacy=1` to any workbench address. The page then replaces IP addresses,
 hostnames, URLs, email addresses, MAC addresses, capture filenames, paths,
 hashes, case IDs, case titles and notes, organizations, cities, countries and
 the home location with numbered labels such as `[IP 01]`. Map coordinates are
-zeroed. The same value keeps the same label on every page for the session.
-Some views are hidden instead: the Full report, process identities, report
-citation details and agent credential creation. Privacy view is a display mode
-for screenshots and design handoffs; it does not change saved data, and edits
-made in it never save placeholders as settings.
+zeroed: the world map places each destination on one fixed point for its
+continent and leaves out the home anchor. The same value keeps the same label on
+every page for the session. Some views are hidden instead: the Full report and
+the PDF, the AI threat report's narrative and claim statements, the Markdown
+report download, process identities, report citation details and agent
+credential creation. Prose written by a model or an analyst is withheld whole,
+not masked by pattern, so **Export dashboard** writes `[NARRATIVE REDACTED]` in
+its place. Privacy view is a display mode for screenshots and design handoffs;
+it does not change saved data, and edits made in it never save placeholders as
+settings.
 
 ### Secrets and the browser
 
@@ -1068,10 +1073,10 @@ capture. Never run `down -v` without `-p pcap-hunter-docs`: in a shell without
 `COMPOSE_PROJECT_NAME` it would delete the normal deployment's volumes.
 
 Privacy view hides the Full report and process identities, so those pages are
-not in the tour. It masks values by pattern, so single-label host names and
-free text written by a model can still slip through. No automated check covers
-these images: read every visible string in each image in
-`docs/images/workbench-v3/` before committing it.
+not in the tour. It withholds report narratives and claim statements, but masks
+other values by pattern, so single-label host names and other free text can
+still slip through. No automated check covers these images: read every visible
+string in each image in `docs/images/workbench-v3/` before committing it.
 `scripts/capture_screenshots.py` is for the legacy Streamlit manual only.
 
 ---

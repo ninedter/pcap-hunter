@@ -59,7 +59,7 @@ export function ReportClaims({ report, analysisId, privacyMode }) {
     <section className="report-claims" aria-labelledby={titleId}>
       <h3 id={titleId}>AI claims</h3>
       <p>{outcome}{report.dropped_claims > 0 ? ` · ${report.dropped_claims} claims omitted due to unknown citations` : ""}</p>
-      {privacyMode && report.claims.length > 0 && <p>Citation details are hidden in privacy view.</p>}
+      {privacyMode && report.claims.length > 0 && <p>Claim statements and citation details are hidden in privacy view.</p>}
       {!privacyMode && report.claims.length > 0 && (
         <ol className="report-claim-list">
           {report.claims.map((claim, index) => (

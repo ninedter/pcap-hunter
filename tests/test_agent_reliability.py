@@ -1360,6 +1360,8 @@ def test_result_read_retries_back_off_within_a_bound(broker, monkeypatch):
     repo, root, source, job = broker
     success(root, source, job.id)
     faults = fail_opening(monkeypatch, job.id + ".json", 10**6)
+    # Passes take no simulated time, so the real duration of each pass cannot shift a retry by a second.
+    monkeypatch.setattr(spool, "_monotonic", lambda: 0.0)
     now, attempts = time.time(), []
     for second in range(0, 600, 1):
         before = len(faults)
@@ -1367,8 +1369,9 @@ def test_result_read_retries_back_off_within_a_bound(broker, monkeypatch):
         if len(faults) > before:
             attempts.append(second)
     gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
-    assert gaps[0] >= spool._COLLECTION_BACKOFF_SECONDS and gaps == sorted(gaps)
-    assert max(gaps) <= spool._MAX_RESULT_READ_BACKOFF_SECONDS + 1
+    base, cap = spool._COLLECTION_BACKOFF_SECONDS, spool._MAX_RESULT_READ_BACKOFF_SECONDS
+    assert gaps == [min(base * 2**n, cap) for n in range(len(gaps))]  # doubles, then holds at the cap
+    assert max(gaps) == cap
     assert repo.get_job(job.id).status == JobStatus.QUEUED
 
 

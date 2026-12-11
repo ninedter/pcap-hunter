@@ -1,7 +1,7 @@
 # Runtime input constraints. Docker installs the reviewed requirements.lock.
 pandas>=2.3,<3
 numpy>=1.26,<3
-openai>=2.0,<3
+openai>=3.66.0,<4
 anthropic>=0.49,<1
 requests>=2.32.5,<3
 urllib3>=2.8,<3

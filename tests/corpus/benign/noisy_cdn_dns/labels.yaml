@@ -1,0 +1,19 @@
+schema: 1
+description: Authorized CDN pool rotating answers with low TTL
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- The original low-TTL rotation is paired with a consistent synthetic CDN CNAME. Address
+  reuse without the corroborating CNAME does not clear a strong alert.

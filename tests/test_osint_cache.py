@@ -287,3 +287,35 @@ class TestOSINTCacheThreadSafety:
         # Operations after close should still work (creates new connection)
         result = cache.get("8.8.8.8", "test")
         assert result is not None
+
+
+@pytest.mark.skipif(not __import__("os").path.isdir("/dev/fd"), reason="needs /dev/fd to count descriptors")
+def test_a_finished_pool_thread_closes_its_cache_connection(cache):
+    import gc
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache.set("192.0.2.1", "virustotal", {"verdict": "clean"})
+
+    # Enrichment queries providers from a fresh thread pool per indicator: each thread opens
+    # its own connection, and an unclosed one sits in a reference cycle, keeping its descriptors.
+    def read_in_a_fresh_pool():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            value = pool.submit(cache.get, "192.0.2.1", "virustotal").result()
+        # The pool has shut down and its thread has ended before the read is judged.
+        assert value == {"verdict": "clean"}
+
+    # SQLite keeps one closed descriptor per database for reuse while another connection holds it.
+    read_in_a_fresh_pool()
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(20):
+            read_in_a_fresh_pool()
+        after = len(os.listdir("/dev/fd"))
+    finally:
+        if was_enabled:
+            gc.enable()
+    assert after == before

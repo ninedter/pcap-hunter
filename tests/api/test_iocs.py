@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -82,6 +82,37 @@ def test_etag_round_trip(client):
     )
     assert r2.status_code == 304
     assert r2.content == b""
+
+
+@pytest.mark.parametrize("path", ["/api/v1/iocs.json", "/api/v1/iocs.csv", "/api/v1/iocs.stix", "/api/v1/iocs/stix"])
+def test_if_none_match_follows_rfc_9110(client, path):
+    """A list of entity tags, weak comparison and ``*`` (RFC 9110 section 13.1.2)."""
+    feed = {"Authorization": "Bearer FEED"}
+    first = client.get(path, headers=feed)
+    assert first.status_code == 200
+    weak = first.headers["ETag"]
+    strong = weak.removeprefix("W/")
+    opaque = strong.strip('"')
+    for header in (
+        weak,
+        strong,
+        f'"elsewhere", {weak}',
+        f'W/"elsewhere",{strong}',
+        f' , "a,b" ,, {strong} ',
+        "*",
+        opaque,
+    ):
+        response = client.get(path, headers=feed | {"If-None-Match": header})
+        assert response.status_code == 304, header
+        assert response.content == b""
+        assert response.headers["ETag"] == weak
+    # Repeated field lines are one list.
+    repeated = [("Authorization", "Bearer FEED"), ("If-None-Match", '"elsewhere"'), ("If-None-Match", weak)]
+    assert client.get(path, headers=repeated).status_code == 304
+    for header in ('"elsewhere"', f'"{opaque}x", W/"elsewhere"', f'"{opaque[:-1]}"', ""):
+        response = client.get(path, headers=feed | {"If-None-Match": header})
+        assert response.status_code == 200, header
+        assert response.content == first.content
 
 
 # ── CSV feed ────────────────────────────────────────────────────────────────
@@ -177,14 +208,14 @@ def test_iocs_pagination(client):
 
 
 def test_http_date_treats_naive_as_local():
-    from datetime import datetime, timezone
+    from datetime import datetime
     from email.utils import parsedate_to_datetime
 
     from app.api.routers.iocs import _http_date
 
     naive = datetime(2026, 6, 11, 13, 12, 46)
     out = _http_date(naive.isoformat())
-    expected = naive.astimezone(timezone.utc)  # local -> utc
+    expected = naive.astimezone(UTC)  # local -> utc
     assert parsedate_to_datetime(out) == expected
 
 

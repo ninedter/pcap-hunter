@@ -7,15 +7,57 @@ import io
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
+from app.contracts.ja3 import ja3_artifact_contexts
 from app.utils.export import _sanitize_csv_value
+
+if TYPE_CHECKING:
+    from app.database.models import IOC
 
 # Namespace UUID for deterministic STIX ID generation
 STIX_NAMESPACE = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+# Saved IOC severities from least to most severe; the worst sighting wins, as in the IOC feed.
+_SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
 logger = logging.getLogger(__name__)
+
+
+def file_hash_contexts(features: dict) -> dict[str, str]:
+    """Return one context per digest, preferring Zeek transfer provenance."""
+    contexts = {
+        text: "Carved file"
+        for value in (features.get("artifacts") or {}).get("hashes") or []
+        if (text := str(value or "").strip().lower())
+    }
+    zeek_contexts: dict[str, str] = {}
+    for record in features.get("zeek_file_hashes") or []:
+        if not isinstance(record, dict):
+            continue
+        parts = ["Zeek files.log"]
+        fuids = record.get("fuids") or ([record["fuid"]] if record.get("fuid") else [])
+        for label, values in (
+            ("fuid", fuids),
+            ("conn_uids", record.get("conn_uids")),
+            ("tx_hosts", record.get("tx_hosts")),
+            ("rx_hosts", record.get("rx_hosts")),
+        ):
+            if values:
+                parts.append(f"{label}=" + ",".join(str(value) for value in values))
+        context = " ".join(parts)
+        for key in ("md5", "sha1", "sha256", "hash"):
+            if text := str(record.get(key) or "").strip().lower():
+                zeek_contexts.setdefault(text, context)
+    contexts.update(zeek_contexts)
+    return contexts
+
+
+def _enum_text(value: object) -> str:
+    """Return a saved enum member's value (``IOCType.IP`` is ``"ip"``), or the text of a plain value."""
+    return str(getattr(value, "value", value) or "")
 
 
 @dataclass
@@ -30,6 +72,7 @@ class IOCRecord:
     priority_score: float = 0.0
     osint_summary: dict = field(default_factory=dict)
     tags: list[str] = field(default_factory=list)
+    severity: str = ""  # Saved IOC severity, when the IOC has a stored verdict
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -53,6 +96,8 @@ class IOCExporter:
         features: dict | None = None,
         osint: dict | None = None,
         scores: dict | None = None,
+        *,
+        saved_iocs: Iterable[IOC] | None = None,
     ):
         """
         Initialize IOC exporter.
@@ -61,10 +106,19 @@ class IOCExporter:
             features: Analysis features containing artifacts
             osint: OSINT enrichment results
             scores: IOC priority scores (optional)
+            saved_iocs: The analysis's saved IOCs (``analysis.iocs``). Each extracted IOC takes the
+                worst severity saved for the same type and value, so a high or critical verdict labels
+                it ``malicious-activity`` as the IOC feed does (optional)
         """
         self.features = features or {}
         self.osint = osint or {}
         self.scores = scores or {}
+        self.severities: dict[tuple[str, str], str] = {}
+        for saved in saved_iocs or ():
+            key = (_enum_text(saved.ioc_type), saved.value)
+            severity = _enum_text(saved.severity).lower()
+            if _SEVERITY_RANK.get(severity, 0) > _SEVERITY_RANK.get(self.severities.get(key, ""), 0):
+                self.severities[key] = severity
         self._iocs: list[IOCRecord] | None = None
 
     def extract_iocs(self) -> list[IOCRecord]:
@@ -105,19 +159,18 @@ class IOCExporter:
                 )
             )
 
-        # Extract hashes
-        for hash_value in artifacts.get("hashes", []):
+        for hash_value, context in file_hash_contexts(self.features).items():
             iocs.append(
                 IOCRecord(
                     ioc_type="hash",
                     value=hash_value,
-                    context="Carved file",
+                    context=context,
                     priority_score=self.scores.get(hash_value, 0.0),
                 )
             )
 
         # Extract JA3 fingerprints
-        for ja3 in artifacts.get("ja3", []):
+        for ja3, context in ja3_artifact_contexts(artifacts).items():
             ja3_info = self.osint.get("ja3", {}).get(ja3, {})
             tags = []
             if ja3_info.get("malware"):
@@ -129,7 +182,7 @@ class IOCExporter:
                 IOCRecord(
                     ioc_type="ja3",
                     value=ja3,
-                    context="TLS handshake",
+                    context=context,
                     priority_score=self.scores.get(ja3, 0.0),
                     osint_summary=ja3_info,
                     tags=tags,
@@ -137,15 +190,18 @@ class IOCExporter:
             )
 
         # Extract URLs if present
-        for url in artifacts.get("urls", []):
-            iocs.append(
-                IOCRecord(
-                    ioc_type="url",
-                    value=url,
-                    context="HTTP request",
-                    priority_score=self.scores.get(url, 0.0),
-                )
+        iocs.extend(
+            IOCRecord(
+                ioc_type="url",
+                value=url,
+                context="HTTP request",
+                priority_score=self.scores.get(url, 0.0),
             )
+            for url in artifacts.get("urls", [])
+        )
+
+        for ioc in iocs:
+            ioc.severity = self.severities.get((ioc.ioc_type, ioc.value), "")
 
         self._iocs = iocs
         return iocs
@@ -273,7 +329,7 @@ class IOCExporter:
         iocs = self.filter_iocs(iocs, ioc_types, min_score)
 
         data = {
-            "exported_at": datetime.now(tz=timezone.utc).isoformat(),
+            "exported_at": datetime.now(tz=UTC).isoformat(),
             "total_count": len(iocs),
             "iocs": [ioc.to_dict() for ioc in iocs],
         }
@@ -324,6 +380,8 @@ class IOCExporter:
 
     def _export_stix_basic(self, ioc_types: list[str] | None = None, min_score: float = 0.0) -> bytes:
         """Basic STIX export without stix2 library."""
+        from app.utils.stix_export import indicator_labels
+
         iocs = self.extract_iocs()
         iocs = self.filter_iocs(iocs, ioc_types, min_score)
 
@@ -351,8 +409,8 @@ class IOCExporter:
                     "name": f"{ioc.ioc_type.upper()}: {ioc.value}",
                     "pattern": pattern,
                     "pattern_type": "stix",
-                    "valid_from": datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-                    "labels": ioc.tags or ["network-activity"],
+                    "valid_from": datetime.now(tz=UTC).isoformat().replace("+00:00", "Z"),
+                    "labels": indicator_labels(ioc),
                     "confidence": int(ioc.priority_score * 100),
                     "created_by_ref": identity["id"],
                 }
@@ -368,21 +426,20 @@ class IOCExporter:
 
     def _ioc_to_stix_pattern(self, ioc: IOCRecord) -> str | None:
         """Convert IOC to STIX pattern."""
-        from app.utils.stix_export import _escape_stix_value
+        from app.utils.stix_export import _escape_stix_value, determine_hash_type, ip_observable_type
 
         escaped = _escape_stix_value(ioc.value)
         if ioc.ioc_type == "ip":
-            return f"[ipv4-addr:value = '{escaped}']"
+            family = ip_observable_type(ioc.value)
+            return f"[{family}:value = '{escaped}']" if family else None
         elif ioc.ioc_type == "domain":
             return f"[domain-name:value = '{escaped}']"
         elif ioc.ioc_type == "hash":
-            # Determine hash type by length
-            if len(ioc.value) == 32:
+            hash_type = determine_hash_type(ioc.value)
+            if hash_type == "MD5":
                 return f"[file:hashes.MD5 = '{escaped}']"
-            elif len(ioc.value) == 40:
-                return f"[file:hashes.'SHA-1' = '{escaped}']"
-            elif len(ioc.value) == 64:
-                return f"[file:hashes.'SHA-256' = '{escaped}']"
+            if hash_type is not None:
+                return f"[file:hashes.'{hash_type}' = '{escaped}']"
         elif ioc.ioc_type == "url":
             return f"[url:value = '{escaped}']"
         elif ioc.ioc_type == "ja3":

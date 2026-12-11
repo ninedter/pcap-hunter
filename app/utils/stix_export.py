@@ -2,16 +2,77 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from app.utils.ioc_export import IOCRecord
 
 logger = logging.getLogger(__name__)
+_HASH_TYPES = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}
+_HASH_HEX = re.compile(r"[0-9a-fA-F]+\Z")
+# OSINT tags from IOCExporter that carry an adverse verdict. An observation alone is not one.
+_ADVERSE_TAGS = frozenset({"vt-positive", "malicious", "abused", "malware", "phishing", "c2"})
+# Saved IOC severities that label an indicator ``malicious-activity`` in the IOC feed and the download.
+MALICIOUS_SEVERITIES = frozenset({"high", "critical"})
+
+
+def determine_hash_type(hash_value: str) -> str | None:
+    """Return the STIX hash algorithm for a hexadecimal digest.
+
+    Args:
+        hash_value: Candidate digest text.
+
+    Returns:
+        ``MD5``, ``SHA-1``, ``SHA-256``, or ``SHA-512``, or ``None`` when the
+        value is not hexadecimal of one of those lengths. IOC rows do not store
+        a separate algorithm, so length plus hex is the classifier for them.
+    """
+    if not isinstance(hash_value, str) or _HASH_HEX.fullmatch(hash_value) is None:
+        return None
+    return _HASH_TYPES.get(len(hash_value))
+
+
+def feed_indicator_id(value: str) -> str:
+    """Return the IOC feed's STIX indicator id for an IOC value.
+
+    The id depends on the value alone, so consumers keep one object per value across polls and releases.
+    """
+    return f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, value)}"
+
+
+def indicator_labels(ioc: IOCRecord) -> list[str]:
+    """Return the STIX ``labels`` for an exported IOC.
+
+    Like the IOC feed, ``malicious-activity`` needs an adverse verdict: a
+    saved high or critical severity, or an OSINT tag such as ``malicious``.
+    An observed hash or JA3 is not one. OSINT tags follow as extra labels.
+    """
+    if ioc.severity.strip().lower() in MALICIOUS_SEVERITIES or _ADVERSE_TAGS.intersection(ioc.tags):
+        labels = ["malicious-activity"]
+    else:
+        type_labels = {"ip": "network-activity", "domain": "network-activity", "url": "network-activity"}
+        labels = [type_labels.get(ioc.ioc_type, "anomalous-activity")]
+    for tag in ioc.tags:
+        if tag not in labels:
+            labels.append(tag)
+    return labels
+
+
+def ip_observable_type(value: str) -> str | None:
+    """Return ``ipv4-addr`` or ``ipv6-addr`` for a parseable address, otherwise ``None``."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    return "ipv6-addr" if parsed.version == 6 else "ipv4-addr"
 
 
 def _escape_stix_value(value: str) -> str:
@@ -73,34 +134,26 @@ class STIXExporter:
                 "type": "identity",
                 "spec_version": "2.1",
                 "id": self._identity_id,
-                "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "modified": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "modified": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 "name": self.identity_name,
                 "identity_class": "system",
                 "description": "Automated PCAP analysis tool for threat hunting",
             }
 
-    def _ioc_to_pattern(self, ioc: "IOCRecord") -> str | None:
+    def _ioc_to_pattern(self, ioc: IOCRecord) -> str | None:
         """Convert IOC to STIX pattern."""
         escaped = _escape_stix_value(ioc.value)
         if ioc.ioc_type == "ip":
-            # Check if IPv6
-            if ":" in ioc.value:
-                return f"[ipv6-addr:value = '{escaped}']"
-            return f"[ipv4-addr:value = '{escaped}']"
+            family = ip_observable_type(ioc.value)
+            return f"[{family}:value = '{escaped}']" if family else None
         elif ioc.ioc_type == "domain":
             return f"[domain-name:value = '{escaped}']"
         elif ioc.ioc_type == "hash":
-            # Determine hash type by length
-            hash_len = len(ioc.value)
-            if hash_len == 32:
-                return f"[file:hashes.MD5 = '{escaped}']"
-            elif hash_len == 40:
-                return f"[file:hashes.'SHA-1' = '{escaped}']"
-            elif hash_len == 64:
-                return f"[file:hashes.'SHA-256' = '{escaped}']"
-            elif hash_len == 128:
-                return f"[file:hashes.'SHA-512' = '{escaped}']"
+            hash_type = determine_hash_type(ioc.value)
+            if hash_type is not None:
+                key = "MD5" if hash_type == "MD5" else f"'{hash_type}'"
+                return f"[file:hashes.{key} = '{escaped}']"
         elif ioc.ioc_type == "url":
             return f"[url:value = '{escaped}']"
         elif ioc.ioc_type == "ja3":
@@ -109,28 +162,11 @@ class STIXExporter:
 
         return None
 
-    def _get_indicator_labels(self, ioc: "IOCRecord") -> list[str]:
-        """Get indicator labels based on IOC data."""
-        labels = []
+    def _get_indicator_labels(self, ioc: IOCRecord) -> list[str]:
+        """Get indicator labels based on IOC data (see :func:`indicator_labels`)."""
+        return indicator_labels(ioc)
 
-        # Add type-based label
-        type_labels = {
-            "ip": "network-activity",
-            "domain": "network-activity",
-            "url": "network-activity",
-            "hash": "malicious-activity",
-            "ja3": "malicious-activity",
-        }
-        labels.append(type_labels.get(ioc.ioc_type, "anomalous-activity"))
-
-        # Add tags as labels
-        for tag in ioc.tags:
-            if tag not in labels:
-                labels.append(tag)
-
-        return labels
-
-    def _create_indicator(self, ioc: "IOCRecord") -> dict | None:
+    def _create_indicator(self, ioc: IOCRecord) -> dict | None:
         """
         Create STIX Indicator from IOC.
 
@@ -147,7 +183,7 @@ class STIXExporter:
 
             indicator_id = generate_stix_id("indicator", ioc.value)
             labels = self._get_indicator_labels(ioc)
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
             # Determine confidence (1-100)
             confidence = min(int(ioc.priority_score * 100), 100)
@@ -207,13 +243,17 @@ class STIXExporter:
             "created_by_ref": self._identity_id,
         }
 
-    def _create_observable(self, ioc: "IOCRecord") -> dict | None:
+    def _create_observable(self, ioc: IOCRecord) -> dict | None:
         """Create STIX Cyber Observable from IOC."""
         # Create the appropriate SCO (STIX Cyber Observable)
         sco = None
 
+        # Same acceptance rules as the indicator pattern: no observable for an
+        # unparseable address or a value that is not a known hex digest.
         if ioc.ioc_type == "ip":
-            sco_type = "ipv6-addr" if ":" in ioc.value else "ipv4-addr"
+            sco_type = ip_observable_type(ioc.value)
+            if sco_type is None:
+                return None
             sco_id = generate_stix_id(sco_type, ioc.value)
             sco = {
                 "type": sco_type,
@@ -238,31 +278,25 @@ class STIXExporter:
                 "value": ioc.value,
             }
         elif ioc.ioc_type == "hash":
+            hash_type = determine_hash_type(ioc.value)
+            if hash_type is None:
+                return None
             sco_id = generate_stix_id("file", ioc.value)
-            hash_type = self._determine_hash_type(ioc.value)
             sco = {
                 "type": "file",
                 "spec_version": "2.1",
                 "id": sco_id,
                 "hashes": {hash_type: ioc.value},
             }
+            # files.log context (conn uids and hosts) is not a STIX file field.
+            # Keep it on the observable so a consumer that drops indicator
+            # descriptions still sees which transfer the digest came from.
+            if ioc.context.startswith("Zeek files.log"):
+                sco["x_pcap_hunter_context"] = ioc.context
 
         return sco
 
-    def _determine_hash_type(self, hash_value: str) -> str:
-        """Determine hash type from length."""
-        hash_len = len(hash_value)
-        if hash_len == 32:
-            return "MD5"
-        elif hash_len == 40:
-            return "SHA-1"
-        elif hash_len == 64:
-            return "SHA-256"
-        elif hash_len == 128:
-            return "SHA-512"
-        return "UNKNOWN"
-
-    def export_bundle(self, iocs: list["IOCRecord"]) -> bytes:
+    def export_bundle(self, iocs: list[IOCRecord]) -> bytes:
         """
         Export IOCs as STIX 2.1 Bundle.
 
@@ -318,7 +352,7 @@ class STIXExporter:
 
     def export_with_attack_patterns(
         self,
-        iocs: list["IOCRecord"],
+        iocs: list[IOCRecord],
         attack_mapping: Any | None = None,
     ) -> bytes:
         """
@@ -354,8 +388,8 @@ class STIXExporter:
                     "type": "attack-pattern",
                     "spec_version": "2.1",
                     "id": attack_pattern_id,
-                    "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                    "modified": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    "modified": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                     "name": tech.technique_name,
                     "description": f"MITRE ATT&CK Technique {tech.technique_id}",
                     "external_references": [
@@ -380,8 +414,8 @@ class STIXExporter:
                         "type": "relationship",
                         "spec_version": "2.1",
                         "id": generate_stix_id("relationship", f"{indicator_id}:{attack_pattern_id}"),
-                        "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                        "modified": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                        "modified": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                         "relationship_type": "indicates",
                         "source_ref": indicator_id,
                         "target_ref": attack_pattern_id,
@@ -402,7 +436,7 @@ class STIXExporter:
 
 def generate_stix_filename() -> str:
     """Generate timestamped filename for STIX export."""
-    timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
     return f"stix_bundle_{timestamp}.json"
 
 

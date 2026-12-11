@@ -59,7 +59,7 @@ def test_openapi_reports_package_version(client):
     response = client.get("/api/v1/openapi.json")
 
     assert response.status_code == 200
-    assert response.json()["info"]["version"] == __version__ == "3.1.0"
+    assert response.json()["info"]["version"] == __version__ == "3.2.0"
 
 
 def test_openapi_operation_ids_are_unique(client):
@@ -83,3 +83,17 @@ def test_request_id_generated_if_absent(client):
     r = client.get("/healthz")
     assert "X-Request-ID" in r.headers
     assert len(r.headers["X-Request-ID"]) > 0
+
+
+def test_readiness_reports_only_disk_reason(client, monkeypatch):
+    import shutil
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: shutil._ntuple_diskusage(100, 90, 10))
+    response = client.get("/readyz")
+    assert response.status_code == 503
+    assert response.json()["checks_failed"] == ["disk_low"]
+
+
+def test_non_ascii_bearer_returns_unauthorized(client):
+    response = client.get("/api/v1/admin/keys", headers=[(b"Authorization", "Bearer café".encode())])
+    assert response.status_code == 401

@@ -1,4 +1,4 @@
-# Local workbench, authenticated API, and isolated offline agent worker.
+# Local workbench, authenticated API, shared jobs service, and isolated offline agent worker.
 services:
   pcap-hunter-ui:
     build: {context: ., target: runtime}
@@ -8,13 +8,21 @@ services:
     hostname: pcap-hunter
     ports: ["127.0.0.1:8501:8501"]
     environment:
+      PCAP_HUNTER_JOBS_MODE: external
+      PCAP_HUNTER_EGRESS_POLICY:
       LM_BASE_URL: "${LM_BASE_URL:-http://host.docker.internal:1234/v1}"
       PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
       PCAP_HUNTER_PRESERVE_SAVED_DATA: "1"
+      # PCAP_HUNTER_UI_AUTH: token  # log a reusable launch URL for shared hosts
+      PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
+      TMPDIR: /app/upload-tmp
+      PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL: "${PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL:-http://host.docker.internal:28765}"
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
+      - pcap-hunter-upload-tmp:/app/upload-tmp
       - pcap-hunter-home:/home/runner
+      - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
     read_only: true
     tmpfs: ["/tmp:rw,nosuid,nodev,size=1g,mode=1777"]
     cap_drop: [ALL]
@@ -23,6 +31,7 @@ services:
     cpus: 2
     pids_limit: 512
     init: true
+    depends_on: [pcap-hunter-jobs]
     restart: unless-stopped
 
   pcap-hunter-api:
@@ -31,20 +40,27 @@ services:
     hostname: pcap-hunter
     ports: ["127.0.0.1:8000:8000"]
     environment:
+      PCAP_HUNTER_JOBS_MODE: external
+      PCAP_HUNTER_EGRESS_POLICY:
       PCAP_HUNTER_API_KEY: "${PCAP_HUNTER_API_KEY:-}"
       PCAP_HUNTER_FEED_KEY: "${PCAP_HUNTER_FEED_KEY:-}"
       # Allows a fail-closed API to start before the local analyst creates an agent key.
       PCAP_HUNTER_AGENT_MODE: "1"
+      # If overriding PCAP_HUNTER_CARVED_TTL_DAYS, use the same value in pcap-hunter-jobs.
       PCAP_HUNTER_HEALTH_PORT: "8000"
       PCAP_HUNTER_AGENT_INPUT: /agent-inbox
       PCAP_HUNTER_AGENT_OUTPUT: /agent-results
       LM_BASE_URL: "${LM_BASE_URL:-http://host.docker.internal:1234/v1}"
       PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
       PCAP_HUNTER_PRESERVE_SAVED_DATA: "1"
+      PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
+      TMPDIR: /app/upload-tmp
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
+      - pcap-hunter-upload-tmp:/app/upload-tmp
       - pcap-hunter-home:/home/runner
+      - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
       - pcap-hunter-agent-input:/agent-inbox
       - pcap-hunter-agent-output:/agent-results:ro
     read_only: true
@@ -58,6 +74,56 @@ services:
     depends_on: [pcap-hunter-ui]
     restart: unless-stopped
 
+  pcap-hunter-jobs:
+    image: ${PCAP_HUNTER_IMAGE:-pcap-hunter:latest}
+    command: ["python", "-m", "app.services.jobs"]
+    hostname: pcap-hunter
+    environment:
+      PCAP_HUNTER_JOBS_MODE: external
+      PCAP_HUNTER_CAPTURE_EXECUTION: ${PCAP_HUNTER_CAPTURE_EXECUTION:-container}
+      PCAP_HUNTER_AGENT_INPUT: /agent-inbox
+      PCAP_HUNTER_JOB_SOCKET_MOUNTED: "1"
+      PCAP_HUNTER_CAPTURE_OWNER: ${COMPOSE_PROJECT_NAME:-pcap-hunter}
+      PCAP_HUNTER_JOB_IMAGE: ${PCAP_HUNTER_IMAGE:-pcap-hunter:latest}
+      PCAP_HUNTER_JOB_STAGING: /job-staging
+      PCAP_HUNTER_JOB_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-staging
+      PCAP_HUNTER_JOB_INPUT_STAGING: /job-input-staging
+      PCAP_HUNTER_JOB_INPUT_STAGING_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-job-input-staging
+      PCAP_HUNTER_API_WORKERS:
+      # If overriding PCAP_HUNTER_CARVED_TTL_DAYS, use the same value in pcap-hunter-api.
+      PCAP_HUNTER_EGRESS_POLICY:
+      LM_BASE_URL: "${LM_BASE_URL:-http://host.docker.internal:1234/v1}"
+      PCAP_HUNTER_DOCKER_HOST_FALLBACK: "1"
+      PCAP_HUNTER_CONFIG_KEY_FILE: /home/runner/.pcap-hunter-keys/config.key
+      PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL: "${PCAP_HUNTER_SUBSCRIPTION_BRIDGE_URL:-http://host.docker.internal:28765}"
+      TMPDIR: /app/upload-tmp
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    # The Docker socket's group as containers see it (0 on Docker Desktop). No root-group fallback:
+    # Compose stops when DOCKER_GID is unset or empty. `make docker-up` sets it.
+    group_add: ["${DOCKER_GID:?set DOCKER_GID to the Docker socket group ID, or run make docker-up}"]
+    volumes:
+      - ${PCAP_HUNTER_DATA_BIND:-./data}:/app/data
+      - pcap-hunter-upload-tmp:/app/upload-tmp
+      - pcap-hunter-home:/home/runner
+      - pcap-hunter-config-keys:/home/runner/.pcap-hunter-keys
+      # Supporting exports can reference captures in the API-approved agent inbox.
+      - pcap-hunter-agent-input:/agent-inbox:ro
+      - pcap-hunter-job-staging:/job-staging
+      - pcap-hunter-job-input-staging:/job-input-staging
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=1g,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 4g
+    cpus: 2
+    pids_limit: 512
+    init: true
+    # Drain active jobs through the default 30-minute partial-result deadline.
+    stop_grace_period: 35m
+    healthcheck: {disable: true}
+    restart: unless-stopped
+
   # Trusted launcher only. Packet parsers run in separate, disposable job containers.
   pcap-hunter-agent-worker:
     image: ${PCAP_HUNTER_IMAGE:-pcap-hunter:latest}
@@ -69,7 +135,7 @@ services:
       PCAP_HUNTER_AGENT_INPUT_VOLUME: ${COMPOSE_PROJECT_NAME:-pcap-hunter}_pcap-hunter-agent-input
       PCAP_HUNTER_RUNNER_OWNER: ${COMPOSE_PROJECT_NAME:-pcap-hunter}
     # This control-plane service has Docker administration access. Never expose its socket to parsers/API/UI.
-    group_add: ["${DOCKER_GID:-0}"]
+    group_add: ["${DOCKER_GID:?set DOCKER_GID to the Docker socket group ID, or run make docker-up}"]
     network_mode: none
     volumes:
       - pcap-hunter-agent-input:/agent-inbox:ro
@@ -95,7 +161,18 @@ services:
     restart: unless-stopped
 
 volumes:
+  # Initialized from the runtime image's uid-1000, mode-0700 directory.
+  pcap-hunter-upload-tmp:
   pcap-hunter-home:
+  pcap-hunter-config-keys:
+  # Capture snapshots are disk-backed. Only the parser's writable results use tmpfs.
+  pcap-hunter-job-input-staging:
+  pcap-hunter-job-staging:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=4g,uid=1000,gid=1000,mode=0700,nosuid,nodev
   pcap-hunter-agent-input:
   pcap-hunter-agent-output:
     driver: local

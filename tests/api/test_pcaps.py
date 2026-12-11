@@ -51,6 +51,39 @@ def test_post_pcap_returns_202_and_ids(client):
     assert body["links"]["status"].endswith(body["job_id"])
 
 
+@pytest.mark.skipif(not FIXTURE.exists(), reason="fixture missing")
+def test_egress_policy_and_legacy_osint_combine_without_widening(client, monkeypatch):
+    captured = []
+
+    class Queue:
+        def enqueue(self, submission):
+            captured.append(submission.options)
+            return f"j_{len(captured)}"
+
+    monkeypatch.setattr("app.api.routers.pcaps.get_queue", lambda: Queue())
+    fields_list = (
+        {},
+        {"osint_enabled": "true"},
+        {"egress_policy": "offline", "osint_enabled": "true"},
+        {"egress_policy": "full", "osint_enabled": "false"},
+    )
+    for fields in fields_list:
+        with FIXTURE.open("rb") as capture:
+            response = client.post(
+                "/api/v1/pcaps",
+                headers={"Authorization": "Bearer MAIN"},
+                files={"pcap": ("tiny.pcap", capture, "application/vnd.tcpdump.pcap")},
+                data=fields,
+            )
+        assert response.status_code == 202, response.text
+    assert [(item["egress_policy"], item["osint_enabled"]) for item in captured] == [
+        ("offline", False),
+        ("intel-only", True),
+        ("offline", False),
+        ("full", False),
+    ]
+
+
 def test_post_without_auth_returns_401(client):
     r = client.post("/api/v1/pcaps", files={"pcap": ("a.pcap", b"\x00" * 100)})
     assert r.status_code == 401
@@ -76,6 +109,21 @@ def test_post_with_invalid_magic_returns_415(client):
         files={"pcap": ("not.pcap", b"PK\x03\x04" + b"\x00" * 200)},
     )
     assert r.status_code == 415
+    assert r.json()["code"] == "pcap_invalid_format"
+
+
+def test_pcap_upload_openapi_describes_multipart_contract():
+    from fastapi import FastAPI
+
+    from app.api.routers.pcaps import router
+
+    app = FastAPI()
+    app.include_router(router)
+    body = app.openapi()["paths"]["/api/v1/pcaps"]["post"]["requestBody"]
+    schema = body["content"]["multipart/form-data"]["schema"]
+    assert schema["properties"]["pcap"]["format"] == "binary"
+    assert "pcap" in schema["required"]
+    assert {"name", "tags", "severity_hint", "osint_enabled", "pyshark_packet_limit"} <= set(schema["properties"])
 
 
 def test_invalid_magic_does_not_initialize_queue(client, monkeypatch):
@@ -126,14 +174,13 @@ def test_queue_initialization_failure_cleans_upload_and_case(client, monkeypatch
 
     monkeypatch.setattr("app.api.routers.pcaps.get_queue", boom)
 
-    with FIXTURE.open("rb") as f:
-        with pytest.raises(RuntimeError, match="queue init failed"):
-            client.post(
-                "/api/v1/pcaps",
-                headers={"Authorization": "Bearer MAIN"},
-                files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
-                data={"osint_enabled": "false"},
-            )
+    with FIXTURE.open("rb") as f, pytest.raises(RuntimeError, match="queue init failed"):
+        client.post(
+            "/api/v1/pcaps",
+            headers={"Authorization": "Bearer MAIN"},
+            files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
+            data={"osint_enabled": "false"},
+        )
 
     from app.api.deps import get_repo
 
@@ -151,14 +198,13 @@ def test_case_persistence_failure_cleans_upload(client, monkeypatch):
 
     monkeypatch.setattr(CaseRepository, "create_case", boom)
 
-    with FIXTURE.open("rb") as f:
-        with pytest.raises(RuntimeError, match="case save failed"):
-            client.post(
-                "/api/v1/pcaps",
-                headers={"Authorization": "Bearer MAIN"},
-                files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
-                data={"osint_enabled": "false"},
-            )
+    with FIXTURE.open("rb") as f, pytest.raises(RuntimeError, match="case save failed"):
+        client.post(
+            "/api/v1/pcaps",
+            headers={"Authorization": "Bearer MAIN"},
+            files={"pcap": ("tiny.pcap", f, "application/vnd.tcpdump.pcap")},
+            data={"osint_enabled": "false"},
+        )
 
     from app.api.deps import get_repo
 

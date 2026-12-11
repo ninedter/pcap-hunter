@@ -5,14 +5,21 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from app.services.job_capacity import configured_worker_count
+from app.services.job_capacity import default_worker_count as default_worker_count
+
 
 class NoKeysConfiguredError(RuntimeError):
     """Raised when no auth keys exist (neither env vars nor DB keys)."""
 
 
+# The v3 workbench has no key-management screen (Settings -> API access is
+# read-only), so the only supported recovery is the bootstrap env var followed
+# by the admin endpoint. See docs/API.md "Managing keys".
 FULL_SCOPE_RECOVERY_HINT = (
-    "Recover by setting PCAP_HUNTER_API_KEY and restarting, "
-    "or by creating a full-scope key in the Streamlit 'API Keys' tab."
+    "Recover by setting the PCAP_HUNTER_API_KEY environment variable and restarting the API service, "
+    "then use that key to create a full-scope database key with POST /api/v1/admin/keys "
+    '(body: {"name": "...", "scope": "full"}).'
 )
 
 
@@ -33,25 +40,24 @@ class APISettings:
     cors_origins: list[str]
 
     @classmethod
-    def from_env(cls) -> "APISettings":
+    def from_env(cls) -> APISettings:
         main = os.environ.get("PCAP_HUNTER_API_KEY") or None
         feed = os.environ.get("PCAP_HUNTER_FEED_KEY") or None
         # Env-var keys are optional when DB-backed keys exist.
         # The app checks for at least one auth source at startup.
 
-        cpu = max(1, (os.cpu_count() or 2) // 2)
         return cls(
             main_key=main,
             feed_key=feed,
             host=os.environ.get("PCAP_HUNTER_API_HOST", "127.0.0.1"),
             port=int(os.environ.get("PCAP_HUNTER_API_PORT", "8000")),
-            workers=int(os.environ.get("PCAP_HUNTER_API_WORKERS", str(cpu))),
+            workers=configured_worker_count(),
             queue_depth=int(os.environ.get("PCAP_HUNTER_API_QUEUE_DEPTH", "100")),
             max_pcap_bytes=int(os.environ.get("PCAP_HUNTER_API_MAX_PCAP_BYTES", str(2 * 1024**3))),
             upload_timeout_seconds=int(os.environ.get("PCAP_HUNTER_API_UPLOAD_TIMEOUT_SEC", "600")),
-            pcap_ttl_days=int(os.environ.get("PCAP_HUNTER_API_PCAP_TTL_DAYS", "7")),
-            artifact_ttl_days=int(os.environ.get("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "30")),
-            job_ttl_days=int(os.environ.get("PCAP_HUNTER_API_JOB_TTL_DAYS", "30")),
+            pcap_ttl_days=max(0, int(os.environ.get("PCAP_HUNTER_API_PCAP_TTL_DAYS", "7"))),
+            artifact_ttl_days=max(0, int(os.environ.get("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "30"))),
+            job_ttl_days=max(0, int(os.environ.get("PCAP_HUNTER_API_JOB_TTL_DAYS", "30"))),
             require_https=os.environ.get("PCAP_HUNTER_API_REQUIRE_HTTPS", "false").lower() == "true",
             cors_origins=[
                 o.strip() for o in os.environ.get("PCAP_HUNTER_API_CORS_ORIGINS", "").split(",") if o.strip()

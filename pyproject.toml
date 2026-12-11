@@ -1,10 +1,49 @@
+[build-system]
+requires = ["setuptools>=80.9,<100", "wheel>=0.45,<1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pcap-hunter"
+description = "Local threat hunting workbench for PCAP investigations"
+requires-python = ">=3.13"
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+[project.scripts]
+pcap-hunter = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app" = ["assets/*.json", "assets/topojson/*", "static/*"]
+"app.ui" = ["friendly_theme.css"]
+"app.web" = ["static/*", "static/assets/*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "app.__version__"}
+dependencies = {file = ["requirements-runtime.txt"]}
+
+[tool.setuptools.dynamic.optional-dependencies]
+legacy = {file = ["requirements-legacy.txt"]}
+dev = {file = ["requirements-dev.txt", "requirements-legacy.txt"]}
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "G", "I", "W"]
-ignore = []
+select = ["E", "F", "G", "I", "W", "UP", "B", "SIM", "S110", "B904", "B905", "RUF013", "PERF401"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI uses marker objects as parameter defaults to register injection and uploads.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File"]
+
+[tool.ruff.lint.isort]
+# Fixed so import grouping does not depend on which directories a build context contains.
+known-first-party = ["app", "docker", "scripts", "tests"]
 
 [tool.ruff.lint.per-file-ignores]
 # Translation strings exceed line length
@@ -17,3 +56,14 @@ quote-style = "double"
 indent-style = "space"
 skip-magic-trailing-comma = false
 line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.13"
+files = ["app/pipeline", "app/api"]
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+# Resolve types from local dependencies while reporting diagnostics only in the selected packages.
+follow_imports = "silent"
+# Third-party stubs are optional. Installed typed packages are still checked.
+ignore_missing_imports = true

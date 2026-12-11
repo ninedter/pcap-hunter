@@ -1,6 +1,8 @@
 # PCAP Hunter 使用手冊
 
-**PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它結合業界標準工具（**Zeek**、**Tshark**、**PyShark**）與 **LLM** 及 **OSINT** 威脅情資，從網路流量中快速攝取、分析並提取可執行的情資。
+> **選用的舊版 Streamlit 介面。** 請在無 Docker socket 的主機執行 `pip install -e '.[legacy]'`，再用 `make run` 啟動。本手冊說明舊版分頁式介面。Docker 部署使用 React 工作台與隔離工作服務。請參閱 [v3 工作台使用手冊](workbench-manual.md)或 [README 視覺導覽](README.md#視覺導覽)。
+
+**PCAP Hunter** 是一個 AI 增強的威脅獵捕工作台，旨在填補手動封包分析與自動化資安監控之間的鴻溝。它結合業界標準工具（**Zeek**、**TShark**）與 **LLM** 及 **OSINT** 威脅情資，從網路流量中快速攝取、分析並提取可執行的情資。
 
 本手冊以一位新進 SOC 分析師的視角逐步走過整個應用程式：安裝、載入擷取檔、觀察管道執行，然後逐個分頁處理分析結果。
 
@@ -8,7 +10,6 @@
 
 ## 📚 目錄
 1. [快速入門](#快速入門)
-   - [Docker 安裝（建議）](#docker-安裝建議)
    - [獨立安裝](#獨立安裝)
    - [初次啟動](#初次啟動)
 2. [載入 PCAP](#載入-pcap)
@@ -28,24 +29,6 @@
 
 ## 快速入門
 
-### Docker 安裝（建議）
-
-Docker 映像檔已內建 tshark、Zeek、WeasyPrint PDF 函式庫與所有 Python 相依套件——主機上只需要安裝 Docker。
-
-```bash
-git clone https://github.com/ninedter/pcap-hunter.git
-cd pcap-hunter
-make docker-up        # 建置 + 啟動 UI → http://localhost:8501
-make docker-down      # 結束時停止服務
-```
-
-注意事項：
-
-- **`./data` 會掛載進容器** — PCAP、提取的檔案、Zeek log 與案件資料庫都存放在主機上，容器重啟後依然存在。YARA 規則請放在 `./data/yara_rules`。
-- **在 UI 中儲存的 API 金鑰會持久保存**在 `pcap-hunter-home` Docker volume 中。compose 檔固定了容器的 `hostname:`，確保機器衍生的設定加密金鑰在容器重建後維持穩定。
-- **主機上執行的 LM Studio 從容器內即可連線** — `LM_BASE_URL` 預設為 `http://host.docker.internal:1234/v1`。
-- 第二個 compose 服務（`pcap-hunter-api`）使用同一個映像檔，在 8000 連接埠提供整合 API。
-
 ### 獨立安裝
 
 單一跨平台安裝程式會偵測你的作業系統與套件管理器、安裝系統執行檔（tshark、Zeek、YARA、WeasyPrint 函式庫）與 Python 套件，最後驗證一切就緒：
@@ -59,7 +42,7 @@ make run              # → http://localhost:8501
 
 `make install`（macOS/Linux）與 `.\scripts\install.ps1`（Windows PowerShell）是同一個腳本的包裝指令。實用參數：`--check-only`、`--skip-system`、`--skip-python`、`--dry-run`、`--yes`。
 
-> **Windows 注意：** Zeek 沒有原生 Windows 版本。原生安裝可執行 tshark 管道，但會跳過 Zeek 階段——若要完整管道，請使用 Docker 或 WSL2。
+> **Windows 注意：** Zeek 沒有原生 Windows 版本。原生安裝可執行 tshark 管道，但會跳過 Zeek 階段——若要在舊版介面執行完整流程，請在 WSL2 中安裝。Docker 提供 v3 工作台。
 
 ### 初次啟動
 
@@ -89,8 +72,8 @@ PCAP Hunter 執行 10 階段管道：
 | # | 階段 | 功能 |
 |---|------|------|
 | 1 | 封包計數 | 透過 tshark 快速初步計數 |
-| 2 | 封包解析 | PyShark 深度檢測（預設上限 200,000 個封包） |
-| 3 | Zeek 處理 | 自動執行 Zeek 並解析 `conn`/`dns`/`http`/`ssl` log |
+| 2 | 封包解析 | TShark 欄位解析（預設上限 200,000 個封包；不再需要 `pyshark`） |
+| 3 | Zeek 處理 | 自動執行 Zeek 並解析 `conn`/`dns`/`http`/`ssl`（以及 `files`/`notice`/`weird`/`x509`）log |
 | 4 | DNS 分析 | DGA、通道偵測、Fast Flux、NXDOMAIN、查詢頻率 |
 | 5 | TLS 憑證分析 | 憑證鏈驗證、自簽 / 過期偵測 |
 | 6 | 信標偵測排名 | 統計式 C2 週期性 / 抖動 / 傳輸量評分 |
@@ -99,7 +82,7 @@ PCAP Hunter 執行 10 階段管道：
 | 9 | OSINT 豐富化 | 多供應商信譽查詢 |
 | 10 | LLM 報告產生 | AI 威脅綜整 |
 
-**執行形態：** 階段 2–3（PyShark、Zeek）**平行執行**；兩者完成後，階段 4–7（DNS、TLS、信標偵測、酬載提取）**同時**展開。Progress 分頁會監看可復原的背景工作：
+**執行形態：** 階段 2–3（TShark 欄位解析、Zeek）**平行執行**；兩者完成後，階段 4–7（DNS、TLS、信標偵測、酬載提取）**同時**展開。Progress 分頁會監看可復原的背景工作：
 
 - 整體進度條與逐檔案列會顯示目前階段及工作狀態。
 - Streamlit 右上角的 **Stop** 只會暫停頁面顯示，不會取消工作行程或刪除已完成階段。
@@ -246,7 +229,7 @@ PCAP Hunter 執行 10 階段管道：
 - 封面頁，附可設定的 **TLP 分級**與分析師中繼資料。
 - **帶編號的章節與相符的目錄**——兩者由同一份章節登錄產生，編號與目錄永遠一致。
 - 完整的 AI 敘事報告，**風險矩陣與 IOC 摘要以真正的表格呈現**，外加 YARA 結果與 TLS 發現。
-- **內嵌儀表板圖表**（協定分佈、流量大戶、流量時間軸、網路圖、世界地圖），轉為 PNG 呈現。
+- **內嵌儀表板圖表**（協定分佈、流量大戶、流量時間軸、網路圖、世界地圖）以內嵌 SVG 呈現。若圖表無法轉譯，PDF 會註明省略的圖表數。
 - 全文使用**具時區資訊的時間戳記**。
 
 ### 資料匯出
@@ -262,12 +245,13 @@ PCAP Hunter 執行 10 階段管道：
 
 ## 設定
 
-所有設定都在 **Config** 分頁；設定會持久化至 `~/.pcap_hunter_config.json`，API 金鑰以 PBKDF2 加密儲存。
+所有設定都在 **Config** 分頁；設定會持久化至 `~/.pcap_hunter_config.json`，API 金鑰以受保護的隨機金鑰檔加密儲存（較舊版本的機器衍生金鑰會在首次啟動時自動遷移）。
 
 ### LLM Integration
 
 - **供應商選擇器**（LM Studio / OpenAI / Anthropic），每個供應商有獨立欄位：base URL、API 金鑰，以及附 **Fetch Models** 按鈕的模型選單。
 - **Test Connection** 會實際探測所選供應商並就地回報結果。
+- **Test Connection** 與 **Fetch Models** 在使用本機端點時需要 **Intel only**，使用雲端端點時需要 **Full**。
 - **報告語言** — 即前述的 9 種語言選單。
 - **模型上下文視窗** — 可選擇 10K–1M token。PCAP Hunter 最多使用 50% 作為輸入證據，其餘空間保留給輸出與供應商/tokenizer 差異。
 - **無上下文視窗限制** — 在單次請求中傳送所有可用且已清理的證據，並停用滑桿。若超過模型的實際上下文上限，供應商仍可能拒絕請求。
@@ -276,6 +260,7 @@ PCAP Hunter 執行 10 階段管道：
 
 - VirusTotal、AbuseIPDB、GreyNoise、OTX、Shodan 的金鑰。環境變數（`VT_KEY`、`SHODAN_KEY` 等）會覆寫已儲存的設定。
 - **Test Providers** 會用無害的指標即時檢測每個已設定的供應商，回報與 OSINT 狀態標籤相同的狀態（ok / rate limited / key rejected / …）——輸入新金鑰後請執行一次。
+- **Test Providers** 與 WHOIS／RDAP 查詢需要 **Intel only** 或 **Full**。這些操作會套用工作台已保存的對外連線政策。若未保存，則使用部署環境變數 `PCAP_HUNTER_EGRESS_POLICY`，預設為 **Offline**。
 
 ### YARA Rules
 
@@ -287,7 +272,7 @@ PCAP Hunter 執行 10 階段管道：
 
 - **執行檔路徑** — 覆寫自動偵測到的 `zeek` / `tshark` 位置；System Health 區塊顯示偵測結果。
 - **自家位置** — 洲 → 國家 → 城市；作為世界地圖連線弧線的起點。
-- **Extraction / Analysis** — 切換管道階段（Zeek、酬載提取、YARA、預先計數、OSINT 快取）與 PyShark 封包上限（預設 200,000）。
+- **Extraction / Analysis** — 切換管道階段（Zeek、酬載提取、YARA、預先計數、OSINT 快取）與封包解析上限（預設 200,000）。
 - **資料管理** — 各自獨立的 **Clear** 按鈕，分別清除 PCAP 資料、OSINT 快取與案件資料庫。
 
 ### API Keys 分頁
@@ -298,8 +283,14 @@ PCAP Hunter 執行 10 階段管道：
 
 ## 資料保留
 
-- 每次執行都會把 Zeek 與提取檔案的輸出寫入**每次執行專屬的目錄**：`data/zeek/<case>_<uuid8>/` 與 `data/carved/<case>_<uuid8>/`——同時執行的分析絕不互相覆寫。
-- 過期的執行目錄會在 **7 天後自動清除**（於下次執行時觸發）。**請及早匯出需要保留的證據**——提取的酬載、Zeek log——避免到期被清掉。
+- 每次執行都會把 Zeek 與提取檔案的輸出寫入**每次執行專屬的目錄**：`data/zeek/<case>_<uuid8>/` 與 `data/carved/<case>_<uuid8>/`——同時執行的分析絕不互相覆寫。提取的酬載會以 `.carved.gz`（`0600`、不可執行）封裝儲存，並依 SHA256 去重。
+- 清理作業採用**分類保存期限**，而非單一 7 天計時器。請留意每小時自動清理排程**僅**由整合 API（`pcap-hunter-api`）執行——純 UI 部署不會每小時清理舊上傳檔、快取 PDF、已完成工作或過期案件，只會在分析管道執行時清理過期的 Zeek 與提取檔目錄：
+  - **原始單次執行 Zeek log 目錄：** 超過 **7 天**後即於每次啟用 Zeek 的分析時清除，**不受** `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 保護（該旗標僅保護 API 清理中的已保存案件）。持久化案件證據（分析中繼資料、Zeek 顯示樣本與 JA3／JA3S 證據）保存在 SQLite，重新開啟分析時不需依賴原始 Zeek `ssl.log`。
+  - **提取檔執行目錄：** 預設保留 **30 天**（`PCAP_HUNTER_CARVED_TTL_DAYS=30`，未設定時沿用舊版 `PCAP_HUNTER_API_ARTIFACT_TTL_DAYS`；設為 `0` 即永久保留），於下次執行酬載提取及 API 每小時清理時一併清除。
+  - **上傳的原始擷取檔：** 預設保留 **7 天**（`PCAP_HUNTER_CAPTURE_TTL_DAYS=7`，未設定時沿用 `PCAP_HUNTER_API_PCAP_TTL_DAYS`；`0` 為永久保留），僅由 API 每小時清理執行。
+  - **已儲存案件：** 預設永久保留（`PCAP_HUNTER_CASE_TTL_DAYS=0`），且設定 `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` 時會免受 API 每小時清理刪除。
+  - **快取 PDF 與已完成工作：** 維持預設 30 天，僅由 API 每小時清理執行。
+- **請及早匯出需要保留的原始證據**（例如提取酬載或原始 Zeek log），避免到期後被清除。
 - OSINT 回應與反向 DNS 結果快取於 SQLite（rDNS TTL：7 天）以節省 API 配額；需要全新查詢時可在 Config 清除。
 
 ---

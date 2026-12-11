@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import closing
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -83,7 +85,7 @@ def actor(request: Request, authorization: Annotated[str | None, Header()] = Non
 def scoped_case(request, principal, case_id, permission, repo):
     AgentRegistry.require(principal, permission, case_id)
     request.state.agent_case = case_id
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         row = conn.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "case_not_found")
@@ -93,9 +95,8 @@ def scoped_case(request, principal, case_id, permission, repo):
 def scoped_analysis(request, principal, analysis_id, permission, repo):
     AgentRegistry.require(principal, permission)
     analysis = analysis_ref(repo, analysis_id)
-    if analysis is None:
+    if analysis is None or analysis.case_id not in principal["cases"]:
         raise HTTPException(404, "analysis_not_found")
-    AgentRegistry.require(principal, permission, analysis.case_id)
     request.state.agent_case = analysis.case_id
     return analysis
 
@@ -124,7 +125,7 @@ def capabilities(request: Request, principal=Depends(actor)):
 def list_cases(request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     AgentRegistry.require(principal, "cases:read")
     rows = []
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         for case_id in principal["cases"]:
             row = conn.execute(
                 "SELECT id,title,status,(SELECT count(*) FROM analyses WHERE case_id=cases.id) "
@@ -139,7 +140,7 @@ def list_cases(request: Request, principal=Depends(actor), repo=Depends(get_repo
 @router.get("/agent/cases/{case_id}")
 def summary(case_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     case = scoped_case(request, principal, case_id, "cases:read", repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         analysis_count = conn.execute("SELECT count(*) FROM analyses WHERE case_id=?", (case_id,)).fetchone()[0]
         notes = [
             dict(row)
@@ -163,7 +164,7 @@ def summary(case_id: str, request: Request, principal=Depends(actor), repo=Depen
 @router.get("/cases/{case_id}/analyses")
 def analyses(case_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
     scoped_case(request, principal, case_id, "cases:read", repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         rows = [
             dict(row)
             for row in conn.execute(
@@ -275,10 +276,10 @@ def indicator(
 
 @router.get("/agent/jobs/{job_id}")
 def job_status(job_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
-    job = repo.get_job(job_id)
-    if job is None:
+    AgentRegistry.require(principal, "jobs:read")
+    job = repo.get_public_job(job_id)
+    if job is None or job.case_id not in principal["cases"]:
         raise HTTPException(404, "job_not_found")
-    AgentRegistry.require(principal, "jobs:read", job.case_id)
     request.state.agent_case = job.case_id
     analysis_id = None
     if job.status.value == "done" and job.result_json:
@@ -352,21 +353,30 @@ def append_draft(case_id: str, body: Draft, request: Request, principal=Depends(
 
 @router.post("/agent/jobs/{job_id}/cancel")
 def cancel(job_id: str, request: Request, principal=Depends(actor), repo=Depends(get_repo)):
-    from app.agents.spool import atomic_json, input_root
+    from app.agents.spool import request_stop
 
-    job = repo.get_job(job_id)
-    if job is None:
+    AgentRegistry.require(principal, "captures:submit")
+    job = repo.get_public_job(job_id)
+    if job is None or job.case_id not in principal["cases"]:
         raise HTTPException(404, "job_not_found")
-    AgentRegistry.require(principal, "captures:submit", job.case_id)
     if json.loads(job.options_json or "{}").get("_agent_id") != principal["id"]:
         raise HTTPException(403, "only_own_agent_jobs_can_be_cancelled")
     registry = AgentRegistry(repo)
     with registry.connection(write=True) as conn:
-        status = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+        row = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "job_not_found")
+        status = row["status"]
         if status not in {"queued", "running", "cancelled"}:
             raise HTTPException(409, "job_is_finished")
-        conn.execute("UPDATE jobs SET status='cancelled' WHERE id=? AND status IN ('queued','running')", (job_id,))
-    folder = input_root() / job_id
-    folder.mkdir(parents=True, exist_ok=True)
-    atomic_json(folder / "cancel.json", {"cancelled": True})
+        # finished_at (naive local time, like every other job timestamp) is what
+        # lets job retention reap the row later.
+        transitioned = conn.execute(
+            "UPDATE jobs SET status='cancelled',finished_at=? WHERE id=? AND status IN ('queued','running')",
+            (datetime.now().isoformat(), job_id),
+        ).rowcount
+    # The cancelling request always leaves the signal, even when a concurrent
+    # dispatch has not created the input directory yet. A repeated cancel only
+    # refreshes it and never recreates an input the broker already removed.
+    request_stop(job_id, create=bool(transitioned))
     return receipt(request, {"job_id": job_id, "status": "cancelled"})

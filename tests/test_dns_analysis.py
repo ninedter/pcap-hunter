@@ -317,28 +317,28 @@ class TestNXDOMAINAnalysis:
 
     def test_high_nxdomain(self):
         records = []
-        for i in range(70):
-            records.append(
-                DNSRecord(
-                    ts=float(i),
-                    src="10.0.0.1",
-                    dst="8.8.8.8",
-                    query=f"random{i}.com",
-                    qtype="A",
-                    rcode="NXDOMAIN",
-                )
+        records.extend(
+            DNSRecord(
+                ts=float(i),
+                src="10.0.0.1",
+                dst="8.8.8.8",
+                query=f"random{i}.com",
+                qtype="A",
+                rcode="NXDOMAIN",
             )
-        for i in range(30):
-            records.append(
-                DNSRecord(
-                    ts=float(i + 70),
-                    src="10.0.0.1",
-                    dst="8.8.8.8",
-                    query="google.com",
-                    qtype="A",
-                    rcode="NOERROR",
-                )
+            for i in range(70)
+        )
+        records.extend(
+            DNSRecord(
+                ts=float(i + 70),
+                src="10.0.0.1",
+                dst="8.8.8.8",
+                query="google.com",
+                qtype="A",
+                rcode="NOERROR",
             )
+            for i in range(30)
+        )
         result = analyze_nxdomain(records)
         assert result["nxdomain_count"] == 70
         assert result["nxdomain_ratio"] == 0.7
@@ -377,10 +377,12 @@ class TestQueryVelocity:
         assert len(result) == 0  # Below threshold
 
     def test_high_velocity(self):
-        # 200 queries over 2 seconds = 100 qps
+        # 1000 queries over 10 seconds = 100 qps, sustained. (Was 200 queries in
+        # 2 s; rates are now measured over a minimum 5 s window, so a 2 s burst
+        # of 200 lookups rates as 40 qps - elevated, not suspicious.)
         records = [
             DNSRecord(ts=i * 0.01, src="10.0.0.1", dst="8.8.8.8", query=f"q{i}.example.com", qtype="A")
-            for i in range(200)
+            for i in range(1000)
         ]
         result = analyze_query_velocity(records)
         assert len(result) >= 1

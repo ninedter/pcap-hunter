@@ -1,0 +1,48 @@
+{
+  "name": "web",
+  "version": "3.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/prepare-sites-build.mjs",
+    "build:web": "vite build",
+    "generate:ui-api": "openapi-typescript ../docs/api/ui-openapi.json -o src/generated/ui-api.d.ts",
+    "check:ui-api": "openapi-typescript ../docs/api/ui-openapi.json -o src/generated/ui-api.d.ts --check",
+    "typecheck:ui": "npm run check:ui-api && tsc -p tsconfig.contract.json",
+    "preview": "vite preview",
+    "test:ui": "node --test tests/*.test.mjs",
+    "test:unit": "vitest run",
+    "test:e2e": "node e2e/runner.mjs",
+    "test:sites": "node --test tests/sites-worker.test.mjs"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@vitejs/plugin-react": "5.0.4",
+    "@vnedyalk0v/react19-simple-maps": "^2.0.10",
+    "@xyflow/react": "^12.12.1",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-markdown": "^10.1.0",
+    "recharts": "^3.10.1",
+    "remark-gfm": "^4.0.1",
+    "vite": "6.4.5",
+    "world-atlas": "^2.0.2"
+  },
+  "overrides": {
+    "postcss": "8.5.23"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.65.1",
+    "@testing-library/jest-dom": "7.0.1",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.10",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.3",
+    "jsdom": "30.1.3",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  }
+}

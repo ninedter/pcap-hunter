@@ -4,22 +4,73 @@ from __future__ import annotations
 
 import base64
 import html
+import math
+import numbers
 import os
 import re
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import pandas as pd
 
-from app.ui.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
+from app.contracts.findings import Finding
+from app.contracts.ja3 import ja3_artifact_contexts
+from app.reports.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_NO_NARRATIVE_TEXT = (
+    "No AI narrative has been generated for this analysis. "
+    "Deterministic findings and the sections below remain available."
+)
+_FINDING_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_MAX_FINDING_ROWS = 50
+_MAX_FLOW_ROWS = 50
+
+
+def _dig(value: object, *keys: str) -> object:
+    """Follow nested provider keys; ``None`` where a level is missing or is not an object."""
+    for key in keys:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _category_text(categories: object) -> str:
+    """Display up to three provider category labels, skipping unusable values."""
+    if isinstance(categories, dict):
+        values: list = list(categories.values())
+    elif isinstance(categories, list):
+        values = categories
+    else:
+        values = [categories]
+    labels = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+    return ", ".join(labels[:3])
+
+
+def _finite_number(value: object) -> float | None:
+    """Return a saved measurement as a float, or ``None`` when it is not a finite real number (bools included)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _packet_count(flow: dict) -> int:
+    try:
+        return int(flow.get("count") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _ensure_dyld_path() -> None:
@@ -84,11 +135,119 @@ else:
 
 try:
     import markdown
+    from markdown.extensions import Extension
+    from markdown.treeprocessors import Treeprocessor
 
     MARKDOWN_AVAILABLE = True
 except ImportError:
     MARKDOWN_AVAILABLE = False
     logger.warning("markdown not installed. Using basic markdown conversion.")
+
+
+# Python-Markdown can rescan the rest of an inline text node for each opening
+# delimiter, and repeatedly split a block for each heading or rule.
+_MAX_MARKDOWN_LINES = 1024
+_MAX_TABLE_CELLS = 16_384
+_MAX_INLINE_SCAN_CHARS = 1_500_000
+
+
+class _MarkdownBudgetExceeded(Exception):
+    pass
+
+
+def _check_block_budget(lines: list[str]) -> None:
+    if len(lines) > _MAX_MARKDOWN_LINES:
+        raise _MarkdownBudgetExceeded
+    # Markdown pads sparse table rows to the width of their header. Bound
+    # the potentially expanded cells before the block parser allocates them.
+    rows = 0
+    for line in reversed(lines):
+        if not line.strip():
+            rows = 0
+            continue
+        rows += 1
+        if (line.count("|") + 1) * rows > _MAX_TABLE_CELLS:
+            raise _MarkdownBudgetExceeded
+
+
+def _check_inline_budget(texts: Iterable[str | None]) -> None:
+    remaining = _MAX_INLINE_SCAN_CHARS
+    for text in texts:
+        if text:
+            # An unmatched '[' can scan to the end of this node for a closing
+            # bracket. Keep the full charge for links, escapes and HTML entities.
+            # Code and emphasis parse faster, even on long runs of delimiters.
+            full_cost = text.count("[") + text.count("\\") + text.count("&")
+            code_and_emphasis = text.count("`") + text.count("*") + text.count("_")
+            remaining -= len(text) * full_cost + len(text) * code_and_emphasis // 4
+            if remaining < 0:
+                raise _MarkdownBudgetExceeded
+
+
+if MARKDOWN_AVAILABLE:
+
+    class _ReportInlineBudget(Treeprocessor):
+        def run(self, root):
+            # The inline parser works on individual paragraphs, list entries
+            # and table cells. Charge each node only for scans within that node.
+            _check_inline_budget(part for node in root.iter() for part in (node.text, node.tail))
+
+    class _SafeReportLinks(Treeprocessor):
+        """Allow navigable links only when Markdown produced a safe target."""
+
+        def run(self, root):
+            for link in root.iter("a"):
+                target = html.unescape(link.get("href", ""))
+                if not target or any(ord(char) <= 32 or ord(char) == 127 for char in target) or target.startswith("//"):
+                    link.set("href", "#")
+                    continue
+                try:
+                    parsed = urlsplit(target)
+                except ValueError:
+                    link.set("href", "#")
+                    continue
+                if parsed.scheme and parsed.scheme.lower() not in {"http", "https", "mailto"}:
+                    link.set("href", "#")
+
+    class _ReportMarkdownExtension(Extension):
+        """Bound inline parsing, then validate links produced by the parser."""
+
+        def extendMarkdown(self, md):
+            md.treeprocessors.register(_ReportInlineBudget(md), "report_inline_budget", 21)
+            md.treeprocessors.register(_SafeReportLinks(md), "safe_report_links", 1)
+
+
+# Screen-only overrides for the HTML report view. The print rules (A4 pages, cm
+# sizes, an absolutely positioned cover footer) stay in effect for printing.
+_SCREEN_STYLES = """
+@media screen {
+    html { background: #eef1f6; }
+    body {
+        max-width: 960px;
+        margin: 24px auto;
+        padding: 40px 48px;
+        background: #fff;
+        border-radius: 8px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+        font-size: 14px;
+    }
+    .cover-page { padding-top: 8px; }
+    .cover-page .classification { margin-bottom: 20px; }
+    .cover-page .cover-logo { width: 96px; height: 96px; margin-bottom: 12px; }
+    .cover-page .report-title { font-size: 28px; }
+    .cover-page .cover-tagline { margin-bottom: 16px; }
+    .cover-page .metadata { margin-top: 24px; }
+    .cover-page .classification-footer { position: static; margin-top: 24px; }
+    .toc { margin-top: 24px; }
+    .page-break { height: 0; margin: 32px 0; border-top: 1px solid #e3e7ee; }
+    .chart-block svg.report-chart { max-width: 100%; height: auto; }
+    table { max-width: 100%; }
+    td, th { overflow-wrap: anywhere; }
+}
+@media screen and (max-width: 720px) {
+    body { margin: 0; padding: 20px; border-radius: 0; box-shadow: none; }
+}
+"""
 
 
 @dataclass
@@ -142,6 +301,8 @@ class PDFReportGenerator:
     # intra-document links rely on them.
     SECTION_REGISTRY: tuple[tuple[str, str], ...] = (
         ("summary", "Executive Summary"),
+        ("llm-claims", "Evidence-Cited AI Claims"),
+        ("findings", "Detector Findings"),
         ("charts", "Visual Overview"),
         ("correlations", "Threat Correlation Summary"),
         ("iocs", "Indicators of Compromise"),
@@ -170,7 +331,7 @@ class PDFReportGenerator:
 
         Design choice: RENDER FIRST, NUMBER AFTER. A renderer can't know its
         final section number up front because conditional sections may turn
-        out empty only at render time (charts when kaleido is unavailable,
+        out empty only at render time (charts without drawable data,
         beacons on a render error). Renderers therefore emit this
         deterministic placeholder; _build_html() swaps it for the final
         "<h2>N. Title</h2>" once the surviving sections are known.
@@ -189,6 +350,12 @@ class PDFReportGenerator:
             return "N/A"
         return html.escape(str(value))
 
+    @classmethod
+    def _score(cls, value: object) -> str:
+        """Show a saved score to two decimals, or escape it when it is not a finite number."""
+        number = _finite_number(value)
+        return f"{number:.2f}" if number is not None else cls._escape(value)
+
     def generate(
         self,
         report_md: str,
@@ -198,10 +365,12 @@ class PDFReportGenerator:
         dns_analysis: dict | None = None,
         tls_analysis: dict | None = None,
         case_info: dict | None = None,
-        beacon_df: "pd.DataFrame | None" = None,
+        beacon_df: pd.DataFrame | None = None,
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
+        cited_report: dict | None = None,
+        findings: list | None = None,
     ) -> PDFReport | None:
         """
         Generate a complete PDF report.
@@ -216,6 +385,7 @@ class PDFReportGenerator:
             case_info: Optional case information.
             beacon_df: Optional beacon scoring DataFrame.
             correlations: Optional list of correlation results.
+            findings: Saved detector findings (``Analysis.findings``). ``None`` omits the section.
 
         Returns:
             PDFReport object or None if generation fails.
@@ -238,6 +408,8 @@ class PDFReportGenerator:
                 correlations=correlations,
                 geoip_data=geoip_data,
                 attack_timeline=attack_timeline,
+                cited_report=cited_report,
+                findings=findings,
             )
 
             # Generate PDF with accurate page count
@@ -268,6 +440,55 @@ class PDFReportGenerator:
             logger.error("PDF generation failed: %s", e)
             return None
 
+    def render_html_document(
+        self,
+        report_md: str,
+        features: dict,
+        osint: dict | None = None,
+        yara_results: dict | None = None,
+        dns_analysis: dict | None = None,
+        tls_analysis: dict | None = None,
+        case_info: dict | None = None,
+        beacon_df: pd.DataFrame | None = None,
+        correlations: list | None = None,
+        geoip_data: list | None = None,
+        attack_timeline: list | None = None,
+        cited_report: dict | None = None,
+        findings: list | None = None,
+    ) -> str:
+        """Render the PDF's report as one standalone HTML page for on-screen reading.
+
+        The page and the PDF share ``_build_html()``, so they carry the same sections.
+        The print stylesheet is embedded with screen-only overrides. Rendering needs
+        neither WeasyPrint nor network access: charts are inline SVG and the logo is
+        a ``data:`` URI. Callers must serve the page with a script-free, sandboxed
+        policy because the content is capture-derived.
+        """
+        document = self._build_html(
+            report_md=report_md,
+            features=features,
+            osint=osint,
+            yara_results=yara_results,
+            dns_analysis=dns_analysis,
+            tls_analysis=tls_analysis,
+            case_info=case_info,
+            beacon_df=beacon_df,
+            correlations=correlations,
+            geoip_data=geoip_data,
+            attack_timeline=attack_timeline,
+            cited_report=cited_report,
+            findings=findings,
+        )
+        head = (
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"<style>\n{self._get_styles()}\n{_SCREEN_STYLES}</style>\n"
+        )
+        # One main landmark holds the whole report for screen readers (the PDF keeps its markup).
+        start = document.index("<body>\n") + len("<body>\n")
+        end = document.rindex("\n</body>")
+        document = f"{document[:start]}<main>\n{document[start:end]}\n</main>{document[end:]}"
+        return document.replace("</head>", f"{head}</head>", 1)
+
     def _build_html(
         self,
         report_md: str,
@@ -277,22 +498,30 @@ class PDFReportGenerator:
         dns_analysis: dict | None,
         tls_analysis: dict | None,
         case_info: dict | None,
-        beacon_df: "pd.DataFrame | None" = None,
+        beacon_df: pd.DataFrame | None = None,
         correlations: list | None = None,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
+        cited_report: dict | None = None,
+        findings: list | None = None,
     ) -> str:
         """Build the complete HTML document."""
         # --- Section assembly: render first, number after (see _h2). ---
         # Candidates are rendered in SECTION_REGISTRY order. A candidate can
         # come back empty even when its inclusion condition held (charts when
-        # kaleido is unavailable, beacons on a render error), so the final
+        # charts without drawable data, beacons on a render error), so the final
         # 1..N numbering is computed from the fragments that actually
         # survived. The TOC is built from the same survivor list.
         candidates: list[tuple[str, str]] = []
 
         # Executive Summary (from LLM report)
         candidates.append(("summary", self._render_executive_summary(report_md)))
+        if cited_report:
+            candidates.append(("llm-claims", self._render_llm_claims_section(cited_report)))
+
+        # Detector findings, as the Findings screen lists them
+        if findings is not None:
+            candidates.append(("findings", self._render_findings_section(findings)))
 
         # Visual dashboard (charts embedded as PNG)
         if self.config.include_charts:
@@ -324,7 +553,7 @@ class PDFReportGenerator:
 
         # YARA Results - show if available flag is set OR if there are actual results
         if self.config.include_yara and yara_results:
-            has_results = yara_results.get("yara_available") or yara_results.get("scanned", 0) > 0
+            has_results = yara_results.get("yara_available") or (_finite_number(yara_results.get("scanned")) or 0) > 0
             if has_results:
                 candidates.append(("yara", self._render_yara_section(yara_results)))
 
@@ -356,10 +585,10 @@ class PDFReportGenerator:
         # Build full HTML
         body = "\n".join(sections)
         return f"""<!DOCTYPE html>
-<html lang="{self.config.language}">
+<html lang="{self._escape(self.config.language)}">
 <head>
     <meta charset="UTF-8">
-    <title>{self.config.title}</title>
+    <title>{self._escape(self.config.title)}</title>
 </head>
 <body>
 {body}
@@ -370,7 +599,7 @@ class PDFReportGenerator:
         """Render the cover page."""
         # Use an explicit UTC abbreviation rather than platform-dependent
         # numeric offsets such as ``+07`` returned by macOS ``%Z``.
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        date_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
         case_section = ""
         if case_info:
@@ -427,8 +656,21 @@ class PDFReportGenerator:
 
     def _render_executive_summary(self, report_md: str) -> str:
         """Render executive summary from markdown report."""
+        if not (report_md or "").strip():
+            return f"""
+<section id="summary">
+    {self._h2("summary")}
+    <div class="summary-content">
+        <p>{_NO_NARRATIVE_TEXT}</p>
+    </div>
+</section>
+<div class="page-break"></div>
+"""
+
         # Convert markdown to HTML
-        html_content = self._markdown_to_html(report_md)
+        from app.security.egress import render_defanged_report
+
+        html_content = render_defanged_report(report_md, self._markdown_to_html)
 
         # Demote LLM-content headings below the registry's section level: h2 is
         # reserved for numbered section headings (and the numbering relies on
@@ -446,31 +688,159 @@ class PDFReportGenerator:
 <div class="page-break"></div>
 """
 
+    def _render_llm_claims_section(self, cited_report: dict) -> str:
+        """Render only resolved claims; escape every model and evidence value."""
+        from pydantic import ValidationError
+
+        from app.contracts.llm import CitedReport
+
+        try:
+            report = CitedReport.model_validate(cited_report)
+        except ValidationError:
+            logger.warning("Omitting invalid saved cited report from PDF")
+            return ""
+        rows = []
+        for claim in report.claims:
+            ids = ", ".join(self._escape(record_id) for record_id in claim.evidence_ids)
+            techniques = ", ".join(self._escape(item) for item in claim.techniques)
+            rows.append(
+                "<tr>"
+                f"<td>{self._escape(claim.statement)}</td>"
+                f"<td>{self._escape(claim.severity)}</td>"
+                f"<td>{self._escape(claim.confidence)}</td>"
+                f"<td class='hash'>{ids}</td>"
+                f"<td>{techniques}</td>"
+                "</tr>"
+            )
+        if not rows:
+            rows.append("<tr><td colspan='5'>No evidence-supported AI claims.</td></tr>")
+        return f"""
+<section id="llm-claims">
+    {self._h2("llm-claims")}
+    <p>Outcome: {self._escape(report.outcome)}. Snapshot: {self._escape(report.snapshot_id)}.
+    Rejected claims: {report.dropped_claims}.</p>
+    <table class="ioc-table">
+        <thead><tr><th>Claim</th><th>Severity</th><th>Confidence</th>
+        <th>Evidence IDs</th><th>Techniques</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
+    </table>
+</section>
+"""
+
+    def _render_findings_section(self, findings: list) -> str:
+        """List active detector findings by severity; count, but do not list, findings marked benign."""
+        parsed: list[Finding] = []
+        malformed = 0
+        for item in findings:
+            if isinstance(item, Finding):
+                parsed.append(item)
+                continue
+            try:
+                parsed.append(Finding.from_dict(item))  # raises ValueError for a non-dict item
+            except (AttributeError, KeyError, TypeError, ValueError):
+                malformed += 1
+
+        # Build each row on its own so one malformed finding is counted instead of failing the report.
+        ranked: list[tuple[int, float, str]] = []
+        benign = 0
+        for finding in parsed:
+            if finding.suppressed:
+                benign += 1
+                continue
+            try:
+                ranked.append(self._finding_row(finding))
+            except (AttributeError, TypeError, ValueError):
+                malformed += 1
+        ranked.sort(key=lambda entry: entry[:2])
+        if malformed:
+            logger.warning("Omitted %d malformed detector finding(s) from the report", malformed)
+
+        notes: list[str] = []
+        if not parsed and not malformed:
+            notes.append("No detector findings were recorded for this analysis.")
+        elif not ranked:
+            notes.append("No active detector findings.")
+        elif len(ranked) > _MAX_FINDING_ROWS:
+            notes.append(f"Showing the {_MAX_FINDING_ROWS} highest-severity of {len(ranked)} active findings.")
+        else:
+            notes.append(f"{len(ranked)} active finding{'' if len(ranked) == 1 else 's'}, ordered by severity.")
+        if benign:
+            notes.append(f"{benign} finding{' marked benign is' if benign == 1 else 's marked benign are'} not listed.")
+        if malformed:
+            notes.append(f"{malformed} malformed finding{'' if malformed == 1 else 's'} could not be shown.")
+
+        rows = [row for _rank, _confidence, row in ranked[:_MAX_FINDING_ROWS]]
+        table = (
+            f"""
+    <table class="data-table">
+        <thead><tr><th>Severity</th><th>Finding</th><th>Summary</th><th>Entities</th><th>ATT&amp;CK</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
+    </table>"""
+            if rows
+            else ""
+        )
+        return f"""
+<section id="findings">
+    {self._h2("findings")}
+    <p>{" ".join(notes)}</p>{table}
+</section>
+<div class="page-break"></div>
+"""
+
+    def _finding_row(self, finding: Finding) -> tuple[int, float, str]:
+        """Return the sort rank, negated confidence and escaped table row for one active finding.
+
+        Raises AttributeError, TypeError or ValueError when the finding is malformed.
+        """
+        level = finding.severity.lower()
+        rank = _FINDING_SEVERITY_RANK.get(level, 4)
+        confidence = float(finding.confidence)
+        row_class = f" class='severity-{level}'" if level in ("critical", "high", "medium") else ""
+        entity_parts = []
+        for kind, values in finding.entities.items():
+            shown = [str(value) for value in values if value is not None]
+            if shown:
+                extra = f" (+{len(shown) - 5} more)" if len(shown) > 5 else ""
+                entity_parts.append(f"{self._escape(kind)}: {self._escape(', '.join(shown[:5]))}{extra}")
+        techniques = ", ".join(self._escape(technique) for technique in finding.mitre_techniques)
+        row = (
+            f"<tr{row_class}>"
+            f"<td>{self._escape(finding.severity)}</td>"
+            f"<td>{self._escape(finding.title)}</td>"
+            f"<td>{self._escape(finding.summary)}</td>"
+            f"<td>{'; '.join(entity_parts)}</td>"
+            f"<td>{techniques}</td>"
+            "</tr>"
+        )
+        return rank, -confidence, row
+
     def _render_charts_section(
         self,
         features: dict,
         geoip_data: list | None = None,
         attack_timeline: list | None = None,
     ) -> str:
-        """Render the dashboard-style visual panel with charts as PNG images.
-
-        Charts are generated via Plotly and rendered with kaleido (pure-Python,
-        no browser). If kaleido isn't installed or rendering fails, the whole
-        section is omitted — the rest of the PDF still generates normally.
-        """
-        from app.reports.chart_images import charts_available, figure_to_img_tag
-
-        if not charts_available():
-            logger.info("kaleido not available — skipping charts section in PDF")
-            return ""
+        """Render the dashboard-style visual panel as accessible inline SVG."""
+        from app.reports.chart_svg import figure_to_svg
 
         flows = features.get("flows") or []
-
         chart_blocks: list[str] = []
+        omitted = 0
+
+        def add_chart(title, fig, alt, width, height):
+            nonlocal omitted
+            try:
+                svg = figure_to_svg(fig, alt=alt, width=width, height=height)
+            except Exception as exc:
+                omitted += 1
+                logger.warning("SVG rendering failed for %s: %s", title, exc)
+                return
+            if svg:
+                chart_blocks.append(f'<div class="chart-block"><h3>{html.escape(title)}</h3>{svg}</div>')
 
         # 1) Protocol distribution — pie chart of packets per protocol
         try:
-            from app.ui.charts import plot_protocol_distribution
+            from app.reports.charts import plot_protocol_distribution
 
             proto_counts: dict[str, int] = {}
             for f in flows:
@@ -478,15 +848,13 @@ class PDFReportGenerator:
                 proto_counts[proto] = proto_counts.get(proto, 0) + int(f.get("count") or 0)
             if proto_counts:
                 fig = plot_protocol_distribution(proto_counts)
-                tag = figure_to_img_tag(fig, alt="Protocol distribution", width=720, height=420)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Protocol Distribution</h3>{tag}</div>')
+                add_chart("Protocol Distribution", fig, "Protocol distribution", 720, 420)
         except Exception as e:
             logger.warning("Protocol chart failed: %s", e)
 
-        # 2) Top talkers — stacked bar of top source/destination IPs and ports
+        # 2) Top talkers — horizontal bars of top source/destination IPs and ports
         try:
-            from app.ui.charts import plot_top_n_charts
+            from app.reports.charts import plot_top_n_charts
 
             src_counts: dict[str, int] = {}
             dst_counts: dict[str, int] = {}
@@ -516,59 +884,52 @@ class PDFReportGenerator:
                     continue
                 # These dicts sum f["count"] per flow — packet totals, not flow counts.
                 fig = plot_top_n_charts(counts, subtitle, count_label="Packets")
-                tag = figure_to_img_tag(fig, alt=subtitle, width=900, height=360)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>{subtitle}</h3>{tag}</div>')
+                add_chart(subtitle, fig, subtitle, 900, 360)
         except Exception as e:
             logger.warning("Top talkers chart failed: %s", e)
 
-        # 3) Flow timeline — packets-per-minute over the capture window
+        # 3) Flow timeline — flow duration and packet volume over time
         try:
-            from app.ui.charts import plot_flow_timeline
+            from app.reports.charts import plot_flow_timeline
 
             if flows:
                 fig = plot_flow_timeline(flows)
-                tag = figure_to_img_tag(fig, alt="Flow timeline", width=900, height=360)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Flow Timeline</h3>{tag}</div>')
+                add_chart("Flow Timeline", fig, "Flow timeline", 900, 360)
         except Exception as e:
             logger.warning("Flow timeline chart failed: %s", e)
 
         # 4) Network graph — IP-to-IP connectivity
         try:
-            from app.ui.charts import plot_network_graph
+            from app.reports.charts import plot_network_graph
 
             if flows:
                 fig = plot_network_graph(flows)
-                tag = figure_to_img_tag(fig, alt="Network graph", width=900, height=520)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Network Graph</h3>{tag}</div>')
+                add_chart("Network Graph", fig, "Network graph", 900, 520)
         except Exception as e:
             logger.warning("Network graph chart failed: %s", e)
 
         # 5) World map — geographic distribution of external IPs
         try:
-            from app.ui.charts import plot_world_map
+            from app.reports.charts import plot_world_map
 
             if geoip_data:
                 fig = plot_world_map(geoip_data)
-                tag = figure_to_img_tag(fig, alt="Geographic distribution", width=900, height=460)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Geographic Distribution</h3>{tag}</div>')
+                add_chart("Geographic Distribution", fig, "Geographic distribution", 900, 460)
         except Exception as e:
             logger.warning("World map chart failed: %s", e)
 
         # 6) Attack timeline — ATT&CK-mapped events ordered by severity/time
         try:
             if attack_timeline:
-                from app.ui.charts import plot_attack_timeline
+                from app.reports.charts import plot_attack_timeline
 
                 fig = plot_attack_timeline(attack_timeline)
-                tag = figure_to_img_tag(fig, alt="Attack timeline", width=900, height=420)
-                if tag:
-                    chart_blocks.append(f'<div class="chart-block"><h3>Attack Timeline</h3>{tag}</div>')
+                add_chart("Attack Timeline", fig, "Attack timeline", 900, 420)
         except Exception as e:
             logger.warning("Attack timeline chart failed: %s", e)
+
+        if omitted:
+            chart_blocks.append(f'<p class="chart-omitted-note">{omitted} chart(s) could not be rendered.</p>')
 
         if not chart_blocks:
             return ""
@@ -596,24 +957,33 @@ class PDFReportGenerator:
         # IPs
         for ip in artifacts.get("ips", [])[:20]:
             osint_info = ""
-            if osint and ip in osint.get("ips", {}):
-                ip_data = osint["ips"][ip]
-                gn = ip_data.get("greynoise", {}).get("classification", "")
-                if gn:
-                    osint_info = f"GreyNoise: {self._escape(gn)}"
+            gn = _dig(osint, "ips", str(ip), "greynoise", "classification")
+            if gn:
+                osint_info = f"GreyNoise: {self._escape(gn)}"
             rows.append(f"<tr><td>IP Address</td><td>{self._escape(ip)}</td><td>{osint_info}</td></tr>")
 
         # Domains
-        for domain in artifacts.get("domains", [])[:20]:
-            rows.append(f"<tr><td>Domain</td><td>{self._escape(domain)}</td><td></td></tr>")
+        rows.extend(
+            f"<tr><td>Domain</td><td>{self._escape(domain)}</td><td></td></tr>"
+            for domain in artifacts.get("domains", [])[:20]
+        )
 
-        # Hashes
-        for h in artifacts.get("hashes", [])[:10]:
-            rows.append(f"<tr><td>Hash (SHA256)</td><td class='hash'>{self._escape(h)}</td><td></td></tr>")
+        # Hashes: the runner merges carved SHA-256 and every Zeek files.log digest (MD5, SHA-1,
+        # SHA-256) into one list, so label each from its own length.
+        from app.utils.stix_export import determine_hash_type
+
+        for digest in artifacts.get("hashes", [])[:10]:
+            text = str(digest)
+            algorithm = determine_hash_type(text) or "UNKNOWN"
+            label = "Hash" if algorithm == "UNKNOWN" else f"Hash ({algorithm})"
+            rows.append(f"<tr><td>{label}</td><td class='hash'>{self._escape(text)}</td><td></td></tr>")
 
         # JA3
-        for ja3 in artifacts.get("ja3", [])[:10]:
-            rows.append(f"<tr><td>JA3 Fingerprint</td><td class='hash'>{self._escape(ja3)}</td><td></td></tr>")
+        for ja3, context in list(ja3_artifact_contexts(artifacts).items())[:10]:
+            rows.append(
+                f"<tr><td>JA3 Fingerprint</td><td class='hash'>{self._escape(ja3)}</td>"
+                f"<td>{self._escape(context)}</td></tr>"
+            )
 
         table_rows = "\n".join(rows) if rows else "<tr><td colspan='3'>No IOCs extracted</td></tr>"
 
@@ -638,22 +1008,24 @@ class PDFReportGenerator:
 
     def _render_osint_section(self, osint: dict) -> str:
         """Render OSINT analysis section."""
+        # Provider responses are untrusted JSON: any level may be missing, null or another type.
+        ips = osint.get("ips")
         ip_rows = []
-        for ip, data in list(osint.get("ips", {}).items())[:15]:
-            gn = data.get("greynoise", {}).get("classification", "N/A")
-            vt = data.get("vt", {}).get("data", {}).get("attributes", {}).get("reputation", "N/A")
-            ptr = data.get("ptr", "N/A")
+        for ip, data in list(ips.items() if isinstance(ips, dict) else [])[:15]:
+            gn = _dig(data, "greynoise", "classification")
+            vt = _dig(data, "vt", "data", "attributes", "reputation")
+            ptr = _dig(data, "ptr")
             ip_rows.append(
                 f"<tr><td>{self._escape(ip)}</td><td>{self._escape(ptr)}</td>"
-                f"<td>{self._escape(gn)}</td><td>{self._escape(str(vt))}</td></tr>"
+                f"<td>{self._escape(gn)}</td><td>{self._escape(vt)}</td></tr>"
             )
 
         ip_table = "\n".join(ip_rows) if ip_rows else "<tr><td colspan='4'>No IP data</td></tr>"
 
+        domains = osint.get("domains")
         domain_rows = []
-        for domain, data in list(osint.get("domains", {}).items())[:15]:
-            cats = data.get("vt", {}).get("data", {}).get("attributes", {}).get("categories", {})
-            cat_str = ", ".join(list(cats.values())[:3]) if isinstance(cats, dict) else str(cats)[:50]
+        for domain, data in list(domains.items() if isinstance(domains, dict) else [])[:15]:
+            cat_str = _category_text(_dig(data, "vt", "data", "attributes", "categories"))
             domain_rows.append(f"<tr><td>{self._escape(domain)}</td><td>{self._escape(cat_str)}</td></tr>")
 
         domain_table = "\n".join(domain_rows) if domain_rows else "<tr><td colspan='2'>No domain data</td></tr>"
@@ -695,18 +1067,31 @@ class PDFReportGenerator:
 
     def _render_dns_section(self, dns_analysis: dict) -> str:
         """Render DNS analysis section."""
+        if dns_analysis.get("error"):
+            # The stage produced no measurements (for example, no dns.log). Zero counts would read
+            # as measured silence, so state the coverage gap instead.
+            reason = self._escape(str(dns_analysis["error"])[:200])
+            return f"""
+<section id="dns">
+    {self._h2("dns")}
+    <p>DNS evidence is unavailable for this analysis: {reason}.
+    DNS counts are not shown because the DNS stage produced no measurements.</p>
+</section>
+<div class="page-break"></div>
+"""
+
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
-                <span class="stat-value">{dns_analysis.get("total_records", 0)}</span>
+                <span class="stat-value">{self._escape(dns_analysis.get("total_records", 0))}</span>
                 <span class="stat-label">DNS Records</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{dns_analysis.get("unique_domains", 0)}</span>
+                <span class="stat-value">{self._escape(dns_analysis.get("unique_domains", 0))}</span>
                 <span class="stat-label">Unique Domains</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{dns_analysis.get("unique_dns_servers", 0)}</span>
+                <span class="stat-value">{self._escape(dns_analysis.get("unique_dns_servers", 0))}</span>
                 <span class="stat-label">DNS Servers</span>
             </div>
         </div>
@@ -717,24 +1102,24 @@ class PDFReportGenerator:
         if alerts.get("dga_count") or alerts.get("tunneling_count") or alerts.get("fast_flux_count"):
             alert_items = []
             if alerts.get("dga_count"):
-                dga_cnt = alerts["dga_count"]
+                dga_cnt = self._escape(alerts["dga_count"])
                 alert_items.append(f"<li class='alert-high'>DGA Detection: {dga_cnt} suspicious domains</li>")
             if alerts.get("tunneling_count"):
-                alert_items.append(
-                    f"<li class='alert-high'>DNS Tunneling: {alerts['tunneling_count']} potential tunneling</li>"
-                )
+                tunneling_cnt = self._escape(alerts["tunneling_count"])
+                alert_items.append(f"<li class='alert-high'>DNS Tunneling: {tunneling_cnt} potential tunneling</li>")
             if alerts.get("fast_flux_count"):
-                alert_items.append(f"<li class='alert-medium'>Fast Flux: {alerts['fast_flux_count']} domains</li>")
+                flux_cnt = self._escape(alerts["fast_flux_count"])
+                alert_items.append(f"<li class='alert-medium'>Fast Flux: {flux_cnt} domains</li>")
             alert_section = f"<ul class='alert-list'>{''.join(alert_items)}</ul>"
 
         # DGA detections table
         dga_rows = []
-        for d in dns_analysis.get("dga_detections", [])[:10]:
-            dga_rows.append(
-                f"<tr><td>{self._escape(d.get('domain', ''))}</td>"
-                f"<td>{d.get('score', 0):.2f}</td>"
-                f"<td>{self._escape(d.get('reason', ''))}</td></tr>"
-            )
+        dga_rows.extend(
+            f"<tr><td>{self._escape(d.get('domain', ''))}</td>"
+            f"<td>{self._score(d.get('score', 0))}</td>"
+            f"<td>{self._escape(d.get('reason', ''))}</td></tr>"
+            for d in dns_analysis.get("dga_detections", [])[:10]
+        )
         dga_table = (
             f"""
         <h3>DGA Detection Results</h3>
@@ -762,15 +1147,15 @@ class PDFReportGenerator:
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
-                <span class="stat-value">{tls_analysis.get("total_certificates", 0)}</span>
+                <span class="stat-value">{self._escape(tls_analysis.get("total_certificates", 0))}</span>
                 <span class="stat-label">Certificates</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{tls_analysis.get("self_signed", 0)}</span>
+                <span class="stat-value">{self._escape(tls_analysis.get("self_signed", 0))}</span>
                 <span class="stat-label">Self-Signed</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{tls_analysis.get("expired", 0)}</span>
+                <span class="stat-value">{self._escape(tls_analysis.get("expired", 0))}</span>
                 <span class="stat-label">Expired</span>
             </div>
         </div>
@@ -778,14 +1163,14 @@ class PDFReportGenerator:
 
         cert_rows = []
         for cert in tls_analysis.get("certificates", [])[:15]:
-            risk_class = "risk-high" if cert.get("risk_score", 0) >= 0.5 else ""
+            risk_class = "risk-high" if (_finite_number(cert.get("risk_score")) or 0) >= 0.5 else ""
             cert_rows.append(
                 f"<tr class='{risk_class}'>"
                 f"<td>{self._escape(cert.get('subject_cn', 'N/A'))}</td>"
                 f"<td>{self._escape(cert.get('issuer_cn', 'N/A'))}</td>"
                 f"<td>{self._escape(cert.get('not_after', 'N/A'))}</td>"
                 f"<td>{'Yes' if cert.get('is_self_signed') else 'No'}</td>"
-                f"<td>{cert.get('risk_score', 0):.2f}</td>"
+                f"<td>{self._score(cert.get('risk_score', 0))}</td>"
                 f"</tr>"
             )
 
@@ -816,15 +1201,15 @@ class PDFReportGenerator:
         stats = f"""
         <div class="stats-grid">
             <div class="stat-box">
-                <span class="stat-value">{yara_results.get("scanned", 0)}</span>
+                <span class="stat-value">{self._escape(yara_results.get("scanned", 0))}</span>
                 <span class="stat-label">Files Scanned</span>
             </div>
-            <div class="stat-box {"alert-box" if yara_results.get("matched", 0) > 0 else ""}">
-                <span class="stat-value">{yara_results.get("matched", 0)}</span>
+            <div class="stat-box {"alert-box" if (_finite_number(yara_results.get("matched")) or 0) > 0 else ""}">
+                <span class="stat-value">{self._escape(yara_results.get("matched", 0))}</span>
                 <span class="stat-label">Matches Found</span>
             </div>
             <div class="stat-box">
-                <span class="stat-value">{yara_results.get("rule_count", 0)}</span>
+                <span class="stat-value">{self._escape(yara_results.get("rule_count", 0))}</span>
                 <span class="stat-label">Rules Loaded</span>
             </div>
         </div>
@@ -833,11 +1218,11 @@ class PDFReportGenerator:
         by_severity = yara_results.get("by_severity", {})
         severity_section = f"""
         <div class="severity-breakdown">
-            <span class="severity critical">Critical: {by_severity.get("critical", 0)}</span>
-            <span class="severity high">High: {by_severity.get("high", 0)}</span>
-            <span class="severity medium">Medium: {by_severity.get("medium", 0)}</span>
-            <span class="severity low">Low: {by_severity.get("low", 0)}</span>
-            <span class="severity clean">Clean: {by_severity.get("clean", 0)}</span>
+            <span class="severity critical">Critical: {self._escape(by_severity.get("critical", 0))}</span>
+            <span class="severity high">High: {self._escape(by_severity.get("high", 0))}</span>
+            <span class="severity medium">Medium: {self._escape(by_severity.get("medium", 0))}</span>
+            <span class="severity low">Low: {self._escape(by_severity.get("low", 0))}</span>
+            <span class="severity clean">Clean: {self._escape(by_severity.get("clean", 0))}</span>
         </div>
         """
 
@@ -965,7 +1350,7 @@ class PDFReportGenerator:
 <div class="page-break"></div>
 """
 
-    def _render_beacon_section(self, beacon_df: "pd.DataFrame") -> str:
+    def _render_beacon_section(self, beacon_df: pd.DataFrame) -> str:
         """Render C2 beacon analysis section.
 
         The empty and populated paths share the single section shell at the
@@ -999,15 +1384,15 @@ class PDFReportGenerator:
                 rows = []
                 for _, row in top.iterrows():
                     score = row.get("score", 0)
-                    risk_cls = "risk-high" if score >= 0.5 else ""
+                    risk_cls = "risk-high" if (_finite_number(score) or 0) >= 0.5 else ""
                     rows.append(
                         f"<tr class='{risk_cls}'>"
                         f"<td>{self._escape(str(row.get('src', '')))}</td>"
                         f"<td>{self._escape(str(row.get('dst', '')))}</td>"
                         f"<td>{self._escape(str(row.get('dport', '')))}</td>"
-                        f"<td>{score:.2f}</td>"
+                        f"<td>{self._score(score)}</td>"
                         # rank_beaconing emits "pkts" (true packet total); "count" kept for legacy frames
-                        f"<td>{row.get('pkts', row.get('count', ''))}</td>"
+                        f"<td>{self._escape(row.get('pkts', row.get('count', '')))}</td>"
                         f"</tr>"
                     )
 
@@ -1034,25 +1419,31 @@ class PDFReportGenerator:
 
     def _render_flow_section(self, features: dict) -> str:
         """Render network flow analysis section."""
-        flows = features.get("flows", [])[:50]
+        # Parser order is encounter order. Rank by packets; the stable sort keeps ties in parser order.
+        all_flows = [flow for flow in features.get("flows") or [] if isinstance(flow, dict)]
+        flows = sorted(all_flows, key=_packet_count, reverse=True)[:_MAX_FLOW_ROWS]
+        if len(all_flows) > len(flows):
+            caption = f"Showing the top {len(flows)} of {len(all_flows)} flows by packet count."
+        else:
+            caption = f"Showing all {len(flows)} flows by packet count."
 
         flow_rows = []
-        for f in flows:
-            flow_rows.append(
-                f"<tr>"
-                f"<td>{self._escape(f.get('src', 'N/A'))}</td>"
-                f"<td>{self._escape(str(f.get('sport', 'N/A')))}</td>"
-                f"<td>{self._escape(f.get('dst', 'N/A'))}</td>"
-                f"<td>{self._escape(str(f.get('dport', 'N/A')))}</td>"
-                f"<td>{self._escape(f.get('proto', 'N/A'))}</td>"
-                f"<td>{f.get('count', 0)}</td>"
-                f"</tr>"
-            )
+        flow_rows.extend(
+            f"<tr>"
+            f"<td>{self._escape(f.get('src', 'N/A'))}</td>"
+            f"<td>{self._escape(str(f.get('sport', 'N/A')))}</td>"
+            f"<td>{self._escape(f.get('dst', 'N/A'))}</td>"
+            f"<td>{self._escape(str(f.get('dport', 'N/A')))}</td>"
+            f"<td>{self._escape(f.get('proto', 'N/A'))}</td>"
+            f"<td>{self._escape(f.get('count', 0))}</td>"
+            f"</tr>"
+            for f in flows
+        )
 
         return f"""
 <section id="flows">
     {self._h2("flows")}
-    <p>Showing top {len(flows)} flows by packet count.</p>
+    <p>{caption}</p>
     <table class="data-table flow-table">
         <thead>
             <tr>
@@ -1091,7 +1482,7 @@ class PDFReportGenerator:
 
     <h3>Report Generation</h3>
     <ul>
-        <li>Generated: {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}</li>
+        <li>Generated: {datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")}</li>
         <li>Classification: {self._escape(self.config.classification)}</li>
         <li>Tool: PCAP Hunter</li>
     </ul>
@@ -1099,27 +1490,20 @@ class PDFReportGenerator:
 """
 
     def _markdown_to_html(self, md_text: str) -> str:
-        """Convert markdown to HTML with basic sanitization."""
-        if MARKDOWN_AVAILABLE:
-            html_output = markdown.markdown(md_text, extensions=["tables", "fenced_code"])
-        else:
-            html_output = self._basic_markdown_convert(md_text)
-
-        # Sanitize potentially dangerous HTML tags (defense in depth)
-        # Remove script, style, iframe, object, embed, form tags
-        dangerous_tags = ["script", "style", "iframe", "object", "embed", "form", "input", "button"]
-        for tag in dangerous_tags:
-            html_output = re.sub(rf"<{tag}[^>]*>.*?</{tag}>", "", html_output, flags=re.IGNORECASE | re.DOTALL)
-            html_output = re.sub(rf"<{tag}[^>]*/?>", "", html_output, flags=re.IGNORECASE)
-
-        # Remove on* event handlers (onclick, onerror, etc.)
-        html_output = re.sub(r'\s+on\w+\s*=\s*["\'][^"\']*["\']', "", html_output, flags=re.IGNORECASE)
-        html_output = re.sub(r"\s+on\w+\s*=\s*[^\s>]+", "", html_output, flags=re.IGNORECASE)
-
-        # Remove javascript: URLs
-        html_output = re.sub(r'href\s*=\s*["\']javascript:[^"\']*["\']', 'href="#"', html_output, flags=re.IGNORECASE)
-
-        return html_output
+        """Render Markdown while treating source HTML as report text."""
+        escaped = html.escape(md_text, quote=True)
+        try:
+            lines = escaped.splitlines()
+            _check_block_budget(lines)
+            if MARKDOWN_AVAILABLE:
+                # Bound long individual lines before block preprocessing. The
+                # treeprocessor also checks paragraphs assembled from many lines.
+                _check_inline_budget(lines)
+                return markdown.markdown(escaped, extensions=["tables", "fenced_code", _ReportMarkdownExtension()])
+            _check_inline_budget((escaped,))
+            return self._basic_markdown_convert(escaped)
+        except (_MarkdownBudgetExceeded, RecursionError):
+            return f"<p>Narrative shown as plain text because of formatting complexity.</p><pre>{escaped}</pre>"
 
     def _basic_markdown_convert(self, md_text: str) -> str:
         """Basic markdown to HTML conversion (fallback)."""
@@ -1180,6 +1564,8 @@ body {
     color: #333;
 }
 
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 h1 { font-size: 24pt; color: #1a1a2e; margin-bottom: 0.5em; }
 h2 { font-size: 16pt; color: #16213e; margin-top: 1.5em; border-bottom: 2px solid #0f3460; padding-bottom: 0.3em; }
 h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
@@ -1192,7 +1578,7 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
 .cover-page .classification {
     font-size: 14pt;
     font-weight: bold;
-    color: #e94560;
+    color: #d43f58;
     border: 2px solid #e94560;
     display: inline-block;
     padding: 0.3em 1em;
@@ -1231,14 +1617,14 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
     text-align: center;
     font-size: 12pt;
     font-weight: bold;
-    color: #e94560;
+    color: #d43f58;
 }
 
 .page-break {
     page-break-after: always;
 }
 
-/* Visual Overview section — dashboard charts embedded as images */
+/* Visual Overview section — dashboard charts embedded as SVG */
 .chart-block {
     margin: 1.2em 0;
     page-break-inside: avoid;
@@ -1251,7 +1637,7 @@ h3 { font-size: 12pt; color: #1a1a2e; margin-top: 1em; }
     padding-bottom: 0.2em;
 }
 
-.chart-block img.report-chart {
+.chart-block svg.report-chart {
     display: block;
     width: 100%;
     max-width: 17cm;
@@ -1395,6 +1781,10 @@ code {
     border-radius: 2px;
 }
 
+th code {
+    color: #707070;
+}
+
 .summary-content {
     background-color: #f9f9f9;
     padding: 1em;
@@ -1412,10 +1802,12 @@ def generate_pdf_report(
     dns_analysis: dict | None = None,
     tls_analysis: dict | None = None,
     config: ReportConfig | None = None,
-    beacon_df: "pd.DataFrame | None" = None,
+    beacon_df: pd.DataFrame | None = None,
     correlations: list | None = None,
     geoip_data: list | None = None,
     attack_timeline: list | None = None,
+    cited_report: dict | None = None,
+    findings: list | None = None,
 ) -> PDFReport | None:
     """
     Convenience function to generate a PDF report.
@@ -1430,6 +1822,7 @@ def generate_pdf_report(
         config: Optional report configuration.
         beacon_df: Optional beacon scoring DataFrame.
         correlations: Optional list of correlation results.
+        findings: Saved detector findings. ``None`` omits the section.
 
     Returns:
         PDFReport object or None.
@@ -1446,4 +1839,6 @@ def generate_pdf_report(
         correlations=correlations,
         geoip_data=geoip_data,
         attack_timeline=attack_timeline,
+        cited_report=cited_report,
+        findings=findings,
     )

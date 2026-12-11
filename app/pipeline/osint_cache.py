@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any, cast
+
+from app.contracts.blobs import decode_blob, encode_blob
+from app.database.connection import ThreadConnection, connect_sqlite
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +89,7 @@ class OSINTCache:
         self._init_db()
 
     @contextmanager
-    def _get_conn(self) -> Generator[sqlite3.Connection, None, None]:
+    def _get_conn(self) -> Generator[sqlite3.Connection]:
         """
         Get thread-safe database connection.
 
@@ -93,13 +97,8 @@ class OSINTCache:
         """
         # Get or create thread-local connection
         if not hasattr(self._local, "conn") or self._local.conn is None:
-            self._local.conn = sqlite3.connect(
-                str(self.db_path),
-                timeout=30.0,
-                check_same_thread=False,
-            )
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA busy_timeout=30000")
+            self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
+            self._local.owner = ThreadConnection(self._local.conn)
 
         try:
             yield self._local.conn
@@ -125,7 +124,7 @@ class OSINTCache:
     def __del__(self) -> None:
         self.close()
 
-    def __enter__(self) -> "OSINTCache":
+    def __enter__(self) -> OSINTCache:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -169,7 +168,7 @@ class OSINTCache:
         except Exception as e:
             logger.warning("Cache key-change check failed: %s", e)
 
-    def get(self, indicator: str, provider: str) -> dict | None:
+    def get(self, indicator: str, provider: str, *, enabled: bool | None = None) -> dict | None:
         """
         Get cached response for an indicator and provider.
 
@@ -180,7 +179,7 @@ class OSINTCache:
         Returns:
             Cached data dict or None if not found/expired/disabled
         """
-        if not self.enabled:
+        if not (self.enabled if enabled is None else enabled):
             return None
 
         cutoff = time.time() - self.ttl_seconds
@@ -197,13 +196,21 @@ class OSINTCache:
 
             if row:
                 try:
-                    return json.loads(row[0])
-                except json.JSONDecodeError:
+                    # The blob codec enforces object shape for the osint_cache kind.
+                    return cast("dict[str, Any] | None", decode_blob("osint_cache", row[0]))
+                except (TypeError, ValueError):
+                    conn.execute(
+                        "DELETE FROM osint_cache WHERE indicator=? AND provider=? AND data=?",
+                        (indicator.lower(), provider.lower(), row[0]),
+                    )
+                    conn.commit()
                     return None
 
         return None
 
-    def set(self, indicator: str, provider: str, data: dict, *, commit: bool = True) -> None:
+    def set(
+        self, indicator: str, provider: str, data: dict, *, commit: bool = True, enabled: bool | None = None
+    ) -> None:
         """
         Store response in cache.
 
@@ -215,7 +222,7 @@ class OSINTCache:
                 Set to False when batching multiple writes, then call
                 ``flush()`` or ``set_batch()`` to commit once.
         """
-        if not self.enabled:
+        if not (self.enabled if enabled is None else enabled):
             return
 
         with self._get_conn() as conn:
@@ -224,7 +231,7 @@ class OSINTCache:
                 INSERT OR REPLACE INTO osint_cache (indicator, provider, data, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (indicator.lower(), provider.lower(), json.dumps(data), time.time()),
+                (indicator.lower(), provider.lower(), encode_blob("osint_cache", data).decode("utf-8"), time.time()),
             )
             if commit:
                 conn.commit()
@@ -246,7 +253,10 @@ class OSINTCache:
                 INSERT OR REPLACE INTO osint_cache (indicator, provider, data, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                [(indicator.lower(), provider.lower(), json.dumps(data), now) for indicator, provider, data in entries],
+                [
+                    (indicator.lower(), provider.lower(), encode_blob("osint_cache", data).decode("utf-8"), now)
+                    for indicator, provider, data in entries
+                ],
             )
             conn.commit()
 
@@ -269,13 +279,13 @@ class OSINTCache:
         with self._get_conn() as conn:
             if indicator and provider:
                 cursor = conn.execute(
-                    "DELETE FROM osint_cache WHERE indicator = ? AND provider = ?",
-                    (indicator.lower(), provider.lower()),
+                    "DELETE FROM osint_cache WHERE (indicator = ? OR instr(indicator, ?) = 1) AND provider = ?",
+                    (indicator.lower(), indicator.lower() + "|", provider.lower()),
                 )
             elif indicator:
                 cursor = conn.execute(
-                    "DELETE FROM osint_cache WHERE indicator = ?",
-                    (indicator.lower(),),
+                    "DELETE FROM osint_cache WHERE indicator = ? OR instr(indicator, ?) = 1",
+                    (indicator.lower(), indicator.lower() + "|"),
                 )
             elif provider:
                 cursor = conn.execute(
@@ -343,6 +353,6 @@ def get_osint_cache(db_path: str | Path | None = None, ttl_hours: int = 24) -> O
     global _cache
     if _cache is None:
         if db_path is None:
-            db_path = Path("data") / "osint_cache.db"
+            db_path = DataPaths.resolve().osint_cache_db
         _cache = OSINTCache(db_path, ttl_hours)
     return _cache

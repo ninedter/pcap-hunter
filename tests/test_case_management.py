@@ -1,9 +1,14 @@
 """Tests for Case Management module."""
 
+import gzip
+import json
+import sqlite3
 import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from app.database.models import (
@@ -188,6 +193,39 @@ class TestAnalysis:
         assert persisted.attack_mapping["techniques"][0]["technique_id"] == "T1571"
         assert persisted.capture_metrics["visibility_gaps"] == ["zeek"]
         assert persisted.session_artifacts["carved"] == [{"sha256": "abc"}]
+
+    def test_correlation_and_timeline_round_trip_and_upgrade(self, tmp_path):
+        db = tmp_path / "cases.db"
+        repo = CaseRepository(db_path=str(db))
+        old = Analysis(id="old-analysis", pcap_path="old.pcap")
+        repo.save_analysis(old)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("ALTER TABLE analyses DROP COLUMN correlations_json")
+            conn.execute("ALTER TABLE analyses DROP COLUMN attack_timeline_json")
+
+        upgraded = CaseRepository(db_path=str(db))
+        loaded = upgraded.get_analysis("old-analysis")
+        assert loaded.correlations is None
+        assert loaded.attack_timeline is None
+
+        loaded.correlations = [{"indicator": "8.8.8.8", "signals": [{"name": "beacon_score", "score": 0.9}]}]
+        loaded.attack_timeline = [{"event_type": "c2_beacon", "timestamp": "2026-01-01T00:00:00+00:00"}]
+        assert Analysis.from_dict(loaded.to_dict()).attack_timeline == loaded.attack_timeline
+        upgraded.save_analysis(loaded)
+        persisted = upgraded.get_analysis("old-analysis")
+        assert persisted.correlations == loaded.correlations
+        assert persisted.attack_timeline == loaded.attack_timeline
+
+    def test_blob_encoder_scrubs_nonfinite_values_and_numpy_scalars(self, tmp_path):
+        repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+        payload = {"rows": [{"nan": float("nan"), "pos": np.float64(np.inf), "neg": -float("inf"), "n": np.int64(7)}]}
+        encoded = repo._compress_json(payload)
+        raw = gzip.decompress(encoded).decode("utf-8")
+        assert "NaN" not in raw and "Infinity" not in raw
+        assert json.loads(raw, parse_constant=lambda value: pytest.fail(f"nonstandard JSON: {value}")) == {
+            "rows": [{"nan": None, "pos": None, "neg": None, "n": 7}]
+        }
+        assert repo._decompress_json(encoded)["rows"][0]["nan"] is None
 
     def test_from_dict(self):
         data = {

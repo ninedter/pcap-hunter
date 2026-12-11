@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import date
 
 logger = logging.getLogger(__name__)
@@ -18,8 +19,16 @@ class UsageTracker:
     Call flush() on shutdown to avoid losing the last batch.
     """
 
-    def __init__(self) -> None:
-        self._counts: dict[str, int] = {}
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        """Create an empty tracker.
+
+        Args:
+            clock: Unix-time source. Each request is credited to the local day it arrived.
+        """
+        self._clock = clock
+        # (key id, YYYY-MM-DD) -> requests. The day is fixed when the request is
+        # recorded, so a flush retried after midnight still credits the right day.
+        self._counts: dict[tuple[str, str], int] = {}
         self._last_used: dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -29,15 +38,19 @@ class UsageTracker:
         Args:
             key_id: The API key identifier.
         """
+        now = self._clock()
+        day = date.fromtimestamp(now).isoformat()
         with self._lock:
-            self._counts[key_id] = self._counts.get(key_id, 0) + 1
-            self._last_used[key_id] = time.time()
+            self._counts[(key_id, day)] = self._counts.get((key_id, day), 0) + 1
+            self._last_used[key_id] = max(now, self._last_used.get(key_id, now))
 
     def flush(self, key_repo) -> None:
         """Flush accumulated counts to the database.
 
-        On per-key failure the entry is restored to the in-memory maps so it
-        will be retried on the next flush cycle instead of being silently lost.
+        Each key and day commits its count and ``last_used_at`` in one
+        transaction. On failure that transaction is rolled back and the entry
+        is restored under its original day, so the next flush retries the same
+        unit instead of counting it twice or on a later day.
 
         Args:
             key_repo: KeyRepository instance for DB writes.
@@ -51,27 +64,23 @@ class UsageTracker:
         if not counts:
             return
 
-        today = date.today().isoformat()
-        failed_counts: dict[str, int] = {}
+        failed_counts: dict[tuple[str, str], int] = {}
         failed_last_used: dict[str, float] = {}
 
-        for key_id, count in counts.items():
+        for (key_id, day), count in counts.items():
             try:
-                key_repo.increment_usage(key_id, today, count)
-                ts = last_used.get(key_id)
-                if ts is not None:
-                    key_repo.touch_key_last_used(key_id, ts)
+                key_repo.record_usage(key_id, day, count, last_used.get(key_id))
             except Exception:
-                logger.warning("Failed to flush usage for key %s", key_id, exc_info=True)
-                failed_counts[key_id] = count
+                logger.warning("Failed to flush usage for key %s on %s", key_id, day, exc_info=True)
+                failed_counts[(key_id, day)] = count
                 if key_id in last_used:
                     failed_last_used[key_id] = last_used[key_id]
 
         # Restore failed entries so they are retried on the next flush
         if failed_counts:
             with self._lock:
-                for key_id, count in failed_counts.items():
-                    self._counts[key_id] = self._counts.get(key_id, 0) + count
+                for entry, count in failed_counts.items():
+                    self._counts[entry] = self._counts.get(entry, 0) + count
                 for key_id, ts in failed_last_used.items():
                     existing = self._last_used.get(key_id)
                     if existing is None or existing < ts:
@@ -80,4 +89,4 @@ class UsageTracker:
     def get_pending_count(self, key_id: str) -> int:
         """Get unflushed request count for a key (for testing/debugging)."""
         with self._lock:
-            return self._counts.get(key_id, 0)
+            return sum(count for (pending_key, _day), count in self._counts.items() if pending_key == key_id)

@@ -5,17 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import pathlib
 import re
-import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -25,43 +25,38 @@ from app.agents import submission as agent_submission  # noqa: F401
 from app.agents.middleware import AgentBoundaryMiddleware
 from app.api.auth import Scope
 from app.api.deps import get_key_repo, get_settings, get_usage_tracker
-from app.api.queue import recover_stale_running_jobs
-from app.api.routers import admin, cases, health, iocs, jobs, pcaps
+from app.api.key_auth import _const_eq
+from app.api.routers import admin, cases, findings, health, iocs, jobs, lineage, pcaps
 from app.api.settings import FULL_SCOPE_RECOVERY_HINT, NoKeysConfiguredError
+from app.services.jobs import jobs_lifespan
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Startup/shutdown hook — recover stale jobs on boot, schedule GC."""
+    """Run server maintenance and attach to the configured jobs service."""
+    from app.agents.spool import broker_loop
     from app.api.deps import get_repo
 
-    n = recover_stale_running_jobs(get_repo(), stale_after_seconds=120)
-    if n:
-        logger.warning("Recovered %d stale running jobs at startup", n)
-
-    # Schedule hourly GC sweep
-    gc_task = asyncio.create_task(_gc_loop())
-
-    # Schedule usage tracker flush every 60 seconds
-    flush_task = asyncio.create_task(_usage_flush_loop())
-
-    from app.agents.spool import broker_loop
-
-    broker_task = asyncio.create_task(broker_loop(get_repo()))
-    yield
-    broker_task.cancel()
-
-    # Shutdown: final flush before stopping
-    flush_task.cancel()
-    gc_task.cancel()
-    try:
-        tracker = get_usage_tracker()
-        key_repo = get_key_repo()
-        tracker.flush(key_repo)
-    except Exception:
-        logger.exception("Final usage flush failed")
+    repo = get_repo()
+    async with jobs_lifespan(repo, get_settings().workers):
+        tasks = [
+            asyncio.create_task(_gc_loop()),
+            asyncio.create_task(_usage_flush_loop()),
+            asyncio.create_task(broker_loop(repo)),
+        ]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                get_usage_tracker().flush(get_key_repo())
+            except Exception:
+                logger.exception("Final usage flush failed")
 
 
 async def _usage_flush_loop() -> None:
@@ -82,19 +77,16 @@ async def _gc_loop() -> None:
     from app.api.gc import gc_sweep
 
     settings = get_settings()
-    uploads = pathlib.Path(os.environ.get("PCAP_HUNTER_API_UPLOADS_DIR", "data/api_uploads"))
-    artifacts = pathlib.Path(os.environ.get("PCAP_HUNTER_API_ARTIFACTS_DIR", "data/carved"))
-    reports = pathlib.Path(
-        os.environ.get("PCAP_HUNTER_API_REPORTS_DIR") or os.environ.get("PCAP_HUNTER_REPORTS_DIR", "data/reports")
-    )
+    paths = DataPaths.resolve()
 
     while True:
-        if os.getenv("PCAP_HUNTER_PRESERVE_SAVED_DATA") == "1":
-            await asyncio.sleep(3600)
-            continue
         try:
             gc_sweep(
-                repo=get_repo(), settings=settings, uploads_dir=uploads, artifacts_dir=artifacts, reports_dir=reports
+                repo=get_repo(),
+                settings=settings,
+                uploads_dir=paths.uploads,
+                artifacts_dir=paths.carved,
+                reports_dir=paths.reports,
             )
         except Exception:
             logger.exception("gc_sweep failed")
@@ -125,9 +117,9 @@ def _identify_env_key(request: Request, settings) -> str:
     if not auth.startswith("Bearer "):
         return "-"
     presented = auth.removeprefix("Bearer ").strip()
-    if settings.main_key and secrets.compare_digest(presented, settings.main_key):
+    if settings.main_key and _const_eq(presented, settings.main_key):
         return "env:main"
-    if settings.feed_key and secrets.compare_digest(presented, settings.feed_key):
+    if settings.feed_key and _const_eq(presented, settings.feed_key):
         return "env:feed"
     return "-"
 
@@ -195,6 +187,7 @@ def create_app() -> FastAPI:
         lifespan=_lifespan,
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
     app.add_middleware(AgentBoundaryMiddleware)
     app.include_router(agent_routes.router)
     app.include_router(agent_routes.admin_router)
@@ -243,7 +236,7 @@ def create_app() -> FastAPI:
             code = detail.get("code", "http_error")
             title = detail.get("title", _title_for_status(exc.status_code))
             detail_text = detail.get("detail", "")
-            extras = {k: v for k, v in detail.items() if k not in {"code", "title", "detail"}}
+            extras: dict[str, Any] = {k: v for k, v in detail.items() if k not in {"code", "title", "detail"}}
         else:
             code = (
                 re.sub(r"[^a-z0-9_.\-]+", "_", detail.lower()).strip("_") if isinstance(detail, str) else "http_error"
@@ -295,6 +288,8 @@ def create_app() -> FastAPI:
     app.include_router(pcaps.router)
     app.include_router(jobs.router)
     app.include_router(cases.router)
+    app.include_router(findings.router)
     app.include_router(iocs.router)
     app.include_router(admin.router)
+    app.include_router(lineage.router)
     return app

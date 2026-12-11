@@ -13,6 +13,9 @@ beacon pkts display) must use them instead of the capped sample lists.
 from __future__ import annotations
 
 import io
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pandas as pd
@@ -20,6 +23,7 @@ import pytest
 
 from app import config as C
 from app.analysis.flow_analysis import detect_flow_asymmetry
+from app.pipeline import pyshark_pass
 from app.pipeline.beacon import rank_beaconing
 
 # ---------------------------------------------------------------------------
@@ -56,6 +60,23 @@ class FakePopen:
     def kill(self):
         self.killed = True
         self.returncode = -9
+
+
+@contextmanager
+def _simulated_tshark(**popen) -> Iterator[None]:
+    """Feed ``parse_pcap_pyshark`` FakePopen output, whatever TShark the host has or lacks.
+
+    Patch the names the parser module itself looks up. ``pyshark_pass`` binds ``find_bin`` at import,
+    so patching ``app.utils.common.find_bin`` never reaches it once it is imported: the host's real
+    lookup then decides whether the parse runs at all. The field probe is stubbed too, so the host's
+    TShark is never asked which fields it registers.
+    """
+    with (
+        patch.object(pyshark_pass, "find_bin", return_value="/usr/bin/tshark"),
+        patch.object(pyshark_pass, "frame_fields", return_value=frozenset()),
+        patch("subprocess.Popen", **popen),
+    ):
+        yield
 
 
 def _make_tshark_line(i: int) -> str:
@@ -110,10 +131,7 @@ class TestFlowSampleCapRealParsePath:
         lines = [_make_tshark_line(i) for i in range(200)]
         fake = FakePopen(lines)
 
-        with (
-            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
-            patch("subprocess.Popen", return_value=fake),
-        ):
+        with _simulated_tshark(return_value=fake):
             from app.pipeline.pyshark_pass import parse_pcap_pyshark
 
             result = parse_pcap_pyshark(
@@ -141,10 +159,7 @@ class TestFlowSampleCapRealParsePath:
         lines = [_make_tshark_line(i) for i in range(200)]
         fake = FakePopen(lines)
 
-        with (
-            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
-            patch("subprocess.Popen", return_value=fake),
-        ):
+        with _simulated_tshark(return_value=fake):
             from app.pipeline.pyshark_pass import parse_pcap_pyshark
 
             result = parse_pcap_pyshark(
@@ -167,10 +182,7 @@ class TestFlowSampleCapRealParsePath:
         lines = [_make_tshark_line(i) for i in range(30)]
         fake = FakePopen(lines)
 
-        with (
-            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
-            patch("subprocess.Popen", return_value=fake),
-        ):
+        with _simulated_tshark(return_value=fake):
             from app.pipeline.pyshark_pass import parse_pcap_pyshark
 
             result = parse_pcap_pyshark(
@@ -201,10 +213,7 @@ class TestFlowTrueTotalsBeyondCap:
         lines = [_make_tshark_line(i) for i in range(200)]
         fake = FakePopen(lines)
 
-        with (
-            patch("app.utils.common.find_bin", return_value="/usr/bin/tshark"),
-            patch("subprocess.Popen", return_value=fake),
-        ):
+        with _simulated_tshark(return_value=fake):
             from app.pipeline.pyshark_pass import parse_pcap_pyshark
 
             result = parse_pcap_pyshark(
@@ -417,7 +426,7 @@ class TestRunnerBeaconStrip:
                 ]
             )
 
-        monkeypatch.setattr(R, "count_packets_fast", lambda p: 200)
+        monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 200)
         monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
         monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {})
         monkeypatch.setattr(R, "rank_beaconing", _fake_rank_beaconing)
@@ -442,3 +451,115 @@ class TestRunnerBeaconStrip:
         for rec in result.beacon_df_records:
             assert "pkt_times" not in rec, f"pkt_times leaked into beacon record: {list(rec.keys())}"
             assert "pkt_lens" not in rec, f"pkt_lens leaked into beacon record: {list(rec.keys())}"
+
+
+def _make_tshark_line_with_frame(i: int, frame: int) -> str:
+    """13-field line plus ``frame.number`` in the slot appended after ``frame.len``."""
+    return _make_tshark_line(i).rstrip("\n") + f"\t{frame}\n"
+
+
+class TestFlowFrameExtents:
+    """Frame numbers are true extents; the sample list keeps the same cap as pkt_times."""
+
+    def test_legacy_lines_without_frame_numbers_still_parse(self, monkeypatch):
+        monkeypatch.setattr(C, "MAX_FLOW_SAMPLES", 50)
+        lines = [_make_tshark_line(i) for i in range(3)]
+        fake = FakePopen(lines)
+        with _simulated_tshark(return_value=fake):
+            from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+            result = parse_pcap_pyshark("/dev/null", limit_packets=None, phase=None, total_packets=None)
+        flow = result["flows"][0]
+        assert flow["count"] == 3
+        assert "frame_min" not in flow
+        assert "frames" not in flow
+
+    def test_mixed_transport_legacy_group_does_not_claim_one_protocol(self):
+        from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+        tcp = _make_tshark_line_with_frame(0, frame=1).rstrip("\n").split("\t")
+        tcp[9] = "eth:ethertype:ip:tcp:dns"
+        udp = _make_tshark_line_with_frame(1, frame=2).rstrip("\n").split("\t")
+        udp[7:9], udp[5:7] = udp[5:7], ["", ""]
+        udp[9] = "eth:ethertype:ip:udp:dns"
+        fake = FakePopen(["\t".join(packet) + "\n" for packet in (tcp, udp)])
+        with _simulated_tshark(return_value=fake):
+            result = parse_pcap_pyshark("/dev/null", limit_packets=None, phase=None, total_packets=None)
+        (flow,) = result["flows"]
+        assert flow["transport"] is None
+        assert flow["proto"] == "dns"
+        assert flow["frames"] == [1, 2]
+
+    def test_frame_extents_cover_every_packet_while_the_sample_is_capped(self, monkeypatch):
+        monkeypatch.setattr(C, "MAX_FLOW_SAMPLES", 50)
+        lines = [_make_tshark_line_with_frame(i, frame=1000 + i) for i in range(200)]
+        fake = FakePopen(lines)
+        seen: dict[str, list[str]] = {}
+
+        def _popen(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return fake
+
+        with _simulated_tshark(side_effect=_popen):
+            from app.pipeline.pyshark_pass import parse_pcap_pyshark
+
+            result = parse_pcap_pyshark("/dev/null", limit_packets=None, phase=None, total_packets=None)
+
+        assert "frame.number" in seen["argv"]
+        assert seen["argv"].index("frame.number") > seen["argv"].index("frame.len")
+        flow = result["flows"][0]
+        assert flow["count"] == 200
+        assert flow["frame_min"] == 1000
+        assert flow["frame_max"] == 1199
+        assert flow["frames"] == list(range(1000, 1050))
+        assert len(flow["frames"]) == len(flow["pkt_times"]) == 50
+
+
+class TestFailedFieldProbe:
+    """A pcapng parse whose TShark cannot list its fields still runs and keeps every packet."""
+
+    @pytest.mark.parametrize(
+        "probe_error",
+        [subprocess.CalledProcessError(1, ["tshark", "-G"]), subprocess.TimeoutExpired(["tshark", "-G"], 15)],
+        ids=["fails", "times_out"],
+    )
+    def test_pcapng_packets_survive_a_failed_probe(self, tmp_path, monkeypatch, probe_error):
+        from app.pipeline import process_info
+
+        capture = tmp_path / "capture.pcapng"
+        capture.write_bytes(b"\x0a\x0d\x0d\x0a" + b"\x00" * 24)
+        tshark = tmp_path / "tshark"
+        tshark.write_bytes(b"")
+        monkeypatch.setattr(process_info, "_FOUND_FIELDS", {})
+        monkeypatch.setattr(process_info, "_FAILED_PROBES", {})
+        probes: list[list[str]] = []
+
+        def _run(argv, **kwargs):
+            probes.append(list(argv))
+            raise probe_error
+
+        # Interface 0 in the last column: the evidence of a packet when the encapsulation is unknown.
+        fake = FakePopen([_make_tshark_line_with_frame(i, frame=i + 1).rstrip("\n") + "\t0\n" for i in range(3)])
+        seen: dict[str, list[str]] = {}
+
+        def _popen(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return fake
+
+        with (
+            patch.object(pyshark_pass, "find_bin", return_value=str(tshark)),
+            patch("subprocess.run", side_effect=_run),
+            patch("subprocess.Popen", side_effect=_popen),
+        ):
+            result = pyshark_pass.parse_pcap_pyshark(str(capture), limit_packets=None, phase=None, total_packets=3)
+
+        assert probes and all("-G" in argv for argv in probes)
+        assert "frame.interface_id" in seen["argv"]
+        assert "frame.encap_type" not in seen["argv"]
+        (flow,) = result["flows"]
+        assert flow["count"] == 3
+        stats = result["parse_stats"]
+        assert stats["scan_complete"] is True
+        assert stats["error"] is None
+        assert stats["process_info"]["reader"] == "unsupported"
+        assert stats["process_info"]["examined"] == 3

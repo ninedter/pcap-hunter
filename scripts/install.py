@@ -219,7 +219,7 @@ def install_windows(dry_run: bool, assume_yes: bool) -> None:
     warn("Zeek has NO native Windows build. The zeek stage will be disabled.")
     warn("  For the full pipeline, use WSL2 or Docker instead:")
     warn("    WSL2:    wsl --install -d Ubuntu && re-run this installer inside Ubuntu")
-    warn("    Docker:  docker compose up --build")
+    warn("    Docker:  set DOCKER_GID=0 (Docker Desktop), then docker compose up --build")
 
 
 # ---------------------------------------------------------------------------
@@ -231,21 +231,6 @@ def install_python_deps(dry_run: bool) -> None:
     info("Installing Python packages from requirements.txt...")
     run([sys.executable, "-m", "pip", "install", "--upgrade", "pip"], dry_run=dry_run)
     run([sys.executable, "-m", "pip", "install", "-r", str(REQUIREMENTS)], dry_run=dry_run)
-
-    # kaleido 0.2.1 (pinned in requirements.txt) ships its own headless
-    # Chromium inside the wheel — no separate browser install or first-use
-    # download. Render a tiny PNG here to verify the static-image pipeline
-    # works end-to-end. Best-effort — if it fails, PDF charts are the only
-    # feature affected.
-    info("Verifying kaleido static-image renderer...")
-    if not dry_run:
-        try:
-            import plotly.graph_objects as _go
-
-            _go.Figure().to_image(format="png", width=10, height=10)
-            ok("kaleido renderer ready")
-        except Exception as e:
-            warn(f"kaleido render check skipped: {e}")
 
 
 # ---------------------------------------------------------------------------

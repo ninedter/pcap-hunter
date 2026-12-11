@@ -7,8 +7,11 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from app.security.egress import EgressDenied, require_intel_egress
+from app.services.settings import read_trusted_egress_policy
 from app.ui.colors import SEVERITY_COLORS, SEVERITY_ORDER, severity_color
 from app.utils.common import is_public_ipv4
+from app.utils.config_manager import get_config_manager
 from app.utils.export import (
     export_dataframe_to_csv,
     export_dataframe_to_json,
@@ -115,10 +118,7 @@ def render_export_buttons(data, prefix: str, key_suffix: str = "", is_dataframe:
     col1, col2, _ = st.columns([1, 1, 4])
 
     with col1:
-        if is_dataframe:
-            csv_data = export_dataframe_to_csv(data)
-        else:
-            csv_data = export_to_csv(data)
+        csv_data = export_dataframe_to_csv(data) if is_dataframe else export_to_csv(data)
 
         st.download_button(
             label="CSV",
@@ -129,10 +129,7 @@ def render_export_buttons(data, prefix: str, key_suffix: str = "", is_dataframe:
         )
 
     with col2:
-        if is_dataframe:
-            json_data = export_dataframe_to_json(data)
-        else:
-            json_data = export_to_json(data)
+        json_data = export_dataframe_to_json(data) if is_dataframe else export_to_json(data)
 
         st.download_button(
             label="JSON",
@@ -404,21 +401,26 @@ def render_zeek(result_col, zeek_tables):
 
 
 def render_carved(result_col, carved):
-    with result_col:
-        with st.expander("Carved HTTP payloads", expanded=bool(carved)):
-            if carved:
-                df = pd.DataFrame(carved)
-                cols = ["time", "tcp_stream", "content_type", "content_length", "sha256", "path"]
-                cols = [c for c in cols if c in df.columns]
-                render_export_buttons(df[cols], "carved_payloads", key_suffix="carved", is_dataframe=True)
-                st.dataframe(df[cols], width="stretch", hide_index=True)
-            else:
-                st.caption("No HTTP payloads carved.")
+    with result_col, st.expander("Carved HTTP payloads", expanded=bool(carved)):
+        if carved:
+            df = pd.DataFrame(carved)
+            cols = ["time", "tcp_stream", "content_type", "content_length", "sha256", "path"]
+            cols = [c for c in cols if c in df.columns]
+            render_export_buttons(df[cols], "carved_payloads", key_suffix="carved", is_dataframe=True)
+            st.dataframe(df[cols], width="stretch", hide_index=True)
+        else:
+            st.caption("No HTTP payloads carved.")
 
 
 @st.dialog("WHOIS Info")
 def show_whois_dialog(target: str):
     from app.utils.common import get_whois_info, is_public_ipv4
+
+    try:
+        require_intel_egress(read_trusted_egress_policy(get_config_manager), "WHOIS/RDAP lookups")
+    except EgressDenied as exc:
+        st.error(str(exc))
+        return
 
     with st.spinner(f"Fetching WHOIS for {target}..."):
         info = get_whois_info(target)
@@ -426,6 +428,9 @@ def show_whois_dialog(target: str):
     if not isinstance(info, dict):
         st.error(str(info))
         return
+
+    if info.get("registrar_lookup_status") == "failed":
+        st.warning("Registrar lookup failed. Showing the registry record.")
 
     # Helper to safely get string or first item of list
     def _s(val):
@@ -1041,7 +1046,7 @@ def _build_stix_bundle(iocs: list[dict]) -> dict:
     import uuid
 
     objects = []
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now = datetime.datetime.now(datetime.UTC).isoformat()
 
     for ioc in iocs:
         ioc_type = ioc.get("type", "unknown")
@@ -1357,10 +1362,10 @@ def render_osint(result_col, osint_data, *, correlations=None, features=None, be
                         import datetime
 
                         if isinstance(creation_date, (int, float)):
-                            created = datetime.datetime.fromtimestamp(creation_date, tz=datetime.timezone.utc)
+                            created = datetime.datetime.fromtimestamp(creation_date, tz=datetime.UTC)
                         else:
                             created = datetime.datetime.fromisoformat(str(creation_date))
-                        age_days = (datetime.datetime.now(datetime.timezone.utc) - created).days
+                        age_days = (datetime.datetime.now(datetime.UTC) - created).days
                         if age_days < 30:
                             age_str = f"⚠️ {age_days}d"
                         elif age_days < 365:
@@ -1452,31 +1457,31 @@ def render_osint(result_col, osint_data, *, correlations=None, features=None, be
                     vt_attr = vt.get("data", {}).get("attributes", {})
                     last_dns = vt_attr.get("last_dns_records", [])
                     if isinstance(last_dns, list):
-                        for rec in last_dns[:5]:
-                            pdns_rows.append(
-                                {
-                                    "Domain": dom,
-                                    "Type": rec.get("type", ""),
-                                    "Value": rec.get("value", ""),
-                                    "TTL": rec.get("ttl", ""),
-                                    "Source": "VirusTotal",
-                                }
-                            )
+                        pdns_rows.extend(
+                            {
+                                "Domain": dom,
+                                "Type": rec.get("type", ""),
+                                "Value": rec.get("value", ""),
+                                "TTL": rec.get("ttl", ""),
+                                "Source": "VirusTotal",
+                            }
+                            for rec in last_dns[:5]
+                        )
 
                     # OTX passive DNS
                     otx = obj.get("otx") or {}
                     pdns = otx.get("passive_dns", [])
                     if isinstance(pdns, list):
-                        for rec in pdns[:5]:
-                            pdns_rows.append(
-                                {
-                                    "Domain": dom,
-                                    "Type": "A",
-                                    "Value": rec.get("address", rec.get("hostname", "")),
-                                    "TTL": "",
-                                    "Source": "OTX",
-                                }
-                            )
+                        pdns_rows.extend(
+                            {
+                                "Domain": dom,
+                                "Type": "A",
+                                "Value": rec.get("address", rec.get("hostname", "")),
+                                "TTL": "",
+                                "Source": "OTX",
+                            }
+                            for rec in pdns[:5]
+                        )
 
                 if pdns_rows:
                     st.dataframe(pd.DataFrame(pdns_rows), width="stretch", hide_index=True)
@@ -1571,89 +1576,86 @@ def render_osint(result_col, osint_data, *, correlations=None, features=None, be
 
 def render_flows(result_col, flows: list[dict] | None):
     """Render flows table with export buttons."""
-    with result_col:
-        with st.expander("Flow Data", expanded=False):
-            if flows:
-                df = pd.DataFrame(flows)
-                # Core display columns; add timestamps/bytes when present
-                display_cols = ["src", "dst", "sport", "dport", "proto", "count", "bytes", "first_ts", "last_ts"]
-                display_cols = [c for c in display_cols if c in df.columns]
-                if not display_cols:
-                    display_cols = list(df.columns)
+    with result_col, st.expander("Flow Data", expanded=False):
+        if flows:
+            df = pd.DataFrame(flows)
+            # Core display columns; add timestamps/bytes when present
+            display_cols = ["src", "dst", "sport", "dport", "proto", "count", "bytes", "first_ts", "last_ts"]
+            display_cols = [c for c in display_cols if c in df.columns]
+            if not display_cols:
+                display_cols = list(df.columns)
 
-                display_df = df[display_cols].copy()
+            display_df = df[display_cols].copy()
 
-                # Convert epoch float timestamps to datetime for DatetimeColumn
-                for ts_col in ("first_ts", "last_ts"):
-                    if ts_col in display_df.columns:
-                        display_df[ts_col] = pd.to_datetime(display_df[ts_col], unit="s", errors="coerce")
+            # Convert epoch float timestamps to datetime for DatetimeColumn
+            for ts_col in ("first_ts", "last_ts"):
+                if ts_col in display_df.columns:
+                    display_df[ts_col] = pd.to_datetime(display_df[ts_col], unit="s", errors="coerce")
 
-                col_cfg: dict = {}
-                if "count" in display_df.columns:
-                    col_cfg["count"] = st.column_config.NumberColumn("Packets", format="%d")
-                if "bytes" in display_df.columns:
-                    col_cfg["bytes"] = st.column_config.NumberColumn("Bytes", format="%d")
-                # Epoch → naive UTC; label the columns so analysts don't read them as local time.
-                if "first_ts" in display_df.columns:
-                    col_cfg["first_ts"] = st.column_config.DatetimeColumn(
-                        "First Seen (UTC)", format="YYYY-MM-DD HH:mm:ss"
-                    )
-                if "last_ts" in display_df.columns:
-                    col_cfg["last_ts"] = st.column_config.DatetimeColumn(
-                        "Last Seen (UTC)", format="YYYY-MM-DD HH:mm:ss"
-                    )
+            col_cfg: dict = {}
+            if "count" in display_df.columns:
+                col_cfg["count"] = st.column_config.NumberColumn("Packets", format="%d")
+            if "bytes" in display_df.columns:
+                col_cfg["bytes"] = st.column_config.NumberColumn("Bytes", format="%d")
+            # Epoch → naive UTC; label the columns so analysts don't read them as local time.
+            if "first_ts" in display_df.columns:
+                col_cfg["first_ts"] = st.column_config.DatetimeColumn("First Seen (UTC)", format="YYYY-MM-DD HH:mm:ss")
+            if "last_ts" in display_df.columns:
+                col_cfg["last_ts"] = st.column_config.DatetimeColumn("Last Seen (UTC)", format="YYYY-MM-DD HH:mm:ss")
 
-                # Export uses the raw numeric df (no datetime conversion needed for CSV/JSON)
-                render_export_buttons(df[display_cols], "flows", key_suffix="flows", is_dataframe=True)
-                st.dataframe(display_df, width="stretch", hide_index=True, column_config=col_cfg or None)
-            else:
-                st.caption("No flow data available.")
+            # Export uses the raw numeric df (no datetime conversion needed for CSV/JSON)
+            render_export_buttons(df[display_cols], "flows", key_suffix="flows", is_dataframe=True)
+            st.dataframe(display_df, width="stretch", hide_index=True, column_config=col_cfg or None)
+        else:
+            st.caption("No flow data available.")
 
 
 def render_ja3(result_col, ja3_df, ja3_analysis: dict | None):
     """Render JA3 fingerprint analysis results."""
-    with result_col:
-        with st.expander("JA3 TLS Fingerprints", expanded=bool(ja3_analysis and ja3_analysis.get("malware_detected"))):
-            if ja3_analysis and ja3_analysis.get("total_tls_sessions", 0) > 0:
-                # Summary metrics
-                col1, col2, col3, col4 = st.columns(4)
-                with col1:
-                    st.metric("TLS Sessions", ja3_analysis.get("total_tls_sessions", 0))
-                with col2:
-                    st.metric("Unique JA3", ja3_analysis.get("unique_ja3", 0))
-                with col3:
-                    unknown = ja3_analysis.get("unknown_ja3", 0)
-                    st.metric("Unknown", unknown)
-                with col4:
-                    if ja3_analysis.get("malware_detected"):
-                        st.metric("Malware Detected", "YES", delta="Alert", delta_color="inverse")
-                    else:
-                        st.metric("Malware Detected", "No")
-
-                # Malware warning
+    with (
+        result_col,
+        st.expander("JA3 TLS Fingerprints", expanded=bool(ja3_analysis and ja3_analysis.get("malware_detected"))),
+    ):
+        if ja3_analysis and ja3_analysis.get("total_tls_sessions", 0) > 0:
+            # Summary metrics
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                st.metric("TLS Sessions", ja3_analysis.get("total_tls_sessions", 0))
+            with col2:
+                st.metric("Unique JA3", ja3_analysis.get("unique_ja3", 0))
+            with col3:
+                unknown = ja3_analysis.get("unknown_ja3", 0)
+                st.metric("Unknown", unknown)
+            with col4:
                 if ja3_analysis.get("malware_detected"):
-                    st.error("Malware JA3 fingerprints detected!")
-                    malware_list = ja3_analysis.get("malware_ja3", [])
-                    for m in malware_list:
-                        st.warning(f"**{m.get('ja3_client')}** detected: {m.get('src')} -> {m.get('dst')}")
+                    st.metric("Malware Detected", "YES", delta="Alert", delta_color="inverse")
+                else:
+                    st.metric("Malware Detected", "No")
 
-                # Top clients
-                top_clients = ja3_analysis.get("top_clients", {})
-                if top_clients:
-                    st.markdown("**Top TLS Clients:**")
-                    for client, count in list(top_clients.items())[:5]:
-                        st.text(f"  {client}: {count}")
+            # Malware warning
+            if ja3_analysis.get("malware_detected"):
+                st.error("Malware JA3 fingerprints detected!")
+                malware_list = ja3_analysis.get("malware_ja3", [])
+                for m in malware_list:
+                    st.warning(f"**{m.get('ja3_client')}** detected: {m.get('src')} -> {m.get('dst')}")
 
-                # Full table
-                if ja3_df is not None and not ja3_df.empty:
-                    st.markdown("---")
-                    display_cols = ["src", "dst", "server_name", "ja3", "ja3_client", "ja3_malware"]
-                    display_cols = [c for c in display_cols if c in ja3_df.columns]
-                    if display_cols:
-                        render_export_buttons(ja3_df[display_cols], "ja3", key_suffix="ja3", is_dataframe=True)
-                        st.dataframe(ja3_df[display_cols], width="stretch", hide_index=True)
-            else:
-                st.caption("No TLS/JA3 data available. Run analysis with PCAP containing TLS traffic.")
+            # Top clients
+            top_clients = ja3_analysis.get("top_clients", {})
+            if top_clients:
+                st.markdown("**Top TLS Clients:**")
+                for client, count in list(top_clients.items())[:5]:
+                    st.text(f"  {client}: {count}")
+
+            # Full table
+            if ja3_df is not None and not ja3_df.empty:
+                st.markdown("---")
+                display_cols = ["src", "dst", "server_name", "ja3", "ja3_client", "ja3_malware"]
+                display_cols = [c for c in display_cols if c in ja3_df.columns]
+                if display_cols:
+                    render_export_buttons(ja3_df[display_cols], "ja3", key_suffix="ja3", is_dataframe=True)
+                    st.dataframe(ja3_df[display_cols], width="stretch", hide_index=True)
+        else:
+            st.caption("No TLS/JA3 data available. Run analysis with PCAP containing TLS traffic.")
 
 
 def render_report(result_col, report_md, *, status: str | None = None):
@@ -1700,7 +1702,7 @@ def render_analysis_snapshot(result_col, state: dict) -> None:
             ("Correlations", len(correlations)),
         ]
         cols = st.columns(len(metric_values))
-        for col, (label, value) in zip(cols, metric_values):
+        for col, (label, value) in zip(cols, metric_values, strict=False):
             with col:
                 st.metric(label, value)
 
@@ -1712,35 +1714,33 @@ def render_analysis_snapshot(result_col, state: dict) -> None:
             st.caption("Completed stages: " + ", ".join(str(stage) for stage in stages))
 
         detail_cols = st.columns(2)
-        with detail_cols[0]:
-            with st.expander(f"Artifacts ({artifact_total})", expanded=True):
-                shown = False
-                for kind, values in artifacts.items():
-                    if isinstance(values, list) and values:
-                        shown = True
-                        st.markdown(f"**{kind.title()}** ({len(values)})")
-                        st.code("\n".join(str(value) for value in values[:50]))
-                if not shown:
-                    st.caption("No extracted artifacts were reported.")
-        with detail_cols[1]:
-            with st.expander(f"Correlations ({len(correlations)})", expanded=True):
-                rows = []
-                for item in correlations[:50]:
-                    if hasattr(item, "to_dict"):
-                        item = item.to_dict()
-                    if isinstance(item, dict):
-                        rows.append(
-                            {
-                                "Indicator": item.get("indicator", ""),
-                                "Type": item.get("indicator_type", item.get("type", "")),
-                                "Verdict": item.get("verdict", ""),
-                                "Score": item.get("composite_score", ""),
-                            }
-                        )
-                if rows:
-                    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-                else:
-                    st.caption("No cross-indicator correlations were reported.")
+        with detail_cols[0], st.expander(f"Artifacts ({artifact_total})", expanded=True):
+            shown = False
+            for kind, values in artifacts.items():
+                if isinstance(values, list) and values:
+                    shown = True
+                    st.markdown(f"**{kind.title()}** ({len(values)})")
+                    st.code("\n".join(str(value) for value in values[:50]))
+            if not shown:
+                st.caption("No extracted artifacts were reported.")
+        with detail_cols[1], st.expander(f"Correlations ({len(correlations)})", expanded=True):
+            rows = []
+            for item in correlations[:50]:
+                if hasattr(item, "to_dict"):
+                    item = item.to_dict()
+                if isinstance(item, dict):
+                    rows.append(
+                        {
+                            "Indicator": item.get("indicator", ""),
+                            "Type": item.get("indicator_type", item.get("type", "")),
+                            "Verdict": item.get("verdict", ""),
+                            "Score": item.get("composite_score", ""),
+                        }
+                    )
+            if rows:
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            else:
+                st.caption("No cross-indicator correlations were reported.")
 
         with st.expander(f"Parsed flows ({len(flows)})", expanded=False):
             if flows:
@@ -2055,15 +2055,15 @@ def render_cross_file_correlation(result_col, correlation):
         st.caption("Indicators observed in two or more PCAP files")
 
         rows = []
-        for ind in common:
-            rows.append(
-                {
-                    "Type": ind.get("type", "").upper(),
-                    "Value": ind.get("value", ""),
-                    "Files": ind.get("file_count", 0),
-                    "Seen In": ", ".join(ind.get("files", [])),
-                }
-            )
+        rows.extend(
+            {
+                "Type": ind.get("type", "").upper(),
+                "Value": ind.get("value", ""),
+                "Files": ind.get("file_count", 0),
+                "Seen In": ", ".join(ind.get("files", [])),
+            }
+            for ind in common
+        )
         if rows:
             df = pd.DataFrame(rows)
             st.dataframe(df, hide_index=True, width="stretch")
@@ -2170,16 +2170,16 @@ def render_yara_results(result_col, yara_results: dict | None):
                     st.markdown("**Files with Matches:**")
                     rows = []
                     for r in matches_only:
-                        for m in r.get("matches", []):
-                            rows.append(
-                                {
-                                    "File": r.get("file_path", "").split("/")[-1],
-                                    "Rule": m.get("rule_name", ""),
-                                    "Tags": ", ".join(m.get("rule_tags", [])),
-                                    "Severity": r.get("severity", "unknown"),
-                                    "SHA256": r.get("file_hash", "")[:16] + "...",
-                                }
-                            )
+                        rows.extend(
+                            {
+                                "File": r.get("file_path", "").split("/")[-1],
+                                "Rule": m.get("rule_name", ""),
+                                "Tags": ", ".join(m.get("rule_tags", [])),
+                                "Severity": r.get("severity", "unknown"),
+                                "SHA256": r.get("file_hash", "")[:16] + "...",
+                            }
+                            for m in r.get("matches", [])
+                        )
 
                     if rows:
                         df_matches = pd.DataFrame(rows)
@@ -2198,17 +2198,17 @@ def render_yara_results(result_col, yara_results: dict | None):
                 # All results in expandable section
                 with st.expander("All Scan Results", expanded=False):
                     all_rows = []
-                    for r in results:
-                        all_rows.append(
-                            {
-                                "File": r.get("file_path", "").split("/")[-1],
-                                "Size": r.get("file_size", 0),
-                                "Severity": r.get("severity", "clean"),
-                                "Matches": len(r.get("matches", [])),
-                                "Scan Time": f"{r.get('scan_time', 0):.3f}s",
-                                "Error": r.get("error") or "",
-                            }
-                        )
+                    all_rows.extend(
+                        {
+                            "File": r.get("file_path", "").split("/")[-1],
+                            "Size": r.get("file_size", 0),
+                            "Severity": r.get("severity", "clean"),
+                            "Matches": len(r.get("matches", [])),
+                            "Scan Time": f"{r.get('scan_time', 0):.3f}s",
+                            "Error": r.get("error") or "",
+                        }
+                        for r in results
+                    )
                     df_all = pd.DataFrame(all_rows)
                     st.dataframe(df_all, width="stretch", hide_index=True)
             else:
@@ -2258,16 +2258,16 @@ def render_attack_mapping(result_col, attack_mapping):
             st.markdown("**Detected Techniques:**")
 
             rows = []
-            for tech in attack_mapping.techniques:
-                rows.append(
-                    {
-                        "ID": tech.technique_id,
-                        "Name": tech.technique_name,
-                        "Tactic": tech.tactic,
-                        "Confidence": f"{tech.confidence:.0%}",
-                        "Evidence": "; ".join(tech.evidence[:2]),
-                    }
-                )
+            rows.extend(
+                {
+                    "ID": tech.technique_id,
+                    "Name": tech.technique_name,
+                    "Tactic": tech.tactic,
+                    "Confidence": f"{tech.confidence:.0%}",
+                    "Evidence": "; ".join(tech.evidence[:2]),
+                }
+                for tech in attack_mapping.techniques
+            )
 
             if rows:
                 df = pd.DataFrame(rows)
@@ -2411,16 +2411,17 @@ def render_ioc_scores(result_col, scored_iocs: list | None):
             st.markdown("**Top Priority IOCs:**")
 
             rows = []
-            for ioc in scored_iocs[:20]:  # Show top 20
-                rows.append(
-                    {
-                        "Type": ioc.ioc_type,
-                        "Value": ioc.value[:50] + "..." if len(ioc.value) > 50 else ioc.value,
-                        "Priority": ioc.priority_label.upper(),
-                        "Score": f"{ioc.priority_score:.1%}",
-                        "Recommendation": ioc.recommendation,
-                    }
-                )
+            # Show top 20
+            rows.extend(
+                {
+                    "Type": ioc.ioc_type,
+                    "Value": ioc.value[:50] + "..." if len(ioc.value) > 50 else ioc.value,
+                    "Priority": ioc.priority_label.upper(),
+                    "Score": f"{ioc.priority_score:.1%}",
+                    "Recommendation": ioc.recommendation,
+                }
+                for ioc in scored_iocs[:20]
+            )
 
             if rows:
                 df = pd.DataFrame(rows)
@@ -2460,13 +2461,12 @@ def render_qa_interface(result_col, qa_session):
                 placeholder="e.g., What are the most critical findings?",
             )
 
-            if st.button("Ask", key="qa_ask"):
-                if question:
-                    with st.spinner("Analyzing..."):
-                        answer = qa_session.ask(question)
-                    st.markdown("**Answer:**")
-                    st.markdown(answer)
-                    st.session_state["qa_question"] = ""
+            if st.button("Ask", key="qa_ask") and question:
+                with st.spinner("Analyzing..."):
+                    answer = qa_session.ask(question)
+                st.markdown("**Answer:**")
+                st.markdown(answer)
+                st.session_state["qa_question"] = ""
 
             # Conversation history
             history = qa_session.get_conversation_history()
@@ -2477,10 +2477,9 @@ def render_qa_interface(result_col, qa_session):
                         st.markdown(f"{role} **{msg['role'].title()}:** {msg['content']}")
 
             # Clear history button
-            if history:
-                if st.button("Clear History", key="qa_clear"):
-                    qa_session.clear_history()
-                    st.rerun()
+            if history and st.button("Clear History", key="qa_clear"):
+                qa_session.clear_history()
+                st.rerun()
 
 
 # -------------- New UI Components ------------------
@@ -2702,7 +2701,7 @@ def render_hunting_checklist(
         # OSINT high-risk
         if osint:
             malicious_ips = 0
-            for ip, data in osint.get("ips", {}).items():
+            for _ip, data in osint.get("ips", {}).items():
                 gn = data.get("greynoise", {}).get("classification", "")
                 if gn == "malicious":
                     malicious_ips += 1
@@ -2718,7 +2717,7 @@ def render_hunting_checklist(
             return
 
         with st.expander("Threat Hunting Checklist", expanded=True):
-            for i, (text, category) in enumerate(items):
+            for i, (text, _category) in enumerate(items):
                 key = f"hunt_check_{i}"
                 st.checkbox(
                     text,
@@ -2744,10 +2743,7 @@ def render_correlation_results(result_col, correlations: list | None):
 
             rows = []
             for c in correlations[:20]:
-                if hasattr(c, "to_dict"):
-                    d = c.to_dict()
-                else:
-                    d = c
+                d = c.to_dict() if hasattr(c, "to_dict") else c
                 rows.append(
                     {
                         "Indicator": d.get("indicator", ""),

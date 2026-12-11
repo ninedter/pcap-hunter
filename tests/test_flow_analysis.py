@@ -102,3 +102,17 @@ def test_port_anomaly_result_to_dict():
     d = r.to_dict()
     assert d["port"] == 4444
     assert d["anomaly_type"] == "c2_port"
+
+
+def test_review_transport_and_order():
+    base = {"src": "10.0.0.1", "dst": "10.0.0.2", "sport": "50000", "dport": "53", "proto": "dns", "transport": "tcp"}
+    short = dict(base, count=1)
+    long = dict(base, sport="50001", count=21)
+    for flows in ([short, long], [long, short]):
+        assert [r.anomaly_type for r in detect_port_anomalies(flows)] == ["non_standard"]
+    assert detect_port_anomalies([dict(long, proto="tcp", transport=None)]) == []
+
+
+def test_review_short_flow_does_not_hide_sustained_high_ports():
+    base = {"src": "10.0.0.1", "dst": "10.0.0.2", "sport": 20001, "dport": 30001, "proto": "data", "transport": "udp"}
+    assert len(detect_port_anomalies([dict(base, count=1), dict(base, sport=20002, count=20)])) == 1

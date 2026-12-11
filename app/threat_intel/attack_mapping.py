@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
+from pathlib import PurePath
 
 from app import config as C
+from app.analysis.flow_analysis import DIRECTION_OUTBOUND, classify_direction
+from app.contracts.ja3 import ja3_artifact_servers
+from app.contracts.tls import certificate_alerts_from_analysis
+from app.pipeline.ja3 import corroborated_ja3_family, lookup_ja3
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +31,16 @@ VALID_DISPOSITIONS = {"unreviewed", "confirmed", "dismissed"}
 
 # Average packet size estimate (bytes) when only packet count is available
 AVG_PACKET_SIZE_ESTIMATE = 800
+
+# A C2-suspect port needs sustained use before it supports a technique
+# hypothesis: a single SYN (scan, mistyped service, backscatter) does not.
+SUSPECT_PORT_MIN_PACKETS = 10
+SUSPECT_PORT_MIN_FLOWS = 3
+WELL_KNOWN_PORT_MAX = 1023
+# Confidence for a suspect port, by how much else points the same way
+SUSPECT_PORT_CONFIDENCE_ALONE = 0.4  # the port number is the only signal in the capture
+SUSPECT_PORT_CONFIDENCE_CORROBORATED = 0.55  # other techniques were mapped from other evidence
+SUSPECT_PORT_CONFIDENCE_BEACONING = 0.7  # the same destination also beacons
 
 
 @dataclass
@@ -83,7 +99,7 @@ class AttackMapping:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "AttackMapping":
+    def from_dict(cls, data: dict) -> AttackMapping:
         """Restore a mapping from a session or persisted JSON payload."""
         techniques = [
             TechniqueMatch(
@@ -112,6 +128,18 @@ class AttackMapping:
             attack_version=str(data.get("attack_version", ATTACK_VERSION)),
             mapping_schema_version=int(data.get("mapping_schema_version", MAPPING_SCHEMA_VERSION)),
         )
+
+
+def _yara_file_name(result: dict) -> str:
+    """Display name of a scanned file (results carry ``file_path``, older callers ``file_name``)."""
+    return str(result.get("file_name") or PurePath(str(result.get("file_path") or "")).name or "unknown")
+
+
+def _describe_cert_alert(alert: dict) -> str:
+    """Certificate label for evidence text, with the server endpoint when known."""
+    cert = str(alert.get("cert") or "unknown")
+    dst_ip = alert.get("dst_ip")
+    return f"{cert} (server {dst_ip})" if dst_ip else cert
 
 
 # Kill chain phases in order of advancement
@@ -419,7 +447,15 @@ class ATTACKMapper:
         # Check for large data transfers
         if features:
             techniques.extend(self._check_data_transfer(features))
-            techniques.extend(self._check_suspicious_ports(features))
+            # Evaluated last: its confidence depends on what else was found.
+            beacon_dsts = {
+                str(b.get("dst"))
+                for b in (beacon_results or [])
+                if isinstance(b, dict) and b.get("dst") and (b.get("score") or 0) >= 0.5
+            }
+            techniques.extend(
+                self._check_suspicious_ports(features, corroborated=bool(techniques), beacon_dsts=beacon_dsts)
+            )
 
         # Deduplicate techniques
         techniques = self._deduplicate_techniques(techniques)
@@ -478,58 +514,57 @@ class ATTACKMapper:
             rule = self.detection_rules["dga_detected"]
             dga_detections = dns_analysis.get("dga_detections", [])
             domains = [d.get("domain", "") for d in dga_detections[:5]]
-            for tech in rule["techniques"]:
-                techniques.append(
-                    TechniqueMatch(
-                        technique_id=tech["id"],
-                        technique_name=tech["name"],
-                        tactic=tech["tactic"],
-                        confidence=min(0.5 + (dga_count * 0.1), 1.0),
-                        evidence=[f"DGA domains detected: {', '.join(domains)}"],
-                    )
+            techniques.extend(
+                TechniqueMatch(
+                    technique_id=tech["id"],
+                    technique_name=tech["name"],
+                    tactic=tech["tactic"],
+                    confidence=min(0.5 + (dga_count * 0.1), 1.0),
+                    evidence=[f"DGA domains detected: {', '.join(domains)}"],
                 )
+                for tech in rule["techniques"]
+            )
 
         # DNS tunneling
         tunneling_count = alerts.get("tunneling_count", 0)
         if tunneling_count > 0:
             rule = self.detection_rules["dns_tunneling"]
-            for tech in rule["techniques"]:
-                techniques.append(
-                    TechniqueMatch(
-                        technique_id=tech["id"],
-                        technique_name=tech["name"],
-                        tactic=tech["tactic"],
-                        confidence=min(0.6 + (tunneling_count * 0.1), 1.0),
-                        evidence=[f"DNS tunneling indicators: {tunneling_count} suspicious queries"],
-                    )
+            techniques.extend(
+                TechniqueMatch(
+                    technique_id=tech["id"],
+                    technique_name=tech["name"],
+                    tactic=tech["tactic"],
+                    confidence=min(0.6 + (tunneling_count * 0.1), 1.0),
+                    evidence=[f"DNS tunneling indicators: {tunneling_count} suspicious queries"],
                 )
+                for tech in rule["techniques"]
+            )
 
         # Fast flux
         fast_flux_count = alerts.get("fast_flux_count", 0)
         if fast_flux_count > 0:
             rule = self.detection_rules["dns_fast_flux"]
-            for tech in rule["techniques"]:
-                techniques.append(
-                    TechniqueMatch(
-                        technique_id=tech["id"],
-                        technique_name=tech["name"],
-                        tactic=tech["tactic"],
-                        confidence=min(0.5 + (fast_flux_count * 0.15), 1.0),
-                        evidence=[f"Fast flux DNS detected for {fast_flux_count} domains"],
-                    )
+            techniques.extend(
+                TechniqueMatch(
+                    technique_id=tech["id"],
+                    technique_name=tech["name"],
+                    tactic=tech["tactic"],
+                    confidence=min(0.5 + (fast_flux_count * 0.15), 1.0),
+                    evidence=[f"Fast flux DNS detected for {fast_flux_count} domains"],
                 )
+                for tech in rule["techniques"]
+            )
 
         return techniques
 
     def _check_tls(self, tls_analysis: dict) -> list[TechniqueMatch]:
         """Check TLS certificate analysis for anomalies."""
         techniques = []
-        alerts = tls_analysis.get("alerts", [])
-        # The TLS stage uses ``alerts`` for aggregate counters while older
-        # callers may provide a list of detailed alert objects.  Only the
-        # latter can support a certificate-level ATT&CK hypothesis.
-        if isinstance(alerts, dict):
-            alerts = tls_analysis.get("certificate_alerts", [])
+        # The TLS stage uses ``alerts`` for aggregate counters and publishes the
+        # per-certificate list under ``certificate_alerts``; the helper resolves
+        # every saved shape. Only certificate-level alerts can support a
+        # certificate-level ATT&CK hypothesis.
+        alerts = certificate_alerts_from_analysis(tls_analysis)[:MAX_TLS_ALERTS]
 
         for alert in alerts:
             if not isinstance(alert, dict):
@@ -538,31 +573,31 @@ class ATTACKMapper:
 
             if alert_type == "self_signed":
                 rule = self.detection_rules["self_signed_cert"]
-                cert = alert.get("cert", "unknown")
-                for tech in rule["techniques"]:
-                    techniques.append(
-                        TechniqueMatch(
-                            technique_id=tech["id"],
-                            technique_name=tech["name"],
-                            tactic=tech["tactic"],
-                            confidence=0.7,
-                            evidence=[f"Self-signed certificate: {cert}"],
-                        )
+                cert = _describe_cert_alert(alert)
+                techniques.extend(
+                    TechniqueMatch(
+                        technique_id=tech["id"],
+                        technique_name=tech["name"],
+                        tactic=tech["tactic"],
+                        confidence=0.7,
+                        evidence=[f"Self-signed certificate: {cert}"],
                     )
+                    for tech in rule["techniques"]
+                )
 
             elif alert_type == "expired":
                 rule = self.detection_rules["expired_cert"]
-                cert = alert.get("cert", "unknown")
-                for tech in rule["techniques"]:
-                    techniques.append(
-                        TechniqueMatch(
-                            technique_id=tech["id"],
-                            technique_name=tech["name"],
-                            tactic=tech["tactic"],
-                            confidence=0.5,
-                            evidence=[f"Expired certificate: {cert}"],
-                        )
+                cert = _describe_cert_alert(alert)
+                techniques.extend(
+                    TechniqueMatch(
+                        technique_id=tech["id"],
+                        technique_name=tech["name"],
+                        tactic=tech["tactic"],
+                        confidence=0.5,
+                        evidence=[f"Expired certificate: {cert}"],
                     )
+                    for tech in rule["techniques"]
+                )
 
         return techniques
 
@@ -575,33 +610,33 @@ class ATTACKMapper:
         if by_severity.get("critical", 0) > 0:
             rule = self.detection_rules["yara_critical"]
             results = yara_results.get("results", [])
-            critical_files = [r.get("file_name", "") for r in results if r.get("severity") == "critical"]
-            for tech in rule["techniques"]:
-                techniques.append(
-                    TechniqueMatch(
-                        technique_id=tech["id"],
-                        technique_name=tech["name"],
-                        tactic=tech["tactic"],
-                        confidence=0.9,
-                        evidence=[f"Critical YARA matches in: {', '.join(critical_files[:3])}"],
-                    )
+            critical_files = [_yara_file_name(r) for r in results if r.get("severity") == "critical"]
+            techniques.extend(
+                TechniqueMatch(
+                    technique_id=tech["id"],
+                    technique_name=tech["name"],
+                    tactic=tech["tactic"],
+                    confidence=0.9,
+                    evidence=[f"Critical YARA matches in: {', '.join(critical_files[:3])}"],
                 )
+                for tech in rule["techniques"]
+            )
 
         # High matches
         if by_severity.get("high", 0) > 0:
             rule = self.detection_rules["yara_high"]
             results = yara_results.get("results", [])
-            high_files = [r.get("file_name", "") for r in results if r.get("severity") == "high"]
-            for tech in rule["techniques"]:
-                techniques.append(
-                    TechniqueMatch(
-                        technique_id=tech["id"],
-                        technique_name=tech["name"],
-                        tactic=tech["tactic"],
-                        confidence=0.75,
-                        evidence=[f"High-severity YARA matches in: {', '.join(high_files[:3])}"],
-                    )
+            high_files = [_yara_file_name(r) for r in results if r.get("severity") == "high"]
+            techniques.extend(
+                TechniqueMatch(
+                    technique_id=tech["id"],
+                    technique_name=tech["name"],
+                    tactic=tech["tactic"],
+                    confidence=0.75,
+                    evidence=[f"High-severity YARA matches in: {', '.join(high_files[:3])}"],
                 )
+                for tech in rule["techniques"]
+            )
 
         return techniques
 
@@ -613,16 +648,16 @@ class ATTACKMapper:
         for ja3_hash, info in ja3_data.items():
             if isinstance(info, dict) and info.get("malware"):
                 client = info.get("client", "Unknown")
-                for tech in rule["techniques"]:
-                    techniques.append(
-                        TechniqueMatch(
-                            technique_id=tech["id"],
-                            technique_name=tech["name"],
-                            tactic=tech["tactic"],
-                            confidence=0.85,
-                            evidence=[f"Malicious JA3 fingerprint: {client} ({ja3_hash[:16]}...)"],
-                        )
+                techniques.extend(
+                    TechniqueMatch(
+                        technique_id=tech["id"],
+                        technique_name=tech["name"],
+                        tactic=tech["tactic"],
+                        confidence=0.85,
+                        evidence=[f"Malicious JA3 fingerprint: {client} ({ja3_hash[:16]}...)"],
                     )
+                    for tech in rule["techniques"]
+                )
 
         return techniques
 
@@ -630,22 +665,16 @@ class ATTACKMapper:
         """Check JA3 fingerprints from features artifacts for known malware signatures."""
         techniques = []
         artifacts = features.get("artifacts", {})
-        ja3_list = artifacts.get("ja3", [])[:MAX_JA3_FINGERPRINTS]
+        fingerprints = ja3_artifact_servers(artifacts)
 
-        if not ja3_list:
-            return techniques
-
-        # Known malicious JA3 patterns (subset for demonstration)
-        # In production, this would query a threat intel database
-        known_malware_ja3 = {
-            "72a589da586844d7f0818ce684948eea": "Emotet",
-            "a0e9f5d64349fb13191bc781f81f42e1": "TrickBot",
-        }
-
-        for ja3 in ja3_list:
-            ja3_hash = ja3 if isinstance(ja3, str) else ja3.get("hash", "")
-            if ja3_hash in known_malware_ja3:
-                malware_name = known_malware_ja3[ja3_hash]
+        # An ambiguous client is shared with legitimate software. Its server
+        # fingerprint must corroborate a family before it supports a technique.
+        for ja3_hash, servers in list(fingerprints.items())[:MAX_JA3_FINGERPRINTS]:
+            info = lookup_ja3(ja3_hash)
+            if not info:
+                continue
+            if info.get("malware"):
+                malware_name = str(info.get("client") or "unknown malware")
                 techniques.append(
                     TechniqueMatch(
                         technique_id="T1071.001",
@@ -655,64 +684,139 @@ class ATTACKMapper:
                         evidence=[f"Known malware JA3 fingerprint detected: {malware_name}"],
                     )
                 )
+                continue
+            if not info.get("ambiguous"):
+                continue
+            family = next(
+                (match for server in sorted(servers) if (match := corroborated_ja3_family(ja3_hash, server))),
+                None,
+            )
+            if not family:
+                # Low-confidence overlap with legitimate Windows clients. No technique.
+                continue
+            techniques.append(
+                TechniqueMatch(
+                    technique_id="T1071.001",
+                    technique_name="Web Protocols",
+                    tactic="command-and-control",
+                    confidence=0.7,
+                    evidence=[f"Ambiguous Windows socket JA3 corroborated by JA3S as {family}"],
+                )
+            )
 
         return techniques
 
     def _check_data_transfer(self, features: dict) -> list[TechniqueMatch]:
-        """Check for large data transfers indicating exfiltration."""
+        """Check for large outbound data transfers indicating exfiltration.
+
+        Flows are directional (``bytes`` counts what ``src`` sent to ``dst``), so
+        only flows from an internal source to a public destination are summed.
+        An internal client *downloading* 10 MB is a public->internal flow and is
+        not exfiltration.
+        """
         techniques = []
         flows = features.get("flows", [])
         rule = self.detection_rules["large_outbound"]
         threshold = rule["threshold"]
 
-        # Calculate total outbound bytes per destination
+        # Total bytes sent out per public destination, and by which internal hosts
         outbound_by_dst: dict[str, int] = {}
+        sources_by_dst: dict[str, set[str]] = {}
         for flow in flows:
-            dst = flow.get("dst", "")
-            bytes_count = flow.get("bytes", 0) or flow.get("count", 0) * AVG_PACKET_SIZE_ESTIMATE
-            if dst:
-                outbound_by_dst[dst] = outbound_by_dst.get(dst, 0) + bytes_count
+            src = str(flow.get("src") or "")
+            dst = str(flow.get("dst") or "")
+            if not src or not dst or classify_direction(src, dst) != DIRECTION_OUTBOUND:
+                continue
+            bytes_count = flow.get("bytes", 0) or (flow.get("count", 0) or 0) * AVG_PACKET_SIZE_ESTIMATE
+            outbound_by_dst[dst] = outbound_by_dst.get(dst, 0) + bytes_count
+            sources_by_dst.setdefault(dst, set()).add(src)
 
         for dst, total_bytes in outbound_by_dst.items():
             if total_bytes >= threshold:
-                for tech in rule["techniques"]:
-                    techniques.append(
-                        TechniqueMatch(
-                            technique_id=tech["id"],
-                            technique_name=tech["name"],
-                            tactic=tech["tactic"],
-                            confidence=min(0.5 + (total_bytes / threshold) * 0.1, 0.9),
-                            evidence=[f"Large data transfer to {dst}: {total_bytes / 1_000_000:.1f} MB"],
-                        )
-                    )
-
-        return techniques
-
-    def _check_suspicious_ports(self, features: dict) -> list[TechniqueMatch]:
-        """Map configured C2-suspect ports without treating every high port as C2."""
-        matches: list[TechniqueMatch] = []
-        seen: set[tuple[str, int]] = set()
-        rule = self.detection_rules["non_standard_port"]
-        for flow in (features.get("flows") or [])[:MAX_FLOWS]:
-            try:
-                port = int(flow.get("dport"))
-            except (TypeError, ValueError):
-                continue
-            dst = str(flow.get("dst") or "unknown")
-            key = (dst, port)
-            if port not in C.C2_SUSPECT_PORTS or key in seen:
-                continue
-            seen.add(key)
-            for tech in rule["techniques"]:
-                matches.append(
+                sources = sorted(sources_by_dst[dst])
+                origin = sources[0] if len(sources) == 1 else f"{len(sources)} internal hosts"
+                techniques.extend(
                     TechniqueMatch(
                         technique_id=tech["id"],
                         technique_name=tech["name"],
                         tactic=tech["tactic"],
-                        confidence=0.7,
-                        evidence=[f"C2-suspect destination port {port} observed to {dst}"],
+                        confidence=min(0.5 + (total_bytes / threshold) * 0.1, 0.9),
+                        evidence=[
+                            f"Large outbound data transfer to {dst} from {origin}: {total_bytes / 1_000_000:.1f} MB"
+                        ],
                     )
+                    for tech in rule["techniques"]
                 )
+
+        return techniques
+
+    def _check_suspicious_ports(
+        self,
+        features: dict,
+        corroborated: bool = False,
+        beacon_dsts: set[str] | None = None,
+    ) -> list[TechniqueMatch]:
+        """Map configured C2-suspect ports without treating every high port as C2.
+
+        A port number alone is weak evidence, so the destination must see
+        sustained traffic (``SUSPECT_PORT_MIN_PACKETS`` packets or
+        ``SUSPECT_PORT_MIN_FLOWS`` separate flows) and the confidence reflects
+        whether anything else in the capture points the same way.
+
+        Args:
+            features: Flow and artifact features.
+            corroborated: True when other techniques were mapped from other evidence.
+            beacon_dsts: Destinations that also show beaconing.
+
+        Returns:
+            Technique matches, at most one set per (destination, port).
+        """
+        beacon_dsts = beacon_dsts or set()
+        rule = self.detection_rules["non_standard_port"]
+
+        usage: dict[tuple[str, int], list[int]] = {}  # (dst, port) -> [packets, flows]
+        for flow in features.get("flows") or []:
+            try:
+                port = int(flow.get("dport"))
+            except (TypeError, ValueError):
+                continue
+            if port not in C.C2_SUSPECT_PORTS:
+                continue
+            # Reply traffic from a well-known service: the "destination port" is
+            # the client's ephemeral port, which merely collided with the list.
+            try:
+                if 0 < int(flow.get("sport")) <= WELL_KNOWN_PORT_MAX:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            stats = usage.setdefault((str(flow.get("dst") or "unknown"), port), [0, 0])
+            with contextlib.suppress(TypeError, ValueError):
+                stats[0] += int(flow.get("count") or 0)
+            stats[1] += 1
+
+        matches: list[TechniqueMatch] = []
+        for (dst, port), (packets, flow_count) in usage.items():
+            if packets < SUSPECT_PORT_MIN_PACKETS and flow_count < SUSPECT_PORT_MIN_FLOWS:
+                continue
+            if dst in beacon_dsts:
+                confidence, context = SUSPECT_PORT_CONFIDENCE_BEACONING, "destination also beacons"
+            elif corroborated:
+                confidence, context = SUSPECT_PORT_CONFIDENCE_CORROBORATED, "other techniques also mapped"
+            else:
+                confidence, context = SUSPECT_PORT_CONFIDENCE_ALONE, "no corroborating signal"
+            matches.extend(
+                TechniqueMatch(
+                    technique_id=tech["id"],
+                    technique_name=tech["name"],
+                    tactic=tech["tactic"],
+                    confidence=confidence,
+                    evidence=[
+                        f"C2-suspect destination port {port} observed to {dst} "
+                        f"({packets} packets in {flow_count} flow(s); {context})"
+                    ],
+                )
+                for tech in rule["techniques"]
+            )
         return matches
 
     def _deduplicate_techniques(self, techniques: list[TechniqueMatch]) -> list[TechniqueMatch]:
@@ -788,7 +892,7 @@ class ATTACKMapper:
         max_index = -1
         advanced_phase = "unknown"
 
-        for tactic in tactics_summary.keys():
+        for tactic in tactics_summary:
             if tactic in KILL_CHAIN_ORDER:
                 index = KILL_CHAIN_ORDER.index(tactic)
                 if index > max_index:

@@ -8,11 +8,15 @@ All HTTP traffic is mocked — these tests must never hit the network.
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import MagicMock, patch
 
 import requests
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from app.pipeline.osint import (
+    _IP_PROVIDERS,
     PROBE_RESULT_INVALID_KEY,
     PROBE_RESULT_NO_KEY,
     PROBE_RESULT_OK,
@@ -20,8 +24,10 @@ from app.pipeline.osint import (
     PROBE_RESULT_UNREACHABLE,
     _cached_query,
     _j,
+    _query_providers,
     probe_providers,
     provider_status,
+    redact_secrets,
 )
 
 ALL_KEYS = {
@@ -99,6 +105,95 @@ class TestJResponseClassification:
         with _patched_session(get):
             result = _j(self.URL)
         assert "connection refused" in result["_error"]
+
+    def test_connection_error_url_does_not_keep_the_api_key(self):
+        """requests.ConnectionError embeds the full URL, including Shodan's ?key=."""
+        secret = "SECRET"
+        url_path = f"/shodan/host/1.2.3.4?key={secret}"
+        pool = HTTPSConnectionPool(host="api.shodan.io", port=443)
+        reason = NewConnectionError(
+            None,
+            "Failed to establish a new connection: [Errno 8] nodename nor servname provided, or not known",
+        )
+        # Same wrap requests.adapters uses: ConnectionError(MaxRetryError(...)).
+        exc = requests.exceptions.ConnectionError(MaxRetryError(pool, url_path, reason=reason))
+        assert f"?key={secret}" in str(exc)
+
+        get = MagicMock(side_effect=exc)
+        with _patched_session(get):
+            result = _j(
+                "https://api.shodan.io/shodan/host/1.2.3.4",
+                params={"key": secret},
+            )
+        assert secret not in result["_error"]
+        assert secret not in result["_url"]
+        assert "?key=***" in result["_error"]
+
+    def test_header_key_literal_is_redacted_for_non_query_providers(self):
+        """VirusTotal sends the key in a header; a proxy error can still echo it."""
+        secret = "vt-secret-value"
+        exc = requests.exceptions.ConnectionError(f"upstream rejected x-apikey {secret}")
+        get = MagicMock(side_effect=exc)
+        with _patched_session(get):
+            result = _j(
+                "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8",
+                headers={"x-apikey": secret},
+            )
+        assert secret not in result["_error"]
+        assert "***" in result["_error"]
+
+    def test_stored_two_character_vt_key_never_reaches_the_provider(self, tmp_path, monkeypatch, caplog):
+        """A legacy cfg_vt_key of 'AB' is unset for provider use and is not logged."""
+        from app.api.queue import _load_osint_keys
+        from app.pipeline.osint import _query_provider
+        from app.utils import config_manager as config_manager_module
+        from app.utils.config_manager import ConfigManager
+
+        config_manager_module._UNUSABLE_PROVIDER_KEYS_WARNED.clear()
+        manager = ConfigManager(tmp_path / "settings.json")
+        manager.set("cfg_vt_key", "AB")
+        monkeypatch.setattr("app.utils.config_manager.get_config_manager", lambda: manager)
+        monkeypatch.delenv("VT_KEY", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="app.utils.config_manager"):
+            keys = _load_osint_keys()
+            again = _load_osint_keys()
+        assert "AB" not in keys.values()
+        assert "AB" not in again.values()
+        assert "VT_KEY" not in keys
+        assert "AB" not in caplog.text
+        warnings = [
+            record
+            for record in caplog.records
+            if record.levelno >= logging.WARNING and "cfg_vt_key" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+
+        with patch("app.pipeline.osint._j", side_effect=AssertionError("provider was called")):
+            result, cached = _query_provider(
+                "8.8.8.8",
+                "vt_ip",
+                "VT_KEY",
+                keys,
+                "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8",
+                headers={"x-apikey": "__KEY__"},
+            )
+        assert result is None
+        assert cached is False
+
+    def test_three_character_header_key_is_redacted_in_the_stored_result(self):
+        """A stored 3-character header secret must not survive into the provider result."""
+        secret = "ABC"
+        exc = requests.exceptions.ConnectionError(f"upstream rejected x-apikey {secret}")
+        get = MagicMock(side_effect=exc)
+        with _patched_session(get):
+            result = _j(
+                "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8",
+                headers={"x-apikey": secret},
+            )
+        stored = json.dumps(result)
+        assert secret not in stored
+        assert "***" in result["_error"]
 
 
 class TestCachedQueryNegativeCaching:
@@ -303,3 +398,87 @@ class TestProbeProviders:
         with _patched_session(get):
             probe_providers(ALL_KEYS, timeout=5.0)
         assert all(call.kwargs.get("timeout") == 5.0 for call in get.call_args_list)
+
+    def test_probe_disables_redirects_on_requests_with_provider_credentials(self):
+        redirect = _mock_response(302, None)
+        get = MagicMock(return_value=redirect)
+        with _patched_session(get):
+            results = probe_providers({"VT_KEY": "dummy-provider-key"})
+
+        get.assert_called_once()
+        assert get.call_args.kwargs["headers"]["x-apikey"] == "dummy-provider-key"
+        assert get.call_args.kwargs["allow_redirects"] is False
+        assert next(row for row in results if row["provider"] == "VirusTotal")["status"] == PROBE_RESULT_UNREACHABLE
+
+    def test_probe_network_error_redacts_query_and_header_secrets(self):
+        secret = "shodan-secret-value"
+        pool = HTTPSConnectionPool(host="api.shodan.io", port=443)
+        reason = NewConnectionError(None, "Failed to establish a new connection")
+        exc = requests.exceptions.ConnectionError(
+            MaxRetryError(pool, f"/shodan/host/8.8.8.8?key={secret}", reason=reason)
+        )
+        assert secret in str(exc)
+        get = MagicMock(side_effect=exc)
+        with _patched_session(get):
+            results = probe_providers({"SHODAN_KEY": secret})
+        shodan = next(r for r in results if r["provider"] == "Shodan")
+        assert shodan["status"] == PROBE_RESULT_UNREACHABLE
+        assert secret not in shodan["detail"]
+        assert "?key=***" in shodan["detail"]
+
+    def test_rate_limited_detail_redacts_a_key_echoed_in_the_body(self):
+        secret = "shodan-secret-value"
+        get = MagicMock(return_value=_mock_response(429, {"message": f"key {secret} quota exceeded"}))
+        with _patched_session(get):
+            results = probe_providers({"SHODAN_KEY": secret})
+        shodan = next(r for r in results if r["provider"] == "Shodan")
+        assert shodan["status"] == PROBE_RESULT_RATE_LIMITED
+        assert secret not in shodan["detail"]
+        assert "quota exceeded" in shodan["detail"]
+
+
+class TestRedactSecrets:
+    def test_credential_query_parameters_are_masked(self):
+        text = (
+            "https://example.test/a?key=SECRET&apikey=SECRET2&api_key=SECRET3"
+            "&token=SECRET4&access_token=SECRET5&ok=visible"
+        )
+        redacted = redact_secrets(text)
+        for secret in ("SECRET", "SECRET2", "SECRET3", "SECRET4", "SECRET5"):
+            assert secret not in redacted
+        assert "ok=visible" in redacted
+        assert "key=***" in redacted
+
+    def test_literal_configured_key_is_masked_outside_the_query_string(self):
+        redacted = redact_secrets("header x-apikey vt-secret-value rejected", ["vt-secret-value"])
+        assert "vt-secret-value" not in redacted
+        assert "***" in redacted
+
+    def test_one_and_two_character_keys_mask_only_whole_tokens(self):
+        redacted = redact_secrets("A category uses AB inside ABC and token AB.", ["A", "AB", "A.B"])
+        assert "category" in redacted
+        assert "ABC" in redacted
+        assert "token ***." in redacted
+        assert redacted.startswith("*** ")
+
+    def test_keys_of_three_or_more_characters_mask_inside_longer_tokens(self):
+        """Word boundaries apply only to 1-2 character values. Longer keys are substrings."""
+        redacted = redact_secrets(
+            "upstream rejected x-apikey ABCsuffix and sevenc7tail",
+            ["ABC", "sevenc7"],
+        )
+        assert "ABC" not in redacted
+        assert "sevenc7" not in redacted
+        assert "***suffix" in redacted
+        assert "***tail" in redacted
+
+    def test_provider_worker_log_does_not_contain_configured_keys(self, caplog):
+        secret = "shodan-secret-value"
+        exc = requests.exceptions.ConnectionError(f"Max retries exceeded with url: /host?key={secret}")
+        with (
+            patch("app.pipeline.osint._query_single_provider_task", side_effect=exc),
+            caplog.at_level(logging.WARNING, logger="app.pipeline.osint"),
+        ):
+            _query_providers("1.2.3.4", _IP_PROVIDERS[:1], {"SHODAN_KEY": secret, "GREYNOISE_KEY": "gn-key"})
+        assert secret not in caplog.text
+        assert "key=***" in caplog.text

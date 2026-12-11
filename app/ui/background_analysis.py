@@ -20,7 +20,8 @@ from typing import Any
 import streamlit as st
 
 from app.api.queue import InProcessJobQueue, JobSubmission
-from app.database.models import Case, CaseStatus, Job, JobStatus, Severity
+from app.api.settings import default_worker_count
+from app.database.models import Case, CaseStatus, Job, JobKind, JobStatus, Severity
 from app.database.repository import CaseRepository
 from app.ui.cases_tab import restore_analyses_to_session
 
@@ -40,10 +41,11 @@ def get_background_repo() -> CaseRepository:
 def get_background_queue() -> InProcessJobQueue:
     """Create one worker pool for the Streamlit server, not one per rerun/session."""
     try:
-        workers = max(1, int(os.getenv("PCAP_HUNTER_UI_WORKERS", "2")))
+        workers_env = os.getenv("PCAP_HUNTER_UI_WORKERS")
+        workers = max(1, int(workers_env)) if workers_env else default_worker_count()
         depth = max(1, int(os.getenv("PCAP_HUNTER_UI_QUEUE_DEPTH", "100")))
     except ValueError:
-        workers, depth = 2, 100
+        workers, depth = default_worker_count(), 100
     return InProcessJobQueue(get_background_repo(), max_workers=workers, queue_depth=depth)
 
 
@@ -133,7 +135,14 @@ def submit_background_report(analysis_ids: list[str]) -> dict[str, Any]:
             "llm_enabled": True,
         }
         job_ids.append(
-            queue.enqueue(JobSubmission(case_id=case_id, pcap_path=analysis.pcap_path or analysis.id, options=options))
+            queue.enqueue(
+                JobSubmission(
+                    case_id=case_id,
+                    pcap_path=analysis.pcap_path or analysis.id,
+                    options=options,
+                    kind=JobKind.LLM_REPORT,
+                )
+            )
         )
     case = repo.get_case(case_id)
     if case is not None:
@@ -182,7 +191,7 @@ def find_recoverable_background_run(max_age_days: int = 7) -> dict[str, Any] | N
         "submitted_at": (anchor.submitted_at or datetime.now()).isoformat(),
         "recovered": True,
         "run_id": run_id,
-        "report_only": anchor_options.get("_job_type") == "llm_report",
+        "report_only": anchor.kind == JobKind.LLM_REPORT,
     }
 
 

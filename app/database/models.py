@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 
+from app.contracts.blobs import UnsupportedBlobVersion, decode_blob
+from app.contracts.findings import Finding
 
-class JobStatus(str, Enum):
+
+# Preserve str() and formatting of these enum members.
+class JobStatus(str, Enum):  # noqa: UP042
     """Job lifecycle states."""
 
     QUEUED = "queued"
@@ -17,14 +22,33 @@ class JobStatus(str, Enum):
     CANCELLED = "cancelled"
 
     @classmethod
-    def from_str(cls, value: str) -> "JobStatus":
+    def from_str(cls, value: str) -> JobStatus:
         try:
             return cls(value.lower())
         except ValueError:
             return cls.QUEUED
 
 
-class CaseStatus(str, Enum):
+# Preserve str() and formatting of these enum members.
+class JobKind(str, Enum):  # noqa: UP042
+    """Persisted job execution category; unknown legacy options cannot dispatch."""
+
+    ANALYSIS = "analysis"
+    SUPPORTING_EXPORT = "supporting_export"
+    LLM_REPORT = "llm_report"
+    AGENT_ANALYSIS = "agent_analysis"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def from_str(cls, value: str) -> JobKind:
+        try:
+            return cls(value.lower())
+        except (AttributeError, ValueError):
+            return cls.UNKNOWN
+
+
+# Preserve str() and formatting of these enum members.
+class CaseStatus(str, Enum):  # noqa: UP042
     """Case status enumeration."""
 
     OPEN = "open"
@@ -32,7 +56,7 @@ class CaseStatus(str, Enum):
     CLOSED = "closed"
 
     @classmethod
-    def from_str(cls, value: str) -> "CaseStatus":
+    def from_str(cls, value: str) -> CaseStatus:
         """Convert string to CaseStatus."""
         try:
             return cls(value.lower())
@@ -40,7 +64,8 @@ class CaseStatus(str, Enum):
             return cls.OPEN
 
 
-class Severity(str, Enum):
+# Preserve str() and formatting of these enum members.
+class Severity(str, Enum):  # noqa: UP042
     """Severity level enumeration."""
 
     LOW = "low"
@@ -49,7 +74,7 @@ class Severity(str, Enum):
     CRITICAL = "critical"
 
     @classmethod
-    def from_str(cls, value: str) -> "Severity":
+    def from_str(cls, value: str) -> Severity:
         """Convert string to Severity."""
         try:
             return cls(value.lower())
@@ -57,7 +82,8 @@ class Severity(str, Enum):
             return cls.MEDIUM
 
 
-class IOCType(str, Enum):
+# Preserve str() and formatting of these enum members.
+class IOCType(str, Enum):  # noqa: UP042
     """IOC type enumeration."""
 
     IP = "ip"
@@ -67,7 +93,7 @@ class IOCType(str, Enum):
     URL = "url"
 
     @classmethod
-    def from_str(cls, value: str) -> "IOCType":
+    def from_str(cls, value: str) -> IOCType:
         """Convert string to IOCType."""
         try:
             return cls(value.lower())
@@ -95,7 +121,7 @@ class IOC:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "IOC":
+    def from_dict(cls, data: dict) -> IOC:
         return cls(
             id=data.get("id"),
             ioc_type=IOCType.from_str(data.get("ioc_type", "ip")),
@@ -123,7 +149,7 @@ class Note:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Note":
+    def from_dict(cls, data: dict) -> Note:
         created_at = data.get("created_at")
         updated_at = data.get("updated_at")
 
@@ -149,7 +175,7 @@ class Analysis:
     pcap_path: str = ""
     pcap_hash: str = ""
     packet_count: int = 0
-    analyzed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    analyzed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     features: dict = field(default_factory=dict)
     osint: dict = field(default_factory=dict)
     report: str = ""
@@ -158,12 +184,22 @@ class Analysis:
     tls_analysis: dict | None = None
     attack_mapping: dict | None = None
     capture_metrics: dict | None = None
+    correlations: list[dict] | None = None
+    attack_timeline: list[dict] | None = None
     # UI-only evidence that is expensive to regenerate (bounded Zeek tables,
     # carved-file metadata, beacon rows, stage warnings, and run log paths).
     # Keeping it separate from ``features`` avoids leaking persistence details
     # into the analysis/scoring contracts.
     session_artifacts: dict | None = None
+    findings: list[Finding] = field(default_factory=list)
+    detector_versions: dict[str, str] = field(default_factory=dict)
+    detection_profile_hash: str | None = None
     iocs: list[IOC] = field(default_factory=list)
+    # Set by the repository whenever the stored narrative text changes, so
+    # derived artifacts (the cached PDF) can tell a rewritten report from a
+    # re-save that left ``analyzed_at`` untouched. ``None`` on legacy rows.
+    report_updated_at: datetime | None = None
+    bootstrap_charts: dict | None = field(default=None, compare=False, repr=False)
 
     @property
     def sort_timestamp(self) -> float:
@@ -171,7 +207,7 @@ class Analysis:
         if self.analyzed_at is None:
             return float("-inf")
         value = self.analyzed_at
-        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+        return (value if value.tzinfo else value.replace(tzinfo=UTC)).timestamp()
 
     def to_dict(self) -> dict:
         return {
@@ -189,17 +225,26 @@ class Analysis:
             "tls_analysis": self.tls_analysis,
             "attack_mapping": self.attack_mapping,
             "capture_metrics": self.capture_metrics,
+            "correlations": self.correlations,
+            "attack_timeline": self.attack_timeline,
             "session_artifacts": self.session_artifacts,
+            "findings": [finding.to_dict() for finding in self.findings],
+            "detector_versions": self.detector_versions,
+            "detection_profile_hash": self.detection_profile_hash,
             "iocs": [ioc.to_dict() for ioc in self.iocs],
+            "report_updated_at": self.report_updated_at.isoformat() if self.report_updated_at else None,
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Analysis":
+    def from_dict(cls, data: dict) -> Analysis:
         analyzed_at = data.get("analyzed_at")
         if isinstance(analyzed_at, str):
             analyzed_at = datetime.fromisoformat(analyzed_at)
 
         iocs = [IOC.from_dict(i) for i in data.get("iocs", [])]
+        report_updated_at = data.get("report_updated_at")
+        if isinstance(report_updated_at, str):
+            report_updated_at = datetime.fromisoformat(report_updated_at)
 
         return cls(
             id=data.get("id", ""),
@@ -207,7 +252,7 @@ class Analysis:
             pcap_path=data.get("pcap_path", ""),
             pcap_hash=data.get("pcap_hash", ""),
             packet_count=data.get("packet_count", 0),
-            analyzed_at=analyzed_at or datetime.now(timezone.utc),
+            analyzed_at=analyzed_at or datetime.now(UTC),
             features=data.get("features", {}),
             osint=data.get("osint", {}),
             report=data.get("report", ""),
@@ -216,9 +261,34 @@ class Analysis:
             tls_analysis=data.get("tls_analysis"),
             attack_mapping=data.get("attack_mapping"),
             capture_metrics=data.get("capture_metrics"),
+            correlations=data.get("correlations"),
+            attack_timeline=data.get("attack_timeline"),
             session_artifacts=data.get("session_artifacts"),
+            findings=[Finding.from_dict(item) for item in data.get("findings", [])],
+            detector_versions=data.get("detector_versions", {}),
+            detection_profile_hash=data.get("detection_profile_hash"),
             iocs=iocs,
+            report_updated_at=report_updated_at,
         )
+
+
+@dataclass
+class AnalysisSummary:
+    """Listing-level view of an analysis that never loads its evidence blobs."""
+
+    id: str = ""
+    case_id: str = ""
+    pcap_path: str = ""
+    packet_count: int = 0
+    analyzed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    flow_count: int = 0
+    ioc_count: int = 0
+
+    @property
+    def sort_timestamp(self) -> float:
+        """Same ordering rule as ``Analysis.sort_timestamp``."""
+        value = self.analyzed_at
+        return (value if value.tzinfo else value.replace(tzinfo=UTC)).timestamp()
 
 
 @dataclass
@@ -254,7 +324,7 @@ class Case:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Case":
+    def from_dict(cls, data: dict) -> Case:
         created_at = data.get("created_at")
         updated_at = data.get("updated_at")
         closed_at = data.get("closed_at")
@@ -328,6 +398,7 @@ class Job:
     case_id: str = ""
     pcap_path: str = ""
     options_json: str | None = None
+    kind: JobKind = JobKind.ANALYSIS
     status: JobStatus = JobStatus.QUEUED
     progress_stage: str | None = None
     progress_done: int = 0
@@ -341,6 +412,9 @@ class Job:
     error_code: str | None = None
     error_detail: str | None = None
     result_json: str | None = None
+    # Identity of the process that dispatched/runs the job (role@host:pid:boot).
+    # Internal recovery bookkeeping; deliberately not part of ``to_dict``.
+    owner_token: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -348,6 +422,7 @@ class Job:
             "case_id": self.case_id,
             "pcap_path": self.pcap_path,
             "options_json": self.options_json,
+            "kind": self.kind.value,
             "status": self.status.value,
             "progress_stage": self.progress_stage,
             "progress_done": self.progress_done,
@@ -363,7 +438,22 @@ class Job:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "Job":
+    def from_dict(cls, data: dict, *, decode_result: bool = False) -> Job:
+        options_json = data.get("options_json")
+        invalid_options = False
+        if options_json:
+            try:
+                options_json = json.dumps(decode_blob("job_options", options_json), separators=(",", ":"))
+            except UnsupportedBlobVersion:
+                raise
+            except (TypeError, ValueError):
+                invalid_options = True  # Keep malformed historical options visible, but never dispatch them.
+        result_json = data.get("result_json")
+        if result_json and decode_result:
+            result = decode_blob("job_result", result_json)
+            if "schema_version" in json.loads(result_json):
+                result.pop("kind", None)
+                result_json = json.dumps(result, separators=(",", ":"))
         submitted_at = data.get("submitted_at")
         started_at = data.get("started_at")
         finished_at = data.get("finished_at")
@@ -382,7 +472,8 @@ class Job:
             id=data.get("id", ""),
             case_id=data.get("case_id", ""),
             pcap_path=data.get("pcap_path", ""),
-            options_json=data.get("options_json"),
+            options_json=options_json,
+            kind=JobKind.UNKNOWN if invalid_options else JobKind.from_str(data.get("kind", "analysis")),
             status=JobStatus.from_str(data.get("status", "queued")),
             progress_stage=data.get("progress_stage"),
             progress_done=data.get("progress_done", 0),
@@ -395,5 +486,6 @@ class Job:
             heartbeat_at=heartbeat_at,
             error_code=data.get("error_code"),
             error_detail=data.get("error_detail"),
-            result_json=data.get("result_json"),
+            result_json=result_json,
+            owner_token=data.get("owner_token"),
         )

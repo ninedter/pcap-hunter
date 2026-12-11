@@ -1,0 +1,19 @@
+schema: 1
+description: A transferred file whose only hash is a synthetic sha256
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash:
+  - b14c3d7a4b1f3e861a3c348513e323619a2cdcf622e1c8144c8114684ac0fa6c
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- Extracting a benign file is a true positive for the hash detector, not a false positive.

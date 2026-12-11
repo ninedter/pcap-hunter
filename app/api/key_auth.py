@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import secrets
 from dataclasses import dataclass
-from datetime import datetime
 
 from app.api.auth import Scope
 from app.api.key_models import APIKey
@@ -65,6 +64,19 @@ def authenticate(
         PermissionError: Valid key but insufficient scope (-> 403)
         RateLimitError: Too many requests (-> 429)
     """
+    result = verify_credential(authorization, settings, key_repo, required)
+    if result.api_key is not None:
+        allowed, retry_after = rate_limiter.check(result.api_key.id, result.api_key.rate_limit_rpm)
+        if not allowed:
+            raise RateLimitError(retry_after=retry_after)
+        usage_tracker.record(result.api_key.id)
+    return result
+
+
+def verify_credential(
+    authorization: str | None, settings: APISettings, key_repo: KeyRepository, required: Scope
+) -> AuthResult:
+    """Check the current credential without charging a second usage or rate-limit event."""
     # Step 1: Parse Bearer token
     if not authorization or not authorization.startswith("Bearer "):
         raise ValueError("missing_or_malformed_auth")
@@ -96,20 +108,13 @@ def authenticate(
     if api_key.revoked_at is not None:
         raise ValueError("invalid_key")
 
-    if api_key.expires_at is not None:
-        if datetime.now() > api_key.expires_at:
-            raise ValueError("invalid_key")
+    # ``is_active`` compares offset-aware instants, so neither a legacy naive
+    # (local-time) expiry nor an offset-aware one can raise here.
+    if not api_key.is_active:
+        raise ValueError("invalid_key")
 
     # Step 5: Check scope
     _check_scope(api_key.scope, required)
-
-    # Step 6: Rate limit check (env keys are never rate-limited)
-    allowed, retry_after = rate_limiter.check(api_key.id, api_key.rate_limit_rpm)
-    if not allowed:
-        raise RateLimitError(retry_after=retry_after)
-
-    # Step 7: Record usage
-    usage_tracker.record(api_key.id)
 
     return AuthResult(
         scope=api_key.scope,

@@ -1,0 +1,20 @@
+schema: 1
+description: Eight megabytes outbound with no HTTP log
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil:
+  - src: 10.17.0.5
+    dst: 93.184.216.35
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- 8 MB is under the 10 MB volume bonus. The extreme ratio alone is the finding.

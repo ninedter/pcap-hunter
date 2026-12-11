@@ -7,8 +7,9 @@ import streamlit as st
 
 from app import config as C
 from app.database.repository import CaseRepository
+from app.detectors.profiles import load_detection_profile
 from app.llm import providers as llm_providers
-from app.llm.client import fetch_models
+from app.llm.client import REPORT_LANGUAGES, fetch_models, normalize_language
 from app.pipeline.osint import (
     PROBE_RESULT_INVALID_KEY,
     PROBE_RESULT_OK,
@@ -17,12 +18,26 @@ from app.pipeline.osint import (
     probe_providers,
 )
 from app.pipeline.osint_cache import get_osint_cache
+from app.security.egress import EgressDenied, require_intel_egress, require_llm_probe_egress
+from app.services.paths import DataPaths
+from app.services.settings import read_trusted_egress_policy
 from app.utils import geo_data
-from app.utils.config_manager import get_config_manager
+from app.utils.config_manager import (
+    MIN_PROVIDER_KEY_LENGTH,
+    SENSITIVE_KEYS,
+    _values_match,
+    get_config_manager,
+    usable_stored_provider_key,
+)
 
 logger = logging.getLogger(__name__)
 
 _CONFIG_INITIALIZED_KEY = "_config_defaults_initialized"
+_CONFIG_LOAD_RESULT_KEY = "_config_load_result"
+_DETECTION_PROFILE_KEY = "cfg_detection_profile"
+_PROFILE_FALLBACK_KEY = "_detection_profile_fallback"
+# Session key -> value copied from the environment because nothing was saved.
+_ENV_SEEDED_KEYS = "_env_seeded_keys"
 
 # Maximum upload size: 2 GB
 MAX_UPLOAD_SIZE_BYTES = 2 * 1024 * 1024 * 1024
@@ -62,30 +77,73 @@ PERSIST_KEYS = {
 }
 
 
+def _saved_or_env(saved_value, env_name: str, fallback, *, explicit: bool):
+    """Pick a saved value, otherwise an environment value, otherwise the fallback.
+
+    Returns:
+        ``(value, from_env)``. ``from_env`` is true only when the environment
+        variable itself supplied the value. An explicit empty save blocks that.
+    """
+    if explicit or saved_value:
+        return saved_value, False
+    if env_name in os.environ:
+        return os.environ[env_name], True
+    return fallback, False
+
+
+def _usable_saved_secret(saved_config: dict, explicit: set[str], cfg_key: str):
+    """Stored secret for seeding, ignoring a legacy value shorter than 8 characters."""
+    raw = saved_config.get(cfg_key)
+    usable = usable_stored_provider_key(cfg_key, raw)
+    text = raw.strip() if isinstance(raw, str) else ""
+    short = bool(text) and len(text) < MIN_PROVIDER_KEY_LENGTH
+    return usable, cfg_key in explicit and not short
+
+
 def init_config_defaults():
-    """Initialize config defaults, loading from persistent storage first."""
+    """Initialize config defaults, loading from persistent storage first.
+
+    Session keys filled from the environment are recorded in
+    ``st.session_state["_env_seeded_keys"]``. A later save leaves those values
+    unpinned until the user changes them. A stored provider key shorter than
+    ``MIN_PROVIDER_KEY_LENGTH`` is treated as unset, matching provider calls.
+    """
     if st.session_state.get(_CONFIG_INITIALIZED_KEY):
         return
 
     cm = get_config_manager()
     saved_config = cm.load()
+    explicit = set(cm.explicit_keys())
+    st.session_state[_ENV_SEEDED_KEYS] = {}
+
+    def seed(ss_key: str, cfg_key: str, env_name: str, fallback, *, secret: bool = False) -> None:
+        if secret:
+            saved_value, is_explicit = _usable_saved_secret(saved_config, explicit, cfg_key)
+        else:
+            saved_value, is_explicit = saved_config.get(cfg_key), cfg_key in explicit
+        value, from_env = _saved_or_env(saved_value, env_name, fallback, explicit=is_explicit)
+        _ss_default(ss_key, value, from_env=from_env)
 
     # LLM settings (check saved config first, then env, then defaults)
-    lm_base = saved_config.get("cfg_llm_endpoint") or os.getenv("LMSTUDIO_BASE_URL", C.LM_BASE_URL)
-    _ss_default("cfg_lm_base_url", lm_base)
-    _ss_default("cfg_lm_api_key", saved_config.get("cfg_openai_key") or os.getenv("LMSTUDIO_API_KEY", C.LM_API_KEY))
-    _ss_default("cfg_lm_model", saved_config.get("cfg_llm_model") or os.getenv("LMSTUDIO_MODEL", C.LM_MODEL))
-    lm_lang = saved_config.get("cfg_llm_language") or os.getenv("LMSTUDIO_LANGUAGE", C.LM_LANGUAGE)
-    _ss_default("cfg_lm_language", lm_lang)
+    seed("cfg_lm_base_url", "cfg_llm_endpoint", "LMSTUDIO_BASE_URL", C.LM_BASE_URL)
+    seed("cfg_lm_api_key", "cfg_openai_key", "LMSTUDIO_API_KEY", C.LM_API_KEY, secret=True)
+    seed("cfg_lm_model", "cfg_llm_model", "LMSTUDIO_MODEL", C.LM_MODEL)
+    seed("cfg_lm_language", "cfg_llm_language", "LMSTUDIO_LANGUAGE", C.LM_LANGUAGE)
+    raw_window, window_from_env = _saved_or_env(
+        saved_config.get("cfg_llm_context_window"),
+        "LLM_CONTEXT_WINDOW",
+        C.LLM_CONTEXT_WINDOW_DEFAULT,
+        explicit="cfg_llm_context_window" in explicit,
+    )
     try:
-        context_window = int(
-            saved_config.get("cfg_llm_context_window") or os.getenv("LLM_CONTEXT_WINDOW", C.LLM_CONTEXT_WINDOW_DEFAULT)
-        )
+        context_window = int(raw_window)
     except (TypeError, ValueError):
         context_window = C.LLM_CONTEXT_WINDOW_DEFAULT
+        window_from_env = False
     _ss_default(
         "cfg_llm_context_window",
         min(C.LLM_CONTEXT_WINDOW_MAX, max(C.LLM_CONTEXT_WINDOW_MIN, context_window)),
+        from_env=window_from_env,
     )
     unlimited_context = saved_config.get("cfg_llm_unlimited_context", False)
     if isinstance(unlimited_context, str):
@@ -93,47 +151,31 @@ def init_config_defaults():
     _ss_default("cfg_llm_unlimited_context", bool(unlimited_context))
 
     # Multi-provider LLM settings (saved config → env → defaults)
-    _ss_default(
-        "cfg_llm_provider",
-        saved_config.get("cfg_llm_provider") or os.getenv("LLM_PROVIDER", C.LLM_PROVIDER_DEFAULT),
-    )
-    _ss_default(
-        "cfg_openai_api_key",
-        saved_config.get("cfg_openai_cloud_key") or os.getenv("OPENAI_API_KEY", ""),
-    )
-    _ss_default(
-        "cfg_openai_model",
-        saved_config.get("cfg_openai_model") or os.getenv("OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT),
-    )
-    _ss_default(
-        "cfg_openai_base_url",
-        saved_config.get("cfg_openai_base_url") or os.getenv("OPENAI_BASE_URL", ""),
-    )
-    _ss_default(
-        "cfg_anthropic_api_key",
-        saved_config.get("cfg_anthropic_key") or os.getenv("ANTHROPIC_API_KEY", ""),
-    )
-    _ss_default(
-        "cfg_anthropic_model",
-        saved_config.get("cfg_anthropic_model") or os.getenv("ANTHROPIC_MODEL", C.ANTHROPIC_MODEL_DEFAULT),
-    )
+    seed("cfg_llm_provider", "cfg_llm_provider", "LLM_PROVIDER", C.LLM_PROVIDER_DEFAULT)
+    seed("cfg_openai_api_key", "cfg_openai_cloud_key", "OPENAI_API_KEY", "", secret=True)
+    seed("cfg_openai_model", "cfg_openai_model", "OPENAI_MODEL", C.OPENAI_MODEL_DEFAULT)
+    seed("cfg_openai_base_url", "cfg_openai_base_url", "OPENAI_BASE_URL", "")
+    seed("cfg_anthropic_api_key", "cfg_anthropic_key", "ANTHROPIC_API_KEY", "", secret=True)
+    seed("cfg_anthropic_model", "cfg_anthropic_model", "ANTHROPIC_MODEL", C.ANTHROPIC_MODEL_DEFAULT)
 
     # OSINT keys
-    _ss_default("cfg_otx", saved_config.get("cfg_otx_key") or os.getenv("OTX_KEY", C.OTX_KEY))
-    _ss_default("cfg_vt", saved_config.get("cfg_vt_key") or os.getenv("VT_KEY", C.VT_KEY))
-    _ss_default("cfg_abuseipdb", saved_config.get("cfg_abuseipdb_key") or os.getenv("ABUSEIPDB_KEY", C.ABUSEIPDB_KEY))
-    _ss_default("cfg_greynoise", saved_config.get("cfg_greynoise_key") or os.getenv("GREYNOISE_KEY", C.GREYNOISE_KEY))
-    _ss_default("cfg_shodan", saved_config.get("cfg_shodan_key") or os.getenv("SHODAN_KEY", C.SHODAN_KEY))
+    seed("cfg_otx", "cfg_otx_key", "OTX_KEY", C.OTX_KEY, secret=True)
+    seed("cfg_vt", "cfg_vt_key", "VT_KEY", C.VT_KEY, secret=True)
+    seed("cfg_abuseipdb", "cfg_abuseipdb_key", "ABUSEIPDB_KEY", C.ABUSEIPDB_KEY, secret=True)
+    seed("cfg_greynoise", "cfg_greynoise_key", "GREYNOISE_KEY", C.GREYNOISE_KEY, secret=True)
+    seed("cfg_shodan", "cfg_shodan_key", "SHODAN_KEY", C.SHODAN_KEY, secret=True)
 
     # Analysis settings
-    _ss_default("cfg_limit_packets", saved_config.get("cfg_pyshark_limit") or C.DEFAULT_PYSHARK_LIMIT)
+    _ss_default("cfg_limit_packets", saved_config.get("cfg_pyshark_limit", C.DEFAULT_PYSHARK_LIMIT))
     _ss_default("cfg_do_pyshark", True)
     _ss_default("cfg_do_zeek", True)
     _ss_default("cfg_do_carve", True)
     _ss_default("cfg_do_yara", True)
     _ss_default("cfg_pre_count", C.PRECNT_DEFAULT)
-    _ss_default("cfg_osint_top_ips", saved_config.get("cfg_osint_top_ips") or C.OSINT_TOP_IPS_DEFAULT)
+    _ss_default("cfg_osint_top_ips", saved_config.get("cfg_osint_top_ips", C.OSINT_TOP_IPS_DEFAULT))
     _ss_default("cfg_osint_cache_enabled", saved_config.get("cfg_osint_cache_enabled", False))
+    if _DETECTION_PROFILE_KEY in explicit:
+        _ss_default(_DETECTION_PROFILE_KEY, saved_config.get(_DETECTION_PROFILE_KEY))
 
     # Binary paths
     _ss_default("cfg_zeek_bin", saved_config.get("cfg_zeek_bin") or "")
@@ -151,23 +193,78 @@ def init_config_defaults():
     st.session_state[_CONFIG_INITIALIZED_KEY] = True
 
 
-def _ss_default(key: str, value):
-    if key not in st.session_state:
-        st.session_state[key] = value
+def _ss_default(key: str, value, *, from_env: bool = False) -> None:
+    """Set a missing session key, and remember when the value came from the environment."""
+    if key in st.session_state:
+        return
+    st.session_state[key] = value
+    if not from_env:
+        return
+    seeded = st.session_state.get(_ENV_SEEDED_KEYS)
+    if not isinstance(seeded, dict):
+        seeded = {}
+        st.session_state[_ENV_SEEDED_KEYS] = seeded
+    seeded[key] = value
+
+
+def _matches_env_seed(cfg_key: str, value, seeded_value) -> bool:
+    """True when the session value is still the one init copied from the environment."""
+    if cfg_key in SENSITIVE_KEYS and isinstance(value, str) and isinstance(seeded_value, str):
+        return value.strip() == seeded_value.strip()
+    return _values_match(value, seeded_value)
 
 
 def save_config() -> bool:
-    """Save current session config to persistent storage."""
+    """Save current session config to persistent storage.
+
+    Keys copied from the environment at init are left out of the file, and out
+    of the explicit-key record, until the user changes them. Keys the user
+    already set stay explicit. A provider API key shorter than
+    ``MIN_PROVIDER_KEY_LENGTH`` is rejected and nothing is written; the
+    message is left in ``st.session_state["_save_config_error"]``.
+    """
     cm = get_config_manager()
     config_to_save = {}
+    seeded = st.session_state.get(_ENV_SEEDED_KEYS)
+    if not isinstance(seeded, dict):
+        seeded = {}
 
     for ss_key, cfg_key in PERSIST_KEYS.items():
         value = st.session_state.get(ss_key)
-        if value is not None:
-            config_to_save[cfg_key] = value
+        if value is None:
+            continue
+        if cfg_key in SENSITIVE_KEYS and isinstance(value, str):
+            value = value.strip()
+        if ss_key in seeded and _matches_env_seed(cfg_key, value, seeded[ss_key]):
+            continue
+        config_to_save[cfg_key] = value
+
+    short = sorted(
+        key
+        for key, value in config_to_save.items()
+        if key in SENSITIVE_KEYS and isinstance(value, str) and value and len(value) < MIN_PROVIDER_KEY_LENGTH
+    )
+    if short:
+        st.session_state["_save_config_error"] = (
+            f"API keys must be at least {MIN_PROVIDER_KEY_LENGTH} characters ({', '.join(short)})."
+        )
+        return False
+    st.session_state.pop("_save_config_error", None)
 
     try:
-        cm.save(config_to_save)
+        with cm._lock:
+            # Reject an unreadable policy before a save can replace it with the environment fallback.
+            cm.load_saved_value("cfg_egress_policy")
+            loaded = cm.load()
+            explicit = cm.explicit_keys()
+            changed = {
+                key
+                for key, value in config_to_save.items()
+                if key not in loaded or not _values_match(value, loaded.get(key))
+            }
+            # Keep settings managed elsewhere, including the saved detection profile.
+            loaded.update(config_to_save)
+            cm.save(loaded, explicit=explicit | changed)
         return True
     except Exception:
         return False
@@ -178,14 +275,33 @@ def load_config() -> bool:
     cm = get_config_manager()
     try:
         saved_config = cm.load()
+        detection_profile = None
+        profile_fallback = False
+        if _DETECTION_PROFILE_KEY in cm.explicit_keys():
+            try:
+                profile_name = cm.load_saved().get(_DETECTION_PROFILE_KEY)
+                detection_profile = load_detection_profile(profile_name).name
+            except (TypeError, ValueError):
+                detection_profile = "default"
+                profile_fallback = True
 
         for ss_key, cfg_key in PERSIST_KEYS.items():
             if cfg_key in saved_config and saved_config[cfg_key] is not None:
-                st.session_state[ss_key] = saved_config[cfg_key]
+                value = saved_config[cfg_key]
+                if cfg_key in SENSITIVE_KEYS:
+                    value = usable_stored_provider_key(cfg_key, value)
+                st.session_state[ss_key] = value
+        st.session_state[_DETECTION_PROFILE_KEY] = detection_profile
+        st.session_state[_PROFILE_FALLBACK_KEY] = profile_fallback
+        st.session_state[_ENV_SEEDED_KEYS] = {}
         st.session_state[_CONFIG_INITIALIZED_KEY] = True
         return True
     except Exception:
         return False
+
+
+def _load_config_from_button() -> None:
+    st.session_state[_CONFIG_LOAD_RESULT_KEY] = load_config()
 
 
 def _active_provider() -> str:
@@ -218,6 +334,27 @@ def _active_provider_credentials() -> tuple[str, str, str]:
         st.session_state.get("cfg_lm_api_key", "") or "",
         st.session_state.get("cfg_lm_model", "") or "",
     )
+
+
+def _fetch_provider_models(provider: str) -> None:
+    base_url, api_key, _ = _active_provider_credentials()
+    local_compatible = provider == llm_providers.PROVIDER_LMSTUDIO
+    if provider == llm_providers.PROVIDER_OPENAI and not base_url:
+        base_url = "https://api.openai.com/v1"
+    policy = read_trusted_egress_policy(get_config_manager)
+    try:
+        require_llm_probe_egress(policy, provider, base_url)
+        with st.spinner("Fetching models..."):
+            models = fetch_models(base_url, api_key, local_compatible=local_compatible, egress_policy=policy)
+    except EgressDenied as exc:
+        st.error(str(exc))
+        return
+
+    if models:
+        st.session_state[f"available_models_{provider}"] = models
+        st.success(f"Found {len(models)} models.")
+    else:
+        st.error("Could not fetch models. Check the endpoint and API key.")
 
 
 def _render_llm_integration():
@@ -273,17 +410,7 @@ def _render_llm_integration():
                 st.rerun()
 
         if do_fetch:
-            with st.spinner("Fetching models..."):
-                models = fetch_models(
-                    st.session_state.get("cfg_lm_base_url"),
-                    st.session_state.get("cfg_lm_api_key"),
-                    local_compatible=True,
-                )
-                if models:
-                    st.session_state["available_models_lmstudio"] = models
-                    st.success(f"Found {len(models)} models.")
-                else:
-                    st.error("Could not fetch models. Check URL/Key.")
+            _fetch_provider_models(selected_provider)
 
         available = st.session_state.get("available_models_lmstudio", [])
         current_model = st.session_state.get("cfg_lm_model", "")
@@ -308,16 +435,7 @@ def _render_llm_integration():
             placeholder="https://api.openai.com/v1",
         )
         if st.button("Fetch Models", key="openai_fetch_models"):
-            with st.spinner("Fetching models..."):
-                models = fetch_models(
-                    st.session_state.get("cfg_openai_base_url") or "https://api.openai.com/v1",
-                    st.session_state.get("cfg_openai_api_key"),
-                )
-                if models:
-                    st.session_state["available_models_openai"] = models
-                    st.success(f"Found {len(models)} models.")
-                else:
-                    st.error("Could not fetch models. Check Key/Base URL.")
+            _fetch_provider_models(selected_provider)
 
         available = st.session_state.get("available_models_openai", [])
         current_model = st.session_state.get("cfg_openai_model", C.OPENAI_MODEL_DEFAULT)
@@ -343,27 +461,25 @@ def _render_llm_integration():
 
     # ---- Shared Test Connection result ----
     if do_test:
-        with st.spinner("Testing connection..."):
-            base_url, api_key, model = _active_provider_credentials()
-            ok, msg = llm_providers.probe_provider(selected_provider, base_url=base_url, api_key=api_key, model=model)
+        base_url, api_key, model = _active_provider_credentials()
+        policy = read_trusted_egress_policy(get_config_manager)
+        try:
+            require_llm_probe_egress(policy, selected_provider, base_url)
+        except EgressDenied as exc:
+            ok, msg = False, str(exc)
+        else:
+            with st.spinner("Testing connection..."):
+                ok, msg = llm_providers.probe_provider(
+                    selected_provider, base_url=base_url, api_key=api_key, model=model, egress_policy=policy
+                )
         if ok:
             st.success(f"✅ {msg}")
         else:
             st.error(f"❌ {msg}")
 
     # ---- Language Selection (shared across providers) ----
-    current_lang = st.session_state.get("cfg_lm_language", "US English")
-    languages = [
-        "US English",
-        "Traditional Chinese (zh-tw)",
-        "Simplified Chinese (zh-cn)",
-        "Japanese",
-        "Korean",
-        "Italian",
-        "Spanish",
-        "French",
-        "German",
-    ]
+    current_lang = normalize_language(st.session_state.get("cfg_lm_language", C.LM_LANGUAGE))
+    languages = list(REPORT_LANGUAGES)
 
     def _update_lang():
         st.session_state["cfg_lm_language"] = st.session_state["widget_lm_language"]
@@ -437,8 +553,14 @@ def render_config_tab():
             "GREYNOISE_KEY": st.session_state.get("cfg_greynoise", ""),
             "SHODAN_KEY": st.session_state.get("cfg_shodan", ""),
         }
-        with st.spinner("Probing OSINT providers…"):
-            probe_results = probe_providers(probe_keys)
+        try:
+            require_intel_egress(read_trusted_egress_policy(get_config_manager), "OSINT provider tests")
+        except EgressDenied as exc:
+            st.error(str(exc))
+            probe_results = []
+        else:
+            with st.spinner("Probing OSINT providers…"):
+                probe_results = probe_providers(probe_keys)
         for row in probe_results:
             provider, status, detail = row["provider"], row["status"], row.get("detail", "")
             if status == PROBE_RESULT_OK:
@@ -603,14 +725,16 @@ def render_config_tab():
             if save_config():
                 st.success("Config saved!")
             else:
-                st.error("Failed to save config.")
+                st.error(st.session_state.pop("_save_config_error", None) or "Failed to save config.")
     with col_buttons[1]:
-        if st.button("Load Config"):
-            if load_config():
-                st.success("Config loaded!")
-                st.rerun()
-            else:
-                st.error("Failed to load config.")
+        st.button("Load Config", on_click=_load_config_from_button)
+        load_result = st.session_state.pop(_CONFIG_LOAD_RESULT_KEY, None)
+        if load_result is True:
+            st.success("Config loaded!")
+            if st.session_state.pop(_PROFILE_FALLBACK_KEY, False):
+                st.warning("The saved detection profile is missing or invalid. Using the default detection profile.")
+        elif load_result is False:
+            st.error("Failed to load config.")
     with col_buttons[2]:
         if st.button("Apply & Rerun"):
             st.rerun()
@@ -639,13 +763,14 @@ def render_config_tab():
         with col2:
             if st.button("Confirm Delete", type="primary", width="stretch", key="confirm_clear_pcap"):
                 try:
-                    for item in C.DATA_DIR.iterdir():
+                    paths = DataPaths.resolve()
+                    for item in paths.root.iterdir():
                         if item.is_dir() and not item.is_symlink():
                             shutil.rmtree(item)
                         elif item.is_file() and not item.is_symlink() and item.suffix != ".db":
                             item.unlink()
-                    C.CARVE_DIR.mkdir(parents=True, exist_ok=True)
-                    C.ZEEK_DIR.mkdir(parents=True, exist_ok=True)
+                    paths.carved.mkdir(parents=True, exist_ok=True)
+                    paths.zeek.mkdir(parents=True, exist_ok=True)
                     st.toast("PCAP data cleared")
                     st.rerun()
                 except Exception as e:

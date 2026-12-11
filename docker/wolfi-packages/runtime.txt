@@ -1,0 +1,3 @@
+# Floor versions for the shipped interpreter and its wheel package.
+python-3.13>=3.13.18_git20261030-r0
+py3-pip-wheel>=26.2.2-r2

@@ -1,0 +1,20 @@
+schema: 1
+description: NTP sync, periodic telemetry, and software update checks
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- A fixed 60s or 180s timer on port 443 is the same shape as a perfect C2 beacon.
+  The web-port prior is 0.8, so those series stay above 0.7. Penalising them would
+  hide the beacons the aggregation tests require.

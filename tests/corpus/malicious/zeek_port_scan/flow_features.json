@@ -1,0 +1,19 @@
+{
+  "artifacts": {
+    "domains": [],
+    "hashes": [],
+    "ips": [],
+    "ja3": [],
+    "macs": [],
+    "urls": []
+  },
+  "flows": [],
+  "parse_stats": {
+    "error": null,
+    "limit_reached": false,
+    "lines_read": 0,
+    "packet_limit": 0,
+    "skipped_lines": 0,
+    "timed_out": false
+  }
+}

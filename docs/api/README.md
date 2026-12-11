@@ -12,7 +12,7 @@ export PCAP_HUNTER_FEED_KEY="$(openssl rand -hex 32)"
 make run-api      # starts on http://127.0.0.1:8000
 ```
 
-Or in Docker: `docker compose up -d pcap-hunter-api` (binds `127.0.0.1:8000`; export the key env vars first).
+Or in Docker: `docker compose up -d pcap-hunter-api` (binds `127.0.0.1:8000`; export the key env vars and `DOCKER_GID` first, as in the [API Quick Start](../API.md#quick-start)).
 
 Browse the auto-generated docs:
 - Swagger UI: `http://127.0.0.1:8000/docs`
@@ -29,7 +29,7 @@ Wire format: `Authorization: Bearer <key>`. Without agent mode, **at least one a
 | `PCAP_HUNTER_FEED_KEY` env var | feed | only `/api/v1/iocs.*` |
 | Database-backed keys (`phk_...`) | full or feed | per key record |
 
-Database-backed keys are created via `POST /api/v1/admin/keys` or **Settings → API access** in the production workbench, and support per-key expiry, rate limits (RPM), usage tracking, and revocation — see [API Key Management](../API.md#api-key-management).
+Database-backed keys are created via `POST /api/v1/admin/keys` (using a `full`-scope key; **Settings → API access** in the v3 workbench is informational only) and support per-key expiry, rate limits (RPM), usage tracking, and revocation — see [API Key Management](../API.md#api-key-management).
 
 ## Submit a PCAP
 

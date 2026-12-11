@@ -14,12 +14,18 @@ end-to-end assertion here. When adding new PDF sections, extend the
 from __future__ import annotations
 
 import re
+import subprocess
+from dataclasses import replace
 from datetime import datetime
 
 import pandas as pd
 import pytest
 
 from app.analysis.correlation import CorrelationResult, CorrelationSignal
+from app.analysis.narrator import TimelineEvent
+from app.contracts.findings import Finding
+from app.detectors.registry import DetectionContext, run_detectors
+from app.pipeline.http_analysis import analyze_http
 from app.reports.pdf_generator import WEASYPRINT_AVAILABLE, PDFReportGenerator, ReportConfig
 
 # ---------------------------------------------------------------------------
@@ -42,7 +48,9 @@ def realistic_features() -> dict:
                 "proto": "TCP",
                 "count": 245,
                 "bytes": 32_768,
-                "ts": 1_700_000_000,
+                "pkt_times": [1_700_000_000, 1_700_000_000 + 2],
+                "first_ts": 1_700_000_000,
+                "last_ts": 1_700_000_000 + 2,
             },
             {
                 "src": "10.0.0.5",
@@ -52,7 +60,9 @@ def realistic_features() -> dict:
                 "proto": "UDP",
                 "count": 40,
                 "bytes": 2_048,
-                "ts": 1_700_000_060,
+                "pkt_times": [1_700_000_060, 1_700_000_060 + 2],
+                "first_ts": 1_700_000_060,
+                "last_ts": 1_700_000_060 + 2,
             },
             {
                 "src": "10.0.0.5",
@@ -62,7 +72,9 @@ def realistic_features() -> dict:
                 "proto": "TCP",
                 "count": 1_200,
                 "bytes": 524_288,
-                "ts": 1_700_000_120,
+                "pkt_times": [1_700_000_120, 1_700_000_120 + 2],
+                "first_ts": 1_700_000_120,
+                "last_ts": 1_700_000_120 + 2,
             },
             {
                 "src": "10.0.0.6",
@@ -72,7 +84,9 @@ def realistic_features() -> dict:
                 "proto": "TCP",
                 "count": 85,
                 "bytes": 12_345,
-                "ts": 1_700_000_180,
+                "pkt_times": [1_700_000_180, 1_700_000_180 + 2],
+                "first_ts": 1_700_000_180,
+                "last_ts": 1_700_000_180 + 2,
             },
         ],
         "artifacts": {
@@ -216,6 +230,53 @@ def realistic_geoip_data() -> list[dict]:
 
 
 @pytest.fixture
+def realistic_findings() -> list[Finding]:
+    """Detector findings from the real HTTP analyzer and registry, as ``Analysis.findings`` holds them.
+
+    The registry emits a high "Cleartext HTTP Basic authentication" finding and a medium
+    "Suspicious HTTP User-Agent" finding. The medium one is then marked benign the way
+    ``FindingStore._apply_finding_suppressions`` overlays a rule, so the report must
+    leave it out of the active list.
+    """
+    http = analyze_http(
+        pd.DataFrame(
+            [
+                {
+                    "ts": 1_700_000_000.0,
+                    "uid": "CbasicAuth1",
+                    "id.orig_h": "10.0.0.5",
+                    "id.resp_h": "10.0.0.9",
+                    "host": "intranet.example",
+                    "method": "GET",
+                    "uri": "/admin",
+                    "username": "alice",
+                    "password": "not-a-real-password",
+                },
+                {
+                    "ts": 1_700_000_060.0,
+                    "uid": "CtoolingUA1",
+                    "id.orig_h": "10.0.0.5",
+                    "id.resp_h": "34.12.37.224",
+                    "host": "34.12.37.224",
+                    "method": "GET",
+                    "uri": "/stage2",
+                    "user_agent": "python-requests/2.31",
+                },
+            ]
+        )
+    )
+    features = {"flows": [], "http_analysis": http, "artifacts": {"ips": ["10.0.0.5", "34.12.37.224"]}}
+    findings, _versions = run_detectors(DetectionContext(features=features))
+    by_title = {finding.title: finding for finding in findings}
+    assert set(by_title) == {"Cleartext HTTP Basic authentication", "Suspicious HTTP User-Agent"}
+    assert by_title["Cleartext HTTP Basic authentication"].severity == "high"
+    return [
+        by_title["Cleartext HTTP Basic authentication"],
+        replace(by_title["Suspicious HTTP User-Agent"], suppressed=True, suppression_reason="Approved scanner"),
+    ]
+
+
+@pytest.fixture
 def full_report_html(
     realistic_features,
     realistic_correlations,
@@ -225,6 +286,7 @@ def full_report_html(
     realistic_tls_analysis,
     realistic_yara_results,
     realistic_geoip_data,
+    realistic_findings,
 ) -> str:
     """Complete report HTML built from the production-shape fixtures above.
 
@@ -245,6 +307,7 @@ def full_report_html(
         beacon_df=realistic_beacon_df,
         correlations=realistic_correlations,
         geoip_data=realistic_geoip_data,
+        findings=realistic_findings,
     )
 
 
@@ -267,6 +330,7 @@ class TestFullPDFGeneration:
         realistic_tls_analysis,
         realistic_yara_results,
         realistic_geoip_data,
+        realistic_findings,
     ):
         """Full report with every section populated and every data type realistic.
 
@@ -297,6 +361,7 @@ class TestFullPDFGeneration:
             beacon_df=realistic_beacon_df,
             correlations=realistic_correlations,
             geoip_data=realistic_geoip_data,
+            findings=realistic_findings,
         )
 
         assert pdf is not None, "PDF generation returned None — see error logs"
@@ -316,11 +381,28 @@ class TestFullPDFGeneration:
         realistic_tls_analysis,
         realistic_yara_results,
         realistic_geoip_data,
+        realistic_findings,
+        monkeypatch,
     ):
         """Verify section IDs and key tokens appear in the generated HTML."""
         gen = PDFReportGenerator(ReportConfig(title="Section Coverage Test"))
+
+        def reject_subprocess(*args, **kwargs):
+            pytest.fail("PDF chart rendering attempted to start a subprocess")
+
+        monkeypatch.setattr(subprocess, "Popen", reject_subprocess)
+        timeline = [
+            TimelineEvent(
+                timestamp=datetime(2026, 1, 1),
+                event_type="c2_beacon",
+                description="Observed beacon",
+                severity="high",
+                dest_ip="34.12.37.224",
+            ).to_dict()
+        ]
         html = gen._build_html(
             report_md="# Test\n\nBody.",
+            cited_report=_resolved_cited_report(),
             features=realistic_features,
             osint=realistic_osint,
             yara_results=realistic_yara_results,
@@ -330,11 +412,42 @@ class TestFullPDFGeneration:
             beacon_df=realistic_beacon_df,
             correlations=realistic_correlations,
             geoip_data=realistic_geoip_data,
+            attack_timeline=timeline,
+            findings=realistic_findings,
         )
 
         # Section anchors
         assert 'id="summary"' in html
+        assert 'id="llm-claims"' in html
+        assert "evidence-001" in html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+        assert "<script>alert(1)</script>" not in html
+        # Detector findings: the active high finding is listed; the benign-marked one is only counted.
+        assert 'id="findings"' in html
+        findings_section = html.split('<section id="findings">', 1)[1].split("</section>", 1)[0]
+        assert "<td>Cleartext HTTP Basic authentication</td>" in findings_section
+        assert "<td>Suspicious HTTP User-Agent</td>" not in findings_section
+        assert "intranet.example" in findings_section
+        assert "1 finding marked benign is not listed" in findings_section
         assert 'id="charts"' in html
+        charts = html.split('<section id="charts">', 1)[1].split("</section>", 1)[0]
+        assert "data:image/png" not in charts
+        blocks = re.findall(r'<div class="chart-block"><h3>([^<]+)</h3>(.*?)</div>', charts, re.S)
+        assert [title for title, _ in blocks] == [
+            "Protocol Distribution",
+            "Top Source IPs",
+            "Top Destination IPs",
+            "Top Destination Ports",
+            "Flow Timeline",
+            "Network Graph",
+            "Geographic Distribution",
+            "Attack Timeline",
+        ]
+        for _, svg in blocks:
+            assert "<svg " in svg
+            assert 'role="img"' in svg
+            assert 'aria-label="' in svg
+
         assert 'id="correlations"' in html
         assert 'id="iocs"' in html
         assert 'id="osint"' in html
@@ -350,6 +463,8 @@ class TestFullPDFGeneration:
         assert "vt_detections" in html
         assert "beacon_score" in html
         assert "critical" in html.lower()
+        assert "Geographic Distribution" in html
+        assert "Attack Timeline" in html
 
         # Beacon DataFrame rendering
         assert "0.964" in html or "0.96" in html  # beacon score
@@ -359,30 +474,44 @@ class TestFullPDFGeneration:
         # YARA match rendering
         assert "CobaltStrike_Beacon" in html
 
-    def test_pdf_with_charts_embeds_png_data_uris(
+    def test_html_document_carries_the_pdf_sections_with_screen_styles(
         self,
         realistic_features,
+        realistic_correlations,
+        realistic_beacon_df,
+        realistic_osint,
+        realistic_dns_analysis,
+        realistic_tls_analysis,
+        realistic_yara_results,
         realistic_geoip_data,
     ):
-        """The Visual Overview section must embed at least one chart as PNG."""
-        pytest.importorskip("kaleido")
-        gen = PDFReportGenerator(ReportConfig(include_charts=True))
-        html = gen._build_html(
-            report_md="# T",
-            features=realistic_features,
-            osint=None,
-            yara_results=None,
-            dns_analysis=None,
-            tls_analysis=None,
-            case_info=None,
-            beacon_df=None,
-            correlations=None,
-            geoip_data=realistic_geoip_data,
-        )
-        count = html.count("data:image/png;base64,")
-        assert count >= 5, (
-            f"Expected at least 5 embedded charts in Visual Overview, got {count}. Chart rendering may have regressed."
-        )
+        """The on-screen HTML report renders the same sections as the PDF body, without script."""
+        gen = PDFReportGenerator(ReportConfig(title='Case <script>alert("t")</script>'))
+        inputs = {
+            "report_md": "# Findings\n\nBeacon <script>alert(1)</script> observed.",
+            "features": realistic_features,
+            "osint": realistic_osint,
+            "yara_results": realistic_yara_results,
+            "dns_analysis": realistic_dns_analysis,
+            "tls_analysis": realistic_tls_analysis,
+            "case_info": None,
+            "beacon_df": realistic_beacon_df,
+            "correlations": realistic_correlations,
+            "geoip_data": realistic_geoip_data,
+        }
+
+        document = gen.render_html_document(**inputs)
+        pdf_html = gen._build_html(**inputs)
+
+        section_ids = re.findall(r'<section id="([^"]+)"', pdf_html)
+        assert section_ids
+        assert re.findall(r'<section id="([^"]+)"', document) == section_ids
+        assert "<script" not in document.lower()
+        assert "<title>Case &lt;script&gt;" in document
+        head = document.split("</head>", 1)[0]
+        assert '<meta name="viewport"' in head
+        assert "@page" in head and "@media screen" in head
+        assert "<svg " in document
 
     def test_pdf_without_charts_still_works(self, realistic_features):
         """include_charts=False skips the section cleanly."""
@@ -433,8 +562,8 @@ class TestSectionRegistry:
         assert nums == list(range(1, len(nums) + 1)), f"section numbers broken: {nums}"
 
     def test_toc_entries_match_rendered_sections_in_order(self, full_report_html):
-        toc_ids = re.findall(r'<li><a href="#([a-z]+)">', full_report_html)
-        body_ids = [b for b in re.findall(r'<section id="([a-z]+)"', full_report_html) if b in toc_ids]
+        toc_ids = re.findall(r'<li><a href="#([a-z-]+)">', full_report_html)
+        body_ids = [b for b in re.findall(r'<section id="([a-z-]+)"', full_report_html) if b in toc_ids]
         assert toc_ids, "TOC rendered no entries"
         assert toc_ids == body_ids
 
@@ -481,13 +610,273 @@ class TestSectionRegistry:
         )
         nums = [int(m.group(1)) for m in re.finditer(r"<h2>(\d+)\. ", html)]
         assert nums == list(range(1, len(nums) + 1)), f"section numbers broken: {nums}"
-        toc_ids = re.findall(r'<li><a href="#([a-z]+)">', html)
-        body_ids = [b for b in re.findall(r'<section id="([a-z]+)"', html) if b in toc_ids]
+        toc_ids = re.findall(r'<li><a href="#([a-z-]+)">', html)
+        body_ids = [b for b in re.findall(r'<section id="([a-z-]+)"', html) if b in toc_ids]
         assert toc_ids == body_ids
         assert toc_ids == ["summary", "iocs", "flows", "appendix"]
 
     def test_report_timestamp_is_timezone_aware(self, full_report_html):
         assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})? [A-Z]{2,5}", full_report_html)
+
+    def test_detector_findings_follow_the_summary_in_toc(self, full_report_html):
+        toc_ids = re.findall(r'<li><a href="#([a-z-]+)">', full_report_html)
+        assert toc_ids[:2] == ["summary", "findings"]
+        assert "<h2>2. Detector Findings</h2>" in full_report_html
+
+    def test_cited_claims_and_detector_findings_number_in_registry_order(self, realistic_features, realistic_findings):
+        gen = PDFReportGenerator(ReportConfig(include_charts=False))
+        html = gen._build_html(
+            report_md="# T\n\nBody.",
+            cited_report=_resolved_cited_report(),
+            features=realistic_features,
+            osint=None,
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            case_info=None,
+            findings=realistic_findings,
+        )
+        toc_ids = re.findall(r'<li><a href="#([a-z-]+)">', html)
+        body_ids = [b for b in re.findall(r'<section id="([a-z-]+)"', html) if b in toc_ids]
+        assert toc_ids == body_ids
+        assert toc_ids == ["summary", "llm-claims", "findings", "iocs", "flows", "appendix"]
+        assert "<h2>2. Evidence-Cited AI Claims</h2>" in html
+        assert "<h2>3. Detector Findings</h2>" in html
+
+
+def _resolved_cited_report() -> dict:
+    """A resolved cited report in the saved shape the renderer validates with CitedReport."""
+    return {
+        "schema_version": 1,
+        "outcome": "resolved",
+        "summary": "Observed indicator.",
+        "claims": [
+            {
+                "statement": "Observed <script>alert(1)</script> indicator",
+                "severity": "high",
+                "confidence": "medium",
+                "evidence_ids": ["evidence-001"],
+                "techniques": [],
+                "evidence": [
+                    {
+                        "id": "evidence-001",
+                        "type": "ip",
+                        "value": "198.51.100.7",
+                        "investigate_url": "/investigate",
+                    }
+                ],
+            }
+        ],
+        "snapshot_id": "snapshot-001",
+        "prompted_evidence_count": 1,
+        "dropped_claims": 0,
+    }
+
+
+def _findings_section(html: str) -> str:
+    return html.split('<section id="findings">', 1)[1].split("</section>", 1)[0]
+
+
+class TestDetectorFindingsSection:
+    """The handoff report carries the detector findings the Findings screen shows (D-V2 / F-2)."""
+
+    def _html(self, realistic_features, findings) -> str:
+        gen = PDFReportGenerator(ReportConfig(include_charts=False))
+        return gen._build_html(
+            report_md="",
+            features=realistic_features,
+            osint=None,
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            case_info=None,
+            findings=findings,
+        )
+
+    def test_active_findings_rank_by_severity_with_escaped_text(self, realistic_features, realistic_findings):
+        active_high = realistic_findings[0]
+        medium = Finding.create(
+            detector="http",
+            detector_version="1",
+            key={"kind": "ua", "src": "10.0.0.6"},
+            category="http",
+            severity="medium",
+            confidence=0.6,
+            title="Suspicious <b>agent</b>",
+            summary="Host <script>alert(1)</script> used a tooling User-Agent",
+            entities={"ips": ["10.0.0.6"], "hosts": ["tools.example"]},
+            mitre_techniques=["T1071.001"],
+        )
+        section = _findings_section(self._html(realistic_features, [medium, active_high]))
+
+        assert section.index("Cleartext HTTP Basic authentication") < section.index("Suspicious &lt;b&gt;agent")
+        assert "<script>" not in section and "<b>agent" not in section
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in section
+        assert "T1071.001" in section
+        assert "2 active findings" in section
+
+    def test_every_finding_marked_benign_leaves_a_clear_note(self, realistic_features, realistic_findings):
+        suppressed = [
+            replace(finding, suppressed=True, suppression_reason="Reviewed") for finding in realistic_findings
+        ]
+        section = _findings_section(self._html(realistic_features, suppressed))
+
+        assert "No active detector findings." in section
+        assert "2 findings marked benign are not listed" in section
+        assert "Cleartext HTTP Basic authentication" not in section
+
+    def test_empty_finding_list_says_none_were_recorded(self, realistic_features):
+        section = _findings_section(self._html(realistic_features, []))
+        assert "No detector findings were recorded for this analysis." in section
+
+    def test_saved_finding_dicts_render_like_dataclasses(self, realistic_features, realistic_findings):
+        section = _findings_section(self._html(realistic_features, [item.to_dict() for item in realistic_findings]))
+        assert "<td>Cleartext HTTP Basic authentication</td>" in section
+        assert "1 finding marked benign is not listed" in section
+
+    def test_section_is_omitted_when_findings_are_not_supplied(self, realistic_features):
+        assert 'id="findings"' not in self._html(realistic_features, None)
+
+    def test_malformed_findings_are_counted_without_failing_the_report(self, realistic_features, realistic_findings):
+        good = realistic_findings[0]
+        gap_in_entities = replace(
+            good, id="f-gap", title="Entity list with a gap", entities={"ips": [None, "10.0.0.77"]}
+        )
+        null_entities = replace(good, id="f-null-entities", title="Null entity map", entities=None)
+        null_severity = replace(good, id="f-null-severity", title="Null severity", severity=None)
+        saved_null_entities = {**good.to_dict(), "id": "f-saved-null", "title": "Saved null entities", "entities": None}
+
+        html = self._html(
+            realistic_features,
+            [gap_in_entities, null_entities, null_severity, saved_null_entities, "not a finding", good],
+        )
+        section = _findings_section(html)
+
+        assert "<td>Cleartext HTTP Basic authentication</td>" in section
+        assert "<td>Entity list with a gap</td>" in section
+        assert "<td>ips: 10.0.0.77</td>" in section
+        for title in ("Null entity map", "Null severity", "Saved null entities"):
+            assert title not in section
+        assert "2 active findings, ordered by severity." in section
+        assert "4 malformed findings could not be shown." in section
+        assert 'id="iocs"' in html and 'id="appendix"' in html  # the rest of the report still renders
+
+    def test_one_malformed_finding_uses_the_singular_note(self, realistic_features, realistic_findings):
+        broken = replace(realistic_findings[0], mitre_techniques=None)
+        section = _findings_section(self._html(realistic_features, [broken]))
+        assert "No active detector findings." in section
+        assert "1 malformed finding could not be shown." in section
+
+
+_HOSTILE_COUNT = '<img src=x onerror=alert(1)><b class="injected">'
+
+
+def _report_section(html: str, sec_id: str) -> str:
+    return html.split(f'<section id="{sec_id}">', 1)[1].split("</section>", 1)[0]
+
+
+class TestHostileCountFields:
+    """Saved counts and scores are report text, so a result that skipped validation cannot inject markup (N-2)."""
+
+    def test_hostile_counts_and_scores_render_as_escaped_text(
+        self, realistic_features, realistic_yara_results, realistic_beacon_df
+    ):
+        from app.pipeline.dns_analysis import analyze_dns
+        from app.pipeline.tls_certs import analyze_certificates
+
+        # Real stage output, then the count fields replaced the way an unvalidated agent result could hold them.
+        dns_log = pd.DataFrame(
+            [
+                {
+                    "ts": 1_700_000_000.0 + index,
+                    "query": query,
+                    "qtype_name": "A",
+                    "id.orig_h": "10.0.0.5",
+                    "id.resp_h": "10.0.0.1",
+                    "rcode_name": "NOERROR",
+                    "answers": "-",
+                    "TTLs": "-",
+                }
+                for index, query in enumerate(["xkqzvbwtplmrnf.com", "www.google.com"])
+            ]
+        )
+        dns = analyze_dns({"dns.log": dns_log})
+        assert dns["dga_detections"], "the DGA-like name must reach the DGA table"
+        dns.update(total_records=_HOSTILE_COUNT, unique_domains=_HOSTILE_COUNT, unique_dns_servers=_HOSTILE_COUNT)
+        dns["alerts"].update(dga_count=_HOSTILE_COUNT, tunneling_count=_HOSTILE_COUNT, fast_flux_count=_HOSTILE_COUNT)
+        dns["dga_detections"][0]["score"] = _HOSTILE_COUNT
+
+        tls = analyze_certificates(zeek_tables={})
+        tls.update(total_certificates=_HOSTILE_COUNT, self_signed=_HOSTILE_COUNT, expired=_HOSTILE_COUNT)
+        tls["certificates"] = [
+            {
+                "subject_cn": "c2-panel.net",
+                "issuer_cn": "c2-panel.net",
+                "not_after": "2027-01-01T00:00:00+00:00",
+                "is_self_signed": True,
+                "risk_score": _HOSTILE_COUNT,
+            }
+        ]
+
+        severities = ("critical", "high", "medium", "low", "clean")
+        yara = {
+            **realistic_yara_results,
+            "scanned": _HOSTILE_COUNT,
+            "matched": _HOSTILE_COUNT,
+            "rule_count": _HOSTILE_COUNT,
+            "by_severity": dict.fromkeys(severities, _HOSTILE_COUNT),
+        }
+        beacons = realistic_beacon_df.assign(pkts=_HOSTILE_COUNT)
+        features = {
+            **realistic_features,
+            "flows": [{**flow, "count": _HOSTILE_COUNT} for flow in realistic_features["flows"]],
+        }
+
+        html = PDFReportGenerator(ReportConfig(include_charts=False)).render_html_document(
+            report_md="",
+            features=features,
+            yara_results=yara,
+            dns_analysis=dns,
+            tls_analysis=tls,
+            beacon_df=beacons,
+        )
+
+        assert '<b class="injected">' not in html and "<img src=x" not in html
+        escaped = "&lt;img src=x onerror=alert(1)&gt;&lt;b class=&quot;injected&quot;&gt;"
+        expected = {"dns": 7, "tls": 4, "yara": 8, "beacons": len(beacons), "flows": len(features["flows"])}
+        assert {sec_id: _report_section(html, sec_id).count(escaped) for sec_id in expected} == expected
+        assert "<td>c2-panel.net</td>" in _report_section(html, "tls")
+        assert "<td>CobaltStrike_Beacon</td>" in _report_section(html, "yara")
+
+    def test_numeric_counts_and_scores_keep_their_display(self, full_report_html):
+        dns = _report_section(full_report_html, "dns")
+        assert '<span class="stat-value">106</span>' in dns
+        assert "DGA Detection: 1 suspicious domains" in dns and "Fast Flux: 2 domains" in dns
+        assert "<td>malicious.dga.xyz</td><td>0.92</td>" in dns
+        assert "<td>0.96</td><td>120</td>" in _report_section(full_report_html, "beacons")  # numpy score and pkts
+        yara = _report_section(full_report_html, "yara")
+        assert '<div class="stat-box alert-box">' in yara and "Clean: 7" in yara
+        assert "<td>1200</td>" in _report_section(full_report_html, "flows")
+
+
+class TestExecutiveSummaryFallback:
+    """An analysis without a saved narrative must not open on a blank section (F-2)."""
+
+    @pytest.mark.parametrize("report_md", ["", "   \n\n  "])
+    def test_missing_narrative_renders_a_sentence(self, realistic_features, report_md):
+        gen = PDFReportGenerator(ReportConfig(include_charts=False))
+        html = gen._build_html(
+            report_md=report_md,
+            features=realistic_features,
+            osint=None,
+            yara_results=None,
+            dns_analysis=None,
+            tls_analysis=None,
+            case_info=None,
+        )
+        summary = html.split('<div class="summary-content">', 1)[1].split("</div>", 1)[0]
+        assert "No AI narrative has been generated for this analysis." in summary
+        assert "<h2>1. Executive Summary</h2>" in html
 
 
 class TestLLMMarkdownTableRendering:
@@ -530,7 +919,7 @@ class TestLLMMarkdownTableRendering:
         assert "<th>Category</th>" in summary
         assert "<th>Likelihood</th>" in summary
         assert "<td>None observed</td>" in summary
-        assert "34.12.37.224" in summary
+        assert "34[.]12[.]37[.]224" in summary
 
     def test_pipe_table_does_not_leak_as_literal_text(self, realistic_features):
         summary = self._summary_html(realistic_features)

@@ -1,0 +1,19 @@
+schema: 1
+description: Twenty-four answers rotating through six addresses at TTL 120
+expected:
+  beacon: []
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations:
+- A reused six-address pool with TTL 120 lacks the strong address-count and low-TTL
+  signals.

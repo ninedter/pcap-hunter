@@ -1,0 +1,1013 @@
+{
+  "benchmarks": {
+    "100MB": {
+      "detection_digest": "sha256:eb48dbf274183d7c52433510f81d3aa979a823579010757c56b72cfb78c57ce9",
+      "input": {
+        "bytes": 104857600,
+        "flows": 813,
+        "flows_scope": "parsed packets within effective limit",
+        "packet_limit": 200000,
+        "packets": 98047,
+        "parse_limit_reached": false,
+        "path": "/Users/ninedter/Documents/Git Related/GitHub/ninedter/pcap-hunter-wt2/final-acceptance/tmp/roadmap-final/bench-captures/bench-v1-100MB-seed20261130.pcap",
+        "sha256": "8e4fb1a9ffc28c7801aa888bfce22fca56e5a728c13426891d481a98456146c2"
+      },
+      "profile": "offline_pipeline_no_osint_llm_yara",
+      "runs": [
+        {
+          "child_cpu_seconds": 3.588721,
+          "detection_digest": "sha256:eb48dbf274183d7c52433510f81d3aa979a823579010757c56b72cfb78c57ce9",
+          "parsed_flows": 813,
+          "parsed_packets": 98047,
+          "peak_rss_bytes": 162594816,
+          "perf": {
+            "child_cpu_scope": "process_wide_interval",
+            "parallel_groups": {
+              "parse": {
+                "child_cpu_seconds": 1.794462
+              },
+              "post_parse": {
+                "child_cpu_seconds": 0.907823
+              }
+            },
+            "rss_scope": "process_and_children_high_water",
+            "schema_version": 1,
+            "stages": {
+              "attack_mapping": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 162594816,
+                "wall_seconds": 0.004372
+              },
+              "beacon": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 162512896,
+                "wall_seconds": 0.042208
+              },
+              "carve": {
+                "bytes_read": 104857600,
+                "bytes_written": 3074,
+                "child_cpu_seconds": 0.907823,
+                "partial": false,
+                "peak_rss_bytes": 162594816,
+                "wall_seconds": 0.940285
+              },
+              "dns_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 162414592,
+                "wall_seconds": 0.002365
+              },
+              "http_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 162594816,
+                "wall_seconds": 0.000784
+              },
+              "pcap_count": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.886436,
+                "partial": false,
+                "peak_rss_bytes": 140115968,
+                "wall_seconds": 0.932183
+              },
+              "pyshark_pass": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 1.794462,
+                "partial": false,
+                "peak_rss_bytes": 160858112,
+                "wall_seconds": 1.416057
+              },
+              "tls_certs": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.907823,
+                "partial": false,
+                "peak_rss_bytes": 162594816,
+                "wall_seconds": 0.981137
+              },
+              "zeek": {
+                "bytes_read": 104857600,
+                "bytes_written": 256453,
+                "child_cpu_seconds": 0.399022,
+                "partial": false,
+                "peak_rss_bytes": 142835712,
+                "wall_seconds": 0.56565
+              },
+              "zeek_files": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 162594816,
+                "wall_seconds": 0.000649
+              }
+            }
+          },
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.044888,
+            "DNS Analysis": 0.002575,
+            "HTTP carving (tshark)": 0.98277,
+            "Packet counting (tshark)": 0.93215,
+            "Parsing Packets": 1.415931,
+            "TLS Certificate Analysis": 0.983791,
+            "Zeek processing": 0.551857
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve",
+            "http_analysis",
+            "zeek_files"
+          ],
+          "stored_evidence_bytes": 689542,
+          "subprocess_count": 5,
+          "wall_seconds": 3.364841,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 3.629272,
+          "detection_digest": "sha256:eb48dbf274183d7c52433510f81d3aa979a823579010757c56b72cfb78c57ce9",
+          "parsed_flows": 813,
+          "parsed_packets": 98047,
+          "peak_rss_bytes": 174997504,
+          "perf": {
+            "child_cpu_scope": "process_wide_interval",
+            "parallel_groups": {
+              "parse": {
+                "child_cpu_seconds": 1.815857
+              },
+              "post_parse": {
+                "child_cpu_seconds": 0.948834
+              }
+            },
+            "rss_scope": "process_and_children_high_water",
+            "schema_version": 1,
+            "stages": {
+              "attack_mapping": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.004397
+              },
+              "beacon": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.039192
+              },
+              "carve": {
+                "bytes_read": 104857600,
+                "bytes_written": 3074,
+                "child_cpu_seconds": 0.948834,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 1.006927
+              },
+              "dns_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.002357
+              },
+              "http_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.00068
+              },
+              "pcap_count": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.864581,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.888318
+              },
+              "pyshark_pass": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 1.815857,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 1.421655
+              },
+              "tls_certs": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.948834,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 1.04593
+              },
+              "zeek": {
+                "bytes_read": 104857600,
+                "bytes_written": 256441,
+                "child_cpu_seconds": 0.406246,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.439542
+              },
+              "zeek_files": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 174997504,
+                "wall_seconds": 0.000579
+              }
+            }
+          },
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.041854,
+            "DNS Analysis": 0.002565,
+            "HTTP carving (tshark)": 1.047519,
+            "Packet counting (tshark)": 0.888282,
+            "Parsing Packets": 1.421504,
+            "TLS Certificate Analysis": 1.04857,
+            "Zeek processing": 0.424261
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve",
+            "http_analysis",
+            "zeek_files"
+          ],
+          "stored_evidence_bytes": 689511,
+          "subprocess_count": 5,
+          "wall_seconds": 3.391304,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 3.5688,
+          "detection_digest": "sha256:eb48dbf274183d7c52433510f81d3aa979a823579010757c56b72cfb78c57ce9",
+          "parsed_flows": 813,
+          "parsed_packets": 98047,
+          "peak_rss_bytes": 175063040,
+          "perf": {
+            "child_cpu_scope": "process_wide_interval",
+            "parallel_groups": {
+              "parse": {
+                "child_cpu_seconds": 1.792856
+              },
+              "post_parse": {
+                "child_cpu_seconds": 0.904287
+              }
+            },
+            "rss_scope": "process_and_children_high_water",
+            "schema_version": 1,
+            "stages": {
+              "attack_mapping": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.004298
+              },
+              "beacon": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.037236
+              },
+              "carve": {
+                "bytes_read": 104857600,
+                "bytes_written": 3074,
+                "child_cpu_seconds": 0.904287,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.923692
+              },
+              "dns_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.002199
+              },
+              "http_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.00065
+              },
+              "pcap_count": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.871657,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.894387
+              },
+              "pyshark_pass": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 1.792856,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 1.411313
+              },
+              "tls_certs": {
+                "bytes_read": 104857600,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.904287,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.958592
+              },
+              "zeek": {
+                "bytes_read": 104857600,
+                "bytes_written": 256495,
+                "child_cpu_seconds": 0.394373,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.428044
+              },
+              "zeek_files": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 175063040,
+                "wall_seconds": 0.000568
+              }
+            }
+          },
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.039663,
+            "DNS Analysis": 0.00236,
+            "HTTP carving (tshark)": 0.961149,
+            "Packet counting (tshark)": 0.894353,
+            "Parsing Packets": 1.411205,
+            "TLS Certificate Analysis": 0.962171,
+            "Zeek processing": 0.411912
+          },
+          "stages_run": [
+            "pcap_count",
+            "zeek",
+            "pyshark_pass",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve",
+            "http_analysis",
+            "zeek_files"
+          ],
+          "stored_evidence_bytes": 689456,
+          "subprocess_count": 5,
+          "wall_seconds": 3.299703,
+          "warnings": []
+        }
+      ],
+      "summary": {
+        "peak_rss_max_bytes": 175063040,
+        "perf_parallel_child_cpu_median_seconds": {
+          "parse": 1.794462,
+          "post_parse": 0.907823
+        },
+        "perf_stage_bytes_read_median": {
+          "attack_mapping": null,
+          "beacon": null,
+          "carve": 104857600,
+          "dns_analysis": null,
+          "http_analysis": null,
+          "pcap_count": 104857600,
+          "pyshark_pass": 104857600,
+          "tls_certs": 104857600,
+          "zeek": 104857600,
+          "zeek_files": null
+        },
+        "perf_stage_bytes_written_median": {
+          "attack_mapping": null,
+          "beacon": null,
+          "carve": 3074,
+          "dns_analysis": null,
+          "http_analysis": null,
+          "pcap_count": null,
+          "pyshark_pass": null,
+          "tls_certs": null,
+          "zeek": 256453,
+          "zeek_files": null
+        },
+        "perf_stage_child_cpu_groups": {
+          "beacon": "post_parse",
+          "carve": "post_parse",
+          "dns_analysis": "post_parse",
+          "pyshark_pass": "parse",
+          "tls_certs": "post_parse",
+          "zeek": "parse"
+        },
+        "perf_stage_child_cpu_median_seconds": {
+          "attack_mapping": 0.0,
+          "beacon": null,
+          "carve": null,
+          "dns_analysis": null,
+          "http_analysis": 0.0,
+          "pcap_count": 0.871657,
+          "pyshark_pass": null,
+          "tls_certs": null,
+          "zeek": null,
+          "zeek_files": 0.0
+        },
+        "perf_stage_partial": {
+          "attack_mapping": false,
+          "beacon": false,
+          "carve": false,
+          "dns_analysis": false,
+          "http_analysis": false,
+          "pcap_count": false,
+          "pyshark_pass": false,
+          "tls_certs": false,
+          "zeek": false,
+          "zeek_files": false
+        },
+        "perf_stage_peak_rss_max_bytes": {
+          "attack_mapping": 175063040,
+          "beacon": 175063040,
+          "carve": 175063040,
+          "dns_analysis": 175063040,
+          "http_analysis": 175063040,
+          "pcap_count": 175063040,
+          "pyshark_pass": 175063040,
+          "tls_certs": 175063040,
+          "zeek": 175063040,
+          "zeek_files": 175063040
+        },
+        "perf_stage_wall_median_seconds": {
+          "attack_mapping": 0.004372,
+          "beacon": 0.039192,
+          "carve": 0.940285,
+          "dns_analysis": 0.002357,
+          "http_analysis": 0.00068,
+          "pcap_count": 0.894387,
+          "pyshark_pass": 1.416057,
+          "tls_certs": 0.981137,
+          "zeek": 0.439542,
+          "zeek_files": 0.000579
+        },
+        "stage_wall_median_seconds": {
+          "Beaconing ranking": 0.041854,
+          "DNS Analysis": 0.002565,
+          "HTTP carving (tshark)": 0.98277,
+          "Packet counting (tshark)": 0.894353,
+          "Parsing Packets": 1.415931,
+          "TLS Certificate Analysis": 0.983791,
+          "Zeek processing": 0.424261
+        },
+        "stored_evidence_median_bytes": 689511,
+        "wall_max_seconds": 3.391304,
+        "wall_median_seconds": 3.364841,
+        "wall_min_seconds": 3.299703
+      }
+    },
+    "10MB": {
+      "detection_digest": "sha256:f6ba765ee523a7e886d42fd153f2ed1cf24b81c0fc626f22288b102f5f6d85e3",
+      "input": {
+        "bytes": 10485760,
+        "flows": 813,
+        "flows_scope": "parsed packets within effective limit",
+        "packet_limit": 200000,
+        "packets": 10827,
+        "parse_limit_reached": false,
+        "path": "/Users/ninedter/Documents/Git Related/GitHub/ninedter/pcap-hunter-wt2/final-acceptance/tmp/roadmap-final/bench-captures/bench-v1-10MB-seed20261130.pcap",
+        "sha256": "dfdb00c144a4ad2b1c281f59ef27a6413fa33bb8bb332c72403af6d6360ed9c7"
+      },
+      "profile": "offline_pipeline_no_osint_llm_yara",
+      "runs": [
+        {
+          "child_cpu_seconds": 1.161403,
+          "detection_digest": "sha256:f6ba765ee523a7e886d42fd153f2ed1cf24b81c0fc626f22288b102f5f6d85e3",
+          "parsed_flows": 813,
+          "parsed_packets": 10827,
+          "peak_rss_bytes": 132481024,
+          "perf": {
+            "child_cpu_scope": "process_wide_interval",
+            "parallel_groups": {
+              "parse": {
+                "child_cpu_seconds": 0.660528
+              },
+              "post_parse": {
+                "child_cpu_seconds": 0.200519
+              }
+            },
+            "rss_scope": "process_and_children_high_water",
+            "schema_version": 1,
+            "stages": {
+              "attack_mapping": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 132481024,
+                "wall_seconds": 0.004376
+              },
+              "beacon": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 130990080,
+                "wall_seconds": 0.031445
+              },
+              "carve": {
+                "bytes_read": 10485760,
+                "bytes_written": 3074,
+                "child_cpu_seconds": 0.200519,
+                "partial": false,
+                "peak_rss_bytes": 132481024,
+                "wall_seconds": 0.233615
+              },
+              "dns_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 130531328,
+                "wall_seconds": 0.00267
+              },
+              "http_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 132481024,
+                "wall_seconds": 0.000811
+              },
+              "pcap_count": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.300356,
+                "partial": false,
+                "peak_rss_bytes": 125911040,
+                "wall_seconds": 0.665317
+              },
+              "pyshark_pass": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.275048,
+                "partial": false,
+                "peak_rss_bytes": 127746048,
+                "wall_seconds": 0.304003
+              },
+              "tls_certs": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.200519,
+                "partial": false,
+                "peak_rss_bytes": 132481024,
+                "wall_seconds": 0.264814
+              },
+              "zeek": {
+                "bytes_read": 10485760,
+                "bytes_written": 255703,
+                "child_cpu_seconds": 0.660528,
+                "partial": false,
+                "peak_rss_bytes": 129892352,
+                "wall_seconds": 1.285019
+              },
+              "zeek_files": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 132481024,
+                "wall_seconds": 0.000598
+              }
+            }
+          },
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.034445,
+            "DNS Analysis": 0.002909,
+            "HTTP carving (tshark)": 0.266534,
+            "Packet counting (tshark)": 0.665265,
+            "Parsing Packets": 0.303885,
+            "TLS Certificate Analysis": 0.267789,
+            "Zeek processing": 1.270491
+          },
+          "stages_run": [
+            "pcap_count",
+            "pyshark_pass",
+            "zeek",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve",
+            "http_analysis",
+            "zeek_files"
+          ],
+          "stored_evidence_bytes": 150796,
+          "subprocess_count": 5,
+          "wall_seconds": 2.248973,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 1.043907,
+          "detection_digest": "sha256:f6ba765ee523a7e886d42fd153f2ed1cf24b81c0fc626f22288b102f5f6d85e3",
+          "parsed_flows": 813,
+          "parsed_packets": 10827,
+          "peak_rss_bytes": 136658944,
+          "perf": {
+            "child_cpu_scope": "process_wide_interval",
+            "parallel_groups": {
+              "parse": {
+                "child_cpu_seconds": 0.610976
+              },
+              "post_parse": {
+                "child_cpu_seconds": 0.199414
+              }
+            },
+            "rss_scope": "process_and_children_high_water",
+            "schema_version": 1,
+            "stages": {
+              "attack_mapping": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136658944,
+                "wall_seconds": 0.004019
+              },
+              "beacon": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136593408,
+                "wall_seconds": 0.032115
+              },
+              "carve": {
+                "bytes_read": 10485760,
+                "bytes_written": 3074,
+                "child_cpu_seconds": 0.199414,
+                "partial": false,
+                "peak_rss_bytes": 136658944,
+                "wall_seconds": 0.228354
+              },
+              "dns_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136560640,
+                "wall_seconds": 0.002315
+              },
+              "http_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136658944,
+                "wall_seconds": 0.000687
+              },
+              "pcap_count": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.233517,
+                "partial": false,
+                "peak_rss_bytes": 136429568,
+                "wall_seconds": 0.253697
+              },
+              "pyshark_pass": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.258807,
+                "partial": false,
+                "peak_rss_bytes": 136560640,
+                "wall_seconds": 0.26805
+              },
+              "tls_certs": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.199414,
+                "partial": false,
+                "peak_rss_bytes": 136658944,
+                "wall_seconds": 0.219695
+              },
+              "zeek": {
+                "bytes_read": 10485760,
+                "bytes_written": 255712,
+                "child_cpu_seconds": 0.610976,
+                "partial": false,
+                "peak_rss_bytes": 136560640,
+                "wall_seconds": 1.130986
+              },
+              "zeek_files": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136658944,
+                "wall_seconds": 0.000569
+              }
+            }
+          },
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.034691,
+            "DNS Analysis": 0.002491,
+            "HTTP carving (tshark)": 0.253422,
+            "Packet counting (tshark)": 0.253664,
+            "Parsing Packets": 0.267977,
+            "TLS Certificate Analysis": 0.253335,
+            "Zeek processing": 1.117808
+          },
+          "stages_run": [
+            "pcap_count",
+            "pyshark_pass",
+            "zeek",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve",
+            "http_analysis",
+            "zeek_files"
+          ],
+          "stored_evidence_bytes": 150761,
+          "subprocess_count": 5,
+          "wall_seconds": 1.664418,
+          "warnings": []
+        },
+        {
+          "child_cpu_seconds": 1.029646,
+          "detection_digest": "sha256:f6ba765ee523a7e886d42fd153f2ed1cf24b81c0fc626f22288b102f5f6d85e3",
+          "parsed_flows": 813,
+          "parsed_packets": 10827,
+          "peak_rss_bytes": 136839168,
+          "perf": {
+            "child_cpu_scope": "process_wide_interval",
+            "parallel_groups": {
+              "parse": {
+                "child_cpu_seconds": 0.607372
+              },
+              "post_parse": {
+                "child_cpu_seconds": 0.200156
+              }
+            },
+            "rss_scope": "process_and_children_high_water",
+            "schema_version": 1,
+            "stages": {
+              "attack_mapping": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.0044
+              },
+              "beacon": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.032217
+              },
+              "carve": {
+                "bytes_read": 10485760,
+                "bytes_written": 3074,
+                "child_cpu_seconds": 0.200156,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.219928
+              },
+              "dns_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.002449
+              },
+              "http_analysis": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.000699
+              },
+              "pcap_count": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.222118,
+                "partial": false,
+                "peak_rss_bytes": 136708096,
+                "wall_seconds": 0.243494
+              },
+              "pyshark_pass": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.249008,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.260112
+              },
+              "tls_certs": {
+                "bytes_read": 10485760,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.200156,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.25206
+              },
+              "zeek": {
+                "bytes_read": 10485760,
+                "bytes_written": 255725,
+                "child_cpu_seconds": 0.607372,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 1.142322
+              },
+              "zeek_files": {
+                "bytes_read": null,
+                "bytes_written": null,
+                "child_cpu_seconds": 0.0,
+                "partial": false,
+                "peak_rss_bytes": 136839168,
+                "wall_seconds": 0.000572
+              }
+            }
+          },
+          "rss_method": "rusage_high_water",
+          "stage_wall_seconds": {
+            "Beaconing ranking": 0.03503,
+            "DNS Analysis": 0.002659,
+            "HTTP carving (tshark)": 0.253604,
+            "Packet counting (tshark)": 0.243461,
+            "Parsing Packets": 0.259981,
+            "TLS Certificate Analysis": 0.254826,
+            "Zeek processing": 1.131722
+          },
+          "stages_run": [
+            "pcap_count",
+            "pyshark_pass",
+            "zeek",
+            "dns_analysis",
+            "tls_certs",
+            "beacon",
+            "carve",
+            "http_analysis",
+            "zeek_files"
+          ],
+          "stored_evidence_bytes": 150715,
+          "subprocess_count": 5,
+          "wall_seconds": 1.669839,
+          "warnings": []
+        }
+      ],
+      "summary": {
+        "peak_rss_max_bytes": 136839168,
+        "perf_parallel_child_cpu_median_seconds": {
+          "parse": 0.610976,
+          "post_parse": 0.200156
+        },
+        "perf_stage_bytes_read_median": {
+          "attack_mapping": null,
+          "beacon": null,
+          "carve": 10485760,
+          "dns_analysis": null,
+          "http_analysis": null,
+          "pcap_count": 10485760,
+          "pyshark_pass": 10485760,
+          "tls_certs": 10485760,
+          "zeek": 10485760,
+          "zeek_files": null
+        },
+        "perf_stage_bytes_written_median": {
+          "attack_mapping": null,
+          "beacon": null,
+          "carve": 3074,
+          "dns_analysis": null,
+          "http_analysis": null,
+          "pcap_count": null,
+          "pyshark_pass": null,
+          "tls_certs": null,
+          "zeek": 255712,
+          "zeek_files": null
+        },
+        "perf_stage_child_cpu_groups": {
+          "beacon": "post_parse",
+          "carve": "post_parse",
+          "dns_analysis": "post_parse",
+          "pyshark_pass": "parse",
+          "tls_certs": "post_parse",
+          "zeek": "parse"
+        },
+        "perf_stage_child_cpu_median_seconds": {
+          "attack_mapping": 0.0,
+          "beacon": null,
+          "carve": null,
+          "dns_analysis": null,
+          "http_analysis": 0.0,
+          "pcap_count": 0.233517,
+          "pyshark_pass": null,
+          "tls_certs": null,
+          "zeek": null,
+          "zeek_files": 0.0
+        },
+        "perf_stage_partial": {
+          "attack_mapping": false,
+          "beacon": false,
+          "carve": false,
+          "dns_analysis": false,
+          "http_analysis": false,
+          "pcap_count": false,
+          "pyshark_pass": false,
+          "tls_certs": false,
+          "zeek": false,
+          "zeek_files": false
+        },
+        "perf_stage_peak_rss_max_bytes": {
+          "attack_mapping": 136839168,
+          "beacon": 136839168,
+          "carve": 136839168,
+          "dns_analysis": 136839168,
+          "http_analysis": 136839168,
+          "pcap_count": 136708096,
+          "pyshark_pass": 136839168,
+          "tls_certs": 136839168,
+          "zeek": 136839168,
+          "zeek_files": 136839168
+        },
+        "perf_stage_wall_median_seconds": {
+          "attack_mapping": 0.004376,
+          "beacon": 0.032115,
+          "carve": 0.228354,
+          "dns_analysis": 0.002449,
+          "http_analysis": 0.000699,
+          "pcap_count": 0.253697,
+          "pyshark_pass": 0.26805,
+          "tls_certs": 0.25206,
+          "zeek": 1.142322,
+          "zeek_files": 0.000572
+        },
+        "stage_wall_median_seconds": {
+          "Beaconing ranking": 0.034691,
+          "DNS Analysis": 0.002659,
+          "HTTP carving (tshark)": 0.253604,
+          "Packet counting (tshark)": 0.253664,
+          "Parsing Packets": 0.267977,
+          "TLS Certificate Analysis": 0.254826,
+          "Zeek processing": 1.131722
+        },
+        "stored_evidence_median_bytes": 150761,
+        "wall_max_seconds": 2.248973,
+        "wall_median_seconds": 1.669839,
+        "wall_min_seconds": 1.664418
+      }
+    }
+  },
+  "created_at": "2026-11-30T16:20:38.464238+00:00",
+  "generator_seed": 20261130,
+  "hardware": {
+    "logical_cpus": 16,
+    "memory_bytes": 68719476736,
+    "model": "Mac15,8",
+    "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+    "python": "3.13.0"
+  },
+  "schema_version": 1,
+  "tools": {
+    "capinfos": "Capinfos (Wireshark) 4.6.10 (Git commit eac916f07299).",
+    "tshark": "TShark (Wireshark) 4.6.10 (Git commit eac916f07299).",
+    "zeek": "zeek version 9.0.1"
+  }
+}

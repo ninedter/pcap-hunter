@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import re
 
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import OpenAI
+
+from app.llm.client import _probe_error_message, _provider_error_summary
 
 logger = logging.getLogger(__name__)
 
@@ -241,9 +243,11 @@ class AnalysisQA:
         beacon = self.context.get("beacon_results", [])
         if beacon:
             parts.append("=== BEACON CANDIDATES ===")
-            for b in beacon[:5]:
-                if isinstance(b, dict):
-                    parts.append(f"- {b.get('dst', 'unknown')}:{b.get('dport', '')} (score: {b.get('score', 0):.2f})")
+            parts.extend(
+                f"- {b.get('dst', 'unknown')}:{b.get('dport', '')} (score: {b.get('score', 0):.2f})"
+                for b in beacon[:5]
+                if isinstance(b, dict)
+            )
             parts.append("")
 
         # YARA matches
@@ -264,16 +268,17 @@ class AnalysisQA:
             dga = dns.get("dga_detections", [])
             if dga:
                 parts.append("=== DGA DETECTIONS ===")
-                for d in dga[:5]:
-                    parts.append(f"- {d.get('domain', 'unknown')} (score: {d.get('score', 0):.2f})")
+                parts.extend(f"- {d.get('domain', 'unknown')} (score: {d.get('score', 0):.2f})" for d in dga[:5])
                 parts.append("")
 
         # ATT&CK techniques
         attack = self.context.get("attack_mapping")
         if attack and attack.techniques:
             parts.append("=== ATT&CK TECHNIQUES ===")
-            for t in attack.techniques[:10]:
-                parts.append(f"- {t.technique_id}: {t.technique_name} (confidence: {t.confidence:.0%})")
+            parts.extend(
+                f"- {t.technique_id}: {t.technique_name} (confidence: {t.confidence:.0%})"
+                for t in attack.techniques[:10]
+            )
             parts.append("")
 
         return "\n".join(parts)
@@ -326,16 +331,9 @@ class AnalysisQA:
 
             return answer
 
-        except APIConnectionError as e:
-            logger.error("API connection error in Q&A: %s", e)
-            return "Unable to connect to the LLM service. Please check your configuration."
-        except APIStatusError as e:
-            logger.error("API status error in Q&A: %s - %s", e.status_code, e.message)
-            return f"LLM service error (status {e.status_code}): {e.message}"
-        except Exception as e:
-            # Catch-all for unexpected errors (e.g., response parsing issues)
-            logger.error("Unexpected error in Q&A: %s: %s", type(e).__name__, e)
-            return f"Error processing question: {type(e).__name__}"
+        except Exception as exc:
+            logger.error("Q&A request failed: %s", _provider_error_summary(exc))
+            return _probe_error_message(exc)
 
     def get_suggested_questions(self) -> list[str]:
         """

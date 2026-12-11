@@ -1,0 +1,21 @@
+schema_version: 1
+name: default
+thresholds:
+  dga_score_threshold: 0.3
+  dga_confirmed_threshold: 0.5
+  dga_entropy_ratio_threshold: 0.9
+  dns_tunnel_score_threshold: 0.2
+  dns_tunnel_confirmed_threshold: 0.5
+  dns_tunnel_min_subdomains: 5
+  fast_flux_score_threshold: 0.2
+  fast_flux_confirmed_threshold: 0.5
+  fast_flux_unique_ips: 10
+  beacon_min_samples: 4
+  beacon_min_interval_seconds: 1.0
+  beacon_web_port_prior: 0.8
+  beacon_finding_score: 0.5
+  flow_asymmetry_min_bytes: 1000000
+  flow_asymmetry_ratio: 10.0
+  flow_asymmetry_elevated_ratio: 5.0
+  c2_ports: [4444, 5555, 6666, 7777, 8888, 9999, 1337, 31337]
+  http_rare_user_agent_max_uses: 1

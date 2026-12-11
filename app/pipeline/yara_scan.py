@@ -3,15 +3,83 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import os
+import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 from app import config as C
+from app.pipeline.carve import WRAPPED_CARVE_HEADER, read_carved
+from app.pipeline.progress import WARNING_JOB_DEADLINE, JobDeadline
+from app.services.paths import DataPaths
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+WARNING_YARA_BUDGET_EXCEEDED = "yara_budget_exceeded"
+_YARA_COMMENT = rb"//[^\r\n]*|/\*[\s\S]*?\*/"
+_YARA_LITERAL = rb'"(?:[^"\\\r\n]|\\.)*"|/(?:[^/\\\r\n]|\\.)+/[is]*'
+_YARA_INCLUDE = re.compile(
+    rb'(?:%s|%s)|\binclude\b(?:\s|%s)*"(?P<name>[^"\r\n]+)"' % (_YARA_COMMENT, _YARA_LITERAL, _YARA_COMMENT)
+)
+_RULE_FILE_BYTES = 4 * 1024**2
+_RULE_TREE_BYTES = 32 * 1024**2
+_INCLUDE_DEPTH = 16
+
+
+def _compile_contained_rules(files: dict[str, str], roots: list[Path]):
+    """Expand checked includes as bytes, then let libyara read each namespace from disk."""
+    total = 0
+
+    def write_source(path: Path, root: Path, ancestors: tuple[Path, ...], output: BinaryIO) -> None:
+        nonlocal total
+        if path in ancestors or len(ancestors) >= _INCLUDE_DEPTH:
+            raise ValueError("Circular or overly nested staged YARA include")
+        with path.open("rb") as handle:
+            data = handle.read(_RULE_FILE_BYTES + 1)
+        total += len(data)
+        if len(data) > _RULE_FILE_BYTES or total > _RULE_TREE_BYTES:
+            raise ValueError("Staged YARA rules exceed the compilation budget")
+
+        cursor = 0
+        for match in _YARA_INCLUDE.finditer(data):
+            name = match.group("name")
+            if name is None:
+                continue
+            relative = Path(os.fsdecode(name))
+            if relative.is_absolute():
+                raise ValueError("YARA include must be relative to its staged rule tree")
+            target = path.parent / relative
+            resolved = target.resolve(strict=True)
+            if target.is_symlink() or not resolved.is_relative_to(root):
+                raise ValueError("YARA include is outside its staged rule tree")
+            output.write(data[cursor : match.start()])
+            output.write(b"\n")
+            write_source(resolved, root, (*ancestors, path), output)
+            output.write(b"\n")
+            cursor = match.end()
+        output.write(data[cursor:])
+
+    with tempfile.TemporaryDirectory(prefix="yara-rules-") as scratch:
+        namespaces = {}
+        try:
+            for index, (namespace, filename) in enumerate(files.items()):
+                path = Path(filename).resolve(strict=True)
+                root = next((root for root in roots if path.is_relative_to(root)), None)
+                if root is None:
+                    raise ValueError("YARA rule is outside its staged rule tree")
+                compiled_input = Path(scratch) / f"{index}.yar"
+                with compiled_input.open("wb") as output:
+                    write_source(path, root, (), output)
+                namespaces[namespace] = str(compiled_input)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise yara.Error("Could not read a contained YARA rule or include") from error
+
+        # A directive the preprocessor did not handle cannot open a file.
+        return yara.compile(filepaths=namespaces, includes=False)
 
 
 def _is_safe_path(base_path: str | Path, target_path: str | Path) -> bool:
@@ -140,6 +208,33 @@ class YARAScanResult:
         }
 
 
+# Carve-item keys copied onto each scan result (result key <- carve key), so
+# downstream consumers can tie a matched file back to where and when it was seen.
+# ``src_ip``/``dst_ip`` are forwarded when the carve stage records them (it takes them
+# from the frame that carried the body).
+_CARVE_CONTEXT_KEYS = {
+    "tcp_stream": "tcp_stream",
+    "observed_time": "time",
+    "content_type": "content_type",
+    "src_ip": "src_ip",
+    "dst_ip": "dst_ip",
+}
+
+
+def _carve_context(item: dict) -> dict[str, Any]:
+    """Extract network context of a carved file for its scan result.
+
+    Args:
+        item: Carved-file dict from ``carve_http_payloads`` (or any dict with ``path``).
+
+    Returns:
+        Dict of the context keys the item actually carries (possibly empty).
+    """
+    return {
+        out_key: item[in_key] for out_key, in_key in _CARVE_CONTEXT_KEYS.items() if item.get(in_key) not in (None, "")
+    }
+
+
 class YARAScanner:
     """YARA rule scanner for malware detection."""
 
@@ -147,7 +242,9 @@ class YARAScanner:
     MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB per file
     MAX_SCAN_TIMEOUT = 60  # seconds per file
 
-    def __init__(self, rules_dirs: list[str] | None = None, allowed_base: str | None = None):
+    def __init__(
+        self, rules_dirs: list[str] | None = None, allowed_base: str | None = None, *, isolated_rules: bool = False
+    ):
         """
         Initialize YARA scanner.
 
@@ -160,6 +257,8 @@ class YARAScanner:
         self._rules: yara.Rules | None = None
         self._rule_count = 0
         self._rules_dirs: list[Path] = []
+        self._isolated_rules = isolated_rules
+        self._rule_errors: list[str] = []
         self._allowed_base: Path | None = Path(allowed_base).resolve() if allowed_base else None
 
         if not YARA_AVAILABLE:
@@ -171,9 +270,15 @@ class YARAScanner:
             self._rules_dirs = [Path(d) for d in rules_dirs if Path(d).exists()]
         else:
             # Check default rule locations in priority order; use all that exist.
+            paths = DataPaths.resolve()
+            # Retain the old C.DATA_DIR monkeypatch point for callers/tests that
+            # have not moved to a per-process data-root setting yet.
+            rules_dir = (
+                DataPaths.resolve(root=C.DATA_DIR).yara_rules if C._DATA_PATHS.root != C.DATA_DIR else paths.yara_rules
+            )
             candidates = [
                 Path(__file__).parent.parent / "data" / "yara",
-                C.DATA_DIR / "yara_rules",
+                rules_dir,
             ]
             self._rules_dirs = [d for d in candidates if d.exists()]
 
@@ -209,13 +314,22 @@ class YARAScanner:
 
             # Find all .yar and .yara files
             for ext in ["*.yar", "*.yara"]:
-                for rule_file in rules_dir.rglob(ext):
+                for rule_file in sorted(rules_dir.rglob(ext)):
                     namespace = rule_file.stem
+                    if self._isolated_rules and namespace in rule_files:
+                        ordinal = 2
+                        while f"{namespace}_{ordinal}" in rule_files:
+                            ordinal += 1
+                        namespace = f"{namespace}_{ordinal}"
                     rule_files[namespace] = str(rule_file)
 
         if not rule_files:
             logger.info("No YARA rules found")
             return 0
+
+        if self._isolated_rules:
+            self._load_isolated_rules(rule_files)
+            return self._rule_count
 
         try:
             self._rules = yara.compile(filepaths=rule_files)
@@ -229,6 +343,33 @@ class YARAScanner:
         except yara.Error as e:
             logger.error("YARA error loading rules: %s", e)
             return 0
+
+    def _load_isolated_rules(self, rule_files: dict[str, str]) -> None:
+        """Keep valid namespaces and limit includes to each staged rule tree."""
+        roots = [root.resolve() for root in self._rules_dirs]
+
+        if len(rule_files) > 256:
+            self._rule_errors.append("rule file limit reached")
+            rule_files = dict(sorted(rule_files.items())[:256])
+        try:
+            self._rules = _compile_contained_rules(rule_files, roots)
+        except yara.Error:
+            valid = {}
+            for namespace, path in rule_files.items():
+                try:
+                    _compile_contained_rules({namespace: path}, roots)
+                    valid[namespace] = path
+                except yara.Error:
+                    self._rule_errors.append(re.sub(r"[^a-zA-Z0-9_.-]", "_", namespace)[:120])
+            if not valid:
+                return
+            try:
+                self._rules = _compile_contained_rules(valid, roots)
+            except yara.Error:
+                self._rule_errors.append("combined rule compilation failed")
+                return
+            rule_files = valid
+        self._rule_count = len(rule_files)
 
     def add_custom_rules(self, rules_path: str) -> bool:
         """
@@ -293,7 +434,7 @@ class YARAScanner:
                 continue
         return result
 
-    def scan_file(self, file_path: str) -> YARAScanResult:
+    def scan_file(self, file_path: str, *, timeout_seconds: int | None = None) -> YARAScanResult:
         """
         Scan a single file with YARA rules.
 
@@ -331,13 +472,22 @@ class YARAScanner:
             result.error = f"Cannot access file: {e}"
             return result
 
-        # Check size limit
-        if result.file_size > self.MAX_FILE_SIZE:
-            result.error = f"File too large: {result.file_size} bytes (max: {self.MAX_FILE_SIZE})"
-            return result
-
         if result.file_size == 0:
             result.error = "File is empty"
+            return result
+
+        # Older raw files can be rejected by disk size before allocation.
+        # Wrapped files need an unwrapped-size check after reading instead.
+        try:
+            with path.open("rb") as capture:
+                wrapped = (
+                    path.name.endswith(".carved.gz") and capture.read(len(WRAPPED_CARVE_HEADER)) == WRAPPED_CARVE_HEADER
+                )
+        except OSError as e:
+            result.error = f"Cannot access file: {e}"
+            return result
+        if not wrapped and result.file_size > self.MAX_FILE_SIZE:
+            result.error = f"File too large: {result.file_size} bytes (max: {self.MAX_FILE_SIZE})"
             return result
 
         # Check if YARA is available
@@ -347,17 +497,22 @@ class YARAScanner:
 
         # Read file and compute hash
         try:
-            with open(file_path, "rb") as f:
-                data = f.read()
+            data = read_carved(file_path)
+            result.file_size = len(data)
+            if result.file_size > self.MAX_FILE_SIZE:
+                result.error = f"File too large: {result.file_size} bytes (max: {self.MAX_FILE_SIZE})"
+                return result
             result.file_hash = hashlib.sha256(data).hexdigest()
-        except OSError as e:
+        except (OSError, ValueError, EOFError) as e:
             result.error = f"Error reading file: {e}"
             return result
 
         # Scan with YARA
         start_time = time.time()
         try:
-            matches = self._rules.match(data=data, timeout=self.MAX_SCAN_TIMEOUT)
+            # The availability check above guarantees that rules are loaded.
+            rules = cast("yara.Rules", self._rules)
+            matches = rules.match(data=data, timeout=timeout_seconds or self.MAX_SCAN_TIMEOUT)
             result.scan_time = time.time() - start_time
 
             # Convert matches
@@ -381,7 +536,7 @@ class YARAScanner:
 
         return result
 
-    def scan_carved(self, carved: list[dict], phase=None) -> dict:
+    def scan_carved(self, carved: list[dict], phase=None, *, deadline: JobDeadline | None = None) -> dict:
         """
         Scan all carved files with progress tracking.
 
@@ -392,7 +547,7 @@ class YARAScanner:
         Returns:
             Dictionary with scan results and summary.
         """
-        results = {
+        results: dict[str, Any] = {
             "scanned": 0,
             "matched": 0,
             "errors": 0,
@@ -400,7 +555,11 @@ class YARAScanner:
             "by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0, "clean": 0},
             "yara_available": self.is_available,
             "rule_count": self._rule_count,
+            "warnings": [],
         }
+        if self._rule_errors:
+            results["warnings"].append("yara_rule_compile_failed")
+            results["rule_errors"] = self._rule_errors.copy()
 
         if not carved:
             if phase:
@@ -425,18 +584,30 @@ class YARAScanner:
             return results
 
         total = len(carved)
+        scan_deadline = time.monotonic() + max(0, C.YARA_TOTAL_BUDGET_SECONDS)
+        if deadline is not None:
+            scan_deadline = min(scan_deadline, deadline.expires_at)
         if phase:
             phase.set(5, f"Scanning {total} files...")
 
         for i, item in enumerate(carved, start=1):
             if phase and phase.should_skip():
                 break
+            remaining = scan_deadline - time.monotonic()
+            if remaining <= 0:
+                warning = (
+                    "job_deadline" if deadline is not None and deadline.expired() else WARNING_YARA_BUDGET_EXCEEDED
+                )
+                results["warnings"].append(warning)
+                break
 
             file_path = item.get("path")
             if not file_path:
                 continue
 
-            scan_result = self.scan_file(file_path)
+            scan_result = self.scan_file(
+                file_path, timeout_seconds=max(1, min(self.MAX_SCAN_TIMEOUT, math.ceil(remaining)))
+            )
             results["scanned"] += 1
 
             if scan_result.error:
@@ -445,7 +616,9 @@ class YARAScanner:
                 results["matched"] += 1
 
             results["by_severity"][scan_result.severity] += 1
-            results["results"].append(scan_result.to_dict())
+            entry = scan_result.to_dict()
+            entry.update(_carve_context(item))
+            results["results"].append(entry)
 
             if phase:
                 pct = 5 + int((i / total) * 90)
@@ -483,7 +656,27 @@ class YARAScanner:
         return self.scan_carved(carved, phase)
 
 
-def scan_carved_files(carved: list[dict], rules_dirs: list[str] | None = None, phase=None) -> dict:
+def scan_was_truncated(results: dict) -> bool:
+    """Read deadline, timeout and size-cap indicators from a completed scan."""
+    if any(
+        warning in (WARNING_JOB_DEADLINE, WARNING_YARA_BUDGET_EXCEEDED) for warning in results.get("warnings") or ()
+    ):
+        return True
+    for entry in results.get("results") or ():
+        error = entry.get("error") if isinstance(entry, dict) else None
+        if isinstance(error, str) and (error == "YARA scan timeout" or error.startswith("File too large:")):
+            return True
+    return False
+
+
+def scan_carved_files(
+    carved: list[dict],
+    rules_dirs: list[str] | None = None,
+    phase=None,
+    *,
+    deadline: JobDeadline | None = None,
+    isolated_rules: bool = False,
+) -> dict:
     """
     Convenience function to scan carved files.
 
@@ -495,5 +688,5 @@ def scan_carved_files(carved: list[dict], rules_dirs: list[str] | None = None, p
     Returns:
         Scan results dictionary.
     """
-    scanner = YARAScanner(rules_dirs)
-    return scanner.scan_carved(carved, phase)
+    scanner = YARAScanner(rules_dirs, isolated_rules=isolated_rules)
+    return scanner.scan_carved(carved, phase, deadline=deadline)

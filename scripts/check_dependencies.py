@@ -52,8 +52,10 @@ def _unix_common_paths() -> list[str]:
 
 
 def _windows_common_paths() -> list[str]:
-    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    # Preserve the OS key spelling for case-sensitive environments and test doubles.
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")  # noqa: SIM112
+    # Preserve the OS key spelling for case-sensitive environments and test doubles.
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")  # noqa: SIM112
     localappdata = os.environ.get("LOCALAPPDATA", "")
     userprofile = os.environ.get("USERPROFILE", "")
     dirs = [
@@ -99,10 +101,18 @@ REQUIRED_BINARIES = [
     BinaryCheck(
         name="tshark",
         required=True,
-        purpose="Packet parsing (the entire pipeline depends on it)",
+        purpose="Packet parsing. TShark 5.0+ reads capture-host process annotations",
         install_macos="brew install wireshark",
         install_linux="sudo apt install -y tshark",
         install_windows="winget install WiresharkFoundation.Wireshark  (or: choco install wireshark)",
+    ),
+    BinaryCheck(
+        name="editcap",
+        required=False,
+        purpose="Remove capture-host process metadata from supporting packet downloads (Wireshark 5.0+)",
+        install_macos="brew install wireshark",
+        install_linux="Install Wireshark 5.0 or newer",
+        install_windows="winget install WiresharkFoundation.Wireshark",
     ),
     BinaryCheck(
         name="capinfos",
@@ -147,17 +157,14 @@ REQUIRED_BINARIES = [
 # a yellow "optional" instead of failing the check.
 PYTHON_PACKAGES: list[tuple[str, bool]] = [
     # (distribution name, required)
-    ("streamlit", True),
+    ("streamlit", False),  # Legacy UI only.
     ("pandas", True),
     ("numpy", True),
-    ("pyshark", True),
-    ("scapy", True),
     ("openai", True),
     ("anthropic", True),
     ("requests", True),
     ("cryptography", True),
     ("plotly", True),
-    ("kaleido", True),
     ("markdown", True),
     ("jinja2", True),
     ("fastapi", True),

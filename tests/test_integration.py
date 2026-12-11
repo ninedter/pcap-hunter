@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import pytest
 
-from app.analysis.ioc_scorer import IOCScorer, ScoredIOC
 from app.exceptions import (
     CarveError,
     ConfigError,
@@ -148,8 +147,30 @@ class TestBeaconScoringIntegration:
             # Score should be heavily penalized (infra allowlist + port 53)
             assert df.iloc[0]["score"] < 0.1
 
-    def test_https_cdn_not_flagged(self):
-        """Regular HTTPS keep-alives to port 443 should score low."""
+    def test_periodic_https_flow_surfaces_with_mild_web_prior(self):
+        """A strongly periodic flow on 443 must stay above every consumer threshold.
+
+        Previously asserted ``score <= 0.15`` (port 443 multiplied by 0.15), which
+        hid all web C2 below the correlation (0.5), LLM (0.6) and ATT&CK (0.7)
+        thresholds. Port 443 now carries a mild prior instead.
+        """
+        flow = {
+            "src": "10.0.0.1",
+            "dst": "13.224.0.1",
+            "sport": "54321",
+            "dport": "443",
+            "proto": "tcp",
+            "pkt_times": [i * 30.0 for i in range(20)],
+            "pkt_lens": [1200] * 20,
+        }
+        web = rank_beaconing([flow])
+        other = rank_beaconing([{**flow, "dport": "4444"}])
+        assert web.iloc[0]["score"] >= 0.7
+        # ...but the prior still ranks it below the same pattern on an unusual port
+        assert web.iloc[0]["score"] < other.iloc[0]["score"]
+
+    def test_irregular_https_traffic_not_flagged(self):
+        """Ordinary bursty HTTPS traffic to port 443 should still score low."""
         flows = [
             {
                 "src": "10.0.0.1",
@@ -157,14 +178,12 @@ class TestBeaconScoringIntegration:
                 "sport": "54321",
                 "dport": "443",
                 "proto": "tcp",
-                "pkt_times": [i * 30.0 for i in range(20)],
-                "pkt_lens": [1200] * 20,
+                "pkt_times": [0.0, 0.02, 0.05, 0.4, 0.41, 3.0, 3.01, 3.3, 9.5, 9.52, 9.6, 21.0, 21.4, 40.2, 40.21],
+                "pkt_lens": [1200] * 15,
             }
         ]
         df = rank_beaconing(flows)
-        if not df.empty:
-            # Port 443 multiplier + large packets → low score
-            assert df.iloc[0]["score"] <= 0.15
+        assert df.empty or df.iloc[0]["score"] < 0.5
 
     def test_suspicious_port_scores_higher(self):
         """Beaconing to suspicious C2 port should retain higher score."""
@@ -199,82 +218,6 @@ class TestBeaconScoringIntegration:
         ]
         df = rank_beaconing(flows)
         assert df.empty
-
-
-# ---- IOC Scorer integration tests ----
-
-
-class TestIOCScorerIntegration:
-    """Test IOC scoring with realistic OSINT-like data."""
-
-    def test_score_with_vt_detections(self):
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"virustotal": {"detections": 40, "total": 70}},
-        )
-        assert isinstance(result, ScoredIOC)
-        assert result.priority_score > 0.1
-        assert "vt_detections" in result.factors
-
-    def test_score_with_greynoise_malicious(self):
-        """GreyNoise malicious alone contributes 0.13 — needs corroboration for medium+."""
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"greynoise": {"classification": "malicious"}},
-        )
-        assert result.priority_score > 0.1
-        assert "greynoise" in result.factors
-        assert result.factors["greynoise"]["value"] == "malicious"
-
-    def test_score_with_multiple_signals_escalates(self):
-        """Multiple OSINT signals together should reach medium+ priority."""
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={
-                "greynoise": {"classification": "malicious"},
-                "virustotal": {"detections": 50, "total": 70},
-                "abuseipdb": {"score": 90},
-            },
-        )
-        # Combined OSINT signals: VT (0.22 * 50/70=0.157) + GN (0.13) + Abuse (0.09) = ~0.38
-        assert result.priority_score > 0.35
-
-    def test_benign_ip_scores_low(self):
-        scorer = IOCScorer()
-        result = scorer.score_ioc(
-            "8.8.8.8",
-            "ip",
-            osint_data={
-                "greynoise": {"classification": "benign"},
-                "virustotal": {"detections": 0, "total": 70},
-                "abuseipdb": {"score": 0},
-            },
-        )
-        assert result.priority_label == "low"
-        assert result.priority_score < 0.2
-
-    def test_rank_iocs_sorted(self):
-        scorer = IOCScorer()
-        iocs = [
-            {"type": "ip", "value": "1.1.1.1"},
-            {"type": "ip", "value": "evil.ip"},
-        ]
-        osint = {
-            "ips": {
-                "1.1.1.1": {},
-                "evil.ip": {},
-            }
-        }
-        results = scorer.rank_iocs(iocs, osint=osint)
-        assert len(results) == 2
-        # Results should be sorted by score descending
-        assert results[0].priority_score >= results[1].priority_score
 
 
 # ---- Pipeline timer tests ----
@@ -330,7 +273,7 @@ class TestDataFlowIntegration:
     """Test data flows between modules without live dependencies."""
 
     def test_sanitize_then_score(self):
-        """Verify sanitized OSINT data still works with IOC scorer."""
+        """Prompt-injection text in OSINT payloads is redacted before it can be echoed."""
         raw_data = {
             "virustotal": {
                 "detections": 5,
@@ -339,14 +282,8 @@ class TestDataFlowIntegration:
             },
             "greynoise": {"classification": "unknown"},
         }
-        # Sanitize like LLM module would
         sanitized = _deep_sanitize(raw_data)
         assert "[REDACTED]" in str(sanitized)
-
-        # Original scoring should still work (scorer uses different keys)
-        scorer = IOCScorer()
-        result = scorer.score_ioc("1.2.3.4", "ip", osint_data=raw_data)
-        assert result.priority_score > 0
 
     def test_periodicity_with_realistic_timestamps(self):
         """Test beacon scoring with realistic C2-like timestamps."""

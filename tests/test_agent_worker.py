@@ -3,9 +3,10 @@
 import hashlib
 import json
 import time
+from contextlib import closing
 
 from app.agents.spool import atomic_json, collect, dispatch
-from app.database.models import Case, Job, JobStatus
+from app.database.models import Case, Job, JobKind, JobStatus
 from app.database.repository import CaseRepository
 
 
@@ -21,9 +22,10 @@ def setup_job(tmp_path, monkeypatch):
         case_id="0123456789ab",
         pcap_path=str(source),
         options_json=json.dumps({"_agent_id": "a_test", "osint_enabled": False, "llm_enabled": False}),
+        kind=JobKind.AGENT_ANALYSIS,
     )
     repo.create_job(job)
-    dispatch(job)
+    dispatch(job, repo)
     (root / "results").mkdir()
     atomic_json(
         root / "results" / (job.id + ".isolation"),
@@ -63,6 +65,47 @@ def test_broker_saves_evidence_before_completing_job(tmp_path, monkeypatch):
     assert source.is_file()
 
 
+def test_broker_saved_analysis_renders_beacon_table_and_findings(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api.routers.cases import build_case_report_response
+    from app.reports.pdf_generator import PDFReportGenerator
+
+    repo, root, source, job = setup_job(tmp_path, monkeypatch)
+    beacon = {"src": "10.0.0.1", "dst": "8.8.8.8", "dport": "443", "score": 0.9, "pkts": 20, "first_ts": 1700000000}
+    atomic_json(
+        root / "results" / (job.id + ".json"),
+        {
+            "ok": True,
+            "input_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "result": {
+                "features": {"flows": [], "artifacts": {"ips": ["8.8.8.8"]}},
+                "beacon_df_records": [beacon],
+            },
+        },
+    )
+    collect(repo)
+    analysis = repo.get_analysis(job.id + "_analysis")
+    assert analysis.features["beacon_records"] == [beacon]
+    assert analysis.correlations[0]["signals"][0]["name"] == "beacon_score"
+    assert analysis.attack_timeline[0]["event_type"] == "c2_beacon"
+
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(tmp_path / "reports"))
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    rendered = {}
+
+    def fake_generate(self, **kwargs):
+        self.config.include_charts = False
+        rendered["html"] = self._build_html(case_info=None, **kwargs)
+        return SimpleNamespace(content=b"%PDF-1.4 fake")
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+    build_case_report_response(job.case_id, repo)
+    assert 'id="beacons"' in rendered["html"]
+    assert "8.8.8.8" in rendered["html"]
+    assert 'id="correlations"' in rendered["html"]
+
+
 def test_trusted_heartbeat_starts_queued_job_without_losing_completion(tmp_path, monkeypatch):
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     atomic_json(root / "results" / (job.id + ".heartbeat"), {"heartbeat": time.time()})
@@ -87,7 +130,7 @@ def test_spool_dispatch_is_retryable_without_rewriting_the_capture(tmp_path, mon
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     path = root / "inbox" / job.id / "capture.pcap"
     before = path.stat().st_mtime_ns
-    dispatch(job)
+    dispatch(job, repo)
     assert path.stat().st_mtime_ns == before
     assert path.read_bytes() == source.read_bytes()
 
@@ -128,13 +171,14 @@ def test_collection_recovery_reuses_analysis_and_snapshot(tmp_path, monkeypatch)
 
     repo, root, source, job = setup_job(tmp_path, monkeypatch)
     successful_output(root, source, job)
-    original = repo.complete_job
-    monkeypatch.setattr(repo, "complete_job", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("restart")))
-    with pytest.raises(RuntimeError, match="restart"):
+    original = repo._finish_job
+    # The broker stops while it writes the job's completion inside the analysis transaction.
+    monkeypatch.setattr(repo, "_finish_job", lambda *a, **kw: (_ for _ in ()).throw(SystemExit("restart")))
+    with pytest.raises(SystemExit, match="restart"):
         collect(repo)
-    monkeypatch.setattr(repo, "complete_job", original)
+    monkeypatch.setattr(repo, "_finish_job", original)
     collect(repo)
-    with repo._get_conn() as conn:
+    with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT count(*) FROM analyses").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM evidence_snapshots").fetchone()[0] == 1
     assert repo.get_job(job.id).status == JobStatus.DONE
@@ -145,14 +189,16 @@ def test_finishing_worker_does_not_revive_concurrent_cancellation(tmp_path, monk
     successful_output(root, source, job)
     original = repo.save_analysis
 
-    def save_then_cancel(analysis):
-        result = original(analysis)
+    def cancel_then_save(analysis, **kwargs):
+        # The analysis and the job's completion commit together, so the only window left for a
+        # cancellation is before that transaction.
         repo.update_job_status(job.id, JobStatus.CANCELLED)
-        return result
+        return original(analysis, **kwargs)
 
-    monkeypatch.setattr(repo, "save_analysis", save_then_cancel)
+    monkeypatch.setattr(repo, "save_analysis", cancel_then_save)
     collect(repo)
     assert repo.get_job(job.id).status == JobStatus.CANCELLED
+    assert repo.get_case(job.case_id).analyses == []
     assert source.is_file()
 
 

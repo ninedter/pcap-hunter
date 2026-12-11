@@ -16,6 +16,8 @@ import streamlit as st
 from app import config as C
 from app.analysis.flow_aggregates import compute_flow_aggregates
 from app.analysis.visibility import build_capture_metrics
+from app.api.queue import _effective_egress_policy
+from app.detectors.profiles import load_detection_profile
 from app.llm import providers as llm_providers
 from app.pipeline.batch import BatchProcessor, PCAPResult
 from app.pipeline.geoip import GeoIP
@@ -26,6 +28,8 @@ from app.pipeline.state import (
     end_run,
     is_run_active,
 )
+from app.security.egress import EgressKind, EgressPolicy, allows
+from app.ui.attack_timeline import render_dashboard_attack_timeline
 from app.ui.background_analysis import (
     BACKGROUND_RUN_KEY,
     find_recoverable_background_run,
@@ -35,7 +39,6 @@ from app.ui.background_analysis import (
 )
 from app.ui.charts import (
     build_sankey_html,
-    plot_attack_timeline,
     plot_flow_timeline,
     plot_inter_arrival_histogram,
     plot_network_graph,
@@ -81,9 +84,10 @@ from app.ui.layout import (
     render_zeek,
 )
 from app.ui.mitre_page import build_attack_mapping, render_mitre_page
+from app.ui.report_synthesis import synthesize_session_report
 from app.ui.upload import UploadValidationError, save_uploaded_pcaps
 from app.utils.common import ensure_dir, find_bin, is_public_ipv4, make_slug, uniq_sorted
-from app.utils.network_utils import pick_top_public_ips
+from app.utils.network_utils import is_public_ip, pick_top_public_ips
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +128,12 @@ def _precompute_dash_aggregates(flows: list | None) -> None:
     st.session_state["dash_aggregates"] = compute_flow_aggregates(flows, top_n=10, weight="flows")
 
 
+def _legacy_egress_policy() -> EgressPolicy:
+    return _effective_egress_policy(
+        {"_origin": "streamlit", "egress_policy": st.session_state.get("cfg_egress_policy")}
+    )
+
+
 def cfg_get(name: str, env_key: str, default):
     return st.session_state.get(name) or os.getenv(env_key, default)
 
@@ -140,6 +150,7 @@ def _run_single_pcap_pipeline(
     do_carve: bool,
     pre_count: bool,
     do_yara: bool,
+    detection_profile: str = "default",
 ) -> PCAPResult:
     """Run stages 1-9 for a single PCAP file and return a PCAPResult.
 
@@ -149,6 +160,7 @@ def _run_single_pcap_pipeline(
     """
     from app.pipeline.runner import PipelineOptions, run_pipeline
     from app.pipeline.state import StreamlitProgressAdapter
+    from app.security.capture_guard import guarded_parser_commands
 
     filename = pathlib.Path(pcap_path).name
 
@@ -162,17 +174,19 @@ def _run_single_pcap_pipeline(
         pre_count=pre_count,
         pyshark_packet_limit=limit_packets,
         osint_top_n=osint_top_n,
+        detection_profile=detection_profile,
     )
 
     progress = StreamlitProgressAdapter(tracker)
 
     try:
-        result = run_pipeline(
-            pcap_path=pcap_path,
-            case_id=pathlib.Path(pcap_path).stem,
-            options=options,
-            progress=progress,
-        )
+        with guarded_parser_commands():
+            result = run_pipeline(
+                pcap_path=pcap_path,
+                case_id=pathlib.Path(pcap_path).stem,
+                options=options,
+                progress=progress,
+            )
 
         features = result.features
         zeek_tables = result.zeek_tables
@@ -200,18 +214,28 @@ def _run_single_pcap_pipeline(
             }
         )
         arts = dict(feats.get("artifacts", {}))
-        arts["ips"] = [ip for ip in arts.get("ips", []) if is_public_ipv4(ip)]
+        arts["ips"] = [ip for ip in arts.get("ips", []) if is_public_ip(ip)]
         if osint_top_n > 0:
             arts["ips"] = pick_top_public_ips(feats, osint_top_n)
-        osint_data = osint_enrich(arts, osint_keys, phase=p)
-        osint_data = osint_data if isinstance(osint_data, dict) else {"ips": {}, "domains": {}, "ja3": {}}
-        p.done("OSINT complete.")
+        if allows(_legacy_egress_policy(), EgressKind.OSINT):
+            enriched = osint_enrich(
+                arts, osint_keys, phase=p, dns_analysis=result.dns_analysis or None, resolve_ptr=False
+            )
+            if isinstance(enriched, dict):
+                osint_data = enriched
+            p.done("OSINT complete.")
+        else:
+            p.done("OSINT blocked by egress policy.")
 
         # Bulk rDNS for all public IPs (cached, fast)
         from app.utils.network_utils import bulk_resolve_ips
 
-        all_public = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ipv4(ip)]
-        rdns_map = bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS)
+        all_public = [ip for ip in features.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
+        rdns_map = (
+            bulk_resolve_ips(all_public, max_workers=C.RDNS_MAX_WORKERS)
+            if allows(_legacy_egress_policy(), EgressKind.RDNS)
+            else {}
+        )
         for ip, hostname in rdns_map.items():
             if ip in osint_data.get("ips", {}) and "ptr" not in osint_data["ips"][ip]:
                 osint_data["ips"][ip]["ptr"] = hostname
@@ -361,6 +385,8 @@ for k, v in [
     ("pipeline_stages", []),
     ("yara_results", None),
     ("correlations", None),
+    ("attack_timeline", []),
+    ("ja3_coverage", "not_run"),
     ("flow_asymmetry", None),
     ("port_anomalies", None),
     ("__pcap_paths", []),
@@ -499,7 +525,8 @@ with tab_upload:
             st.error("Please upload a PCAP or provide a valid path.")
             st.stop()
         try:
-            limit_packets = int(st.session_state.get("cfg_limit_packets", C.DEFAULT_PYSHARK_LIMIT)) or None
+            # 0 means "no limit"; None would resolve to the configured default in the runner.
+            limit_packets = int(st.session_state.get("cfg_limit_packets", C.DEFAULT_PYSHARK_LIMIT))
         except (ValueError, TypeError):
             limit_packets = C.DEFAULT_PYSHARK_LIMIT
         try:
@@ -510,8 +537,10 @@ with tab_upload:
         # Persist encrypted provider settings before the worker process loads
         # them. Job rows contain only non-sensitive execution options.
         if not save_config():
+            detail = st.session_state.pop("_save_config_error", None)
             st.warning(
-                "Settings could not be saved; the background job will use environment/default provider settings."
+                detail
+                or "Settings could not be saved; the background job will use environment/default provider settings."
             )
         try:
             background_run = submit_background_analysis(
@@ -592,7 +621,8 @@ with tab_progress:
         provider_label = llm_providers.provider_label(llm_provider)
 
         try:
-            limit_packets = int(st.session_state.get("cfg_limit_packets", C.DEFAULT_PYSHARK_LIMIT)) or None
+            # 0 means "no limit"; None would resolve to the configured default in the runner.
+            limit_packets = int(st.session_state.get("cfg_limit_packets", C.DEFAULT_PYSHARK_LIMIT))
         except (ValueError, TypeError):
             limit_packets = C.DEFAULT_PYSHARK_LIMIT
         do_pyshark = bool(st.session_state.get("cfg_do_pyshark", True))
@@ -613,6 +643,10 @@ with tab_progress:
             "SHODAN_KEY": st.session_state.get("cfg_shodan", ""),
         }
         st.session_state["osint_keys"] = osint_keys
+        profile = load_detection_profile(
+            str(cfg_get("cfg_detection_profile", "PCAP_HUNTER_DETECTION_PROFILE", "default"))
+        )
+        st.session_state["__detection_profile"] = profile.name
 
         phases = [
             ("Packet counting (tshark)", pre_count and do_pyshark),
@@ -655,6 +689,7 @@ with tab_progress:
                     do_carve=do_carve,
                     pre_count=pre_count,
                     do_yara=do_yara,
+                    detection_profile=profile.name,
                 )
                 processor.add_result(result)
                 batch_tracker.finish_file()
@@ -722,24 +757,50 @@ with tab_progress:
             _precompute_dash_aggregates((st.session_state.get("features") or {}).get("flows"))
             # a fresh run supersedes any restored case
             st.session_state.pop("restored_analysis_id", None)
+            st.session_state.pop("restored_analysis_ids", None)
+            st.session_state.pop("llm_preview", None)
 
             # rDNS for merged IPs
             from app.utils.network_utils import bulk_resolve_ips
 
             merged_feats = st.session_state.get("features") or {}
-            _pub = [ip for ip in merged_feats.get("artifacts", {}).get("ips", []) if is_public_ipv4(ip)]
-            st.session_state["rdns_map"] = bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
+            _pub = [ip for ip in merged_feats.get("artifacts", {}).get("ips", []) if is_public_ip(ip)]
+            st.session_state["rdns_map"] = (
+                bulk_resolve_ips(_pub, max_workers=C.RDNS_MAX_WORKERS)
+                if allows(_legacy_egress_policy(), EgressKind.RDNS)
+                else {}
+            )
 
-            # Extract JA3 from every successful run's own zeek logs (each run
-            # writes into its own ZEEK_DIR/<run_id> subdir) and combine them,
-            # so batch JA3 reflects all files instead of only the last ssl.log.
-            from app.pipeline.ja3 import extract_ja3_from_multiple_runs
+            # Materialize every run's complete JA3 rows before retention can
+            # remove its Zeek directory; the batch summary uses deduplicated rows.
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, analyze_ja3_results, derive_ja3_evidence
 
-            ja3_df, ja3_analysis = extract_ja3_from_multiple_runs(
-                [r.zeek_log_paths for r in batch_result.pcap_results if not r.error]
+            ja3_sources = [derive_ja3_evidence(r.zeek_log_paths) for r in batch_result.pcap_results if not r.error]
+            if any(source.coverage == "unavailable" for source in ja3_sources):
+                warnings = list(st.session_state.get("pipeline_warnings") or [])
+                if WARNING_JA3_UNAVAILABLE not in warnings:
+                    warnings.append(WARNING_JA3_UNAVAILABLE)
+                st.session_state["pipeline_warnings"] = warnings
+            ja3_frames = [pd.DataFrame.from_records(source.records) for source in ja3_sources if source.records]
+            ja3_df = (
+                pd.concat(ja3_frames, ignore_index=True).drop_duplicates().reset_index(drop=True)
+                if ja3_frames
+                else pd.DataFrame()
+            )
+            ja3_analysis = (
+                analyze_ja3_results(ja3_df)
+                if all(source.coverage == "complete" for source in ja3_sources) and ja3_sources
+                else {}
             )
             st.session_state["ja3_df"] = ja3_df
             st.session_state["ja3_analysis"] = ja3_analysis
+            st.session_state["ja3_coverage"] = (
+                "complete"
+                if ja3_sources and all(source.coverage == "complete" for source in ja3_sources)
+                else "not_run"
+                if not ja3_sources or all(source.coverage == "not_run" for source in ja3_sources)
+                else "unavailable"
+            )
 
             # Post-analysis on merged data
             features = st.session_state.get("features") or {}
@@ -747,7 +808,10 @@ with tab_progress:
             beacon_df = get_df_state("beacon_df")
             try:
                 from app.analysis.correlation import correlate_indicators
-                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+                from app.analysis.flow_analysis import (
+                    detect_flow_asymmetry,
+                    detect_port_anomalies,
+                )
 
                 correlations = correlate_indicators(
                     features=features,
@@ -760,8 +824,11 @@ with tab_progress:
                 st.session_state["correlations"] = correlations
 
                 if features.get("flows"):
-                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(features["flows"])
-                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
+                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
+                        features["flows"],
+                        profile=profile,
+                    )
+                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"], profile=profile)
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
 
@@ -787,6 +854,7 @@ with tab_progress:
                 do_carve=do_carve,
                 pre_count=pre_count,
                 do_yara=do_yara,
+                detection_profile=profile.name,
             )
 
             # Store results in session state
@@ -809,22 +877,33 @@ with tab_progress:
             _precompute_dash_aggregates(features.get("flows"))
             # a fresh run supersedes any restored case
             st.session_state.pop("restored_analysis_id", None)
+            st.session_state.pop("restored_analysis_ids", None)
+            st.session_state.pop("llm_preview", None)
 
             # rDNS map for dashboard hostname display — already resolved once
             # inside the pipeline; reuse it instead of re-resolving.
             st.session_state["rdns_map"] = result.rdns_map
 
-            # Extract JA3 from this run's actual log paths (per-run ZEEK_DIR subdir)
-            from app.pipeline.zeek import extract_ja3_from_zeek_tables
+            # Save complete derived rows while this run's Zeek log still exists.
+            from app.pipeline.ja3 import WARNING_JA3_UNAVAILABLE, derive_ja3_evidence
 
-            ja3_df, ja3_analysis = extract_ja3_from_zeek_tables(result.zeek_log_paths)
-            st.session_state["ja3_df"] = ja3_df
-            st.session_state["ja3_analysis"] = ja3_analysis
+            ja3_evidence = derive_ja3_evidence(result.zeek_log_paths)
+            if ja3_evidence.coverage == "unavailable":
+                warnings = list(st.session_state.get("pipeline_warnings") or [])
+                if WARNING_JA3_UNAVAILABLE not in warnings:
+                    warnings.append(WARNING_JA3_UNAVAILABLE)
+                st.session_state["pipeline_warnings"] = warnings
+            st.session_state["ja3_df"] = pd.DataFrame.from_records(ja3_evidence.records)
+            st.session_state["ja3_analysis"] = ja3_evidence.summary
+            st.session_state["ja3_coverage"] = ja3_evidence.coverage
 
             # Post-analysis
             try:
                 from app.analysis.correlation import correlate_indicators
-                from app.analysis.flow_analysis import detect_flow_asymmetry, detect_port_anomalies
+                from app.analysis.flow_analysis import (
+                    detect_flow_asymmetry,
+                    detect_port_anomalies,
+                )
 
                 correlations = correlate_indicators(
                     features=features,
@@ -837,10 +916,30 @@ with tab_progress:
                 st.session_state["correlations"] = correlations
 
                 if features.get("flows"):
-                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(features["flows"])
-                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"])
+                    st.session_state["flow_asymmetry"] = detect_flow_asymmetry(
+                        features["flows"],
+                        profile=profile,
+                    )
+                    st.session_state["port_anomalies"] = detect_port_anomalies(features["flows"], profile=profile)
             except Exception as e:
                 logger.warning("Post-analysis failed: %s", e)
+
+        from app.analysis.narrator import AttackNarrator
+
+        try:
+            st.session_state["attack_timeline"] = [
+                event.to_dict()
+                for event in AttackNarrator().create_timeline(
+                    features=st.session_state.get("features") or {},
+                    dns_analysis=st.session_state.get("dns_analysis"),
+                    tls_analysis=st.session_state.get("tls_analysis"),
+                    yara_results=st.session_state.get("yara_results"),
+                    beacon_results=get_df_state("beacon_df").to_dict(orient="records"),
+                )
+            ]
+        except Exception:
+            logger.exception("Could not build the live attack timeline")
+            st.session_state["attack_timeline"] = None
 
         # Build the ATT&CK view only after all available UI stages have joined.
         # Keeping this here prevents the dedicated MITRE page from showing a
@@ -858,7 +957,7 @@ with tab_progress:
         zeek_tables = st.session_state.get("zeek_tables") or {}
         beacon_df = get_df_state("beacon_df")
         osint_data = st.session_state.get("osint") or {"ips": {}, "domains": {}, "ja3": {}}
-        report_md = st.session_state.get("report")
+        report_md = st.session_state.get("report") if st.session_state.get("restored_analysis_id") else None
 
         llm_tracker = PhaseTracker(1, progress_container=progress_panel)
         # Keep the phase KEY "LLM report" (stable slug / skip-state) but show a
@@ -870,12 +969,17 @@ with tab_progress:
         llm_skip = st.session_state.get(f"skip_{llm_slug}", False)
 
         if not llm_done:
+            st.session_state.pop("llm_preview", None)
             if not llm_skip:
                 with st.spinner(f"Generating LLM report via {provider_label}\u2026"):
-                    zeek_json = {
-                        name: (df.to_dict(orient="records") if isinstance(df, pd.DataFrame) else [])
-                        for name, df in zeek_tables.items()
-                    }
+                    from app.pipeline.zeek import redact_zeek_tables
+
+                    zeek_json = redact_zeek_tables(
+                        {
+                            name: (df.to_dict(orient="records") if isinstance(df, pd.DataFrame) else [])
+                            for name, df in zeek_tables.items()
+                        }
+                    )
                     beacon_rows = []
                     try:
                         if isinstance(beacon_df, pd.DataFrame):
@@ -924,8 +1028,10 @@ with tab_progress:
                         logger.debug("Generating report via provider='%s' language='%s'", llm_provider, current_lang)
                         st.toast(f"Generating report in {current_lang}...", icon="\U0001f4dd")
 
-                        report_md = llm_providers.synthesize_report(
+                        report_md, preview = synthesize_session_report(
                             llm_provider,
+                            analysis_id=st.session_state.get("restored_analysis_id"),
+                            repo=st.session_state.get("case_repo"),
                             base_url=base_url,
                             api_key=api_key,
                             model=model,
@@ -933,10 +1039,11 @@ with tab_progress:
                             language=current_lang,
                             context_window_tokens=llm_context_window,
                             unlimited_context=llm_unlimited_context,
+                            egress_policy=_legacy_egress_policy(),
                         )
+                        st.session_state["llm_preview"] = preview
                     except Exception as e:
                         st.error(f"LLM call failed: {e}")
-                        report_md = "_LLM generation failed. Check server/model settings._"
             else:
                 # Skipping the optional narrative must not replace the
                 # deterministic evidence with a placeholder report.
@@ -945,9 +1052,13 @@ with tab_progress:
             if not llm_skip and report_md:
                 st.session_state["llm_status"] = "generated"
             p.done(
-                "LLM report generated."
-                if not st.session_state.get(f"skip_{make_slug('LLM report')}", False)
-                else "LLM skipped."
+                "LLM skipped."
+                if llm_skip
+                else "LLM preview generated."
+                if st.session_state.get("llm_preview")
+                else "LLM report generated."
+                if report_md
+                else "LLM report unavailable."
             )
         st.session_state["report"] = report_md
 
@@ -1381,25 +1492,10 @@ with tab_dashboard:
                 st.plotly_chart(fig, width="stretch")
                 render_chart_hint("Node size = connections. Color: blue=low, red=high threat.")
 
-    # Attack timeline (full-width, if available)
+    # Attack timeline (full-width, if available): the restored or live session timeline,
+    # so a restored event keeps its finding's severity.
     try:
-        from app.analysis.narrator import AttackNarrator
-
-        narrator = AttackNarrator()
-        timeline = narrator.create_timeline(
-            features=feats,
-            dns_analysis=st.session_state.get("dns_analysis"),
-            yara_results=st.session_state.get("yara_results"),
-            beacon_results=(dashboard_beacons.to_dict("records") if not dashboard_beacons.empty else []),
-            tls_analysis=st.session_state.get("tls_analysis"),
-        )
-        if timeline:
-            timeline_dicts = [e.to_dict() for e in timeline]
-            st.plotly_chart(
-                plot_attack_timeline(timeline_dicts),
-                width="stretch",
-            )
-            render_chart_hint("Diamond markers show events by severity and time.")
+        render_dashboard_attack_timeline(dashboard_beacons.to_dict("records") if not dashboard_beacons.empty else [])
     except Exception as e:
         logger.debug("chart rendering failed: %s", e)
 
@@ -1518,6 +1614,9 @@ with tab_llm:
         st.session_state.get("report"),
         status=st.session_state.get("llm_status"),
     )
+    if st.session_state.get("llm_preview") and not st.session_state.get("restored_analysis_id"):
+        with st.expander("Unsaved AI preview (not evidence-checked)"):
+            st.text(st.session_state["llm_preview"])
     if not st.session_state.get("report") and analysis_has_run():
         render_analysis_snapshot(st.container(), st.session_state)
 
@@ -1562,7 +1661,7 @@ with tab_llm:
                     )
                 else:
                     # Pre-compute GeoIP data for the world map in the PDF.
-                    # We only geo-locate public IPs and cap the list so kaleido
+                    # We only geo-locate public IPs and cap the list so rendering
                     # renders quickly even on very large captures.
                     _geoip_data: list = []
                     try:
@@ -1627,6 +1726,8 @@ with tab_results:
         render_flows(results_panel, feats.get("flows"))
         render_dns_analysis(results_panel, st.session_state.get("dns_analysis"))
         render_tls_certificates(results_panel, st.session_state.get("tls_analysis"))
+        if st.session_state.get("ja3_coverage") == "unavailable":
+            st.warning("JA3 evidence is unavailable for this analysis; no clean JA3 verdict can be inferred.")
         render_ja3(
             results_panel,
             st.session_state.get("ja3_df"),

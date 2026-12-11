@@ -1,3 +1,7 @@
 pytest>=9.0.3,<10
 pytest-cov>=7,<8
 ruff>=0.15,<0.16
+# Scoped type checks in make lint / make verify (CI pins the same release).
+mypy==2.3.0
+# Fixture generators only; the runtime parser calls TShark directly.
+scapy>=2.6,<3

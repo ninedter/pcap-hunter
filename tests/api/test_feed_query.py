@@ -125,3 +125,18 @@ def test_duplicate_ioc_takes_max_severity_score(tmp_path):
     row = next(r for r in rows if r["value"] == "198.51.100.7")
     assert row["score"] == 100
     assert row["severity"] == "critical"
+
+
+def test_query_iocs_keeps_commas_inside_one_case_tag(tmp_path):
+    repo = CaseRepository(db_path=str(tmp_path / "t.db"))
+    repo.create_case(Case(id="tagcase", title="t", tags=["triage, west", "east"]))
+    repo.save_analysis(
+        Analysis(
+            case_id="tagcase",
+            pcap_path="x.pcap",
+            iocs=[IOC(ioc_type=IOCType.IP, value="192.0.2.10", severity=Severity.LOW)],
+        )
+    )
+
+    rows = query_iocs(repo, IOCFilter())
+    assert sorted(rows[0]["tags"]) == ["east", "triage, west"]

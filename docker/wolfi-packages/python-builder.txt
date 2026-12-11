@@ -1,0 +1,2 @@
+# Virtualenv bootstrap on the compiler image.
+py3.13-pip

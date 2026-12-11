@@ -4,12 +4,6 @@ import json
 
 import pytest
 
-from app.analysis.ioc_scorer import (
-    DEFAULT_WEIGHTS,
-    PRIORITY_THRESHOLDS,
-    IOCScorer,
-    ScoredIOC,
-)
 from app.analysis.narrator import (
     AttackNarrator,
     TimelineEvent,
@@ -193,7 +187,9 @@ class TestATTACKMapper:
 
     def test_configured_c2_suspect_port_is_mapped_with_flow_evidence(self):
         mapping = ATTACKMapper().map_analysis(
-            features={"flows": [{"dst": "203.0.113.5", "dport": "31337", "count": 5, "bytes": 5000}]}
+            # 50 packets: sustained use. A handful of packets (was count=5) no longer
+            # supports a C2 hypothesis - see tests/test_attack_mapping_direction.py.
+            features={"flows": [{"dst": "203.0.113.5", "dport": "31337", "count": 50, "bytes": 5000}]}
         )
 
         port_match = next(tech for tech in mapping.techniques if tech.technique_id == "T1571")
@@ -226,100 +222,6 @@ class TestATTACKMapper:
         mapping = mapper.map_analysis(dns_analysis=dns_analysis)
         # DNS tunneling maps to command-and-control and exfiltration
         assert mapping.kill_chain_phase in ["command-and-control", "exfiltration"]
-
-
-# =============================================================================
-# IOC Scorer Tests
-# =============================================================================
-
-
-class TestScoredIOC:
-    """Test ScoredIOC dataclass."""
-
-    def test_to_dict(self):
-        ioc = ScoredIOC(
-            ioc_type="ip",
-            value="1.2.3.4",
-            priority_score=0.75,
-            priority_label="high",
-            factors={"beacon_score": {"value": 0.8, "contribution": 0.12}},
-            recommendation="Block and investigate",
-        )
-        d = ioc.to_dict()
-        assert d["type"] == "ip"
-        assert d["priority_score"] == 0.75
-        assert "beacon_score" in d["factors"]
-
-
-class TestIOCScorer:
-    """Test IOCScorer class."""
-
-    def test_default_weights(self):
-        scorer = IOCScorer()
-        assert scorer.weights == DEFAULT_WEIGHTS
-
-    def test_custom_weights(self):
-        custom = {"vt_detections": 0.5}
-        scorer = IOCScorer(weights=custom)
-        assert scorer.weights["vt_detections"] == 0.5
-
-    def test_score_ioc_basic(self):
-        scorer = IOCScorer()
-        scored = scorer.score_ioc("1.2.3.4", "ip")
-        assert scored.ioc_type == "ip"
-        assert scored.value == "1.2.3.4"
-        assert 0.0 <= scored.priority_score <= 1.0
-        assert scored.priority_label in ["low", "medium", "high", "critical"]
-
-    def test_score_with_osint(self):
-        scorer = IOCScorer()
-        osint = {
-            "virustotal": {"detections": 35, "total": 70},
-            "greynoise": {"classification": "malicious"},
-            "abuseipdb": {"score": 80},
-        }
-        scored = scorer.score_ioc("1.2.3.4", "ip", osint_data=osint)
-        assert scored.priority_score > 0.3  # Should have significant score
-
-    def test_score_with_behavioral(self):
-        scorer = IOCScorer()
-        behavioral = {
-            "beacon_score": 0.85,
-            "connection_count": 50,
-            "data_volume": 50_000_000,
-        }
-        scored = scorer.score_ioc("1.2.3.4", "ip", behavioral_data=behavioral)
-        assert scored.priority_score > 0.15  # Adjusted for expanded weight distribution
-
-    def test_priority_labels(self):
-        scorer = IOCScorer()
-
-        # Low
-        scored = scorer.score_ioc("test", "domain")
-        assert scored.priority_label == "low" or scored.priority_score < PRIORITY_THRESHOLDS["medium"]
-
-    def test_rank_iocs(self):
-        scorer = IOCScorer()
-        iocs = [
-            {"type": "ip", "value": "1.2.3.4"},
-            {"type": "domain", "value": "example.com"},
-        ]
-        ranked = scorer.rank_iocs(iocs)
-        assert len(ranked) == 2
-        # Should be sorted by score (highest first)
-        if len(ranked) > 1:
-            assert ranked[0].priority_score >= ranked[1].priority_score
-
-    def test_explain_score(self):
-        scorer = IOCScorer()
-        scored = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"virustotal": {"detections": 10, "total": 70}},
-        )
-        explanation = scorer.explain_score(scored)
-        assert "1.2.3.4" in explanation
-        assert "Priority" in explanation
 
 
 # =============================================================================
@@ -630,6 +532,142 @@ class TestSTIXExporter:
         assert is_valid is False
         assert len(errors) > 0
 
+    def test_bundle_observables_follow_the_indicator_acceptance_rules(self):
+        md5, sha1 = "ab" * 16, "cd" * 20
+        iocs = [
+            IOCRecord(ioc_type="ip", value="198.51.100.7", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="2001:db8::7", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="::ffff:198.51.100.8", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="198.51.100.9:443", context="Network flow"),
+            IOCRecord(ioc_type="ip", value="not-an-ip", context="Network flow"),
+            IOCRecord(ioc_type="hash", value=md5, context="Carved file"),
+            IOCRecord(ioc_type="hash", value=sha1, context="Carved file"),
+            IOCRecord(ioc_type="hash", value="zz" * 16, context="Carved file"),
+            IOCRecord(ioc_type="hash", value="abc", context="Carved file"),
+        ]
+        bundle = json.loads(STIXExporter().export_bundle(iocs).decode("utf-8"))
+        indicators = [obj["pattern"] for obj in bundle["objects"] if obj["type"] == "indicator"]
+        observables = [obj for obj in bundle["objects"] if obj["type"] in {"ipv4-addr", "ipv6-addr", "file"}]
+
+        assert sorted(indicators) == sorted(
+            [
+                "[ipv4-addr:value = '198.51.100.7']",
+                "[ipv6-addr:value = '2001:db8::7']",
+                "[ipv6-addr:value = '::ffff:198.51.100.8']",
+                f"[file:hashes.MD5 = '{md5}']",
+                f"[file:hashes.'SHA-1' = '{sha1}']",
+            ]
+        )
+        described = sorted((obj["type"], obj.get("value") or next(iter(obj["hashes"].items()))) for obj in observables)
+        assert described == sorted(
+            [
+                ("ipv4-addr", "198.51.100.7"),
+                ("ipv6-addr", "2001:db8::7"),
+                ("ipv6-addr", "::ffff:198.51.100.8"),
+                ("file", ("MD5", md5)),
+                ("file", ("SHA-1", sha1)),
+            ]
+        )
+        assert all("UNKNOWN" not in obj.get("hashes", {}) for obj in bundle["objects"])
+        assert validate_stix_bundle(json.dumps(bundle).encode()) == (True, [])
+
+    def test_only_an_adverse_verdict_labels_a_download_indicator_malicious(self):
+        """The download bundle follows the feed: an observation alone is not a malicious verdict."""
+        features = {
+            "artifacts": {
+                "ips": ["198.51.100.20", "198.51.100.21"],
+                "domains": [],
+                "hashes": ["ab" * 16],
+                "ja3": ["cd" * 16, "ef" * 16],
+            }
+        }
+        osint = {
+            "ips": {"198.51.100.21": {"greynoise": {"classification": "malicious"}}},
+            "ja3": {"ef" * 16: {"malware": "TrickBot"}},
+        }
+        bundle = json.loads(IOCExporter(features, osint).export_stix().decode("utf-8"))
+        labels = {
+            obj["pattern"].split("'")[-2]: obj["labels"] for obj in bundle["objects"] if obj["type"] == "indicator"
+        }
+        assert "malicious-activity" not in labels["198.51.100.20"]
+        assert "malicious-activity" not in labels["ab" * 16]
+        assert "malicious-activity" not in labels["cd" * 16]
+        assert labels["198.51.100.21"][0] == "malicious-activity"
+        assert "malicious" in labels["198.51.100.21"]
+        assert labels["ef" * 16][0] == "malicious-activity"
+
+    def test_persisted_high_or_critical_severity_labels_a_download_indicator_like_the_feed(self, tmp_path):
+        """A saved IOC verdict of high or critical is malicious in the download, as the IOC feed labels it."""
+        from app.api.routers.iocs import _stix_label
+        from app.database.models import IOC, Analysis, Case, IOCType, Severity
+        from app.database.repository import CaseRepository
+
+        repo = CaseRepository(str(tmp_path / "cases.db"))
+        repo.create_case(Case(id="verdicts", title="Verdicts"))
+        analysis = Analysis(
+            case_id="verdicts",
+            pcap_path="/tmp/verdicts.pcap",
+            features={"artifacts": {"ips": ["203.0.113.66", "198.51.100.7"], "domains": ["c2.example"]}},
+            iocs=[
+                IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.HIGH, context="osint_reputation"),
+                IOC(ioc_type=IOCType.DOMAIN, value="c2.example", severity=Severity.CRITICAL, context="osint"),
+                IOC(ioc_type=IOCType.IP, value="198.51.100.7", context="Extracted from PCAP"),
+            ],
+        )
+        repo.save_analysis(analysis)
+        saved = repo.get_analysis(analysis.id)
+
+        # The exporter reads each saved IOC's own severity: no separate severity map.
+        exporter = IOCExporter(saved.features, saved.osint, saved_iocs=saved.iocs)
+        for bundle in (json.loads(exporter.export_stix()), json.loads(exporter._export_stix_basic())):
+            labels = {
+                obj["pattern"].split("'")[-2]: obj["labels"] for obj in bundle["objects"] if obj["type"] == "indicator"
+            }
+
+            assert labels["203.0.113.66"][0] == _stix_label("high") == "malicious-activity"
+            assert labels["c2.example"][0] == _stix_label("critical") == "malicious-activity"
+            assert labels["198.51.100.7"] == ["network-activity"]  # medium, no adverse OSINT tag: unchanged
+
+    def test_saved_iocs_from_several_analyses_label_by_the_worst_severity(self):
+        """As in the IOC feed, the worst saved sighting decides the label, whatever the order."""
+        from app.database.models import IOC, IOCType, Severity
+
+        sightings = [
+            IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.CRITICAL, context="analysis 1"),
+            IOC(ioc_type=IOCType.IP, value="203.0.113.66", severity=Severity.LOW, context="analysis 2"),
+        ]
+        features = {"artifacts": {"ips": ["203.0.113.66"]}}
+
+        for saved_iocs in (sightings, sightings[::-1]):
+            (record,) = IOCExporter(features, saved_iocs=saved_iocs).extract_iocs()
+            assert record.severity == "critical"
+
+    def test_basic_fallback_labels_match_the_stix_exporter(self):
+        """Without the STIX module, the basic bundle labels each indicator exactly as the main path does."""
+        features = {
+            "artifacts": {
+                "ips": ["198.51.100.20", "198.51.100.21"],
+                "domains": ["quiet.example"],
+                "hashes": ["ab" * 16],
+                "urls": ["http://quiet.example/a"],
+            }
+        }
+        osint = {"ips": {"198.51.100.21": {"greynoise": {"classification": "malicious"}}}}
+        exporter = IOCExporter(features, osint)
+
+        def labels(payload: bytes) -> dict[str, list[str]]:
+            return {
+                obj["pattern"].split("'")[-2]: obj["labels"]
+                for obj in json.loads(payload)["objects"]
+                if obj["type"] == "indicator"
+            }
+
+        basic = labels(exporter._export_stix_basic())
+        assert basic == labels(exporter.export_stix())
+        assert basic["198.51.100.20"] == ["network-activity"]
+        assert basic["ab" * 16] == ["anomalous-activity"]  # an observed hash is not a verdict
+        assert basic["198.51.100.21"][:2] == ["malicious-activity", "malicious"]
+
 
 def test_generate_stix_filename():
     filename = generate_stix_filename()
@@ -662,6 +700,31 @@ class TestAnalysisQA:
                 "alerts": {"dga_count": 2, "tunneling_count": 0},
             },
         }
+
+    @pytest.mark.parametrize("kind", ["status", "connection", "unexpected"])
+    def test_provider_errors_disclose_only_metadata(self, sample_context, monkeypatch, caplog, kind):
+        import httpx
+        from openai import APIConnectionError, BadRequestError
+
+        marker = "PRIVATE_CASE_TOKEN"
+        request = httpx.Request("POST", "https://example.test")
+        response = httpx.Response(400, request=request, headers={"x-request-id": "req_456"})
+        errors = {
+            "status": BadRequestError(marker, response=response, body={"error": marker}),
+            "connection": APIConnectionError(message=marker, request=request),
+            "unexpected": RuntimeError(marker),
+        }
+        qa = AnalysisQA("http://localhost:1234/v1", "test", "test", sample_context)
+
+        def reject(**kwargs):
+            raise errors[kind]
+
+        monkeypatch.setattr(qa.client.chat.completions, "create", reject)
+        answer = qa.ask("Summarize the flows")
+        assert marker not in answer + caplog.text
+        assert len(answer) < 160 and type(errors[kind]).__name__ in caplog.text
+        if kind == "status":
+            assert "status 400, request req_456" in caplog.text
 
     def test_build_context_summary(self, sample_context):
         qa = AnalysisQA(
@@ -822,29 +885,3 @@ class TestResourceLimits:
         mapping = mapper.map_analysis(beacon_results=beacon_results)
         # Should still work but limit processing
         assert mapping is not None
-
-
-class TestConfigurableThresholds:
-    """Test configurable risk thresholds."""
-
-    def test_custom_thresholds(self):
-        from app.analysis.ioc_scorer import IOCScorer
-
-        custom_thresholds = {
-            "critical": 0.9,  # Higher threshold
-            "high": 0.7,
-            "medium": 0.5,
-            "low": 0.0,
-        }
-        scorer = IOCScorer(thresholds=custom_thresholds)
-
-        # Score that would be "critical" with defaults but "high" with custom
-        result = scorer.score_ioc(
-            "1.2.3.4",
-            "ip",
-            osint_data={"virustotal": {"detections": 50, "total": 70}},  # ~0.71 VT ratio * 0.25 weight = ~0.18
-            behavioral_data={"beacon_score": 0.85},  # 0.85 * 0.15 = ~0.13
-        )
-        # With custom thresholds, a score of ~0.85 should be "high" not "critical"
-        assert scorer.thresholds["critical"] == 0.9
-        assert result.priority_label in ("high", "medium", "low")  # Not critical with higher threshold

@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import pathlib
+import sqlite3
 import time
+from datetime import UTC
 from types import SimpleNamespace
 
 import pytest
@@ -165,7 +168,7 @@ def test_report_pdf_404_when_no_analysis(client, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("aware", [False, True])
 def test_report_cache_uses_utc_for_legacy_and_new_timestamps(client, tmp_path, monkeypatch, aware):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from app.api.deps import get_repo
     from app.reports.pdf_generator import PDFReportGenerator
@@ -173,7 +176,7 @@ def test_report_cache_uses_utc_for_legacy_and_new_timestamps(client, tmp_path, m
     case_id = _seed_case_with_analysis("pdf-timezone")
     repo = get_repo()
     analysis = repo.get_case(case_id).analyses[0]
-    analysis.analyzed_at = datetime(2026, 1, 1, tzinfo=timezone.utc if aware else None)
+    analysis.analyzed_at = datetime(2026, 1, 1, tzinfo=UTC if aware else None)
     repo.save_analysis(analysis)
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -301,28 +304,177 @@ def test_report_pdf_tolerates_malformed_beacon_records(client, tmp_path, monkeyp
     assert captured["beacon_df"] is None
 
 
+def test_report_pdf_uses_saved_findings_and_legacy_beacon_fallback(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+    from app.database.models import Analysis, Case
+    from app.pipeline.geoip import GeoIP
+    from app.reports.pdf_generator import PDFReportGenerator
+
+    repo = get_repo()
+    repo.create_case(Case(id="saved-report", title="saved findings"))
+    repo.save_analysis(
+        Analysis(
+            case_id="saved-report",
+            pcap_path="capture.pcap",
+            features={"flows": [], "artifacts": {"ips": ["8.8.8.8"]}},
+            session_artifacts={"beacon_records": [{"src": "10.0.0.1", "dst": "8.8.8.8", "score": 0.9}]},
+            correlations=[{"indicator": "8.8.8.8", "verdict": "high", "signals": [{"name": "beacon_score"}]}],
+            attack_timeline=[{"event_type": "c2_beacon", "timestamp": "2026-01-01T00:00:00+00:00"}],
+        )
+    )
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    cached = reports_dir / "saved-report.pdf"
+    cached.write_bytes(b"%PDF-old-without-findings")
+    future = time.time() + 3600
+    os.utime(cached, (future, future))
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports_dir))
+    monkeypatch.setattr(
+        GeoIP,
+        "lookup",
+        lambda ip: {"ip": ip, "country": "Testland", "city": "Test City", "lat": 1.0, "lon": 2.0},
+    )
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    captured = {}
+
+    def fake_generate(self, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(content=b"%PDF-1.4 fake")
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+    response = client.get("/api/v1/cases/saved-report/report.pdf", headers={"Authorization": "Bearer MAIN"})
+    assert response.status_code == 200
+    assert response.content == b"%PDF-1.4 fake"
+    assert captured["beacon_df"].iloc[0]["dst"] == "8.8.8.8"
+    assert captured["correlations"][0]["signals"][0]["name"] == "beacon_score"
+    assert captured["attack_timeline"][0]["event_type"] == "c2_beacon"
+    assert captured["geoip_data"][0]["country"] == "Testland"
+    html = PDFReportGenerator()._build_html(
+        report_md="",
+        features=captured["features"],
+        osint=None,
+        yara_results=None,
+        dns_analysis=None,
+        tls_analysis=None,
+        case_info=None,
+        beacon_df=captured["beacon_df"],
+        correlations=captured["correlations"],
+        geoip_data=None,
+        attack_timeline=None,
+    )
+    assert 'id="beacons"' in html and "8.8.8.8" in html
+    assert 'id="correlations"' in html and "beacon_score" in html
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", lambda self, **kwargs: pytest.fail("re-rendered fresh report"))
+    assert (
+        client.get("/api/v1/cases/saved-report/report.pdf", headers={"Authorization": "Bearer MAIN"}).content
+        == b"%PDF-1.4 fake"
+    )
+
+    updated = repo.get_case("saved-report").analyses[0]
+    updated.features = {"flows": [], "artifacts": {"ips": []}}
+    updated.session_artifacts = {"beacon_records": []}
+    updated.correlations = []
+    updated.attack_timeline = []
+    repo.save_analysis(updated)
+    monkeypatch.setattr(PDFReportGenerator, "generate", lambda self, **kwargs: SimpleNamespace(content=b"%PDF-cleared"))
+    assert (
+        client.get("/api/v1/cases/saved-report/report.pdf", headers={"Authorization": "Bearer MAIN"}).content
+        == b"%PDF-cleared"
+    )
+    assert not (reports_dir / "saved-report.pdf.findings").exists()
+
+
+def test_report_pdf_selects_200_public_ips_after_private_prefix(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+    from app.api.routers.cases import _findings_cache_key
+    from app.database.models import Analysis, Case
+    from app.pipeline.geoip import GeoIP
+    from app.reports.pdf_generator import PDFReportGenerator
+
+    private_ips = [f"10.0.0.{number}" for number in range(1, 201)]
+    public_ips = [f"8.8.0.{number}" for number in range(1, 202)]
+    repo = get_repo()
+    repo.create_case(Case(id="private-first", title="Private first"))
+    repo.save_analysis(
+        Analysis(
+            case_id="private-first",
+            pcap_path="capture.pcap",
+            features={"flows": [], "artifacts": {"ips": private_ips + public_ips}},
+        )
+    )
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    cached = reports_dir / "private-first.pdf"
+    cached.write_bytes(b"%PDF-old-without-geo")
+    future = time.time() + 3600
+    os.utime(cached, (future, future))
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports_dir))
+    looked_up: list[str] = []
+
+    def fake_lookup(ip):
+        looked_up.append(ip)
+        return {"ip": ip, "country": "Testland", "city": "Test City", "lat": 1.0, "lon": 2.0}
+
+    monkeypatch.setattr(GeoIP, "lookup", fake_lookup)
+    monkeypatch.setattr(PDFReportGenerator, "is_available", property(lambda self: True))
+    captured = {}
+
+    def fake_generate(self, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(content=b"%PDF-new-with-geo")
+
+    monkeypatch.setattr(PDFReportGenerator, "generate", fake_generate)
+
+    response = client.get("/api/v1/cases/private-first/report.pdf", headers={"Authorization": "Bearer MAIN"})
+
+    assert response.status_code == 200
+    assert response.content == b"%PDF-new-with-geo"
+    assert looked_up == public_ips[:200]
+    assert [location["ip"] for location in captured["geoip_data"]] == public_ips[:200]
+    saved = repo.get_case("private-first").analyses[0]
+    key = _findings_cache_key(saved)
+    assert key == (reports_dir / "private-first.pdf.findings").read_text()
+    saved.features["artifacts"]["ips"][-1] = "9.9.9.9"
+    assert _findings_cache_key(saved) == key
+
+
 def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     """DELETE must clean up the uploaded pcap, cached pdf, and per-run zeek/carve dirs."""
-    from app import config as config_module
-
+    # Run from an empty cwd so a developer checkout's real ./data is never treated as the legacy data root.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("app.services.paths._PROJECT_DATA", tmp_path / "no-legacy-data")
     uploads = pathlib.Path(os.environ["PCAP_HUNTER_API_UPLOADS_DIR"])
     reports = tmp_path / "reports"
     monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports))
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path))
     zeek_base = tmp_path / "zeek"
     carve_base = tmp_path / "carved"
-    monkeypatch.setattr(config_module, "ZEEK_DIR", zeek_base)
-    monkeypatch.setattr(config_module, "CARVE_DIR", carve_base)
 
     case_id = _seed_case_with_analysis("delfiles1")
 
     uploads.mkdir(parents=True, exist_ok=True)
     reports.mkdir(parents=True, exist_ok=True)
     (uploads / f"{case_id}.pcap").write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    (uploads / f"{case_id}_1.pcap").write_bytes(b"pcap")
+    (uploads / f"{case_id}_2.pcapng").write_bytes(b"pcapng")
+    (uploads / f"{case_id}2_1.pcap").write_bytes(b"neighbor")
+    (uploads / f"{case_id}_not-a-number.pcap").write_bytes(b"unrelated")
     (reports / f"{case_id}.pdf").write_bytes(b"%PDF-fake")
+    (reports / f"{case_id}.pdf.findings").write_text("old marker")
+    # Selected-analysis report caches for this case, and one for another case that must survive.
+    from app.api.routers.cases import _selected_report_prefix
+
+    selected = reports / f"{_selected_report_prefix(case_id)}{'a' * 64}.pdf"
+    selected.write_bytes(b"%PDF-selected")
+    selected.with_name(selected.name + ".findings").write_text("marker")
+    other_selected = reports / f"{_selected_report_prefix('othercase')}{'b' * 64}.pdf"
+    other_selected.write_bytes(b"%PDF-other")
     # Per-run output dirs as the pipeline runner creates them: <sanitized-case>_<uuid8>
     (zeek_base / f"{case_id}_deadbeef").mkdir(parents=True)
     (zeek_base / f"{case_id}_deadbeef" / "conn.log").write_text("zeek log")
     (carve_base / f"{case_id}_deadbeef").mkdir(parents=True)
+    (carve_base / f"{case_id}_not-a-run").mkdir(parents=True)
     # Another case's run dir must survive the cleanup glob.
     (zeek_base / "othercase_cafe0001").mkdir(parents=True)
     # A dir that shares the case_id as a prefix but WITHOUT the underscore separator
@@ -332,9 +484,18 @@ def test_delete_case_removes_files(client, tmp_path, monkeypatch):
     r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
     assert r.status_code == 204
     assert not (uploads / f"{case_id}.pcap").exists()
+    assert not (uploads / f"{case_id}_1.pcap").exists()
+    assert not (uploads / f"{case_id}_2.pcapng").exists()
+    assert (uploads / f"{case_id}2_1.pcap").exists()
+    assert (uploads / f"{case_id}_not-a-number.pcap").exists()
     assert not (reports / f"{case_id}.pdf").exists()
+    assert not (reports / f"{case_id}.pdf.findings").exists()
+    assert not selected.exists()
+    assert not selected.with_name(selected.name + ".findings").exists()
+    assert other_selected.exists()
     assert not (zeek_base / f"{case_id}_deadbeef").exists()
     assert not (carve_base / f"{case_id}_deadbeef").exists()
+    assert (carve_base / f"{case_id}_not-a-run").exists()
     assert (zeek_base / "othercase_cafe0001").exists()
     assert (zeek_base / f"{case_id}x_cafe0001").exists(), "over-greedy glob must not delete dirs with extended prefix"
 
@@ -352,51 +513,12 @@ def test_delete_case_succeeds_when_no_artifacts_exist(client, tmp_path, monkeypa
     assert get_repo().get_case(case_id) is None
 
 
-def test_delete_case_409_when_queued_job_starts_mid_delete(client, monkeypatch):
-    """When cancel_queued_job returns False (job flipped queued→running between SELECT
-    and CAS), DELETE must return 409 case_has_running_job and leave the case intact."""
-    from app.api.deps import get_repo
-    from app.database.models import Case, Job
-
-    repo = get_repo()
-    case_id = repo.create_case(Case(title="race-case"))
-    job_id = repo.create_job(Job(case_id=case_id, pcap_path="/tmp/x.pcap"))
-
-    # Simulate the job flipping queued→running between our SELECT and the CAS cancel.
-    monkeypatch.setattr("app.api.routers.cases.cancel_queued_job", lambda repo, jid: False)
-
-    r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
-    assert r.status_code == 409
-    body = r.json()
-    assert body["code"] == "case_has_running_job"
-    assert body["job_id"] == job_id
-
-    # Case must still exist — the analyst's data is preserved.
-    r2 = client.get(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
-    assert r2.status_code == 200
-
-
-def test_delete_case_404_when_concurrent_delete_wins(client, tmp_path, monkeypatch):
-    """When a concurrent DELETE removes the row between our existence check and our delete,
-    repo.delete_case returns False but the case no longer exists — must return 404, not 500."""
-    from app.database.repository import CaseRepository
-
+def test_delete_case_404_when_concurrent_delete_wins(client):
     case_id = _seed_case_with_analysis("delrace1")
-
-    # Patch delete_case to actually perform the deletion (simulating the concurrent winner)
-    # but return False (as if it detected a race).
-    real_delete = CaseRepository.delete_case
-
-    def race_delete(self, cid):
-        real_delete(self, cid)  # concurrent winner already removed it
-        return False
-
-    monkeypatch.setattr(CaseRepository, "delete_case", race_delete)
-
-    r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
-    assert r.status_code == 404
-    body = r.json()
-    assert body["code"] == "case_not_found"
+    url = f"/api/v1/cases/{case_id}"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.delete(url, headers={"Authorization": "Bearer MAIN"}), range(2)))
+    assert sorted(r.status_code for r in responses) == [204, 404]
 
 
 def test_delete_case_500_and_no_file_removal_when_db_delete_fails(client, tmp_path, monkeypatch):
@@ -414,7 +536,10 @@ def test_delete_case_500_and_no_file_removal_when_db_delete_fails(client, tmp_pa
     pcap_file.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
 
     # Make the DB delete silently fail (e.g. locked DB → repository returns False).
-    monkeypatch.setattr(CaseRepository, "delete_case", lambda self, cid: False)
+    def fail_delete(self, cid, *, retire_inputs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(CaseRepository, "delete_idle_case", fail_delete)
 
     r = client.delete(f"/api/v1/cases/{case_id}", headers={"Authorization": "Bearer MAIN"})
     assert r.status_code == 500
@@ -452,3 +577,31 @@ def test_api_reports_dir_env_takes_precedence(client, tmp_path, monkeypatch):
     assert not (legacy_reports / f"{case_id}.pdf").exists(), (
         "PCAP_HUNTER_REPORTS_DIR must be ignored when PCAP_HUNTER_API_REPORTS_DIR is set"
     )
+
+
+def test_running_sibling_preserves_queued_job(client):
+    from app.api.deps import get_repo
+    from app.database.models import Case, Job, JobStatus
+
+    repo = get_repo()
+    case = repo.create_case(Case(title="Two captures"))
+    queued = repo.create_job(Job(case_id=case, pcap_path="first.pcap"))
+    running = repo.create_job(Job(case_id=case, pcap_path="second.pcap"))
+    repo.update_job_status(running, JobStatus.RUNNING)
+    assert client.delete(f"/api/v1/cases/{case}", headers={"Authorization": "Bearer MAIN"}).status_code == 409
+    assert repo.get_job(queued).status == JobStatus.QUEUED
+
+
+def test_committed_delete_cleans_standard_artifacts_while_agent_input_is_pending(client, tmp_path, monkeypatch):
+    from app.api.deps import get_repo
+
+    case_id = _seed_case_with_analysis("pending-input")
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    report = reports / (case_id + ".pdf")
+    report.write_bytes(b"%PDF-test")
+    monkeypatch.setenv("PCAP_HUNTER_REPORTS_DIR", str(reports))
+    monkeypatch.setattr("app.api.routers.cases.retire_case_inputs", lambda repo, cid: (0, {"j_000000000000000a"}))
+    response = client.delete("/api/v1/cases/" + case_id, headers={"Authorization": "Bearer MAIN"})
+    assert response.status_code == 503 and response.headers["Retry-After"] == "5"
+    assert get_repo().get_case(case_id) is None and not report.exists()

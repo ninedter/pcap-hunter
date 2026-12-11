@@ -1,0 +1,20 @@
+schema: 1
+description: Thirty small HTTPS C2 check-ins with bounded timing jitter
+expected:
+  beacon:
+  - src: 10.17.0.5
+    dst: 93.184.216.34
+    port: 443
+  dga: []
+  dns_tunnel: []
+  fast_flux: []
+  tls_cert_alerts: []
+  ja3_malware: []
+  exfil: []
+  zeek_notice: []
+  zeek_file_hash: []
+  http_ip_host: []
+  http_suspicious_ua: []
+  http_periodic_post: []
+  http_basic_auth: []
+limitations: []

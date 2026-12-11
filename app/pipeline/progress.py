@@ -9,10 +9,50 @@ via the ``Progress`` protocol.
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol
+from typing import Literal, Protocol
 
 EventKind = Literal["phase_start", "phase_set", "phase_done", "overall"]
+WARNING_JOB_DEADLINE = "job_deadline"
+
+
+@dataclass(frozen=True)
+class JobDeadline:
+    """A monotonic wall-clock deadline shared by one worker's stages."""
+
+    expires_at: float
+
+    @classmethod
+    def after(cls, seconds: float) -> JobDeadline:
+        """Start a budget now, allowing zero for an immediately expired run."""
+        return cls(time.monotonic() + max(0.0, float(seconds)))
+
+    def expired(self) -> bool:
+        """Whether optional work should stop."""
+        return time.monotonic() >= self.expires_at
+
+    def remaining_seconds(self) -> float:
+        """Return the nonnegative wall-clock time left for an in-flight call."""
+        return max(0.0, self.expires_at - time.monotonic())
+
+
+class DeadlinePhaseHandle:
+    """Forward progress while making a long optional stage notice the deadline."""
+
+    def __init__(self, phase: PhaseHandle, deadline: JobDeadline) -> None:
+        self._phase = phase
+        self._deadline = deadline
+
+    def set(self, percent: int, message: str = "") -> None:
+        self._phase.set(percent, message)
+
+    def done(self, message: str = "Done") -> None:
+        self._phase.done(message)
+
+    def should_skip(self) -> bool:
+        return self._deadline.expired() or self._phase.should_skip()
 
 
 @dataclass
@@ -24,6 +64,16 @@ class ProgressEvent:
 
 
 class PhaseHandle(Protocol):
+    """Streamlit-free contract every pipeline stage codes against.
+
+    Stages should annotate with this protocol (``from app.pipeline.progress import
+    PhaseHandle``). The concrete Streamlit widget handle lives in
+    ``app.pipeline.state.PhaseHandle`` and satisfies it structurally, as does
+    ``_CallbackPhaseHandle`` below; ``app.pipeline.state`` itself imports Streamlit
+    lazily, so the legacy ``from app.pipeline.state import PhaseHandle`` import path
+    also works in headless processes.
+    """
+
     def set(self, percent: int, message: str = "") -> None: ...
     def done(self, message: str = "Done") -> None: ...
     def should_skip(self) -> bool: ...

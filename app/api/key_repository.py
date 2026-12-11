@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from datetime import datetime, timedelta
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.api.auth import Scope
-from app.api.key_models import APIKey
+from app.api.key_models import EXPIRED_SENTINEL, APIKey, expiry_in_range, expiry_instant, to_stored_local
+from app.database.connection import connect_sqlite
+from app.database.migrations import migrate_keys_db
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -33,46 +36,13 @@ class KeyRepository:
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get database connection."""
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_sqlite(self._db_path)
 
     def _init_schema(self) -> None:
-        """Initialize database schema."""
+        """Migrate API key storage before exposing it to request handlers."""
         conn = self._get_conn()
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id TEXT PRIMARY KEY,
-                    key_hash TEXT NOT NULL UNIQUE,
-                    key_prefix TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    scope TEXT NOT NULL DEFAULT 'feed',
-                    description TEXT DEFAULT '',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP,
-                    revoked_at TIMESTAMP,
-                    last_used_at TIMESTAMP,
-                    total_requests INTEGER DEFAULT 0,
-                    rate_limit_rpm INTEGER,
-                    source TEXT DEFAULT 'admin'
-                );
-
-                CREATE TABLE IF NOT EXISTS api_key_usage (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
-                    date TEXT NOT NULL,
-                    requests INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE(key_id, date)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
-                CREATE INDEX IF NOT EXISTS idx_api_key_usage_key_date ON api_key_usage(key_id, date);
-                """
-            )
-            conn.commit()
+            migrate_keys_db(conn)
         finally:
             conn.close()
 
@@ -108,7 +78,7 @@ class KeyRepository:
                     key.scope.value,
                     key.description,
                     key.created_at.isoformat(),
-                    key.expires_at.isoformat() if key.expires_at else None,
+                    to_stored_local(key.expires_at).isoformat() if key.expires_at else None,
                     key.revoked_at.isoformat() if key.revoked_at else None,
                     key.last_used_at.isoformat() if key.last_used_at else None,
                     key.total_requests,
@@ -216,7 +186,7 @@ class KeyRepository:
                 if field_name == "scope" and isinstance(val, Scope):
                     params.append(val.value)
                 elif field_name == "expires_at" and isinstance(val, datetime):
-                    params.append(val.isoformat())
+                    params.append(to_stored_local(val).isoformat())
                 else:
                     params.append(val)
 
@@ -285,6 +255,46 @@ class KeyRepository:
         finally:
             conn.close()
 
+    def record_usage(self, key_id: str, date_str: str, count: int = 1, timestamp: float | None = None) -> None:
+        """Increment the request count and last-used time in one transaction.
+
+        Args:
+            key_id: The key ID.
+            date_str: Date string in YYYY-MM-DD format.
+            count: Number of requests to add.
+            timestamp: Unix timestamp for ``last_used_at``. ``None`` uses the current time.
+
+        Raises:
+            sqlite3.Error: The database rejected the write. Nothing from this call is committed.
+        """
+        dt = datetime.fromtimestamp(timestamp) if timestamp is not None else datetime.now()
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN")
+            conn.execute(
+                """
+                INSERT INTO api_key_usage (key_id, date, requests)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key_id, date) DO UPDATE SET requests = requests + excluded.requests
+                """,
+                (key_id, date_str, count),
+            )
+            conn.execute(
+                "UPDATE api_keys SET total_requests = total_requests + ? WHERE id = ?",
+                (count, key_id),
+            )
+            conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                (dt.isoformat(), key_id),
+            )
+            conn.commit()
+        except Exception:
+            with suppress(sqlite3.Error):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def touch_key_last_used(self, key_id: str, timestamp: float | None = None) -> None:
         """Update the last_used_at field for a key.
 
@@ -292,10 +302,7 @@ class KeyRepository:
             key_id: The key ID.
             timestamp: Unix timestamp. If None, uses current time.
         """
-        if timestamp is not None:
-            dt = datetime.fromtimestamp(timestamp)
-        else:
-            dt = datetime.now()
+        dt = datetime.fromtimestamp(timestamp) if timestamp is not None else datetime.now()
 
         conn = self._get_conn()
         try:
@@ -364,22 +371,26 @@ class KeyRepository:
         Returns:
             Number of currently active keys (matching the scope, if given).
         """
-        now = datetime.now().isoformat()
-        query = """
-                SELECT COUNT(*) FROM api_keys
-                WHERE revoked_at IS NULL
-                AND (expires_at IS NULL OR expires_at > ?)
-                """
-        params: list[str] = [now]
+        # Expiry is evaluated in Python (``APIKey.is_active``) rather than by SQL
+        # text comparison, which misorders rows that mix naive and offset forms.
+        query = "SELECT * FROM api_keys WHERE revoked_at IS NULL"
+        params: list[str] = []
         if scope is not None:
             query += " AND scope = ?"
             params.append(scope)
         conn = self._get_conn()
         try:
-            row = conn.execute(query, params).fetchone()
-            return int(row[0])
+            rows = conn.execute(query, params).fetchall()
         finally:
             conn.close()
+        active = 0
+        for row in rows:
+            try:
+                active += self._row_to_key(dict(row)).is_active
+            except (ValueError, OverflowError, OSError, TypeError):
+                # One unreadable row must not stop the application from booting.
+                logger.warning("API key %s could not be read; counting it as inactive", row["id"])
+        return active
 
     def get_expiring_keys(self, within_days: int = 7) -> list[APIKey]:
         """Get active keys that will expire within the given window.
@@ -390,24 +401,20 @@ class KeyRepository:
         Returns:
             List of APIKey objects expiring soon.
         """
-        now = datetime.now()
-        deadline = (now + timedelta(days=within_days)).isoformat()
+        now = datetime.now(UTC)
+        deadline = now + timedelta(days=within_days)
         conn = self._get_conn()
         try:
-            rows = conn.execute(
-                """
-                SELECT * FROM api_keys
-                WHERE revoked_at IS NULL
-                AND expires_at IS NOT NULL
-                AND expires_at > ?
-                AND expires_at <= ?
-                ORDER BY expires_at
-                """,
-                (now.isoformat(), deadline),
-            ).fetchall()
-            return [self._row_to_key(dict(row)) for row in rows]
+            rows = conn.execute("SELECT * FROM api_keys WHERE revoked_at IS NULL AND expires_at IS NOT NULL").fetchall()
         finally:
             conn.close()
+        keys = [self._row_to_key(dict(row)) for row in rows]
+        expiring = []
+        for key in keys:
+            instant = expiry_instant(key.expires_at) if key.expires_at is not None else None
+            if instant is not None and now < instant <= deadline:
+                expiring.append((instant, key))
+        return [key for _, key in sorted(expiring, key=lambda pair: pair[0])]
 
     # ==================== Helpers ====================
 
@@ -429,7 +436,21 @@ class KeyRepository:
         if isinstance(created_at, str):
             created_at = datetime.fromisoformat(created_at)
         if isinstance(expires_at, str):
-            expires_at = datetime.fromisoformat(expires_at)
+            try:
+                # Rows written before the boundary normalisation may carry an
+                # offset; hand every caller the one stored form (naive local).
+                parsed = datetime.fromisoformat(expires_at)
+                if not expiry_in_range(parsed):
+                    raise ValueError("expires_at out of range")
+                expires_at = to_stored_local(parsed)
+                if expiry_instant(expires_at) is None:
+                    raise ValueError("expires_at out of range")
+            except (ValueError, OverflowError, OSError):
+                # Unreadable or unrepresentable expiry (for example a 9999-12-31
+                # "never" sentinel): fail closed (treated as already expired)
+                # instead of failing every request that lists or uses the key.
+                logger.warning("API key %s has an unreadable expires_at; treating it as expired", row.get("id"))
+                expires_at = EXPIRED_SENTINEL
         if isinstance(revoked_at, str):
             revoked_at = datetime.fromisoformat(revoked_at)
         if isinstance(last_used_at, str):

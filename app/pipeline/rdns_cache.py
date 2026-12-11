@@ -10,9 +10,12 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator
+
+from app.database.connection import ThreadConnection, connect_sqlite
+from app.services.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +73,10 @@ class RDNSCache:
         self._init_db()
 
     @contextmanager
-    def _get_conn(self) -> Generator[sqlite3.Connection, None, None]:
+    def _get_conn(self) -> Generator[sqlite3.Connection]:
         if not hasattr(self._local, "conn") or self._local.conn is None:
-            self._local.conn = sqlite3.connect(
-                str(self.db_path),
-                timeout=30.0,
-                check_same_thread=False,
-            )
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA busy_timeout=30000")
+            self._local.conn = connect_sqlite(self.db_path, row_factory=False, check_same_thread=False)
+            self._local.owner = ThreadConnection(self._local.conn)
         try:
             yield self._local.conn
         except sqlite3.Error as e:
@@ -86,7 +84,7 @@ class RDNSCache:
             try:
                 self._local.conn.close()
             except Exception:
-                pass
+                logger.debug("Could not close reverse DNS cache after a SQLite error")
             self._local.conn = None
             raise
 
@@ -95,13 +93,13 @@ class RDNSCache:
             try:
                 self._local.conn.close()
             except Exception:
-                pass
+                logger.debug("Could not close reverse DNS cache connection")
             self._local.conn = None
 
     def __del__(self) -> None:
         self.close()
 
-    def __enter__(self) -> "RDNSCache":
+    def __enter__(self) -> RDNSCache:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -188,6 +186,6 @@ def get_rdns_cache(db_path: str | Path | None = None, ttl_hours: int = _DEFAULT_
     global _cache
     if _cache is None:
         if db_path is None:
-            db_path = Path("data") / "rdns_cache.db"
+            db_path = DataPaths.resolve().rdns_cache_db
         _cache = RDNSCache(db_path, ttl_hours)
     return _cache

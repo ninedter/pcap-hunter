@@ -1,14 +1,72 @@
+import ast
 import re
-import sys
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-# Mock openai module BEFORE importing app.llm.client
-mock_openai_module = MagicMock()
-sys.modules["openai"] = mock_openai_module
+import pytest
 
-# Now we can import the client
 from app.llm.client import fetch_models
+
+
+def test_connection_hides_provider_error_body_and_api_key():
+    import httpx
+    from openai import AuthenticationError
+
+    from app.llm import client
+
+    secret = "dummy-provider-key"
+    response = httpx.Response(401, request=httpx.Request("POST", "https://models.example/v1/chat/completions"))
+    error = AuthenticationError(f"provider echoed {secret}", response=response, body={"error": secret})
+    with patch.object(client, "OpenAI") as sdk:
+        sdk.return_value.chat.completions.create.side_effect = error
+        message = client.test_connection("https://models.example/v1", secret, "demo-model")
+
+    assert "Authentication failed" in message
+    assert secret not in message
+
+
+def test_connection_keeps_an_actionable_policy_denial():
+    import httpx
+    from openai import APIConnectionError
+
+    from app.llm import client
+    from app.security.egress import EgressDenied
+
+    error = APIConnectionError(request=httpx.Request("POST", "http://localhost:1234/v1/chat/completions"))
+    error.__cause__ = EgressDenied("LLM destination is blocked by the intel-only egress policy")
+    with patch.object(client, "OpenAI") as sdk:
+        sdk.return_value.chat.completions.create.side_effect = error
+        message = client.test_connection("http://localhost:1234/v1", "dummy-key", "demo-model")
+
+    assert "blocked by the intel-only egress policy" in message
+
+
+def test_model_fetch_logs_category_without_url_or_error_body(caplog):
+    endpoint = "https://models.example/private-deployment/v1"
+    with patch("app.llm.client.OpenAI") as sdk:
+        sdk.return_value.models.list.side_effect = RuntimeError("provider echoed dummy-model-fetch-key")
+        assert fetch_models(endpoint, "dummy-model-fetch-key") == []
+
+    assert "model list" in caplog.text.lower()
+    assert endpoint not in caplog.text
+    assert "dummy-model-fetch-key" not in caplog.text
+
+
+def test_model_fetch_keeps_an_actionable_policy_denial(caplog):
+    import httpx
+    import pytest
+    from openai import APIConnectionError
+
+    from app.security.egress import EgressDenied
+
+    error = APIConnectionError(request=httpx.Request("GET", "http://localhost:1234/v1/models"))
+    error.__cause__ = EgressDenied("LLM destination is blocked by the intel-only egress policy")
+    with patch("app.llm.client.OpenAI") as sdk:
+        sdk.return_value.models.list.side_effect = error
+        with pytest.raises(EgressDenied, match="blocked by the intel-only egress policy"):
+            fetch_models("http://localhost:1234/v1", "dummy-key")
+    assert "dummy-key" not in caplog.text
 
 
 class TestLLMClient(unittest.TestCase):
@@ -219,12 +277,15 @@ class TestRiskMatrixTableInstruction(unittest.TestCase):
         self.assertIn("| Data Exposure |", risk)
 
     def test_translated_risk_instruction_still_carries_table_spec(self):
-        # Static translations replace the English instruction wholesale; the
-        # fallback must re-append the table spec for non-English reports.
-        _, prompts, _ = _capture_section_prompts(_production_context(), language="Tradition Chinese (zh-tw)")
-        risk = prompts["風險評估"]
-        self.assertIn(RISK_TABLE_HEADER, risk)
-        self.assertIn("|---|---|---|---|---|", risk)
+        # zh-tw keeps the English instruction (and its table spec); the older static
+        # translations replace it wholesale, so the fallback must re-append the spec.
+        for language, title in (("Traditional Chinese (zh-tw)", "風險評估"), ("Japanese", "リスク評価")):
+            with self.subTest(language=language):
+                _, prompts, _ = _capture_section_prompts(_production_context(), language=language)
+                risk = prompts[title]
+                self.assertIn(RISK_TABLE_HEADER, risk)
+                self.assertIn("|---|---|---|---|---|", risk)
+                self.assertEqual(risk.count(RISK_TABLE_HEADER), 1)
 
 
 class TestIOCSummarySection(unittest.TestCase):
@@ -566,5 +627,473 @@ class TestProviderConfigDefaults(unittest.TestCase):
         self.assertIn("cfg_anthropic_key", SENSITIVE_KEYS)
 
 
+# ---------------------------------------------------------------------------
+# Uncited prompt evidence must match what the producing stages write (D-9, D-14, D-15)
+# ---------------------------------------------------------------------------
+
+
+def test_artifact_hashes_are_grouped_by_their_real_algorithm():
+    import hashlib
+
+    from app.llm.client import _extract_artifact_details
+
+    body = b"MZ sample transfer body"
+    md5, sha1, sha256 = (hashlib.new(name, body).hexdigest() for name in ("md5", "sha1", "sha256"))
+    features = {
+        "artifacts": {"hashes": sorted({md5, sha1, sha256})},
+        "zeek_file_hashes": [{"fuid": "FhX0aB1", "md5": md5, "sha1": sha1, "sha256": sha256}],
+    }
+    carved = [{"file_name": "payload.bin", "sha256": sha256, "size": len(body), "src": "203.0.113.9"}]
+
+    details = _extract_artifact_details(features, carved)
+
+    assert "sha256" not in details
+    assert details["file_hashes"] == {"MD5": [md5], "SHA-1": [sha1], "SHA-256": [sha256]}
+    assert details["carved_files"][0]["sha256"] == sha256
+
+
+def test_beacon_prompt_reads_the_fields_rank_beaconing_emits():
+    from app.llm.client import _extract_beacon_details
+    from app.pipeline.beacon import rank_beaconing
+
+    flow = {
+        "src": "10.0.0.5",
+        "dst": "203.0.113.9",
+        "sport": 50_000,
+        "dport": 443,
+        "proto": "TCP",
+        "count": 20,
+        "pkt_times": [1_700_000_000.0 + 30 * index for index in range(20)],
+        "pkt_lens": [120] * 20,
+        "first_ts": 1_700_000_000.0,
+        "last_ts": 1_700_000_570.0,
+    }
+    ranked = rank_beaconing([flow]).to_dict("records")
+    row = next(item for item in ranked if item.get("pkts") == 20)
+    assert row["cv"] == 0.0
+
+    entry = _extract_beacon_details([row])[0]
+
+    assert entry["packets"] == 20
+    assert entry["mean_interval_sec"] == 30.0
+    assert entry["coefficient_of_variation"] == 0.0
+
+
+def test_beacon_prompt_keeps_legacy_aliases_and_marks_missing_values_absent():
+    from app.llm.client import _extract_beacon_details
+
+    legacy = {"src": "10.0.0.5", "dst": "203.0.113.9", "dport": 443, "score": 0.7, "count": 9, "mean_interval": 60.0}
+    entry = _extract_beacon_details([legacy, {"src": "10.0.0.6", "dst": "203.0.113.9", "score": None}])
+
+    assert entry[0]["packets"] == 9
+    assert entry[0]["mean_interval_sec"] == 60.0
+    assert "coefficient_of_variation" not in entry[0]
+    assert "packets" not in entry[1]
+    assert entry[1]["score"] == 0
+
+
+def _dns_stage_output_with_tunneling_and_dga():
+    import random
+
+    import pandas as pd
+
+    from app.pipeline.dns_analysis import analyze_dns
+
+    rnd = random.Random(7)
+    rows = []
+    start = 1_700_000_000.0
+    for index in range(400):
+        label = "".join(rnd.choice("abcdef0123456789") for _ in range(60))
+        rows.append(
+            {
+                "ts": start + index,
+                "uid": f"Dtun{index}",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.53",
+                "query": f"{label}.t.exfil-example.com",
+                "qtype_name": "TXT",
+                "rcode_name": "NOERROR",
+                "answers": "-",
+                "TTLs": "-",
+            }
+        )
+    for index, name in enumerate(["xkqzjvwpthrmbnd.com", "qpzmxnvbclkjhgf.net", "www.example.com"]):
+        rows.append(
+            {
+                "ts": start + 500 + index,
+                "uid": f"Ddga{index}",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.53",
+                "query": name,
+                "qtype_name": "A",
+                "rcode_name": "NXDOMAIN",
+                "answers": "-",
+                "TTLs": "-",
+            }
+        )
+    return analyze_dns({"dns.log": pd.DataFrame(rows)})
+
+
+def test_dns_prompt_reports_entropy_and_tunneling_domains_from_the_dns_stage():
+    from app.llm.client import _extract_dns_summary
+
+    dns = _dns_stage_output_with_tunneling_and_dga()
+    flagged = [row["domain"] for row in dns["tunneling_detections"] if row.get("is_tunneling")]
+    assert dns["alerts"]["tunneling_count"] == len(flagged) >= 1
+    first_dga = dns["dga_detections"][0]
+    assert first_dga["score"] != first_dga["entropy"]
+
+    summary = _extract_dns_summary(dns)
+
+    assert summary["tunneling_domains"] == flagged[:5]
+    assert summary["dga_domains"][0]["entropy"] == round(first_dga["entropy"], 2)
+    assert summary["dga_domains"][0]["score"] == round(first_dga["score"], 2)
+
+
+# ---------------------------------------------------------------------------
+# Provider error text stays out of logs and report text (D-5)
+# ---------------------------------------------------------------------------
+
+_PROVIDER_ECHO = "CASE-TEXT-MARKER echoed sk-FAKE-0123456789"
+
+
+def _provider_rejection():
+    import httpx
+    from openai import BadRequestError
+
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://localhost:1234/v1/chat/completions"),
+        headers={"x-request-id": "req_8f2c1a"},
+    )
+    return BadRequestError(f"Error code: 400 - {_PROVIDER_ECHO}", response=response, body={"error": _PROVIDER_ECHO})
+
+
+def test_failed_report_sections_keep_provider_text_out_of_report_and_logs(caplog):
+    from app.llm import client as llm_client
+    from app.llm.deadline import ReportFailure
+
+    with patch("app.llm.client.OpenAI") as sdk, caplog.at_level("INFO"):
+        sdk.return_value.chat.completions.create.side_effect = _provider_rejection()
+        report = llm_client.generate_report(
+            "http://localhost:1234", "lm-studio", "model-x", {"features": {}, "osint": {}, "packet_count": 1}
+        )
+
+    assert isinstance(report, ReportFailure)
+    assert "The provider rejected the request" in report
+    assert "CASE-TEXT-MARKER" not in report and "sk-FAKE" not in report
+    assert "CASE-TEXT-MARKER" not in caplog.text and "sk-FAKE" not in caplog.text
+    assert "BadRequestError" in caplog.text
+    assert "400" in caplog.text and "req_8f2c1a" in caplog.text
+
+
+def test_one_failed_section_among_successes_shows_a_generic_notice(caplog):
+    from app.llm import client as llm_client
+
+    completion = MagicMock()
+    completion.choices = [MagicMock(message=MagicMock(content="Section body."))]
+    responses = [_provider_rejection()] + [completion] * 20
+
+    with patch("app.llm.client.OpenAI") as sdk:
+        sdk.return_value.chat.completions.create.side_effect = responses
+        report = llm_client.generate_report(
+            "http://localhost:1234", "lm-studio", "model-x", {"features": {}, "osint": {}, "packet_count": 1}
+        )
+
+    assert "Section body." in report
+    assert "_Error generating section: The provider rejected the request." in report
+    assert "CASE-TEXT-MARKER" not in report
+    assert "CASE-TEXT-MARKER" not in caplog.text
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def _zeek_http_context() -> dict:
+    """LLM context whose ``zeek`` block is a Zeek http.log as the job worker converts it for the prompt."""
+    import pandas as pd
+
+    from app.services.job_worker import _json_safe_records
+
+    http_log = pd.DataFrame(
+        [
+            {
+                "ts": 1_700_000_000.0,
+                "uid": "CexportTok1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "10.0.0.9",
+                "method": "GET",
+                "host": "intranet.example",
+                "uri": "/api/export?session_token=ZEEKSECRET-0123&format=csv",
+                "referrer": "https://portal.example/login?next=%2Fadmin&sso=ZEEKSSO-55#ZEEKFRAG",
+                "user_agent": "curl/8.4.0",
+                "status_code": 200,
+            },
+            {
+                "ts": 1_700_000_060.0,
+                "uid": "CstageTwo1",
+                "id.orig_h": "10.0.0.5",
+                "id.resp_h": "203.0.113.9",
+                "method": "GET",
+                "host": "203.0.113.9",
+                "uri": "http://svc:ZEEKUSERINFO@203.0.113.9/stage2?id=ZEEKID-777",
+                "referrer": "-",
+                "user_agent": "python-requests/2.31",
+                "status_code": 200,
+            },
+        ]
+    )
+    return {"features": {}, "osint": {}, "zeek": {"http.log": _json_safe_records(http_log)}, "packet_count": 40}
+
+
+def test_chunked_prompt_zeek_http_samples_keep_paths_and_parameter_names_but_not_query_values():
+    context = _zeek_http_context()
+
+    _, prompts, _ = _capture_section_prompts(context)
+
+    evidence = prompts["Indicators & Evidence"]
+    assert '"zeek_samples": {"http.log"' in evidence
+    for secret in ("ZEEKSECRET", "ZEEKSSO", "ZEEKFRAG", "ZEEKUSERINFO", "ZEEKID"):
+        assert all(secret not in prompt for prompt in prompts.values())
+    assert "/api/export?session_token=[removed]&format=[removed]" in evidence
+    assert "https://portal.example/login?next=[removed]&sso=[removed]" in evidence
+    assert "http://203.0.113.9/stage2?id=[removed]" in evidence
+
+
+# ---------------------------------------------------------------------------
+# Report language: the value the settings screens save must reach the prompt
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB_LLM_SETTINGS = REPO_ROOT / "web" / "src" / "features" / "settings" / "LlmSettings.jsx"
+# The value both settings screens save, and the misspelling releases before the rename saved.
+ZH_TW_SPELLINGS = ["Traditional Chinese (zh-tw)", "Tradition Chinese (zh-tw)"]
+TAIWAN_INSTRUCTION = (
+    "IMPORTANT: You MUST write the entire report in Traditional Chinese (using Taiwan usage/wording/vocabulary)."
+)
+MAINLAND_INSTRUCTION = (
+    "IMPORTANT: You MUST write the entire report in Simplified Chinese (using Mainland China usage/wording/vocabulary)."
+)
+CHUNKED_SECTIONS = [
+    "Executive Summary",
+    "Key Findings",
+    "Indicators & Evidence",
+    "OSINT Corroboration",
+    "Beaconing / C2 Analysis",
+    "DNS & TLS Analysis",
+    "Risk Assessment",
+    "Recommended Actions",
+    "IOC Summary",
+]
+ZH_TW_CHUNKED_HEADINGS = [
+    "執行摘要",
+    "主要發現",
+    "指標與證據",
+    "OSINT 情報驗證",
+    "信標 / C2 分析",
+    "DNS 與 TLS 分析",
+    "風險評估",
+    "建議處置行動",
+    "IOC 摘要",
+]
+# Mainland vocabulary that has a different Taiwan term (協定, 網路, 資訊, 資料, 軟體, 預設, 伺服器,
+# 連接埠, 使用者, 品質, 影片, 網域). 隧道 is not listed: Taiwan uses it for tunneling too.
+MAINLAND_TERMS = [
+    "協議",
+    "網絡",
+    "信息",
+    "數據",
+    "軟件",
+    "默認",
+    "服務器",
+    "端口",
+    "用戶",
+    "質量",
+    "視頻",
+    "域名",
+]
+_PREAMBLE_END = "Start directly with the first sentence or bullet of the section body.\n\n"
+
+
+def _parse_web_report_languages(source: str) -> list[str]:
+    """Return the report-language options from LlmSettings.jsx source, in display order.
+
+    The option array is read as a list of literals, so single- or double-quoted options both
+    count, and anything that is not a plain string (a variable, a template literal) fails loudly.
+    """
+    match = re.search(r'onChange\("cfg_llm_language".*?\{\[(?P<options>[^\]]*)\]\.map', source, re.S)
+    assert match, "LlmSettings.jsx no longer lists report languages inline; update _parse_web_report_languages"
+    options = ast.literal_eval(f"[{match.group('options')}]")
+    assert all(isinstance(option, str) for option in options), options
+    return options
+
+
+def _web_report_languages() -> list[str]:
+    """Return the report languages the React settings screen offers, in display order."""
+    return _parse_web_report_languages(WEB_LLM_SETTINGS.read_text(encoding="utf-8"))
+
+
+def _headings(report: str) -> list[str]:
+    return [line[3:] for line in report.splitlines() if line.startswith("## ")]
+
+
+def _section_instruction(prompt: str) -> str:
+    """Return a section prompt's instruction: the text between the heading preamble and the accuracy check."""
+    from app.llm.client import SECTION_ACCURACY_REMINDER
+
+    start = prompt.index(_PREAMBLE_END) + len(_PREAMBLE_END)
+    return prompt[start : prompt.index(SECTION_ACCURACY_REMINDER)]
+
+
+def _section_data(prompt: str) -> str:
+    return prompt[prompt.index("=== ANALYSIS OVERVIEW ===") :]
+
+
+@pytest.mark.parametrize("language", ZH_TW_SPELLINGS)
+def test_traditional_chinese_report_gets_taiwan_instruction_and_all_nine_headings(language):
+    """The settings value (and the misspelling older releases saved) must produce a Taiwan-wording report."""
+    from app.llm import client as llm_client
+
+    report, prompts, system_prompt = _capture_section_prompts(_production_context(), language=language)
+
+    assert system_prompt == f"{llm_client.SYSTEM_INSTRUCTIONS}\n\n{TAIWAN_INSTRUCTION}"
+    assert list(prompts) == ZH_TW_CHUNKED_HEADINGS
+    assert _headings(report) == ZH_TW_CHUNKED_HEADINGS
+    for prompt in prompts.values():
+        assert TAIWAN_INSTRUCTION in prompt
+
+
+@pytest.mark.parametrize("language", ZH_TW_SPELLINGS)
+@pytest.mark.parametrize("context_name", ["production", "no findings"])
+def test_traditional_chinese_sections_keep_the_english_instruction_and_evidence(language, context_name):
+    """Translated guidance may add to a section prompt, but never replace its evidence or analysis conditions."""
+    context = _production_context() if context_name == "production" else {"features": {}, "packet_count": 10}
+    _, english, _ = _capture_section_prompts(context)
+    _, zh_tw, _ = _capture_section_prompts(context, language=language)
+
+    for title, heading in zip(CHUNKED_SECTIONS, ZH_TW_CHUNKED_HEADINGS, strict=True):
+        assert _section_instruction(english[title]).strip() in _section_instruction(zh_tw[heading]), title
+        assert _section_data(zh_tw[heading]) == _section_data(english[title]), title
+
+
+def test_traditional_chinese_sections_carry_the_evidence_the_english_report_cites():
+    """The production fixture's flow ratio, C2 port and flagged JA3 hash reach the same sections in zh-tw."""
+    _, english, _ = _capture_section_prompts(_production_context())
+    _, zh_tw, _ = _capture_section_prompts(_production_context(), language="Traditional Chinese (zh-tw)")
+
+    for token in ['"ratio":130.0', '"mb_out":52.0', "4444", "c2_port"]:
+        assert token in english["Beaconing / C2 Analysis"]
+        assert token in zh_tw["信標 / C2 分析"]
+    for token in ["6734f37431670b3ab4292b8f60f29984", "Trickbot"]:
+        assert token in english["DNS & TLS Analysis"]
+        assert token in zh_tw["DNS 與 TLS 分析"]
+    assert "Do not infer that the environment is enterprise/home/server/IoT" in zh_tw["執行摘要"]
+
+
+def test_simplified_chinese_report_keeps_mainland_instruction_and_titles():
+    from app.llm import client as llm_client
+
+    report, prompts, system_prompt = _capture_section_prompts(_production_context(), "Simplified Chinese (zh-cn)")
+
+    assert system_prompt == f"{llm_client.SYSTEM_INSTRUCTIONS}\n\n{MAINLAND_INSTRUCTION}"
+    assert "执行摘要" in prompts
+    assert "## 风险评估" in report
+    assert _headings(report)[-1] == "IOC Summary"  # unchanged by the zh-tw fix
+
+
+def test_us_english_report_has_no_language_instruction_and_english_titles():
+    from app.llm import client as llm_client
+
+    report, prompts, system_prompt = _capture_section_prompts(_production_context(), "US English")
+
+    assert system_prompt == llm_client.SYSTEM_INSTRUCTIONS
+    assert list(prompts) == CHUNKED_SECTIONS
+    assert _headings(report) == CHUNKED_SECTIONS
+
+
+def test_every_report_language_the_web_settings_offer_is_one_the_backend_supports():
+    """The React list and the backend list must stay identical, so a label change cannot silently drift."""
+    from app.llm import client as llm_client
+
+    assert _web_report_languages() == list(llm_client.REPORT_LANGUAGES)
+
+
+def test_web_settings_show_a_legacy_saved_language_as_the_backend_reads_it():
+    from app.llm import client as llm_client
+
+    source = WEB_LLM_SETTINGS.read_text(encoding="utf-8")
+    match = re.search(r"const LEGACY_LANGUAGES = (?P<aliases>\{[^}]*\});", source)
+    assert match, "LlmSettings.jsx no longer defines LEGACY_LANGUAGES inline; update this test"
+
+    assert ast.literal_eval(match.group("aliases")) == llm_client.LANGUAGE_ALIASES
+
+
+def test_web_language_parser_reads_every_quote_style_and_rejects_non_literals():
+    source = 'onChange("cfg_llm_language", event.target.value)}>\n{["US English", \'Dutch\',].map((lang) =>'
+
+    assert _parse_web_report_languages(source) == ["US English", "Dutch"]
+    with pytest.raises((ValueError, SyntaxError)):
+        _parse_web_report_languages(source.replace("'Dutch'", "DUTCH"))
+    with pytest.raises((ValueError, SyntaxError)):
+        _parse_web_report_languages(source.replace("'Dutch'", "`Dutch`"))
+
+
+@pytest.mark.parametrize("language", _web_report_languages())
+def test_each_offered_language_is_handled_specially_or_falls_through_deliberately(language):
+    """US English gets no instruction; Chinese variants get regional wording; the rest get the generic line.
+
+    Every language except US English also has translated section titles. Traditional Chinese
+    translates every section of both report formats; the older tables still leave IOC Summary
+    and the single-shot-only sections in English.
+    """
+    from app.llm import client as llm_client
+
+    instruction = llm_client.language_instruction(language)
+    translations = llm_client._get_translations()
+    if language == llm_client.LANGUAGE_US_ENGLISH:
+        assert instruction == ""
+        assert language not in translations
+        return
+    single_shot_only = {"Threat Correlation", "Beaconing & Network"}
+    if language == llm_client.LANGUAGE_ZH_TW:
+        assert set(translations[language]) == set(CHUNKED_SECTIONS) | single_shot_only
+    else:
+        assert set(translations[language]) == set(CHUNKED_SECTIONS) - {"IOC Summary"}
+    regional = {
+        llm_client.LANGUAGE_ZH_TW: TAIWAN_INSTRUCTION,
+        llm_client.LANGUAGE_ZH_CN: MAINLAND_INSTRUCTION,
+    }
+    assert instruction == regional.get(language, f"IMPORTANT: You MUST write the entire report in {language}.")
+
+
+def test_backend_language_tables_name_only_supported_languages():
+    """A misspelled key in a backend table is unreachable from the UI; catch it here."""
+    from app.llm import client as llm_client
+
+    supported = set(llm_client.REPORT_LANGUAGES)
+    assert set(llm_client._get_translations()) == supported - {llm_client.LANGUAGE_US_ENGLISH}
+    assert set(llm_client.LANGUAGE_ALIASES.values()) <= supported
+    assert not set(llm_client.LANGUAGE_ALIASES) & supported
+
+
+def _zh_tw_prompt_text() -> str:
+    from app.llm import client as llm_client
+
+    zh_tw = llm_client._get_translations()[llm_client.LANGUAGE_ZH_TW]
+    return "".join(entry["title"] + entry.get("guidance", "") for entry in zh_tw.values())
+
+
+def test_traditional_chinese_prompts_use_taiwan_vocabulary():
+    assert [term for term in MAINLAND_TERMS if term in _zh_tw_prompt_text()] == []
+
+
+def test_traditional_chinese_guidance_allows_an_inconclusive_outcome_and_avoids_literal_clean():
+    from app.llm import client as llm_client
+
+    zh_tw = llm_client._get_translations()[llm_client.LANGUAGE_ZH_TW]
+
+    assert "證據不足，無法判定" in zh_tw["Beaconing / C2 Analysis"]["guidance"]
+    assert "未發現可疑跡象" in zh_tw["Risk Assessment"]["guidance"]
+    assert "清潔" not in _zh_tw_prompt_text()
+    assert "描述網路類型" not in _zh_tw_prompt_text()  # the English prompt forbids inferring the environment

@@ -3,7 +3,118 @@
 
 from __future__ import annotations
 
+from threading import Event
+
+import pytest
+
 from app.pipeline.runner import PipelineOptions, PipelineResult
+
+
+@pytest.mark.parametrize("completed", ["pyshark_pass", "zeek"])
+def test_parse_stage_publishes_before_its_peer_finishes(monkeypatch, tmp_path, completed):
+    import pandas as pd
+
+    from app.pipeline import runner
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.touch()
+    log = tmp_path / "conn.log"
+    log.touch()
+    release_peer = Event()
+    peer_entered = Event()
+    published = []
+
+    def hold_peer(stage):
+        if stage != completed:
+            peer_entered.set()
+            assert release_peer.wait(5), "peer was still waiting when the test timed out"
+        else:
+            assert peer_entered.wait(5)
+
+    def parse(*args, **kwargs):
+        hold_peer("pyshark_pass")
+        return {"flows": [], "artifacts": {"ips": ["192.0.2.1"]}, "parse_stats": {"lines_read": 1}}
+
+    def zeek(*args, **kwargs):
+        hold_peer("zeek")
+        return {"conn.log": str(log)}
+
+    def save(stage, partial):
+        published.append((stage, partial))
+        if stage == completed:
+            release_peer.set()
+
+    monkeypatch.setattr(runner, "parse_pcap_pyshark", parse)
+    monkeypatch.setattr(runner, "run_zeek", zeek)
+    monkeypatch.setattr(runner, "load_zeek_any", lambda *args, **kwargs: pd.DataFrame([{"uid": "Ccheckpoint"}]))
+    runner.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(pre_count=False, do_carve=False),
+        CallbackProgress(lambda _event: None),
+        parse_stage_checkpoint=save,
+    )
+    assert published[0][0] == completed
+    assert published[0][1].stages_run == [completed]
+    if completed == "pyshark_pass":
+        assert published[0][1].packet_count == 1
+        assert published[0][1].features["artifacts"]["ips"] == ["192.0.2.1"]
+        assert not published[0][1].zeek_tables
+    else:
+        assert published[0][1].zeek_tables["conn.log"].iloc[0]["uid"] == "Ccheckpoint"
+        assert set(published[0][1].features) == {"coverage"}
+    assert {stage for stage, _ in published} == {"pyshark_pass", "zeek"}
+
+
+def test_expired_job_deadline_skips_carve_and_returns_partial_result(monkeypatch, tmp_path):
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress, JobDeadline
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+    def unexpected_carve(*args, **kwargs):
+        raise AssertionError("carve must not start after the deadline")
+
+    monkeypatch.setattr(R, "carve_http_payloads", unexpected_carve)
+    result = R.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(
+            pre_count=False,
+            do_pyshark=False,
+            do_zeek=False,
+            do_carve=True,
+            deadline=JobDeadline.after(0),
+        ),
+        CallbackProgress(lambda _event: None),
+    )
+    assert "job_deadline" in result.warnings
+    assert "carve" not in result.stages_run
+    assert result.analysis_id is None
+
+
+def test_carve_cap_warning_reaches_pipeline_result(monkeypatch, tmp_path):
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+
+    def capped_carve(_pcap, _dir, phase=None, warnings=None):
+        warnings.append("carve_truncated")
+        return []
+
+    monkeypatch.setattr(R, "carve_http_payloads", capped_carve)
+    result = R.run_pipeline(
+        str(pcap),
+        "case1234",
+        PipelineOptions(pre_count=False, do_pyshark=False, do_zeek=False, do_carve=True),
+        CallbackProgress(lambda _event: None),
+    )
+    assert "carve" in result.stages_run
+    assert result.warnings == ["carve_truncated"]
 
 
 def test_pipeline_options_defaults():
@@ -203,10 +314,12 @@ def test_stages_4_to_7_run_concurrently(monkeypatch, tmp_path):
         "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": [], "macs": []},
     }
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 10)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 10)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
-    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(tmp_path / "d.log")})
-    monkeypatch.setattr(R, "load_zeek_any", lambda p: pd.DataFrame({"query": ["a.com"]}))
+    dns_log = tmp_path / "d.log"
+    dns_log.write_text('{"query":"a.com"}\n', encoding="utf-8")
+    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(dns_log)})
+    monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.com"]}))
     monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
 
     lock = threading.Lock()
@@ -274,10 +387,12 @@ def test_stage_order_deterministic_and_carve_hashes_backfilled(monkeypatch, tmp_
     }
     carved_sha = "ff" * 32
 
-    monkeypatch.setattr(R, "count_packets_fast", lambda p: 10)
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 10)
     monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
-    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(tmp_path / "d.log")})
-    monkeypatch.setattr(R, "load_zeek_any", lambda p: pd.DataFrame({"query": ["a.com"]}))
+    dns_log = tmp_path / "d.log"
+    dns_log.write_text('{"query":"a.com"}\n', encoding="utf-8")
+    monkeypatch.setattr(R, "run_zeek", lambda p, d, phase=None: {"dns.log": str(dns_log)})
+    monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.com"]}))
     monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
     monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
     monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
@@ -297,6 +412,108 @@ def test_stage_order_deterministic_and_carve_hashes_backfilled(monkeypatch, tmp_
     assert carved_sha in result.features["artifacts"]["hashes"], "carve sha256 backfill missing post-join"
 
 
+def test_zeek_http_notice_and_file_logs_reach_the_runner(monkeypatch, tmp_path):
+    """http.log, notice.log and files.log are analyzed and their hashes join carved ones.
+
+    The three detectors run from the analysis join, after the full tables are
+    still alive and before they are released. A missing log stays out of
+    stages_run; this fixture has all three.
+    """
+    import json
+
+    import pandas as pd
+
+    import app.pipeline.runner as R
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import PipelineOptions, run_pipeline
+
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"")
+    features = {
+        "flows": [],
+        "artifacts": {"ips": [], "domains": [], "urls": [], "hashes": [], "ja3": []},
+    }
+    file_sha = "ab" * 32
+    frames = {
+        "http.log": pd.DataFrame(
+            [
+                {
+                    "ts": 1.0,
+                    "uid": "Chttp",
+                    "id.orig_h": "10.17.0.5",
+                    "id.resp_h": "93.184.216.34",
+                    "method": "GET",
+                    "host": "93.184.216.34",
+                    "uri": "/",
+                    "user_agent": "curl/8.5.0",
+                }
+            ]
+        ),
+        "notice.log": pd.DataFrame(
+            [
+                {
+                    "ts": 2.0,
+                    "uid": "Cnote",
+                    "note": "Scan::Port_Scan",
+                    "src": "10.17.0.5",
+                    "dst": "93.184.216.34",
+                    "msg": "scan",
+                }
+            ]
+        ),
+        "files.log": pd.DataFrame(
+            [
+                {
+                    "fuid": "F1",
+                    "sha256": file_sha,
+                    "conn_uids": ["Cfile"],
+                    "tx_hosts": ["10.17.0.5"],
+                    "rx_hosts": ["93.184.216.34"],
+                    "source": "HTTP",
+                }
+            ]
+        ),
+    }
+
+    frames["dns.log"] = pd.DataFrame({"query": ["a.com"]})
+    for name, frame in frames.items():
+        frame.to_json(tmp_path / name, orient="records", lines=True)
+
+    monkeypatch.setattr(R, "count_packets_fast", lambda p, **_kwargs: 4)
+    monkeypatch.setattr(R, "parse_pcap_pyshark", lambda p, **kw: features)
+    monkeypatch.setattr(
+        R,
+        "run_zeek",
+        lambda p, d, phase=None: {name: str(tmp_path / name) for name in frames},
+    )
+    monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
+    monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
+    monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
+    monkeypatch.setattr(R, "carve_http_payloads", lambda *a, **kw: [{"sha256": "cd" * 32, "path": "x"}])
+
+    result = run_pipeline(
+        pcap_path=str(pcap),
+        case_id="zeek_detectors",
+        options=PipelineOptions(osint_enabled=False, llm_enabled=False, do_carve=True),
+        progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
+    )
+
+    assert "http_analysis" in result.stages_run
+    assert "zeek_notice" in result.stages_run
+    assert "zeek_files" in result.stages_run
+    assert "http_analysis_failed" not in result.warnings
+    assert "zeek_notice_failed" not in result.warnings
+    assert "zeek_files_failed" not in result.warnings
+    assert result.http_analysis["ip_literal_hosts"][0]["host"] == "93.184.216.34"
+    assert result.notice_analysis["findings"][0]["note"] == "Scan::Port_Scan"
+    assert result.zeek_file_hashes[0]["conn_uids"] == ["Cfile"]
+    assert file_sha in result.features["artifacts"]["hashes"]
+    assert "cd" * 32 in result.features["artifacts"]["hashes"]
+    assert result.features["http_analysis"] is result.http_analysis
+    restored = json.loads(json.dumps(result.to_dict()))
+    assert restored["zeek_file_hashes"][0]["sha256"] == file_sha
+
+
 def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     """Redirect config dirs to tmp_path and stub zeek/carve to capture their out-dir args.
 
@@ -304,15 +521,13 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
     """
     import pandas as pd
 
-    import app.config as config
     import app.pipeline.runner as R
 
     zeek_base = tmp_path / "zeek"
     carve_base = tmp_path / "carved"
     zeek_base.mkdir(parents=True, exist_ok=True)
     carve_base.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(config, "ZEEK_DIR", zeek_base)
-    monkeypatch.setattr(config, "CARVE_DIR", carve_base)
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path))
 
     captured = {"zeek_dirs": [], "carve_dirs": []}
 
@@ -320,17 +535,68 @@ def _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs=None):
         captured["zeek_dirs"].append(d)
         return dict(zeek_logs or {})
 
-    def _fake_carve(p, d, phase=None):
+    def _fake_carve(p, d, phase=None, warnings=None):
         captured["carve_dirs"].append(d)
         return []
 
     monkeypatch.setattr(R, "run_zeek", _fake_run_zeek)
-    monkeypatch.setattr(R, "load_zeek_any", lambda p: pd.DataFrame({"query": ["a.com"]}))
+    monkeypatch.setattr(R, "load_zeek_any", lambda p, max_rows=None: pd.DataFrame({"query": ["a.com"]}))
     monkeypatch.setattr(R, "merge_zeek_dns", lambda zt, f: f)
     monkeypatch.setattr(R, "analyze_dns", lambda *a, **kw: {})
     monkeypatch.setattr(R, "analyze_certificates", lambda *a, **kw: {})
     monkeypatch.setattr(R, "carve_http_payloads", _fake_carve)
     return captured
+
+
+def test_run_pipeline_uses_custom_data_root_without_reimport(monkeypatch, tmp_path):
+    """A worker can receive its data root after the runner module was imported."""
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    monkeypatch.setenv("PCAP_HUNTER_DATA_DIR", str(tmp_path / "custom"))
+    seen = []
+    monkeypatch.setattr(
+        "app.pipeline.runner.run_zeek", lambda _pcap, directory, phase=None: seen.append(directory) or {}
+    )
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        PipelineOptions(do_pyshark=False, do_carve=False, pre_count=False),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert len(seen) == 1
+    from pathlib import Path
+
+    assert Path(seen[0]).parent == (tmp_path / "custom" / "zeek").resolve()
+
+
+def test_run_pipeline_honors_legacy_directory_monkeypatches(monkeypatch, tmp_path):
+    """Stage calls must use patched compatibility aliases, not real data paths."""
+    from pathlib import Path
+
+    from app import config as C
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    captured = _stub_stage_dirs(monkeypatch, tmp_path / "configured")
+    patched_zeek = tmp_path / "patched-zeek"
+    patched_carved = tmp_path / "patched-carved"
+    monkeypatch.setattr(C, "ZEEK_DIR", patched_zeek)
+    monkeypatch.setattr(C, "CARVE_DIR", patched_carved)
+    pcap = tmp_path / "sample.pcap"
+    pcap.write_bytes(b"")
+
+    run_pipeline(
+        str(pcap),
+        "case1",
+        _zeek_carve_only_options(),
+        CallbackProgress(lambda _event: None, 0),
+    )
+    assert Path(captured["zeek_dirs"][0]).parent == patched_zeek
+    assert Path(captured["carve_dirs"][0]).parent == patched_carved
 
 
 def _zeek_carve_only_options():
@@ -433,7 +699,9 @@ def test_run_pipeline_records_zeek_log_paths(monkeypatch, tmp_path):
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import PipelineResult, run_pipeline
 
-    log_path = str(tmp_path / "d.log")
+    log = tmp_path / "d.log"
+    log.write_text('{"query":"example.test"}\n')
+    log_path = str(log)
     captured = _stub_stage_dirs(monkeypatch, tmp_path, zeek_logs={"dns.log": log_path})
     assert captured is not None
     pcap = tmp_path / "fake.pcap"
@@ -478,6 +746,79 @@ def test_prune_stale_run_dirs_removes_only_old_dirs(tmp_path):
     assert loose_file.exists(), "loose files must not be touched"
 
 
+def test_saved_ja3_evidence_survives_later_run_while_stale_artifacts_are_pruned(monkeypatch, tmp_path):
+    """Persisted JA3 rows survive pruning of their source log and carved payload."""
+    import hashlib
+    import os
+    import struct
+    import time
+
+    from app.database.models import Analysis, Case
+    from app.database.repository import CaseRepository
+    from app.pipeline.ja3 import derive_ja3_evidence
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    _stub_stage_dirs(monkeypatch, tmp_path)
+    monkeypatch.setenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", "1")
+    pcap = tmp_path / "saved.pcap"
+    pcap.write_bytes(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+    zeek_dir = tmp_path / "zeek" / "saved_run"
+    carved_dir = tmp_path / "carved" / "saved_run"
+    zeek_dir.mkdir()
+    carved_dir.mkdir()
+    ssl_log = zeek_dir / "ssl.log"
+    ssl_log.write_text(
+        '{"id.orig_h":"192.168.1.1","id.resp_h":"8.8.8.8",'
+        '"id.orig_p":54321,"id.resp_p":443,"ja3":"6734f37431670b3ab4292b8f60f29984",'
+        '"ja3s":"3f4e5d6c7b8a9012a3b4c5d6e7f8091a","server_name":"example.com"}\n'
+    )
+    payload = carved_dir / "payload.bin"
+    payload.write_bytes(b"MZ")
+    ja3 = derive_ja3_evidence({"ssl.log": str(ssl_log)})
+    repo = CaseRepository(db_path=str(tmp_path / "cases.db"))
+    case_id = repo.create_case(Case(title="Saved JA3 evidence"))
+    analysis_id = repo.save_analysis(
+        Analysis(
+            case_id=case_id,
+            pcap_path=str(pcap),
+            features={"flows": [], "artifacts": {"ips": []}},
+            session_artifacts={
+                "zeek_log_paths": {"ssl.log": str(ssl_log)},
+                "ja3_records": ja3.records,
+                "ja3_analysis": ja3.summary,
+                "ja3_coverage": ja3.coverage,
+                "carved": [
+                    {
+                        "path": str(payload),
+                        "sha256": hashlib.sha256(b"MZ").hexdigest(),
+                        "content_length": 2,
+                        "content_type": "application/octet-stream",
+                    }
+                ],
+            },
+        )
+    )
+    stale_ts = time.time() - 31 * 24 * 3600
+    for directory in (zeek_dir, carved_dir):
+        os.utime(directory, (stale_ts, stale_ts))
+
+    run_pipeline(
+        pcap_path=str(pcap),
+        case_id=case_id,
+        options=_zeek_carve_only_options(),
+        progress=CallbackProgress(callback=lambda _e: None, total_phases=0),
+    )
+
+    saved = repo.get_analysis(analysis_id)
+    assert saved is not None
+    assert not ssl_log.exists()
+    assert not carved_dir.exists()
+    assert saved.session_artifacts["ja3_records"][0]["ja3"] == "6734f37431670b3ab4292b8f60f29984"
+    assert saved.session_artifacts["ja3_records"][0]["ja3s"] == "3f4e5d6c7b8a9012a3b4c5d6e7f8091a"
+    assert saved.session_artifacts["ja3_analysis"]["malware_detected"] is True
+
+
 def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):
     """run_pipeline prunes expired run dirs under both base dirs on entry."""
     import os
@@ -486,15 +827,17 @@ def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):
     from app.pipeline.progress import CallbackProgress
     from app.pipeline.runner import run_pipeline
 
+    monkeypatch.delenv("PCAP_HUNTER_PRESERVE_SAVED_DATA", raising=False)
+    monkeypatch.delenv("PCAP_HUNTER_CARVED_TTL_DAYS", raising=False)
     _stub_stage_dirs(monkeypatch, tmp_path)
     pcap = tmp_path / "fake.pcap"
     pcap.write_bytes(b"")
 
-    stale_ts = time.time() - 8 * 24 * 3600
     stale_dirs = []
-    for base in (tmp_path / "zeek", tmp_path / "carved"):
+    for base, age_days in ((tmp_path / "zeek", 8), (tmp_path / "carved", 31)):
         stale = base / "ancient_run"
         stale.mkdir()
+        stale_ts = time.time() - age_days * 24 * 3600
         os.utime(stale, (stale_ts, stale_ts))
         stale_dirs.append(stale)
 
@@ -507,6 +850,65 @@ def test_run_pipeline_prunes_stale_run_dirs(monkeypatch, tmp_path):
 
     for stale in stale_dirs:
         assert not stale.exists(), f"stale run dir survived: {stale}"
+
+
+def test_run_pipeline_carved_run_dirs_follow_carved_ttl(monkeypatch, tmp_path):
+    """Carved output keeps its independent TTL, including the zero keep-forever setting."""
+    import os
+    import time
+
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    _stub_stage_dirs(monkeypatch, tmp_path)
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"")
+    carved = tmp_path / "carved" / "eight_day_run"
+    carved.mkdir()
+    old = time.time() - 8 * 24 * 3600
+    os.utime(carved, (old, old))
+
+    monkeypatch.setenv("PCAP_HUNTER_CARVED_TTL_DAYS", "30")
+    run_pipeline(str(pcap), "retain_carved", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert carved.exists()
+
+    monkeypatch.setenv("PCAP_HUNTER_CARVED_TTL_DAYS", "7")
+    run_pipeline(str(pcap), "prune_carved", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert not carved.exists()
+
+    forever = tmp_path / "carved" / "forty_day_run"
+    forever.mkdir()
+    ancient = time.time() - 40 * 24 * 3600
+    os.utime(forever, (ancient, ancient))
+    monkeypatch.setenv("PCAP_HUNTER_CARVED_TTL_DAYS", "0")
+    run_pipeline(str(pcap), "keep_carved", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert forever.exists()
+
+
+def test_run_pipeline_carved_run_dirs_use_legacy_artifact_ttl(monkeypatch, tmp_path):
+    """Existing API artifact TTL installs control carve pruning without the new variable."""
+    import os
+    import time
+
+    from app.pipeline.progress import CallbackProgress
+    from app.pipeline.runner import run_pipeline
+
+    _stub_stage_dirs(monkeypatch, tmp_path)
+    pcap = tmp_path / "fake.pcap"
+    pcap.write_bytes(b"")
+    carved = tmp_path / "carved" / "old_run"
+    carved.mkdir()
+    old = time.time() - 31 * 24 * 3600
+    os.utime(carved, (old, old))
+    monkeypatch.delenv("PCAP_HUNTER_CARVED_TTL_DAYS", raising=False)
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "0")
+
+    run_pipeline(str(pcap), "keep_legacy", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert carved.exists()
+
+    monkeypatch.setenv("PCAP_HUNTER_API_ARTIFACT_TTL_DAYS", "7")
+    run_pipeline(str(pcap), "prune_legacy", _zeek_carve_only_options(), CallbackProgress(lambda _e: None, 0))
+    assert not carved.exists()
 
 
 def test_run_pipeline_parallel_pyshark_zeek():

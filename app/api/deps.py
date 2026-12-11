@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 
 from fastapi import Header, HTTPException, Request
@@ -10,11 +9,12 @@ from fastapi import Header, HTTPException, Request
 from app.api.auth import Scope
 from app.api.key_auth import RateLimitError, authenticate
 from app.api.key_repository import KeyRepository
-from app.api.queue import InProcessJobQueue
 from app.api.rate_limiter import RateLimiter
 from app.api.settings import APISettings
 from app.api.usage_tracker import UsageTracker
 from app.database.repository import CaseRepository
+from app.services.jobs import DurableJobQueue
+from app.services.paths import DataPaths
 
 
 @lru_cache(maxsize=1)
@@ -24,25 +24,22 @@ def get_settings() -> APISettings:
 
 @lru_cache(maxsize=1)
 def get_repo() -> CaseRepository:
-    db_path = os.environ.get("PCAP_HUNTER_API_DB_PATH")
-    return CaseRepository(db_path=db_path)
+    paths = DataPaths.resolve()
+    paths.assert_safe_database_locations()
+    return CaseRepository(db_path=str(paths.cases_db))
 
 
 @lru_cache(maxsize=1)
-def get_queue() -> InProcessJobQueue:
-    settings = get_settings()
-    return InProcessJobQueue(
-        repo=get_repo(),
-        max_workers=settings.workers,
-        queue_depth=settings.queue_depth,
-    )
+def get_queue() -> DurableJobQueue:
+    return DurableJobQueue(repo=get_repo(), queue_depth=get_settings().queue_depth)
 
 
 @lru_cache(maxsize=1)
 def get_key_repo() -> KeyRepository:
     """Singleton KeyRepository for API key management."""
-    db_path = os.environ.get("PCAP_HUNTER_API_DB_PATH")
-    return KeyRepository(db_path=db_path)
+    paths = DataPaths.resolve()
+    paths.assert_safe_database_locations()
+    return KeyRepository(db_path=str(paths.api_keys_db))
 
 
 @lru_cache(maxsize=1)
@@ -73,18 +70,19 @@ def _do_auth(request: Request, authorization: str | None, required: Scope) -> Sc
             required=required,
         )
         request.state.key_name = result.key_name
+        request.state.key_id = result.api_key.id if result.api_key is not None else result.source
         return result.scope
     except ValueError as exc:
         # RFC 6750 §3: Bearer-auth APIs must advertise the scheme on 401.
-        raise HTTPException(status_code=401, detail=str(exc), headers={"WWW-Authenticate": "Bearer"})
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="insufficient_scope")
+        raise HTTPException(status_code=401, detail=str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="insufficient_scope") from exc
     except RateLimitError as exc:
         raise HTTPException(
             status_code=429,
             detail={"code": "rate_limit_exceeded", "title": "Too Many Requests", "detail": str(exc)},
             headers={"Retry-After": str(exc.retry_after)},
-        )
+        ) from exc
 
 
 def require_full_scope(

@@ -1,8 +1,11 @@
+import contextlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
+import time
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -10,6 +13,8 @@ from openai import OpenAI
 
 from app import config as C
 from app.llm.context_window import evidence_limits, fit_prompt, output_token_budget
+from app.llm.deadline import ReportFailure, call_until_deadline
+from app.security.egress import EgressPolicy, egress_denial, policy_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +40,8 @@ def _normalize_base_url(base_url: str, *, local_compatible: bool = False) -> str
         hostname = parsed.hostname or ""
         is_local = hostname.lower() in {"localhost", "host.docker.internal"}
         if not is_local:
-            try:
+            with contextlib.suppress(ValueError):
                 is_local = ipaddress.ip_address(hostname).is_private
-            except ValueError:
-                pass
         if is_local and hostname.lower() != "host.docker.internal":
             # Preserve credentials, port, path, and query while replacing only
             # the host component. IPv6 literals need brackets in netloc.
@@ -334,24 +337,48 @@ def _extract_osint_domain_details(osint: dict, max_domains: int = 10) -> list[di
     return details
 
 
+def _first_number(row: dict, *keys: str) -> float | None:
+    """Return the first finite numeric value among *keys*; zero is a value, missing is ``None``."""
+    for key in keys:
+        value = row.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            return number
+    return None
+
+
 def _extract_beacon_details(beacon: list, max_beacons: int = 10) -> list[dict]:
-    """Extract structured beacon details with scores and intervals."""
+    """Extract structured beacon details with scores and intervals.
+
+    ``rank_beaconing`` emits ``pkts``, ``mean_gap`` and ``cv``. ``count`` and
+    ``mean_interval`` are older aliases. Missing statistics are left out
+    rather than sent as zero.
+    """
     details = []
     for b in (beacon or [])[:max_beacons]:
         if not isinstance(b, dict):
             continue
-        entry = {
+        score = _first_number(b, "score")
+        entry: dict[str, Any] = {
             "src": b.get("src", ""),
             "dst": b.get("dst", ""),
             "dport": b.get("dport", ""),
-            "score": round(b.get("score", 0), 3),
-            "packets": b.get("count", 0),
+            "score": round(score, 3) if score is not None else 0,
         }
-        # Include interval stats if available
-        if b.get("mean_interval"):
-            entry["mean_interval_sec"] = round(b["mean_interval"], 1)
-        if b.get("cv"):
-            entry["coefficient_of_variation"] = round(b["cv"], 3)
+        packets = _first_number(b, "pkts", "count")
+        if packets is not None:
+            entry["packets"] = int(packets)
+        mean_gap = _first_number(b, "mean_gap", "mean_interval")
+        if mean_gap is not None:
+            entry["mean_interval_sec"] = round(mean_gap, 1)
+        cv = _first_number(b, "cv")
+        if cv is not None:
+            entry["coefficient_of_variation"] = round(cv, 3)
         details.append(entry)
     return details
 
@@ -378,18 +405,30 @@ def _extract_dns_summary(dns_analysis: dict | None, max_items: int = 5) -> dict:
         summary["tunneling_count"] = alerts.get("tunneling_count", 0)
         summary["fast_flux_count"] = alerts.get("fast_flux_count", 0)
 
-    # Include top DGA detections
-    dga = dns_analysis.get("dga_detections", [])
+    # Include top DGA detections. The detector score and the label entropy are different measures.
+    dga = [d for d in dns_analysis.get("dga_detections") or [] if isinstance(d, dict)]
     if dga:
-        summary["dga_domains"] = [
-            {"domain": d.get("domain", ""), "entropy": round(d.get("score", 0), 2), "reason": d.get("reason", "")}
-            for d in dga[:max_items]
-        ]
+        dga_rows = []
+        for d in dga[:max_items]:
+            row: dict[str, Any] = {"domain": d.get("domain", "")}
+            score = _first_number(d, "score")
+            if score is not None:
+                row["score"] = round(score, 2)
+            entropy = _first_number(d, "entropy")
+            if entropy is not None:
+                row["entropy"] = round(entropy, 2)
+            row["reason"] = d.get("reason", "")
+            dga_rows.append(row)
+        summary["dga_domains"] = dga_rows
 
-    # Tunneling suspects
-    tunneling = dns_analysis.get("tunneling_suspects", [])
+    # Domains the DNS stage flagged as tunneling (the rows behind alerts.tunneling_count)
+    tunneling = [
+        row
+        for row in dns_analysis.get("tunneling_detections") or []
+        if isinstance(row, dict) and row.get("is_tunneling", True)
+    ]
     if tunneling:
-        summary["tunneling_domains"] = [t if isinstance(t, str) else t.get("domain", "") for t in tunneling[:max_items]]
+        summary["tunneling_domains"] = [row.get("domain", "") for row in tunneling[:max_items]]
 
     return summary
 
@@ -445,15 +484,15 @@ def _extract_yara_summary(yara_results: dict | None, max_items: int = 10) -> dic
         matches = []
         for r in yara_results.get("results", []):
             if r.get("has_matches"):
-                for m in r.get("matches", []):
-                    matches.append(
-                        {
-                            "file": r.get("file_name", ""),
-                            "rule": m.get("rule_name", ""),
-                            "severity": r.get("severity", "unknown"),
-                            "tags": m.get("rule_tags", []),
-                        }
-                    )
+                matches.extend(
+                    {
+                        "file": r.get("file_name", ""),
+                        "rule": m.get("rule_name", ""),
+                        "severity": r.get("severity", "unknown"),
+                        "tags": m.get("rule_tags", []),
+                    }
+                    for m in r.get("matches", [])
+                )
         summary["match_details"] = matches[:max_items]
 
     return summary
@@ -808,8 +847,20 @@ def _extract_attack_mapping(attack_mapping: Any, max_techniques: int = 12) -> di
 
 
 def _extract_artifact_details(features: dict, carved: list | None, max_items: int = 10) -> dict[str, Any]:
-    """Expose file hashes and carved-file lineage instead of only a file count."""
+    """Expose file hashes and carved-file lineage instead of only a file count.
+
+    ``artifacts["hashes"]`` mixes carved SHA-256 with every Zeek files.log digest
+    (MD5, SHA-1, SHA-256), so each value is grouped under the algorithm its
+    length identifies.
+    """
+    from app.utils.stix_export import determine_hash_type
+
     artifacts = features.get("artifacts") or {}
+    file_hashes: dict[str, list[str]] = {}
+    for digest in list(artifacts.get("hashes") or [])[: max_items * 2]:
+        text = str(digest)
+        algorithm = determine_hash_type(text) or "UNKNOWN"
+        file_hashes.setdefault(algorithm, []).append(text)
     carved_rows = []
     for item in (carved or [])[:max_items]:
         if not isinstance(item, dict):
@@ -823,7 +874,7 @@ def _extract_artifact_details(features: dict, carved: list | None, max_items: in
         )
     return _deep_sanitize(
         {
-            "sha256": list(artifacts.get("hashes") or [])[: max_items * 2],
+            "file_hashes": file_hashes,
             "carved_files": carved_rows,
             "carved_rows_omitted": max(0, len(carved or []) - max_items),
         }
@@ -977,7 +1028,7 @@ def _build_section_prompts(
         "Organize into sub-sections:\n"
         "- **IP Addresses**: List notable IPs with context (rDNS, geo, OSINT flags)\n"
         "- **Domains**: List notable domains with categorization\n"
-        "- **File Hashes**: List any SHA256 hashes from carved files\n"
+        "- **File Hashes**: List notable file hashes under the algorithm given in `artifacts.file_hashes`\n"
         "- **JA3 Fingerprints**: List notable TLS fingerprints if present\n"
         "- **Network Indicators**: Unusual ports, protocols, or flow patterns\n\n"
         "Use `code formatting` for IOC values. Include only indicators with actual significance — "
@@ -1175,6 +1226,52 @@ def _build_section_prompts(
 
 
 # ---------------------------------------------------------------------------
+# Report language
+# ---------------------------------------------------------------------------
+
+LANGUAGE_US_ENGLISH = "US English"
+LANGUAGE_ZH_TW = "Traditional Chinese (zh-tw)"
+LANGUAGE_ZH_CN = "Simplified Chinese (zh-cn)"
+# Every report language the settings screens offer, in display order. The web
+# settings list (web/src/features/settings/LlmSettings.jsx) must match it.
+REPORT_LANGUAGES = (
+    LANGUAGE_US_ENGLISH,
+    LANGUAGE_ZH_TW,
+    LANGUAGE_ZH_CN,
+    "Japanese",
+    "Korean",
+    "Italian",
+    "Spanish",
+    "French",
+    "German",
+)
+# Releases before the settings label was corrected saved this misspelling.
+LANGUAGE_ALIASES = {"Tradition Chinese (zh-tw)": LANGUAGE_ZH_TW}
+_REGIONAL_WORDING = {
+    LANGUAGE_ZH_TW: "Traditional Chinese (using Taiwan usage/wording/vocabulary)",
+    LANGUAGE_ZH_CN: "Simplified Chinese (using Mainland China usage/wording/vocabulary)",
+}
+
+
+def normalize_language(language: str) -> str:
+    """Return the canonical report language for a saved or requested value."""
+    return LANGUAGE_ALIASES.get(language, language)
+
+
+def describe_language(language: str) -> str:
+    """Name the language as prompts state it, with the regional wording the model must use."""
+    language = normalize_language(language)
+    return _REGIONAL_WORDING.get(language, language)
+
+
+def language_instruction(language: str) -> str:
+    """Return the system-prompt line that sets the report language; US English needs none."""
+    if normalize_language(language) == LANGUAGE_US_ENGLISH:
+        return ""
+    return f"IMPORTANT: You MUST write the entire report in {describe_language(language)}."
+
+
+# ---------------------------------------------------------------------------
 # Report generation
 # ---------------------------------------------------------------------------
 
@@ -1186,6 +1283,8 @@ def generate_report(
     context: dict[str, Any],
     language: str = "US English",
     context_window_tokens: int = C.LLM_CONTEXT_WINDOW_DEFAULT,
+    deadline_monotonic: float | None = None,
+    egress_policy: EgressPolicy | str = EgressPolicy.FULL,
 ) -> str:
     """
     Generate a multi-section LLM threat report from PCAP analysis results.
@@ -1193,6 +1292,9 @@ def generate_report(
     Each section is generated via a separate API call with tailored data context,
     reducing token waste and improving output quality.
     """
+
+    # providers imports this module at load time, so take its request-target minimizer here.
+    from app.llm.providers import _minimize_request_targets
 
     limits = evidence_limits(context_window_tokens)
 
@@ -1281,9 +1383,12 @@ def generate_report(
         "top_flows": _deep_sanitize(
             _sanitize_for_llm(_select_top_flows(flows, limits.flows), max_list=limits.sanitize_list)
         ),
+        # Zeek rows keep request paths and parameter names, not query values (as the cited prompt does).
         "zeek_samples": _deep_sanitize(
             _sanitize_for_llm(
-                {k: (rows[: limits.zeek_rows] if isinstance(rows, list) else []) for k, rows in zeek.items()},
+                _minimize_request_targets(
+                    {k: (rows[: limits.zeek_rows] if isinstance(rows, list) else []) for k, rows in zeek.items()}
+                ),
                 max_list=limits.sanitize_list,
             )
         ),
@@ -1384,42 +1489,54 @@ def generate_report(
     )
 
     # --- Language handling ---
-    lang_instruction = ""
-    if language == "Tradition Chinese (zh-tw)":
-        lang_instruction = (
-            "IMPORTANT: You MUST write the entire report in Traditional Chinese "
-            "(using Taiwan usage/wording/vocabulary)."
-        )
-    elif language == "Simplified Chinese (zh-cn)":
-        lang_instruction = (
-            "IMPORTANT: You MUST write the entire report in Simplified Chinese "
-            "(using Mainland China usage/wording/vocabulary)."
-        )
-    elif language != "US English":
-        lang_instruction = f"IMPORTANT: You MUST write the entire report in {language}."
+    lang_instruction = language_instruction(language)
 
     # Section title translations
-    translations = _get_translations()
-    t_map = translations.get(language, {})
+    t_map = _get_translations().get(normalize_language(language), {})
 
     # --- Build system message ---
     msg_system = SYSTEM_INSTRUCTIONS
     if lang_instruction:
         msg_system += f"\n\n{lang_instruction}"
 
-    client = OpenAI(base_url=_normalize_base_url(base_url, local_compatible=True), api_key=api_key, timeout=120.0)
+    remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+    if remaining <= 0:
+        return ""
+    http_client = policy_http_client(egress_policy)
+    client_options: dict[str, Any] = {
+        "base_url": _normalize_base_url(base_url, local_compatible=True),
+        "api_key": api_key,
+        "timeout": min(120.0, remaining),
+        "http_client": http_client,
+    }
+    if deadline_monotonic is not None or EgressPolicy(egress_policy) is not EgressPolicy.FULL:
+        client_options["max_retries"] = 0
+    try:
+        client = OpenAI(**client_options)
+    except Exception:
+        http_client.close()
+        raise
 
     # --- Generate each section ---
     full_report_parts = []
+    generated_sections = 0
 
     for title, instruction, max_tokens in sections:
+        remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+        if remaining <= 0:
+            break
         # Translate title and instructions if available
         lang_data = t_map.get(title, {})
         display_title = lang_data.get("title", title)
-        display_instruction = lang_data.get("instruction", instruction)
+        if "guidance" in lang_data:
+            # Translated guidance adds to the English instruction, which keeps this
+            # section's evidence and analysis conditions.
+            display_instruction = f"{instruction}\n{lang_data['guidance']}"
+        else:
+            display_instruction = lang_data.get("instruction", instruction)
 
-        # Static translations replace the English instruction wholesale — and
-        # with it the embedded Risk Matrix table spec. Re-append it so every
+        # An "instruction" translation replaces the English instruction wholesale —
+        # and with it the embedded Risk Matrix table spec. Re-append it so every
         # language renders the matrix as a real table, not prose bullets.
         if title == "Risk Assessment" and "| Category |" not in display_instruction:
             display_instruction += (
@@ -1470,25 +1587,48 @@ def generate_report(
                     fitted.estimated_tokens,
                     fitted.max_input_tokens,
                 )
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": fitted.system},
-                    {"role": "user", "content": fitted.user},
-                ],
-                max_tokens=output_token_budget(context_window_tokens, max_tokens),
-                temperature=0.0,
+            remaining = deadline_monotonic - time.monotonic() if deadline_monotonic is not None else 120.0
+            if remaining <= 0:
+                break
+            request_options = {"timeout": min(120.0, remaining)} if deadline_monotonic is not None else {}
+            resp = call_until_deadline(
+                lambda fitted=fitted, max_tokens=max_tokens, request_options=request_options: (
+                    client.chat.completions.create(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": fitted.system},
+                            {"role": "user", "content": fitted.user},
+                        ],
+                        max_tokens=output_token_budget(context_window_tokens, max_tokens),
+                        temperature=0.0,
+                        **request_options,
+                    )
+                ),
+                deadline_monotonic,
+                close=getattr(client, "close", http_client.close),
             )
             content = resp.choices[0].message.content if resp and resp.choices else ""
             if content:
                 content = _strip_duplicate_heading(content, title_aliases)
                 full_report_parts.append(f"## {display_title}\n\n{content}")
+                generated_sections += 1
+        except TimeoutError:
+            break
         except Exception as e:
-            logger.error("LLM section '%s' failed: %s", display_title, e)
-            full_report_parts.append(f"## {display_title}\n\n_Error generating section: {str(e)}_")
+            denied = egress_denial(e)
+            if denied is not None:
+                http_client.close()
+                raise denied from e
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
+            logger.error("LLM section '%s' failed: %s", display_title, _provider_error_summary(e))
+            full_report_parts.append(f"## {display_title}\n\n_Error generating section: {_probe_error_message(e)}_")
 
-    if not full_report_parts:
-        return "_No content returned from the model._"
+    http_client.close()
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic and not generated_sections:
+        return ""
+    if not generated_sections:
+        return ReportFailure("\n\n".join(full_report_parts) or "_No content returned from the model._")
 
     return "\n\n".join(full_report_parts)
 
@@ -1532,55 +1672,67 @@ def _strip_duplicate_heading(content: str, title_aliases: set[str]) -> str:
 
 
 def _get_translations() -> dict:
-    """Return section title/instruction translations for supported languages."""
+    """Return section titles and instructions for the non-English report languages.
+
+    A ``guidance`` entry is added after the English section instruction, which carries the
+    section's evidence and analysis conditions. An ``instruction`` entry replaces the English
+    instruction, and with it that evidence; only the older tables still use it.
+    """
     return {
-        "Tradition Chinese (zh-tw)": {
+        LANGUAGE_ZH_TW: {
             "Executive Summary": {
                 "title": "執行摘要",
-                "instruction": "撰寫「執行摘要」章節（3-5段落）。\n"
+                "guidance": "撰寫「執行摘要」章節（3-5段落）。\n"
                 "結構：\n"
-                "1. **流量概況**：根據協議分佈、主要通訊者及流量模式，描述網路類型。\n"
+                "1. **流量概況**：根據協定分佈、主要通訊者及流量模式摘要流量概況；除非證據明確顯示，不要推斷網路環境類型。\n"
                 "2. **整體風險**：明確陳述風險等級，並以證據為基礎說明原因。\n"
                 "3. **關鍵威脅**：摘要前 1-3 項發現（如有），引用具體 IP、分數及偵測數量。\n"
                 "4. **信心程度**：說明整體評估信心（高/中/低）及資料缺口。\n",
             },
             "Key Findings": {
                 "title": "主要發現",
-                "instruction": "撰寫「主要發現」章節。以編號清單呈現最重要的觀察結果。"
-                "每項發現須包含具體數值、信心等級（高/中/低），及適用的 MITRE ATT&CK 技術。\n",
+                "guidance": "撰寫「主要發現」章節。以編號清單呈現最重要的觀察結果。"
+                "每項發現須包含具體數值、信心等級（高/中/低），及 attack_mapping 中列出的 MITRE ATT&CK 技術（如有）。\n",
             },
             "Indicators & Evidence": {
                 "title": "指標與證據",
-                "instruction": "撰寫「指標與證據」章節。分類列出：IP 位址、網域、檔案雜湊、JA3 指紋、網路指標。"
+                "guidance": "撰寫「指標與證據」章節。分類列出：IP 位址、網域、檔案雜湊、JA3 指紋、網路指標。"
                 "使用 `程式碼格式` 標示 IOC 值。\n",
             },
             "OSINT Corroboration": {
                 "title": "OSINT 情報驗證",
-                "instruction": "撰寫「OSINT 情報驗證」章節。引用 VirusTotal 偵測率、GreyNoise 分類、"
-                "AbuseIPDB 分數、Shodan 開放端口等資料。\n",
+                "guidance": "撰寫「OSINT 情報驗證」章節。引用實際提供的 VirusTotal 偵測率、GreyNoise 分類、"
+                "AbuseIPDB 分數、Shodan 開放連接埠等資料。\n",
             },
             "Beaconing / C2 Analysis": {
                 "title": "信標 / C2 分析",
-                "instruction": "撰寫「信標 / C2 分析」章節。針對每個信標候選項說明來源→目的地流量、"
-                "信標分數、規律性，並交叉比對 OSINT 資料判斷真陽性或誤報。\n",
+                "guidance": "撰寫「信標 / C2 分析」章節。針對每個信標候選項說明來源→目的地流量、"
+                "信標分數、規律性，並交叉比對 OSINT 資料，判斷為真陽性、誤報，或證據不足，無法判定。\n",
             },
             "DNS & TLS Analysis": {
                 "title": "DNS 與 TLS 分析",
-                "instruction": "撰寫「DNS 與 TLS 分析」章節。討論 DGA 偵測、DNS 隧道、快速變動域名、"
+                "guidance": "撰寫「DNS 與 TLS 分析」章節。討論 DGA 偵測、DNS 通道、快速變動網域、"
                 "自簽憑證及過期憑證的發現。\n",
             },
             "Risk Assessment": {
                 "title": "風險評估",
-                "instruction": "撰寫「風險評估」章節。明確說明整體風險等級（嚴重/高/中/低/清潔），"
-                "並根據證據提供風險矩陣與信心評估。\n",
+                "guidance": "撰寫「風險評估」章節。明確說明整體風險等級（嚴重/高/中/低/未發現可疑跡象），"
+                "並根據證據提供風險矩陣與信心評估。風險矩陣沿用指定的表格欄位結構，只翻譯儲存格內容。\n",
             },
             "Recommended Actions": {
                 "title": "建議處置行動",
-                "instruction": "撰寫「建議處置行動」章節。提供 5-7 個按優先順序排列的具體步驟，"
+                "guidance": "撰寫「建議處置行動」章節。提供 5-7 個按優先順序排列的具體步驟，"
                 "涵蓋圍堵、調查、強化及監控等類別。\n",
             },
+            "IOC Summary": {
+                "title": "IOC 摘要",
+                "guidance": "撰寫「IOC 摘要」章節。沿用指定的表格欄位結構，逐字引用指標值，表格前後不加其他文字。\n",
+            },
+            # Single-shot report sections; the chunked report does not have them.
+            "Threat Correlation": {"title": "威脅關聯分析"},
+            "Beaconing & Network": {"title": "信標與網路分析"},
         },
-        "Simplified Chinese (zh-cn)": {
+        LANGUAGE_ZH_CN: {
             "Executive Summary": {
                 "title": "执行摘要",
                 "instruction": "撰写「执行摘要」章节（3-5段落）。描述流量概况、整体风险、关键威胁和信心程度。\n",
@@ -1823,7 +1975,51 @@ def _get_translations() -> dict:
     }
 
 
-def test_connection(base_url: str, api_key: str, model: str, *, local_compatible: bool = False) -> str:
+def _probe_error_message(error: Exception) -> str:
+    """Describe a provider failure without using its URL, payload, or exception text."""
+    denied = egress_denial(error)
+    if denied is not None:
+        return str(denied)
+
+    status = getattr(error, "status_code", None)
+    if status in (401, 403):
+        return "Authentication failed. Check the provider API key."
+    if status == 429:
+        return "Rate limited. Check the provider quota and try again."
+    if status in (400, 404, 422):
+        return "The provider rejected the request. Check the endpoint and model."
+    if isinstance(status, int) and 300 <= status < 400:
+        return "The provider redirected the request. Check the configured endpoint."
+    return "Could not complete the provider request. Check the connection and try again."
+
+
+_SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+def _provider_error_summary(error: BaseException) -> str:
+    """Name a provider failure for logs by class, HTTP status and request ID, never its message.
+
+    SDK error messages can echo request text or response bodies from the provider.
+    """
+    details = []
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        details.append(f"status {status}")
+    request_id = getattr(error, "request_id", None)
+    if isinstance(request_id, str) and _SAFE_REQUEST_ID.fullmatch(request_id):
+        details.append(f"request {request_id}")
+    name = type(error).__name__
+    return f"{name} ({', '.join(details)})" if details else name
+
+
+def test_connection(
+    base_url: str,
+    api_key: str,
+    model: str,
+    *,
+    local_compatible: bool = False,
+    egress_policy: EgressPolicy = EgressPolicy.FULL,
+) -> str:
     """
     Test connectivity to the LLM endpoint by performing a minimal API call.
     Returns an empty string on success, or an error message on failure.
@@ -1832,22 +2028,30 @@ def test_connection(base_url: str, api_key: str, model: str, *, local_compatible
         return "Missing Base URL."
 
     try:
-        client = OpenAI(
-            base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
-            api_key=api_key or "lm-studio",
-            timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
-        )
-        client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
-        )
+        with policy_http_client(egress_policy) as transport:
+            client = OpenAI(
+                base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
+                api_key=api_key or "lm-studio",
+                timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
+                http_client=transport,
+            )
+            client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+            )
         return ""
     except Exception as e:
-        return str(e)
+        return _probe_error_message(e)
 
 
-def fetch_models(base_url: str, api_key: str, *, local_compatible: bool = False) -> list[str]:
+def fetch_models(
+    base_url: str,
+    api_key: str,
+    *,
+    local_compatible: bool = False,
+    egress_policy: EgressPolicy = EgressPolicy.FULL,
+) -> list[str]:
     """
     Fetch available models from the LLM endpoint.
     Returns a list of model IDs. Returns an empty list on failure.
@@ -1856,13 +2060,18 @@ def fetch_models(base_url: str, api_key: str, *, local_compatible: bool = False)
         return []
 
     try:
-        client = OpenAI(
-            base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
-            api_key=api_key or "lm-studio",
-            timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
-        )
-        models = client.models.list()
-        return [m.id for m in models]
+        with policy_http_client(egress_policy) as transport:
+            client = OpenAI(
+                base_url=_normalize_base_url(base_url, local_compatible=local_compatible),
+                api_key=api_key or "lm-studio",
+                timeout=C.LLM_PROBE_TIMEOUT_SECONDS,
+                http_client=transport,
+            )
+            models = client.models.list()
+            return [m.id for m in models]
     except Exception as e:
-        logger.warning("failed to fetch models from %s: %s", base_url, e)
+        denied = egress_denial(e)
+        if denied is not None:
+            raise denied from None
+        logger.warning("Could not load the model list. %s", _probe_error_message(e))
         return []

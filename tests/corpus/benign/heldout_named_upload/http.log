@@ -1,0 +1,1 @@
+{"host": "sync.backup.test", "id.orig_h": "10.17.0.5", "id.orig_p": 45001, "id.resp_h": "93.184.216.34", "id.resp_p": 443, "method": "PUT", "request_body_len": 14800000, "status_code": 201, "ts": 1700000000.0, "uid": "H0000000", "uri": "/sync", "user_agent": "SyntheticSync/2.0"}

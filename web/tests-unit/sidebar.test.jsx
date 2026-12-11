@@ -10,7 +10,7 @@ import { Sidebar } from "../src/components/AppShell.jsx";
 const SYSTEM = { healthy: true, tools: [{ name: "Zeek", ready: true }] };
 
 function sidebarProps(route, extra = {}) {
-  return { route, onNavigate: vi.fn(), system: SYSTEM, version: "3.1.0", ...extra };
+  return { route, onNavigate: vi.fn(), system: SYSTEM, version: "3.2.0", ...extra };
 }
 
 function renderSidebar(route, extra) {
@@ -205,7 +205,7 @@ describe("accordion sidebar", () => {
     }
     const settings = within(primary).getByRole("button", { name: "Settings" });
     expect(settings.closest(".sidebar-foot")).not.toBeNull();
-    expect(screen.getByText("v3.1.0 · Zeek")).toBeInTheDocument();
+    expect(screen.getByText("v3.2.0 · Zeek")).toBeInTheDocument();
   });
 
   it("keyboard order runs section, arrow, then its open sub-pages", async () => {

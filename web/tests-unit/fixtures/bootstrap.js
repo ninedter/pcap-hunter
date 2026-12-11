@@ -120,7 +120,7 @@ export function emptyDashboard() {
  */
 export function buildBootstrap(overrides = {}) {
   const base = {
-    version: "3.1.0",
+    version: "3.2.0",
     capture_count: 0,
     analysis_complete: false,
     active_case_id: null,

@@ -7,7 +7,7 @@ The Integrations API lets external platforms (SOAR, SIEM, log analysis tools, cu
 
 | | |
 |---|---|
-| **API version** | `3.1.0` |
+| **API version** | `3.2.0` |
 | **Base URL** | `http://<host>:8000` — all business endpoints live under `/api/v1`; health probes (`/healthz`, `/readyz`) are at the root |
 | **Interactive docs** | Swagger UI at `/docs`, ReDoc at `/redoc`, OpenAPI 3.1 JSON at `/api/v1/openapi.json` (all unauthenticated) |
 | **Auth scheme** | `Authorization: Bearer <key>` |
@@ -271,7 +271,7 @@ The generated OpenAPI tables below list **schema-declared** FastAPI responses on
 
 <!-- BEGIN GENERATED OPENAPI REFERENCE -->
 
-> **Generated from `app.api.app:create_app`** (API `3.1.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json` — except `AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large`, `415 json_content_type_required` and `503 agent_audit_unavailable`.
+> **Generated from `app.api.app:create_app`** (API `3.2.0`, OpenAPI `3.1.0`; snapshot: [`docs/api/openapi.json`](api/openapi.json)). Regenerate after route or schema changes with `PYTHONPATH=. python scripts/export_api_openapi.py`. Status codes below are **schema-declared** by FastAPI/OpenAPI only; authentication middleware, rate limiting, and route dependencies also return runtime status codes (such as `401`, `403`, `404`, `409`, `413`, `415`, `429`, and `503`) as RFC 7807 `application/problem+json` — except `AgentBoundaryMiddleware`'s bare JSON `413 json_request_too_large`, `415 json_content_type_required` and `503 agent_audit_unavailable`.
 
 ### OpenAPI Route Index
 

@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-11
+
 ### Upgrade Notes
 
 - **Run one broker version at a time.** Stop the old `pcap-hunter-jobs` and `pcap-hunter-api` services before starting the new ones. `docker compose up -d` already does this when it recreates them. A newer broker completes an agent job that an older broker already saved, without a second evidence snapshot. An older broker that saves a result after a newer one failed the job would leave a saved analysis beside a failed job, and new code can't prevent that.
@@ -70,6 +72,8 @@ All notable changes to this project will be documented in this file.
 - **Instrumented and reduced capture reads.** Persist versioned stage timings, CPU, RSS, byte counts and partial flags under `capture_metrics.perf`. The benchmark uses these measurements and checks detection-digest parity. TLS uses Zeek certificate evidence first. Deep TLS extraction and HTTP carving share a TShark read when both need it.
 - **Traffic heatmap labels from the sampled window.** Heatmap times are measured over the window the sampled packets cover: each row is labelled with its time span, and hovering over a cell shows that cell's span. A note under the chart says when the sampled window is shorter than the capture. Analyses saved before the span was recorded keep their chart: the span is rebuilt from their saved samples when it can be, and only otherwise do they show neutral bucket labels.
 - **Attack timeline time axis.** The Attack timeline plots observations on an axis that starts at the capture start and covers the capture window, or the events when they run later or no window is known. Its unit follows the span: seconds under 2 minutes, minutes under 2 hours, hours under 48 hours, then days. Tooltips on the hours and days axes show at most two decimals.
+- **Capture-host processes.** PCAPNG captures that record process information show each packet's capture-host process in Packet lineage and map destination details. Findings can be filtered by process instance, and Dashboard → Process connections compares two endpoint captures in one case on a draggable machine → process → IP → port → PID map. Source sockets are read through VLAN tags, PPPoE and Linux cooked captures.
+- **Reorganized workbench & in-app report.** Sidebar sections open linkable sub-pages. The Dashboard leads with the map and a traffic summary, Investigate pairs the evidence inventory with an indicator drill-down, and Reports → Full report renders the PDF's sections as sandboxed HTML. Reports can be written in Traditional Chinese.
 
 ### Documentation, Packaging & CI
 

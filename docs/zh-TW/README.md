@@ -1,7 +1,7 @@
 # PCAP Hunter
 
 [![CI](https://github.com/ninedter/pcap-hunter/actions/workflows/ci.yml/badge.svg)](https://github.com/ninedter/pcap-hunter/actions/workflows/ci.yml)
-[![Version: v3.1.0](https://img.shields.io/badge/version-v3.1.0-2563eb.svg)](../../CHANGELOG.md#310---2026-10-31)
+[![Version: v3.2.0](https://img.shields.io/badge/version-v3.2.0-2563eb.svg)](../../CHANGELOG.md#320---2026-12-11)
 [![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](../../LICENSE)
 

@@ -1,0 +1,6 @@
+# Packages installed into the fresh Wolfi root. The vendor base image does not
+# enter runtime. Every name is resolved against the single captured APKINDEX.
+wolfi-baselayout
+ca-certificates-bundle
+apk-tools
+busybox

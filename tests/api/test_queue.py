@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import pathlib
@@ -132,6 +133,70 @@ def test_worker_rejects_unknown_kind_with_explicit_error(tmp_path, monkeypatch):
 FIXTURE_PCAP = pathlib.Path(__file__).parent.parent / "fixtures" / "tiny.pcap"
 
 
+class _TinyTsharkOutput:
+    """``subprocess.Popen`` stand-in printing the rows TShark 5.0 prints for ``tiny.pcap``.
+
+    Twenty TCP SYNs from 10.0.0.1:12345+i to 10.0.0.2:80, one a second (see fixtures/_make_tiny.py).
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.stdout = iter(
+            "\t".join(
+                [
+                    f"{1767225600 + i}.000000000",
+                    "10.0.0.1",
+                    "10.0.0.2",
+                    "",
+                    "",
+                    str(12345 + i),
+                    "80",
+                    "",
+                    "",
+                    "eth:ethertype:ip:tcp",
+                    "00:00:00:00:00:01",
+                    "00:00:00:00:00:02",
+                    "54",
+                    str(i + 1),
+                ]
+            )
+            + "\n"
+            for i in range(20)
+        )
+        self.stderr = None
+        self.returncode = 0
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+@pytest.fixture
+def tiny_packet_stages(monkeypatch):
+    """Run the packet count and the packet pass on ``tiny.pcap`` without a TShark on the host.
+
+    The real parser reads simulated TShark rows, so the persisted analysis does not depend on which
+    TShark (if any) the host has. It runs here, before the worker starts Zeek and carving threads,
+    so the ``Popen`` stand-in never reaches them.
+    """
+    import app.pipeline.runner as runner_mod
+    from app.pipeline import pyshark_pass
+
+    with (
+        patch.object(pyshark_pass, "find_bin", return_value="/usr/bin/tshark"),
+        patch("subprocess.Popen", _TinyTsharkOutput),
+    ):
+        features = pyshark_pass.parse_pcap_pyshark(str(FIXTURE_PCAP), limit_packets=None, phase=None, total_packets=20)
+    assert features["parse_stats"]["scan_complete"] is True
+    assert sum(flow["count"] for flow in features["flows"]) == 20
+    monkeypatch.setattr(runner_mod, "count_packets_fast", lambda *args, **kwargs: 20)
+    monkeypatch.setattr(runner_mod, "parse_pcap_pyshark", lambda *args, **kwargs: copy.deepcopy(features))
+
+
 def _socket_free_worker(*args, **kwargs):
     with patch("app.security.capture_guard.docker_socket_present", return_value=False):
         _worker_run(*args, **kwargs)
@@ -248,7 +313,7 @@ def test_cancel_running_job_returns_false(tmp_path):
 
 
 @pytest.mark.skipif(not FIXTURE_PCAP.exists(), reason="tiny.pcap fixture missing")
-def test_worker_persists_analysis_and_iocs(tmp_path):
+def test_worker_persists_analysis_and_iocs(tmp_path, tiny_packet_stages):
     """_worker_run must save an Analysis row + IOCs and fill analysis_id in the blob."""
     db = str(tmp_path / "t.db")
     repo = CaseRepository(db_path=db)

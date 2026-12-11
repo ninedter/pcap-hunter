@@ -213,7 +213,10 @@ def test_waiter_abandons_request_on_disconnect_or_timeout(case, disconnect, monk
 
     repo, analysis, _, _ = case
     request = Mock(is_disconnected=AsyncMock(return_value=disconnect))
-    monkeypatch.setattr(export_download, "REQUEST_SECONDS", 0.01)
+    if not disconnect:
+        # Only the timeout case shortens the deadline. The whole request shares it, so a short one
+        # can run out during admission and reach the timeout branch before the disconnect poll.
+        monkeypatch.setattr(export_download, "REQUEST_SECONDS", 0.01)
     with pytest.raises(LineageError) as error:
         asyncio.run(
             export_download.supporting_download(

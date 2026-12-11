@@ -1,5 +1,6 @@
 """The TShark field probe survives a slow host and does not wait twice for a failure."""
 
+import os
 import subprocess
 import threading
 
@@ -14,9 +15,13 @@ _FAILED_PROBE_SECONDS = getattr(process_info, "_FAILED_PROBE_SECONDS", 300)
 _PROBE_LIMIT = getattr(process_info, "_PROBE_LIMIT", 8)
 
 
+_STORES = ("_PROBES", "_FOUND_FIELDS", "_FAILED_PROBES")
+
+
 def _clear_probe_memory():
     process_info._frame_fields.cache_clear()
-    getattr(process_info, "_PROBES", {}).clear()
+    for name in _STORES:
+        getattr(process_info, name, {}).clear()
 
 
 @pytest.fixture
@@ -112,10 +117,42 @@ def test_remembered_failures_are_per_binary_and_bounded(probe, tmp_path):
         extra.write_bytes(b"")
         outcomes.extend(["timeout", "timeout"])
         assert process_info.frame_fields(str(extra)) == frozenset()
-        assert len(getattr(process_info, "_PROBES", {})) <= _PROBE_LIMIT
+        assert all(len(getattr(process_info, name, {})) <= _PROBE_LIMIT for name in _STORES)
     before = len(calls)
     assert process_info.frame_fields(str(extra)) == frozenset()
     assert len(calls) == before
+
+
+def test_failure_is_remembered_when_successes_fill_the_cache(probe, tmp_path):
+    """Eight successes for one path (successive mtimes), then both queries time out on the ninth: one parse
+    (process_markers, then frame_fields) waits for the two queries once, not twice."""
+    binary, outcomes, calls = probe
+    stamp = os.stat(binary).st_mtime_ns
+    for _ in range(_PROBE_LIMIT):
+        stamp += 1_000_000_000
+        os.utime(binary, ns=(stamp, stamp))
+        outcomes.append(_LISTING)
+        assert process_info.frame_fields(binary) == _FOUND
+    assert len(calls) == _PROBE_LIMIT
+    del calls[:]
+    stamp += 1_000_000_000
+    os.utime(binary, ns=(stamp, stamp))
+    outcomes.extend(["timeout", "timeout"])
+    assert process_info.process_markers(binary, _pcapng(tmp_path)) == ((), "unsupported")
+    assert process_info.frame_fields(binary) == frozenset()
+    assert _queries(calls) == ["fields,frame.", "fields"]
+
+
+def test_success_clears_a_remembered_failure(probe, monkeypatch):
+    binary, outcomes, calls = probe
+    clock = [1000.0]
+    monkeypatch.setattr(process_info.time, "monotonic", lambda: clock[0])
+    outcomes.extend(["timeout", "timeout"])
+    assert process_info.frame_fields(binary) == frozenset()
+    clock[0] += _FAILED_PROBE_SECONDS
+    outcomes.extend(["error", _LISTING])
+    assert process_info.frame_fields(binary) == _FOUND
+    assert not getattr(process_info, "_FAILED_PROBES", {})
 
 
 def test_overlapping_failure_does_not_hide_fields_a_success_found(probe, tmp_path, monkeypatch):

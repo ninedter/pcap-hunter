@@ -33,10 +33,11 @@ _PROBE_SECONDS = 15
 # right after it do not each wait out both timeouts; a host that recovers is asked again later.
 _FAILED_PROBE_SECONDS = 300
 _PROBE_LIMIT = 8
-# Per (binary, mtime): the fields a probe found, which stand for good, or when its probe last failed. A
-# failure never replaces or evicts a success, so an overlapping probe that fails later cannot hide fields
-# another one found, however many other binaries fail meanwhile.
-_PROBES: dict[tuple[str, int], frozenset[str] | float] = {}
+# Per (binary, mtime), two stores bounded on their own: the fields a probe found, and when a probe last
+# failed. A lookup checks the fields first, so a late failure of an overlapping probe never hides them, and
+# failures are remembered however many successes are kept.
+_FOUND_FIELDS: dict[tuple[str, int], frozenset[str]] = {}
+_FAILED_PROBES: dict[tuple[str, int], float] = {}
 _PROBES_LOCK = threading.Lock()
 
 
@@ -62,45 +63,35 @@ def _frame_fields(binary: str, modified: int) -> frozenset[str]:
     raise subprocess.SubprocessError("TShark did not list its fields")
 
 
-def _remember(key: tuple[str, int], outcome: frozenset[str] | float) -> None:
-    """Record ``outcome`` for ``key``, keeping at most ``_PROBE_LIMIT`` entries. Hold the lock.
-
-    A failure never replaces or evicts a success: room is made by dropping the oldest failure, and a
-    failure that finds the table full of successes is not remembered.
-    """
-    failed = isinstance(outcome, float)
-    if failed and isinstance(_PROBES.get(key), frozenset):
-        return
-    now = time.monotonic()
-    for stale in [k for k, v in _PROBES.items() if isinstance(v, float) and now - v >= _FAILED_PROBE_SECONDS]:
-        del _PROBES[stale]
-    _PROBES.pop(key, None)
-    while len(_PROBES) >= _PROBE_LIMIT:
-        oldest_failure = next((k for k, v in _PROBES.items() if isinstance(v, float)), None)
-        if oldest_failure is None and failed:
-            return
-        del _PROBES[oldest_failure if oldest_failure is not None else next(iter(_PROBES))]
-    _PROBES[key] = outcome
+def _keep(store: dict, key: tuple[str, int], value: object) -> None:
+    """Store ``value`` as the newest entry of ``store``, dropping the oldest past ``_PROBE_LIMIT``. Hold the lock."""
+    store.pop(key, None)
+    while len(store) >= _PROBE_LIMIT:
+        del store[next(iter(store))]
+    store[key] = value
 
 
 def _known_fields(binary: str) -> frozenset[str]:
     """``_frame_fields`` for the installed ``binary``, remembering a failure for a short while."""
     key = (binary, os.stat(binary).st_mtime_ns)
     with _PROBES_LOCK:
-        known = _PROBES.get(key)
-        if isinstance(known, frozenset):
-            return known
-        if known is not None and time.monotonic() - known < _FAILED_PROBE_SECONDS:
+        found = _FOUND_FIELDS.get(key)
+        if found is not None:
+            return found
+        failed = _FAILED_PROBES.get(key)
+        if failed is not None and time.monotonic() - failed < _FAILED_PROBE_SECONDS:
             raise subprocess.SubprocessError("TShark did not list its fields recently")
     try:
         fields = _frame_fields(*key)
     except subprocess.SubprocessError:
         with _PROBES_LOCK:
             # An overlapping probe of the same binary may have succeeded meanwhile; its fields stand.
-            _remember(key, time.monotonic())
+            if key not in _FOUND_FIELDS:
+                _keep(_FAILED_PROBES, key, time.monotonic())
         raise
     with _PROBES_LOCK:
-        _remember(key, fields)
+        _FAILED_PROBES.pop(key, None)
+        _keep(_FOUND_FIELDS, key, fields)
     return fields
 
 

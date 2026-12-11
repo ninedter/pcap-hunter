@@ -7,7 +7,7 @@ requests>=2.32.5,<3
 urllib3>=2.8,<3
 certifi>=2026.10.23
 # Explicit floor for pandas and python-whois' transitive dateutil dependency.
-python-dateutil>=2.9,<3
+python-dateutil>=4.0.0,<5
 # Phase 4 detection profiles and corpus labels.yaml will load YAML at runtime.
 pyyaml>=6,<7
 cryptography>=50.0.2,<51

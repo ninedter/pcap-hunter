@@ -437,11 +437,21 @@ def _open_descriptors():
     return len(os.listdir("/dev/fd"))
 
 
+@pytest.fixture
+def without_job_service(monkeypatch):
+    # The embedded jobs service polls the same database from its own thread. A count taken while
+    # one of its polls holds a connection would include that descriptor, so the server starts
+    # without it and the count covers only the agent reads.
+    monkeypatch.setenv("PCAP_HUNTER_JOBS_MODE", "external")
+
+
 @pytest.mark.skipif(not __import__("os").path.isdir("/dev/fd"), reason="needs /dev/fd to count descriptors")
-def test_agent_reads_close_their_database_connections(environment):
+def test_agent_reads_close_their_database_connections(without_job_service, environment):
     import gc
+    import threading
 
     client, _, _, key = environment
+    assert not [t for t in threading.enumerate() if t.name == "jobs-service"], "jobs service would skew the count"
     urls = [
         "/api/v1/agent/cases",
         "/api/v1/agent/cases/case-a",

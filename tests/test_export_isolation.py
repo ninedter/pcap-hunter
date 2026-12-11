@@ -9,6 +9,7 @@ import zipfile
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -213,10 +214,24 @@ def test_waiter_abandons_request_on_disconnect_or_timeout(case, disconnect, monk
 
     repo, analysis, _, _ = case
     request = Mock(is_disconnected=AsyncMock(return_value=disconnect))
+    sleeps = []
     if not disconnect:
-        # Only the timeout case shortens the deadline. The whole request shares it, so a short one
-        # can run out during admission and reach the timeout branch before the disconnect poll.
-        monkeypatch.setattr(export_download, "REQUEST_SECONDS", 0.01)
+        # The timeout case runs on a controlled clock that stands still until the first polling
+        # sleep, then jumps past the request deadline but stays below the separate queue deadline.
+        # Only the request-deadline loop guard can then end the wait; a second sleep means it did not.
+        assert export_download.QUEUE_WAIT_SECONDS > 5
+        monkeypatch.setattr(export_download, "REQUEST_SECONDS", 2)
+        now = [1000.0]
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > 1:
+                raise AssertionError("waiter kept polling after the request deadline")
+            now[0] += 5
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(export_download, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+        monkeypatch.setattr(export_download, "asyncio", SimpleNamespace(sleep=sleep))
     with pytest.raises(LineageError) as error:
         asyncio.run(
             export_download.supporting_download(
@@ -226,6 +241,7 @@ def test_waiter_abandons_request_on_disconnect_or_timeout(case, disconnect, monk
     assert (error.value.status_code, error.value.detail) == (
         (422, "supporting_export_failed") if disconnect else (503, "supporting_export_busy")
     )
+    assert len(sleeps) == (0 if disconnect else 1)
     with closing(repo._get_conn()) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM supporting_exports").fetchone()[0] == 0
 

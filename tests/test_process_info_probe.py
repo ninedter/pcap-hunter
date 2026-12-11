@@ -152,6 +152,47 @@ def test_overlapping_failure_does_not_hide_fields_a_success_found(probe, tmp_pat
     assert len(calls) == probed
 
 
+def test_overlapping_failure_does_not_hide_a_success_after_other_binaries_fail(probe, tmp_path, monkeypatch):
+    """A probe pauses, a second one succeeds, eight other binaries fail, then the first probe fails."""
+    binary, _, calls = probe
+    paused, resume = threading.Event(), threading.Event()
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd[-1], kwargs.get("timeout")))
+        if threading.current_thread().name == "slow-probe":
+            paused.set()
+            assert resume.wait(5)
+            raise subprocess.CalledProcessError(1, cmd)
+        if binary not in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, _LISTING, b"")
+
+    monkeypatch.setattr(process_info.subprocess, "run", fake_run)
+    slow_result = []
+    slow = threading.Thread(
+        target=lambda: slow_result.append(process_info.frame_fields(binary)), name="slow-probe", daemon=True
+    )
+    slow.start()
+    assert paused.wait(5)
+    try:
+        assert process_info.process_markers(binary, _pcapng(tmp_path)) == ((process_info.NATIVE,), "available")
+        for index in range(_PROBE_LIMIT):
+            other = tmp_path / f"failing-{index}" / "tshark"
+            other.parent.mkdir()
+            other.write_bytes(b"")
+            assert process_info.frame_fields(str(other)) == frozenset()
+    finally:
+        resume.set()
+    slow.join(5)
+    assert not slow.is_alive()
+    assert slow_result == [frozenset()]
+    probed = len(calls)
+
+    assert process_info.process_markers(binary, _pcapng(tmp_path)) == ((process_info.NATIVE,), "available")
+    assert process_info.frame_fields(binary) == _FOUND
+    assert len(calls) == probed
+
+
 def test_rejected_prefix_form_still_uses_full_listing(probe):
     binary, outcomes, calls = probe
     outcomes.extend(["error", _LISTING])

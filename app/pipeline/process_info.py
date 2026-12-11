@@ -34,7 +34,8 @@ _PROBE_SECONDS = 15
 _FAILED_PROBE_SECONDS = 300
 _PROBE_LIMIT = 8
 # Per (binary, mtime): the fields a probe found, which stand for good, or when its probe last failed. A
-# success always wins, so an overlapping probe that fails later cannot hide fields another one found.
+# failure never replaces or evicts a success, so an overlapping probe that fails later cannot hide fields
+# another one found, however many other binaries fail meanwhile.
 _PROBES: dict[tuple[str, int], frozenset[str] | float] = {}
 _PROBES_LOCK = threading.Lock()
 
@@ -62,13 +63,23 @@ def _frame_fields(binary: str, modified: int) -> frozenset[str]:
 
 
 def _remember(key: tuple[str, int], outcome: frozenset[str] | float) -> None:
-    """Record ``outcome`` for ``key``, keeping at most ``_PROBE_LIMIT`` entries. Hold the lock."""
+    """Record ``outcome`` for ``key``, keeping at most ``_PROBE_LIMIT`` entries. Hold the lock.
+
+    A failure never replaces or evicts a success: room is made by dropping the oldest failure, and a
+    failure that finds the table full of successes is not remembered.
+    """
+    failed = isinstance(outcome, float)
+    if failed and isinstance(_PROBES.get(key), frozenset):
+        return
     now = time.monotonic()
     for stale in [k for k, v in _PROBES.items() if isinstance(v, float) and now - v >= _FAILED_PROBE_SECONDS]:
         del _PROBES[stale]
     _PROBES.pop(key, None)
     while len(_PROBES) >= _PROBE_LIMIT:
-        del _PROBES[next(iter(_PROBES))]
+        oldest_failure = next((k for k, v in _PROBES.items() if isinstance(v, float)), None)
+        if oldest_failure is None and failed:
+            return
+        del _PROBES[oldest_failure if oldest_failure is not None else next(iter(_PROBES))]
     _PROBES[key] = outcome
 
 
@@ -86,8 +97,7 @@ def _known_fields(binary: str) -> frozenset[str]:
     except subprocess.SubprocessError:
         with _PROBES_LOCK:
             # An overlapping probe of the same binary may have succeeded meanwhile; its fields stand.
-            if not isinstance(_PROBES.get(key), frozenset):
-                _remember(key, time.monotonic())
+            _remember(key, time.monotonic())
         raise
     with _PROBES_LOCK:
         _remember(key, fields)

@@ -82,7 +82,13 @@ def _output(version: str, name: str) -> str:
 
 
 def _replay(
-    text: str, capture_path: Path, *, encap: bool = True, limit: int | None = None, reader: str = "unsupported"
+    text: str,
+    capture_path: Path,
+    *,
+    encap: bool = True,
+    limit: int | None = None,
+    reader: str = "unsupported",
+    total: int | None = None,
 ) -> dict:
     commands = []
 
@@ -96,7 +102,7 @@ def _replay(
         patch.object(pyshark_pass, "frame_fields", return_value=frozenset({ENCAP} if encap else ())),
         patch.object(pyshark_pass.subprocess, "Popen", side_effect=popen),
     ):
-        features = parse_pcap_pyshark(str(capture_path), limit, None, None)
+        features = parse_pcap_pyshark(str(capture_path), limit, None, total)
     # The replayed output belongs to exactly this command.
     (argv,) = commands
     fields = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-e"]

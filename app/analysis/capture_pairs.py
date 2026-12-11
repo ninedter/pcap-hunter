@@ -258,7 +258,12 @@ def _observations(analysis):
     records = {}
     ip_counts: Counter[str] = Counter()
     stats = (analysis.features or {}).get("parse_stats") or {}
-    partial = not stats.get("scan_complete") or bool((stats.get("process_info") or {}).get("partial"))
+    # Earlier revisions could save a packet-limited parse as complete. A reached limit is partial.
+    partial = (
+        not stats.get("scan_complete")
+        or bool(stats.get("limit_reached"))
+        or bool((stats.get("process_info") or {}).get("partial"))
+    )
     for flow in (analysis.features or {}).get("flows") or []:
         try:
             src, dst = (str(ip_address(flow[k])) for k in ("src", "dst"))

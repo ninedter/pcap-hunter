@@ -139,10 +139,11 @@ def test_a_count_that_cannot_tell_packets_from_records_proves_nothing(data_dir):
 
 
 def test_a_limited_pcap_file_is_proven_complete_by_its_packet_count(data_dir):
-    # A pcap file holds no Custom Block, so every line is a packet.
-    path = data_dir / "two.pcap"
-    path.write_bytes(bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000"))
-    text = _output("5.0.0", "map-client.fields.txt")
+    # A pcap file holds no Custom Block, so every line is a packet. TShark gives its packets no
+    # interface ID, so the pass asks for neither field: map-client.pcap is ``editcap -F pcap``
+    # of map-client.pcapng, and the output is TShark 5.0.0's for that command.
+    path = _copy(data_dir, FIXTURES / "numbering" / "map-client.pcap")
+    text = _output("5.0.0", "map-client.pcap.fields.txt")
     features = _replay(text, path, encap=False, limit=2, reader="unannotated_format", total=2)
     stats = features["parse_stats"]
     assert (stats["scan_complete"], stats["limit_reached"], stats["process_info"]["partial"]) == (True, False, False)
@@ -251,13 +252,13 @@ def test_a_limit_above_the_packets_of_a_capture_with_a_numbered_custom_block_rea
 @pytest.mark.parametrize(
     "version,name,limit,total,coverage",
     [
-        # One generic Custom Block and the first packet; the block row has no time, so it is no packet.
+        # One generic Custom Block and the first packet; the block row has no interface ID.
         ("5.0.0", "limited-map-client.c2.fields.txt", 2, 2, (False, True, 1, True)),
         # TShark 4.2.2 numbers two Custom Blocks: the scan is whole, but two rows could not be classified.
         ("4.2.2", "map-client.fields.txt", None, None, (True, False, 2, True)),
     ],
 )
-def test_without_the_encapsulation_field_only_timed_rows_count_as_packets(
+def test_without_the_encapsulation_field_only_rows_with_an_interface_count_as_packets(
     data_dir, version, name, limit, total, coverage
 ):
     path = _copy(data_dir, FIXTURES / "numbering" / "limited-map-client.pcapng")
@@ -276,28 +277,62 @@ def test_a_dropped_packet_row_leaves_an_exact_limit_parse_partial(data_dir):
     assert stats["process_info"]["partial"] is True
 
 
-# ``numbering/journal-mixed.pcapng`` holds a systemd Journal Export Block, then two packets. TShark
-# numbers the journal entry as frame 1 with a time and no encapsulation: 5.0.0 prints no protocols
-# for it, and 4.6.9 (the pcap-hunter:3.1.0 image) prints ``systemd_journal``. capinfos counts 2.
-@pytest.mark.parametrize("version", ["5.0.0", "4.6.9"])
+# Captures with no encapsulation field to tell packets from other numbered records. The pass then
+# asks for frame.interface_id, which TShark 4.2.2, 4.6.9 and 5.0.0 give every pcapng packet (0 here)
+# and leave empty on a Custom Block or a journal entry.
+#
+# ``journal-mixed.pcapng`` holds a systemd Journal Export Block, then two packets. TShark numbers the
+# journal entry as frame 1 with a time: 5.0.0 prints no protocols for it, and 4.2.2 and 4.6.9 print
+# ``systemd_journal``. ``wifi-ack.pcapng`` and ``wifi-rts.pcapng`` each hold one IEEE 802.11 control
+# frame, whose only protocol is ``wlan``. capinfos counts 2, 1 and 1 packets.
+VERSIONS = ["5.0.0", "4.6.9", "4.2.2"]
+CAPTURES = {"journal-mixed": (2, [("42000", [2, 3])]), "wifi-ack": (1, []), "wifi-rts": (1, [])}
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("name", list(CAPTURES))
+def test_without_the_encapsulation_field_the_interface_id_tells_packets_from_records(data_dir, version, name):
+    packets, frames = CAPTURES[name]
+    path = _copy(data_dir, FIXTURES / "numbering" / f"{name}.pcapng")
+    features = _limited(version, f"{name}.fields.txt", path, None, encap=False)
+    # The journal entry stays unclassified, so only its capture has partial process coverage.
+    assert _coverage(features) == (True, False, packets, name == "journal-mixed")
+    assert _frames(features) == frames
+    assert "frame_numbering" not in features["parse_stats"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
-    "limit,total,coverage",
-    [(None, None, (True, False, 2, True)), (1, 2, (False, True, 0, True)), (3, 2, (False, True, 2, True))],
+    "name,limit,total,coverage",
+    [
+        ("journal-mixed", 1, 2, (False, True, 0, True)),
+        ("journal-mixed", 3, 2, (False, True, 2, True)),
+        # Without the field no count proves a used-up -c count read every packet.
+        ("wifi-ack", 1, 1, (False, True, 1, True)),
+        ("wifi-rts", 2, 1, (True, False, 1, False)),
+    ],
 )
-def test_without_the_encapsulation_field_a_timed_journal_entry_is_no_packet(data_dir, version, limit, total, coverage):
-    path = _copy(data_dir, FIXTURES / "numbering" / "journal-mixed.pcapng")
-    features = _limited(version, "journal-mixed.fields.txt", path, limit, encap=False, total=total)
+def test_without_the_encapsulation_field_a_limited_parse_counts_interface_rows(
+    data_dir, version, name, limit, total, coverage
+):
+    path = _copy(data_dir, FIXTURES / "numbering" / f"{name}.pcapng")
+    features = _limited(version, f"{name}.fields.txt", path, limit, encap=False, total=total)
     assert _coverage(features) == coverage
-    assert _frames(features) == ([("42000", [2, 3])] if limit != 1 else [])
 
 
-@pytest.mark.parametrize("version", ["5.0.0", "4.6.9"])
-def test_with_the_encapsulation_field_a_journal_entry_is_a_numbered_record(data_dir, version):
-    path = _copy(data_dir, FIXTURES / "numbering" / "journal-mixed.pcapng")
-    features = _limited(version, "journal-mixed.encap.fields.txt", path, 3, total=2)
-    assert _coverage(features) == (True, False, 2, False)
-    assert features["parse_stats"]["frame_numbering"] == {"records": 3, "non_packet": [[1, 1]]}
-    assert _frames(features) == [("42000", [2, 3])]
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("name", list(CAPTURES))
+def test_with_the_encapsulation_field_journal_entries_are_numbered_records(data_dir, version, name):
+    packets, frames = CAPTURES[name]
+    path = _copy(data_dir, FIXTURES / "numbering" / f"{name}.pcapng")
+    features = _limited(version, f"{name}.encap.fields.txt", path, packets + 1, total=packets)
+    assert _coverage(features) == (True, False, packets, False)
+    non_packet = [[1, 1]] if name == "journal-mixed" else []
+    assert features["parse_stats"]["frame_numbering"] == {
+        "records": packets + (name == "journal-mixed"),
+        "non_packet": non_packet,
+    }
+    assert _frames(features) == frames
 
 
 def test_without_the_encapsulation_field_ordinary_packet_rows_leave_coverage_whole(data_dir):

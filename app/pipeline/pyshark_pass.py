@@ -17,6 +17,10 @@ from app.utils.logger import log_runtime_error
 
 _ARTIFACT_KEYS = ("ips", "domains", "urls", "hashes", "ja3", "macs")
 
+# TShark gives every pcapng packet an interface ID and leaves it empty on numbered records that hold
+# no packet (Custom Blocks, systemd journal entries). Packets of a pcap file have none.
+_INTERFACE = "frame.interface_id"
+
 # How much of tshark's stderr is kept for the failure log line.
 _STDERR_TAIL_CHARS = 2000
 
@@ -135,8 +139,12 @@ def parse_pcap_pyshark(
     # Last, and only when this TShark knows it: empty on numbered records that hold no packet.
     numbering = FrameNumbering() if reader != "unannotated_format" and ENCAP in frame_fields(tshark_path) else None
     encap_at = 14 + len(markers)
+    # Without it, the interface ID in the same column tells a packet from a record that holds none.
+    interface = numbering is None and reader != "unannotated_format"
     if numbering is not None:
         cmd.extend(["-e", ENCAP])
+    elif interface:
+        cmd.extend(["-e", _INTERFACE])
 
     # Tell tshark to stop after N records (avoids reading entire PCAP when limited). TShark counts
     # numbered records that hold no packet too, and exits 0 at the count as it does at EOF.
@@ -229,11 +237,9 @@ def parse_pcap_pyshark(
             else:
                 if numbering is not None:
                     numbering.lose()
-                # A pcap file holds only packets. Elsewhere, without the encapsulation, a packet is a
-                # row with a time and a protocol chain from its link layer, such as eth:ethertype.
-                # Numbered records with no packet lack one of them: a Custom Block has no time, and
-                # a systemd journal entry has no protocols or only ``systemd_journal``.
-                if reader == "unannotated_format" or (parts[0] and len(parts) > 9 and ":" in parts[9]):
+                # A pcap file holds only packets. Elsewhere, without the encapsulation, only a packet
+                # has an interface ID; a row without one, or a row that lost its columns, is unclassified.
+                if reader == "unannotated_format" or (interface and len(parts) == encap_at + 1 and parts[encap_at]):
                     packets += 1
                 else:
                     unclassified += 1

@@ -26,7 +26,7 @@
     "react-markdown": "^10.1.0",
     "recharts": "^3.10.1",
     "remark-gfm": "^4.0.1",
-    "vite": "6.4.5",
+    "vite": "8.4.2",
     "world-atlas": "^2.0.2"
   },
   "overrides": {

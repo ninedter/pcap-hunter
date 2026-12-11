@@ -1,0 +1,2 @@
+# Test image only. Not installed into the published runtime.
+py3.13-pip

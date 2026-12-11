@@ -2,24 +2,33 @@
 FROM cgr.dev/chainguard/wolfi-base@sha256:dbcc3a4a3b1b9e68420a4742940aa6267c97e61811736a5fef0918a06ade1827 AS os-bootstrap
 # Bootstrap a consistent, signature-verified public Wolfi root filesystem.
 # The bootstrap image and its vendor package repository do not enter runtime.
-# WOLFI_TOOLCHAIN_ID is the sha256 of the arch's live APKINDEX. CI resolves it
-# before the build; each apk RUN references it so a cache hit cannot reuse
-# packages resolved from an older index. The default keeps local builds working.
+# WOLFI_TOOLCHAIN_ID is the sha256 of one Wolfi APKINDEX. CI resolves it before
+# the build; fetch_wolfi_snapshot.sh downloads that index once, checks the pin
+# and the Wolfi signature, and stores every package the later stages install.
+# Those stages mount the directory read-only and pass --no-network, so a new
+# live index cannot change the solve. The id is still part of the layer key:
+# a cache hit cannot reuse packages resolved from another index. "unpinned"
+# keeps local builds working and still freezes the index seen at the start.
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
 COPY docker/verify_wolfi_toolchain.sh /tmp/verify_wolfi_toolchain.sh
-RUN apk add --no-cache curl \
+COPY docker/fetch_wolfi_snapshot.sh /tmp/fetch_wolfi_snapshot.sh
+COPY docker/wolfi-packages/ /tmp/wolfi-packages/
+RUN chmod 755 /tmp/verify_wolfi_toolchain.sh /tmp/fetch_wolfi_snapshot.sh \
+ && sh /tmp/fetch_wolfi_snapshot.sh fetch "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" /wolfi-snapshot /tmp/wolfi-packages \
+ && printf '%s\n' /wolfi-snapshot > /tmp/bootstrap-repos \
+ && printf '%s\n' /usr/local/wolfi-snapshot > /tmp/runtime-repos \
  && sh /tmp/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && mkdir -p /tmp/wolfi-keys /rootfs \
- && curl -fsSL https://packages.wolfi.dev/os/wolfi-signing.rsa.pub -o /tmp/wolfi-keys/wolfi-signing.rsa.pub \
- && echo 'f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc  /tmp/wolfi-keys/wolfi-signing.rsa.pub' | sha256sum -c - \
- && echo 'https://packages.wolfi.dev/os' > /tmp/wolfi-repositories \
- && apk --root /rootfs --initdb --no-cache --keys-dir /tmp/wolfi-keys --repositories-file /tmp/wolfi-repositories add wolfi-baselayout ca-certificates-bundle apk-tools busybox \
+ && apk --root /rootfs --initdb --no-cache --no-network --keys-dir /tmp/wolfi-keys --repositories-file /tmp/bootstrap-repos add $(sh /tmp/fetch_wolfi_snapshot.sh words /tmp/wolfi-packages bootstrap) \
  && sh /tmp/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && mkdir -p /rootfs/etc/apk/keys /rootfs/usr/local/bin \
+ && mkdir -p /rootfs/etc/apk/keys /rootfs/usr/local/bin /rootfs/usr/local/lib/wolfi-packages /rootfs/usr/share/pcap-hunter \
  && cp /tmp/wolfi-keys/wolfi-signing.rsa.pub /rootfs/etc/apk/keys/ \
- && cp /tmp/wolfi-repositories /rootfs/etc/apk/repositories \
- && cp /tmp/verify_wolfi_toolchain.sh /rootfs/usr/local/bin/verify_wolfi_toolchain.sh
+ && cp /tmp/runtime-repos /rootfs/etc/apk/repositories \
+ && cp /tmp/verify_wolfi_toolchain.sh /rootfs/usr/local/bin/verify_wolfi_toolchain.sh \
+ && cp /tmp/fetch_wolfi_snapshot.sh /rootfs/usr/local/bin/fetch_wolfi_snapshot.sh \
+ && cp /tmp/wolfi-packages/*.txt /rootfs/usr/local/lib/wolfi-packages/ \
+ && cp /wolfi-snapshot/resolved-packages.txt /rootfs/usr/share/pcap-hunter/wolfi-resolved-packages.txt \
+ && cp /wolfi-snapshot/toolchain-id /rootfs/usr/share/pcap-hunter/wolfi-toolchain-id
 
 FROM scratch AS os-base
 COPY --from=os-bootstrap /rootfs/ /
@@ -27,8 +36,9 @@ COPY --from=os-bootstrap /rootfs/ /
 FROM os-base AS native-base
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
-RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk update && apk upgrade && apk add --no-cache build-base cmake ninja bison flex flex-dev linux-headers git curl pkgconf python-3.13 python-3.13-dev 'libpcap-dev>=1.10.7' openssl-dev zlib-dev glib-dev libgcrypt-dev pcre2-dev 'c-ares-dev>=1.34.9' 'libxml2-dev>=2.15.4-r1' nghttp2-dev lz4-dev zstd-dev libmaxminddb-dev speexdsp-dev zeromq-dev \
+RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
+    sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk update --no-network && apk upgrade --no-network && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages native-base) \
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && apk list --installed
 
@@ -60,8 +70,9 @@ RUN curl -fsSL https://www.wireshark.org/download/src/all-versions/wireshark-5.0
 FROM native-base AS python-builder
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
-RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk add --no-cache py3.13-pip \
+RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
+    sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages python-builder) \
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 WORKDIR /w
 COPY requirements.lock requirements-test.lock requirements-build.lock ./
@@ -86,8 +97,9 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
  PYTHONPATH=/app \
  PATH="/opt/venv/bin:/opt/zeek/bin:/opt/wireshark/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
  LD_LIBRARY_PATH="/opt/zeek/lib:/opt/zeek/lib64:/opt/wireshark/lib"
-RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk update && apk upgrade && apk add --no-cache python-3.13 pango cairo font-opensans 'libpcap>=1.10.7' libstdc++ openssl zlib glib libgcrypt pcre2 'c-ares>=1.34.9' 'libxml2>=2.15.4-r1' libxslt nghttp2 lz4 zstd libmaxminddb speexdsp zeromq \
+RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
+    sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk update --no-network && apk upgrade --no-network && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages runtime-base) \
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 FROM runtime-base AS native-runtime
 ARG WOLFI_TOOLCHAIN_ID=unpinned
@@ -97,8 +109,9 @@ COPY --from=zeek-builder /opt/zeek /opt/zeek
 COPY --from=wireshark-builder /opt/wireshark /opt/wireshark
 # Resolve the parser ABIs from the corresponding signed library packages. The browser removal
 # dropped the transitive provider that used to satisfy libzstd.so.1 for tshark and zeek.
-RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk add --no-cache so:liblz4.so.1 so:libzstd.so.1 \
+RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
+    sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages native-runtime) \
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 COPY --from=wireshark-builder /tmp/wireshark-5.0.0/COPYING /usr/share/licenses/pcap-hunter/tshark-COPYING
 COPY --from=zeek-builder /tmp/zeek-9.0.1/COPYING /usr/share/licenses/pcap-hunter/zeek-COPYING
@@ -107,9 +120,10 @@ ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
 USER root
 # Replacing the application also supports a previously verified native image context.
-RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk update && apk upgrade \
- && apk add --no-cache 'python-3.13>=3.13.18_git20261030-r0' 'py3-pip-wheel>=26.2.2-r2' \
+RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
+    sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk update --no-network && apk upgrade --no-network \
+ && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages runtime) \
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && apk list --installed \
  && rm -rf /app/app
@@ -135,8 +149,9 @@ FROM runtime AS test
 ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG WOLFI_APK_ARCH=x86_64
 USER root
-RUN sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
- && apk add --no-cache py3.13-pip \
+RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
+    sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
+ && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages test) \
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 COPY requirements-test.lock /tmp/requirements-test.lock
 RUN /usr/bin/python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r /tmp/requirements-test.lock

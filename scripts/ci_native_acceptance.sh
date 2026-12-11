@@ -88,6 +88,9 @@ list_native_sources() {
             while (match(rest, /type=bind,[^[:space:]]*/)) {
                 mount = substr(rest, RSTART, RLENGTH)
                 rest = substr(rest, RSTART + RLENGTH)
+                # A mount from another stage is not a build-context file.
+                # The captured Wolfi snapshot is already named by the toolchain id.
+                if (mount ~ /from=/) continue
                 if (match(mount, /source=[^,]+/)) {
                     print substr(mount, RSTART + 7, RLENGTH - 7)
                 }
@@ -237,9 +240,8 @@ require_env() {
 
 cmd_resolve_wolfi_toolchain() {
     # This digest invalidates the native cache when the index changes. The
-    # Dockerfile checks it before installing packages, but apk fetches the live
-    # index again. A rotation between those requests can still mix snapshots.
-    # Pin apk itself to the verified index when revisiting the native stages.
+    # image build downloads this index once and installs every later package
+    # from that signed snapshot with the network disabled.
     require_env ARCH
     apk_arch=$(apk_arch_for "$ARCH")
     status=$?

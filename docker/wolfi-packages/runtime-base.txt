@@ -1,0 +1,21 @@
+# Runtime libraries for Python, Zeek and TShark. No compiler packages.
+python-3.13
+pango
+cairo
+font-opensans
+libpcap>=1.10.7
+libstdc++
+openssl
+zlib
+glib
+libgcrypt
+pcre2
+c-ares>=1.34.9
+libxml2>=2.15.4-r1
+libxslt
+nghttp2
+lz4
+zstd
+libmaxminddb
+speexdsp
+zeromq

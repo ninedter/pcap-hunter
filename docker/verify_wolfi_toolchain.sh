@@ -1,10 +1,17 @@
 #!/bin/sh
-# Confirm the Wolfi APKINDEX matches the snapshot id baked into this build.
-# "unpinned" skips the check so a local `docker build` still works. CI passes
-# the sha256 from `sh scripts/ci_native_acceptance.sh resolve-wolfi-toolchain`
-# on every native build, which makes BuildKit treat that snapshot as part of
-# the layer key. A cache hit then cannot reuse binaries built against an older
-# Wolfi index.
+# Confirm the Wolfi APKINDEX captured for this build matches the snapshot id.
+# "unpinned" skips the check so a local `docker build` still works.
+#
+# Pinned builds hash the index file captured once at the start. They do not
+# download the live index again. Wolfi republishes that file many times a day;
+# a later download would fail a long build even though every package was
+# already resolved against the original signed snapshot.
+#
+# The file is WOLFI_APKINDEX_FILE when set, otherwise the snapshot directory
+# written by fetch_wolfi_snapshot.sh. CI passes the sha256 from
+# `sh scripts/ci_native_acceptance.sh resolve-wolfi-toolchain`, which makes
+# BuildKit treat that snapshot as part of the layer key. A cache hit then
+# cannot reuse binaries built against another Wolfi index.
 # Usage: verify_wolfi_toolchain.sh <toolchain-id> <apk-arch>
 set -eu
 
@@ -30,21 +37,15 @@ case $apk_arch in
         ;;
 esac
 
-snapshot=${WOLFI_APKINDEX_FILE:-}
-cleanup_snapshot=0
-remove_curl=0
-if [ -z "$snapshot" ]; then
-    if ! command -v curl >/dev/null 2>&1; then
-        apk add --no-cache --virtual .wolfi-toolchain-curl curl
-        remove_curl=1
-    fi
-    snapshot=$(mktemp) || exit 1
-    cleanup_snapshot=1
-    curl -fsSL "https://packages.wolfi.dev/os/${apk_arch}/APKINDEX.tar.gz" -o "$snapshot"
-    status=$?
-    if [ "$status" -ne 0 ]; then
-        exit "$status"
-    fi
+if [ -n "${WOLFI_APKINDEX_FILE:-}" ]; then
+    snapshot=$WOLFI_APKINDEX_FILE
+elif [ -s "/usr/local/wolfi-snapshot/${apk_arch}/APKINDEX.tar.gz" ]; then
+    snapshot=/usr/local/wolfi-snapshot/${apk_arch}/APKINDEX.tar.gz
+elif [ -s "/wolfi-snapshot/${apk_arch}/APKINDEX.tar.gz" ]; then
+    snapshot=/wolfi-snapshot/${apk_arch}/APKINDEX.tar.gz
+else
+    printf 'verify_wolfi_toolchain: pinned Wolfi snapshot is missing; refusing to download the live index\n' >&2
+    exit 1
 fi
 
 if [ ! -s "$snapshot" ]; then
@@ -69,14 +70,8 @@ fi
 got=$(awk 'NR == 1 { print $1; exit }' "$hash_out")
 status=$?
 rm -f "$hash_out"
-if [ "$cleanup_snapshot" -eq 1 ]; then
-    rm -f "$snapshot"
-fi
 if [ "$status" -ne 0 ]; then
     exit "$status"
-fi
-if [ "$remove_curl" -eq 1 ]; then
-    apk del .wolfi-toolchain-curl
 fi
 if [ "$got" != "$toolchain_id" ]; then
     printf 'verify_wolfi_toolchain: APKINDEX sha256 %s does not match snapshot %s\n' "$got" "$toolchain_id" >&2

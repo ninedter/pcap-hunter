@@ -82,6 +82,16 @@ def verify():
         if "P" in fields:
             packages[fields["P"]] = fields["V"]
     require(packages.keys() >= REQUIRED, "A required runtime library is missing")
+    resolved_list = Path("/usr/share/pcap-hunter/wolfi-resolved-packages.txt")
+    if resolved_list.is_file():
+        pinned = {}
+        for line in resolved_list.read_text().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            name, version = line.split(" ", 1)
+            pinned[name] = version
+        for name, version in packages.items():
+            require(pinned.get(name) == version, f"{name} {version} is outside the pinned Wolfi snapshot")
     for name, minimum in MINIMUMS.items():
         if name in packages:
             comparison = subprocess.check_output(["apk", "version", "-t", packages[name], minimum], text=True).strip()

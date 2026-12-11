@@ -120,11 +120,11 @@ pipeline and runtime work identified in the earlier research.
 - Rerun the live LM Studio smoke after addressing the 120-second request
   timeout. The tested model returned a fallback narrative. Longer or
   configurable timeouts and streaming remain follow-ups.
-- Pin early Dockerfile package installs to the exact verified Wolfi index
-  snapshot. The cache key includes index identity, while early package
-  installation can still resolve from the live repository. This requires a
-  fresh native build. If adding actionlint, use a version that recognizes the
-  configured GitHub concurrency queue.
+- Wolfi package installs are resolved from the signed APKINDEX captured at
+  the start of the build. Later stages install those files with the network
+  disabled, and the cache key still includes that index id. If adding
+  actionlint, use a version that recognizes the configured GitHub concurrency
+  queue.
 - Audit the deferred Ruff rule families (`BLE`, `TRY`) and widen mypy beyond
   `app/pipeline` and `app/api`. The temporary SEC-1B exclusions were removed in
   the second lint pass. Native runtime and release scans still have their own gates.

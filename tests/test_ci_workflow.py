@@ -437,6 +437,15 @@ def test_native_cache_keys_reject_json_form_copy_before_publishing() -> None:
             assert not output.exists()
 
 
+def _write_wolfi_snapshot_inputs(docker_dir: Path) -> None:
+    """Context files hashed with the native stages besides the toolchain verifier."""
+    docker_dir.mkdir(parents=True, exist_ok=True)
+    (docker_dir / "fetch_wolfi_snapshot.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    packages = docker_dir / "wolfi-packages"
+    packages.mkdir(exist_ok=True)
+    (packages / "bootstrap.txt").write_text("busybox\n", encoding="utf-8")
+
+
 def test_native_cache_key_invalidates_on_any_binary_input_change() -> None:
     dockerfile_src = REPO_ROOT / "Dockerfile"
     components_src = REPO_ROOT / "docker/native-components.json"
@@ -455,6 +464,7 @@ def test_native_cache_key_invalidates_on_any_binary_input_change() -> None:
         script_dir = root / "docker"
         script_dir.mkdir()
         (script_dir / "verify_wolfi_toolchain.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        _write_wolfi_snapshot_inputs(script_dir)
 
         base = _run_cache_keys(dockerfile, components, arch="amd64", zeek_jobs="4")
         assert set(base.keys()) == {"zeek", "tshark"}
@@ -479,11 +489,13 @@ def test_native_cache_key_invalidates_on_any_binary_input_change() -> None:
         assert manifest_bump["tshark"] != base["tshark"]
         components.write_text(original_components, encoding="utf-8")
 
-        # Base toolchain change (native-base) invalidates both keys.
-        dockerfile.write_text(original_dockerfile.replace("build-base", "build-base ccache", 1), encoding="utf-8")
+        # Base toolchain change (captured package list) invalidates both keys.
+        package_list = script_dir / "wolfi-packages" / "bootstrap.txt"
+        package_list.write_text("busybox\nccache\n", encoding="utf-8")
         base_change = _run_cache_keys(dockerfile, components, arch="amd64", zeek_jobs="4")
         assert base_change["zeek"] != base["zeek"]
         assert base_change["tshark"] != base["tshark"]
+        package_list.write_text("busybox\n", encoding="utf-8")
 
         # Zeek stage edit invalidates zeek only.
         dockerfile.write_text(
@@ -741,6 +753,16 @@ def test_dockerfile_native_package_installs_are_bound_to_the_toolchain_snapshot(
         before, _, after = run.rpartition(" add ")
         assert 'verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"' in before
         assert 'verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"' in after
+        assert "--no-network" in run
+
+    bootstrap = dockerfile.split(" AS os-bootstrap\n", 1)[1].split("\nFROM ", 1)[0]
+    assert "fetch_wolfi_snapshot.sh fetch" in bootstrap
+    assert "--network=none" not in bootstrap
+    # Later package installs mount the captured snapshot and cannot reach the live index.
+    for target in ("native-base", "python-builder", "runtime-base", "native-runtime", "runtime", "test"):
+        stage = dockerfile.split(f" AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
+        assert "--network=none" in stage, target
+        assert "source=/wolfi-snapshot" in stage, target
 
     # The native compiler image and the shipped runtime each print their actual package versions.
     for target in ("native-base", "runtime"):
@@ -825,6 +847,7 @@ def test_native_cache_keys_follow_toolchain_snapshot_and_copied_inputs() -> None
         components.write_text(components_src, encoding="utf-8")
         script = docker_dir / "verify_wolfi_toolchain.sh"
         script.write_text("#!/bin/sh\necho base\n", encoding="utf-8")
+        _write_wolfi_snapshot_inputs(docker_dir)
 
         base = _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
         assert base == _run_cache_keys(dockerfile, components, toolchain=_TOOLCHAIN_A, context=root)
@@ -896,6 +919,7 @@ def test_native_cache_keys_fail_when_the_hash_utility_fails() -> None:
             encoding="utf-8",
         )
         (docker_dir / "verify_wolfi_toolchain.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        _write_wolfi_snapshot_inputs(docker_dir)
         out_file = root / "github_output.txt"
         out_file.write_text("", encoding="utf-8")
         completed = subprocess.run(
@@ -1042,6 +1066,20 @@ def test_reporting_steps_cannot_mask_a_failed_producer() -> None:
                 assert "|" not in line
 
 
+def test_wolfi_index_race_rejects_a_moved_live_index_and_keeps_the_snapshot() -> None:
+    completed = subprocess.run(
+        ["sh", str(REPO_ROOT / "scripts" / "repro_wolfi_index_race.sh")],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "legacy-second: fail" in completed.stdout
+    assert "pinned-snapshot: pass" in completed.stdout
+    assert "does not match snapshot" in completed.stderr
+    assert "refusing to download the live index" in completed.stderr
+
+
 def test_verify_wolfi_toolchain_accepts_only_the_snapshot_digest() -> None:
     script = REPO_ROOT / "docker" / "verify_wolfi_toolchain.sh"
     with tempfile.TemporaryDirectory() as tmp:
@@ -1109,6 +1147,7 @@ if __name__ == "__main__":
         test_gate_checker_rejects_cycles_masked_jobs_and_partial_success_checks,
         test_acceptance_steps_are_executable_commands_in_order,
         test_reporting_steps_cannot_mask_a_failed_producer,
+        test_wolfi_index_race_rejects_a_moved_live_index_and_keeps_the_snapshot,
         test_verify_wolfi_toolchain_accepts_only_the_snapshot_digest,
         test_benchmark_upload_sees_a_visible_output_directory,
     ):

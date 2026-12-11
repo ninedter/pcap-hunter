@@ -1,0 +1,3 @@
+# Shared objects the parsers need after the browser stack was removed.
+so:liblz4.so.1
+so:libzstd.so.1

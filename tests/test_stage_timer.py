@@ -610,7 +610,7 @@ def test_packet_count_timing_reflects_only_incomplete_timeouts(monkeypatch, tmp_
             raise subprocess.CalledProcessError(1, argv, stderr="bad capture")
         if argv[0] == "capinfos" or fallback == "timeout":
             raise subprocess.TimeoutExpired(argv, 1)
-        return subprocess.CompletedProcess(argv, 0, stdout="1\n2\n")
+        return subprocess.CompletedProcess(argv, 0, stdout="1\t1\n2\t1\n")  # frame.number, frame.encap_type
 
     monkeypatch.setattr(pcap_count, "find_bin", lambda name, **_kwargs: name)
     monkeypatch.setattr(pcap_count, "parser_command", lambda argv: (argv, {}))

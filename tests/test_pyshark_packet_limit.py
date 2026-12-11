@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -160,3 +162,115 @@ def test_a_previous_revision_limited_analysis_saved_as_complete_reads_as_partial
     sides[0].features = left
     result = compare_capture_processes(*sides)
     assert (result["matched"], result["partial"]) == (2, True)
+
+
+# Verbatim ``capinfos -T -r -c`` output names the file before the count: Homebrew 5.0.0, and 4.6.9
+# from the pcap-hunter:3.1.0 image, both run from tests/fixtures. ``*.count.txt`` files are verbatim
+# ``tshark -n -r <capture> -T fields -e frame.number -e frame.encap_type`` output.
+@pytest.mark.parametrize(
+    "version,name",
+    [("5.0.0", "limited-map-client"), ("5.0.0", "map-client"), ("4.6.9", "limited-map-client")],
+)
+def test_the_capinfos_count_follows_the_file_name(monkeypatch, version, name):
+    from app.pipeline import pcap_count
+
+    seen = []
+
+    def run(argv, **_kwargs):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, _output(version, f"{name}.capinfos.txt"), "")
+
+    monkeypatch.setattr(pcap_count, "find_bin", lambda name, **_kwargs: f"/usr/bin/{name}")
+    monkeypatch.setattr(pcap_count, "parser_command", lambda argv: (argv, {}))
+    monkeypatch.setattr(pcap_count.subprocess, "run", run)
+    assert pcap_count.count_packets_fast("capture.pcapng") == 2
+    assert [argv[0] for argv in seen] == ["/usr/bin/capinfos"]
+
+
+@pytest.mark.parametrize("version,name", [("5.0.0", "limited-map-client"), ("4.6.9", "map-client")])
+def test_the_tshark_count_leaves_out_numbered_records_with_no_packet(monkeypatch, version, name):
+    from app.pipeline import pcap_count
+
+    seen = []
+
+    def run(argv, **_kwargs):
+        seen.append(argv)
+        if argv[0] == "/usr/bin/capinfos":
+            raise subprocess.CalledProcessError(2, argv, "", "capinfos: unavailable")
+        return subprocess.CompletedProcess(argv, 0, _output(version, f"{name}.count.txt"), "")
+
+    monkeypatch.setattr(pcap_count, "find_bin", lambda name, **_kwargs: f"/usr/bin/{name}")
+    monkeypatch.setattr(pcap_count, "parser_command", lambda argv: (argv, {}))
+    monkeypatch.setattr(pcap_count.subprocess, "run", run)
+    assert pcap_count.count_packets_fast("capture.pcapng") == 2
+    fields = [seen[-1][i + 1] for i, arg in enumerate(seen[-1]) if arg == "-e"]
+    assert fields == ["frame.number", "frame.encap_type"]
+
+
+def test_a_tshark_that_cannot_tell_packets_from_records_gives_no_count(monkeypatch):
+    from app.pipeline import pcap_count
+
+    def run(argv, **_kwargs):
+        raise subprocess.CalledProcessError(1, argv, "", "tshark: Some fields aren't valid:\n\tframe.encap_type\n")
+
+    monkeypatch.setattr(pcap_count, "find_bin", lambda name, **_kwargs: f"/usr/bin/{name}")
+    monkeypatch.setattr(pcap_count, "parser_command", lambda argv: (argv, {}))
+    monkeypatch.setattr(pcap_count.subprocess, "run", run)
+    assert pcap_count.count_packets_fast("capture.pcapng") is None
+
+
+_TOOLS = pytest.mark.skipif(
+    not (shutil.which("tshark") and shutil.which("capinfos")), reason="TShark and capinfos required"
+)
+
+
+@_TOOLS
+def test_the_production_count_of_a_capture_with_a_numbered_custom_block_is_its_packets():
+    from app.pipeline.pcap_count import count_packets_fast
+
+    assert count_packets_fast(str(FIXTURES / "numbering" / "limited-map-client.pcapng")) == 2
+
+
+@_TOOLS
+def test_a_limit_above_the_packets_of_a_capture_with_a_numbered_custom_block_reads_it_whole(data_dir):
+    from app.pipeline import runner
+    from app.pipeline.progress import CallbackProgress
+
+    path = _copy(data_dir, FIXTURES / "numbering" / "limited-map-client.pcapng")
+    options = runner.PipelineOptions(
+        osint_enabled=False, llm_enabled=False, do_zeek=False, do_carve=False, do_yara=False, pyshark_packet_limit=3
+    )
+    result = runner.run_pipeline(str(path), "exact-limit", options, CallbackProgress(lambda _event: None))
+    stats = result.features["parse_stats"]
+    assert (stats["scan_complete"], stats["limit_reached"], stats["process_info"]["examined"]) == (True, False, 2)
+    assert result.packet_count == 2
+    stage = result.capture_metrics["perf"]["stages"]["pyshark_pass"]
+    assert (stage["partial"], stage["bytes_read"]) == (False, path.stat().st_size)
+
+
+@pytest.mark.parametrize(
+    "version,name,limit,total,coverage",
+    [
+        # One generic Custom Block and the first packet; the block row has no time, so it is no packet.
+        ("5.0.0", "limited-map-client.c2.fields.txt", 2, 2, (False, True, 1, True)),
+        # TShark 4.2.2 numbers two Custom Blocks: the scan is whole, but two rows could not be classified.
+        ("4.2.2", "map-client.fields.txt", None, None, (True, False, 2, True)),
+    ],
+)
+def test_without_the_encapsulation_field_only_timed_rows_count_as_packets(
+    data_dir, version, name, limit, total, coverage
+):
+    path = _copy(data_dir, FIXTURES / "numbering" / "limited-map-client.pcapng")
+    features = _replay(_output(version, name), path, encap=False, limit=limit, total=total)
+    assert _coverage(features) == coverage
+    assert "frame_numbering" not in features["parse_stats"]
+
+
+def test_a_dropped_packet_row_leaves_an_exact_limit_parse_partial(data_dir):
+    path = _copy(data_dir, FIXTURES / "map-client.pcapng")
+    first, second = _output("5.0.0", "map-client.encap.fields.txt").splitlines(keepends=True)
+    second = "not-a-time" + second[second.index("\t") :]
+    features = _replay(first + second, path, limit=2, total=2)
+    stats = features["parse_stats"]
+    assert (stats["skipped_lines"], stats["scan_complete"], stats["limit_reached"]) == (1, False, True)
+    assert stats["process_info"]["partial"] is True

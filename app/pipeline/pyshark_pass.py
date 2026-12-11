@@ -149,7 +149,8 @@ def parse_pcap_pyshark(
     flow_index: dict[tuple[str, str, str, str, str], int] = {}
     min_fields = len(C.TSHARK_FIELDS)
     n = 0  # lines, one per numbered record
-    packets = 0  # lines not proven to be a numbered record with no packet
+    packets = 0  # lines known to hold a packet
+    unclassified = 0  # lines that may be a numbered record with no packet
     skipped = 0
     stopped_early = False  # we stopped reading on purpose (limit / user skip)
 
@@ -220,14 +221,20 @@ def parse_pcap_pyshark(
             if not stripped.strip():
                 continue
             parts = stripped.split("\t")
-            if numbering is not None:
-                if len(parts) != encap_at + 1:
+            if numbering is not None and len(parts) == encap_at + 1:
+                numbering.add(_frame_number(parts), bool(parts[encap_at]))
+                if not parts[encap_at]:
+                    continue  # A numbered record with no packet: neither a flow nor a malformed line.
+                packets += 1
+            else:
+                if numbering is not None:
                     numbering.lose()
+                # A pcap file holds only packets. Elsewhere, without the encapsulation, only a
+                # packet time tells a packet from a numbered Custom Block, which has none.
+                if reader == "unannotated_format" or parts[0]:
+                    packets += 1
                 else:
-                    numbering.add(_frame_number(parts), bool(parts[encap_at]))
-                    if not parts[encap_at]:
-                        continue  # A numbered record with no packet: neither a flow nor a malformed line.
-            packets += 1
+                    unclassified += 1
             if len(parts) < min_fields:
                 skipped += 1
                 continue
@@ -404,14 +411,14 @@ def parse_pcap_pyshark(
     # total proves nothing was left, and only when every line is known to be a packet or not.
     cap_used = bool(limit_packets and n >= limit_packets)
     packets_known = reader == "unannotated_format" or (numbering is not None and numbering.known)
-    every_packet = packets_known and total_packets is not None and packets == total_packets
+    every_packet = packets_known and not skipped and total_packets is not None and packets == total_packets
     stats["scan_complete"] = (
         not stopped_early and not stats["timed_out"] and proc.returncode == 0 and (not cap_used or every_packet)
     )
     stats["limit_reached"] = cap_used and not stats["scan_complete"]
 
     process_summary["examined"] = packets
-    process_summary["partial"] |= not stats["scan_complete"] or bool(skipped)
+    process_summary["partial"] |= not stats["scan_complete"] or bool(skipped) or bool(unclassified)
     if targets:
         read_processes(
             tshark_path,

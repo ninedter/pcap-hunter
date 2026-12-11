@@ -229,9 +229,11 @@ def parse_pcap_pyshark(
             else:
                 if numbering is not None:
                     numbering.lose()
-                # A pcap file holds only packets. Elsewhere, without the encapsulation, only a
-                # packet time tells a packet from a numbered Custom Block, which has none.
-                if reader == "unannotated_format" or parts[0]:
+                # A pcap file holds only packets. Elsewhere, without the encapsulation, a packet is a
+                # row with a time and a protocol chain from its link layer, such as eth:ethertype.
+                # Numbered records with no packet lack one of them: a Custom Block has no time, and
+                # a systemd journal entry has no protocols or only ``systemd_journal``.
+                if reader == "unannotated_format" or (parts[0] and len(parts) > 9 and ":" in parts[9]):
                     packets += 1
                 else:
                     unclassified += 1

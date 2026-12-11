@@ -274,3 +274,33 @@ def test_a_dropped_packet_row_leaves_an_exact_limit_parse_partial(data_dir):
     stats = features["parse_stats"]
     assert (stats["skipped_lines"], stats["scan_complete"], stats["limit_reached"]) == (1, False, True)
     assert stats["process_info"]["partial"] is True
+
+
+# ``numbering/journal-mixed.pcapng`` holds a systemd Journal Export Block, then two packets. TShark
+# numbers the journal entry as frame 1 with a time and no encapsulation: 5.0.0 prints no protocols
+# for it, and 4.6.9 (the pcap-hunter:3.1.0 image) prints ``systemd_journal``. capinfos counts 2.
+@pytest.mark.parametrize("version", ["5.0.0", "4.6.9"])
+@pytest.mark.parametrize(
+    "limit,total,coverage",
+    [(None, None, (True, False, 2, True)), (1, 2, (False, True, 0, True)), (3, 2, (False, True, 2, True))],
+)
+def test_without_the_encapsulation_field_a_timed_journal_entry_is_no_packet(data_dir, version, limit, total, coverage):
+    path = _copy(data_dir, FIXTURES / "numbering" / "journal-mixed.pcapng")
+    features = _limited(version, "journal-mixed.fields.txt", path, limit, encap=False, total=total)
+    assert _coverage(features) == coverage
+    assert _frames(features) == ([("42000", [2, 3])] if limit != 1 else [])
+
+
+@pytest.mark.parametrize("version", ["5.0.0", "4.6.9"])
+def test_with_the_encapsulation_field_a_journal_entry_is_a_numbered_record(data_dir, version):
+    path = _copy(data_dir, FIXTURES / "numbering" / "journal-mixed.pcapng")
+    features = _limited(version, "journal-mixed.encap.fields.txt", path, 3, total=2)
+    assert _coverage(features) == (True, False, 2, False)
+    assert features["parse_stats"]["frame_numbering"] == {"records": 3, "non_packet": [[1, 1]]}
+    assert _frames(features) == [("42000", [2, 3])]
+
+
+def test_without_the_encapsulation_field_ordinary_packet_rows_leave_coverage_whole(data_dir):
+    path = _copy(data_dir, FIXTURES / "map-client.pcapng")
+    features = _limited("5.0.0", "map-client.fields.txt", path, None, encap=False)
+    assert _coverage(features) == (True, False, 2, False)

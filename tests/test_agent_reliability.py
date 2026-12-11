@@ -1368,10 +1368,11 @@ def test_result_read_retries_back_off_within_a_bound(broker, monkeypatch):
         collect(repo, now + second)
         if len(faults) > before:
             attempts.append(second)
-    gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
-    base, cap = spool._COLLECTION_BACKOFF_SECONDS, spool._MAX_RESULT_READ_BACKOFF_SECONDS
-    assert gaps == [min(base * 2**n, cap) for n in range(len(gaps))]  # doubles, then holds at the cap
-    assert max(gaps) == cap
+    # The published contract (docs/AGENT_USAGE.md): 5 s, doubling, at most 60 s, retried until the 24-hour
+    # hard deadline. These are the contract's own numbers, not production constants, so a changed cap or a
+    # skipped retry fails: the read is tried every 60 s for the rest of the 600 s window, last at 555 s.
+    assert spool.MAX_ACTIVE_SECONDS > 600
+    assert attempts == [0, 5, 15, 35, 75, *range(135, 600, 60)]
     assert repo.get_job(job.id).status == JobStatus.QUEUED
 
 

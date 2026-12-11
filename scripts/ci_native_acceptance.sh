@@ -426,8 +426,13 @@ cmd_test_web_builder() {
     docker buildx build --load --platform "$PLATFORM" --target web-builder -t pcap-hunter:web-test .
     # The Node runner tests load the Playwright config and use a writable e2e
     # tree for generated results. Copy it into the disposable container.
+    # The image holds only the build inputs. Mount every other file the node
+    # tests read: the saved-evidence fixtures in web/tests-unit and the UI API
+    # contract at the repo-root path that ../../docs resolves to from /web/tests.
     docker run --rm \
         -v "$GITHUB_WORKSPACE/web/tests:/web/tests:ro" \
+        -v "$GITHUB_WORKSPACE/web/tests-unit:/web/tests-unit:ro" \
+        -v "$GITHUB_WORKSPACE/docs/api/ui-openapi.json:/docs/api/ui-openapi.json:ro" \
         -v "$GITHUB_WORKSPACE/web/scripts:/web/scripts:ro" \
         -v "$GITHUB_WORKSPACE/web/worker:/web/worker:ro" \
         -v "$GITHUB_WORKSPACE/web/.openai:/web/.openai:ro" \

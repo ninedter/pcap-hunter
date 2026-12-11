@@ -379,7 +379,7 @@ def _run_cache_keys(
         return parsed
 
 
-def test_native_web_builder_supplies_the_playwright_runner_inputs() -> None:
+def _web_builder_docker_args() -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         docker = Path(tmp) / "docker"
         docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
@@ -396,12 +396,94 @@ def test_native_web_builder_supplies_the_playwright_runner_inputs() -> None:
                 "GITHUB_WORKSPACE": str(REPO_ROOT),
             },
         )
-    args = completed.stdout.splitlines()
+    return completed.stdout.splitlines()
+
+
+def test_native_web_builder_supplies_the_playwright_runner_inputs() -> None:
+    args = _web_builder_docker_args()
     frontend = REPO_ROOT / "web"
     assert f"{frontend}/e2e:/tmp/workbench-e2e:ro" in args
     assert f"{frontend}/playwright.config.mjs:/web/playwright.config.mjs:ro" in args
+    assert f"{frontend}/tests-unit:/web/tests-unit:ro" in args
+    assert f"{REPO_ROOT}/docs/api/ui-openapi.json:/docs/api/ui-openapi.json:ro" in args
     assert "cp -R /tmp/workbench-e2e/. e2e/" in args[-1].split(" && ")
     assert "npm run test:ui" in args[-1].split(" && ")
+
+
+_NODE_TEST_PATH_REFERENCES = (
+    # new URL("../x", import.meta.url)
+    re.compile(r'new URL\(\s*"([^"]+)"\s*,\s*import\.meta\.url\s*\)'),
+    # static and dynamic relative imports
+    re.compile(r'(?:\bfrom|\bimport\()\s*"(\.\.?/[^"]+)"'),
+)
+# path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../x") and
+# join(dirname(fileURLToPath(import.meta.url)), "..", "..", "x", "y")
+_NODE_TEST_JOINED_PATH = re.compile(r'fileURLToPath\(import\.meta\.url\)\)((?:\s*,\s*"[^"]*")+)')
+
+
+def _node_test_path_references(source: Path) -> set[Path]:
+    text = source.read_text(encoding="utf-8")
+    found = set()
+    for pattern in _NODE_TEST_PATH_REFERENCES:
+        for match in pattern.finditer(text):
+            found.add((source.parent / match.group(1)).resolve())
+    for match in _NODE_TEST_JOINED_PATH.finditer(text):
+        found.add(source.parent.joinpath(*re.findall(r'"([^"]*)"', match.group(1))).resolve())
+    return found
+
+
+def _web_builder_image_paths() -> set[str]:
+    """Container paths under /web that the web-builder stage copies in or generates."""
+    lines = _logical_dockerfile_lines((REPO_ROOT / "Dockerfile").read_text(encoding="utf-8"))
+    start = next(i for i, line in enumerate(lines) if line.startswith("FROM ") and line.endswith(" AS web-builder"))
+    paths = {"/web/node_modules", "/web/dist"}
+    for line in lines[start + 1 :]:
+        if line.startswith("FROM "):
+            break
+        if line.startswith("COPY "):
+            for source in line.split()[1:-1]:
+                assert source.startswith("web/"), line
+                paths.add("/web/" + source.removeprefix("web/").rstrip("/"))
+    return paths
+
+
+def test_native_web_builder_mounts_every_file_the_node_tests_read() -> None:
+    args = _web_builder_docker_args()
+    mounts = {}
+    for flag, value in zip(args, args[1:], strict=False):
+        if flag == "-v":
+            source, target, mode = value.rsplit(":", 2)
+            assert mode == "ro", value
+            mounts[target] = Path(source)
+    command = args[-1].split(" && ")
+    assert "cp -R /tmp/workbench-e2e/. e2e/" in command
+    # The runner copies the read-only e2e mount to /web/e2e, a writable tree.
+    provided = {"/web/e2e": mounts["/tmp/workbench-e2e"]}
+    provided.update({target: source for target, source in mounts.items() if not target.startswith("/tmp/")})
+    image = _web_builder_image_paths()
+    frontend = REPO_ROOT / "web"
+    referenced = set()
+    for source in sorted((frontend / "tests").rglob("*.mjs")):
+        referenced |= _node_test_path_references(source)
+    # The scan must see the reads that once went unmounted, or it proves nothing.
+    assert frontend / "tests-unit/fixtures/saved-evidence-parts.json.gz" in referenced
+    assert REPO_ROOT / "docs/api/ui-openapi.json" in referenced
+    missing = []
+    for path in sorted(referenced):
+        if path == frontend:
+            continue  # the WORKDIR itself
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        container = "/" + relative  # repo web/ is /web, and the repo root is /
+        if any(container == root or container.startswith(root + "/") for root in image):
+            continue
+        # A mount covers the path only if the file it serves there is this one.
+        if not any(
+            (container == target or container.startswith(target + "/"))
+            and source.joinpath(container.removeprefix(target).lstrip("/")) == path
+            for target, source in provided.items()
+        ):
+            missing.append(container)
+    assert missing == [], f"web/tests reads paths the web-builder container lacks: {missing}"
 
 
 def test_native_cache_keys_reject_json_form_copy_before_publishing() -> None:

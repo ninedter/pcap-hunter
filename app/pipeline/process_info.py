@@ -32,9 +32,11 @@ _PROBE_SECONDS = 15
 # A probe that failed is not asked again for this long, so one parse (which probes twice) and the parses
 # right after it do not each wait out both timeouts; a host that recovers is asked again later.
 _FAILED_PROBE_SECONDS = 300
-_FAILED_PROBE_LIMIT = 8
-_FAILED_PROBES: dict[tuple[str, int], float] = {}
-_FAILED_PROBES_LOCK = threading.Lock()
+_PROBE_LIMIT = 8
+# Per (binary, mtime): the fields a probe found, which stand for good, or when its probe last failed. A
+# success always wins, so an overlapping probe that fails later cannot hide fields another one found.
+_PROBES: dict[tuple[str, int], frozenset[str] | float] = {}
+_PROBES_LOCK = threading.Lock()
 
 
 @functools.lru_cache(maxsize=8)
@@ -59,25 +61,37 @@ def _frame_fields(binary: str, modified: int) -> frozenset[str]:
     raise subprocess.SubprocessError("TShark did not list its fields")
 
 
+def _remember(key: tuple[str, int], outcome: frozenset[str] | float) -> None:
+    """Record ``outcome`` for ``key``, keeping at most ``_PROBE_LIMIT`` entries. Hold the lock."""
+    now = time.monotonic()
+    for stale in [k for k, v in _PROBES.items() if isinstance(v, float) and now - v >= _FAILED_PROBE_SECONDS]:
+        del _PROBES[stale]
+    _PROBES.pop(key, None)
+    while len(_PROBES) >= _PROBE_LIMIT:
+        del _PROBES[next(iter(_PROBES))]
+    _PROBES[key] = outcome
+
+
 def _known_fields(binary: str) -> frozenset[str]:
     """``_frame_fields`` for the installed ``binary``, remembering a failure for a short while."""
     key = (binary, os.stat(binary).st_mtime_ns)
-    with _FAILED_PROBES_LOCK:
-        failed = _FAILED_PROBES.get(key)
-        if failed is not None and time.monotonic() - failed < _FAILED_PROBE_SECONDS:
+    with _PROBES_LOCK:
+        known = _PROBES.get(key)
+        if isinstance(known, frozenset):
+            return known
+        if known is not None and time.monotonic() - known < _FAILED_PROBE_SECONDS:
             raise subprocess.SubprocessError("TShark did not list its fields recently")
     try:
-        return _frame_fields(*key)
+        fields = _frame_fields(*key)
     except subprocess.SubprocessError:
-        with _FAILED_PROBES_LOCK:
-            now = time.monotonic()
-            for stale in [k for k, at in _FAILED_PROBES.items() if now - at >= _FAILED_PROBE_SECONDS]:
-                del _FAILED_PROBES[stale]
-            _FAILED_PROBES.pop(key, None)
-            while len(_FAILED_PROBES) >= _FAILED_PROBE_LIMIT:
-                del _FAILED_PROBES[next(iter(_FAILED_PROBES))]
-            _FAILED_PROBES[key] = now
+        with _PROBES_LOCK:
+            # An overlapping probe of the same binary may have succeeded meanwhile; its fields stand.
+            if not isinstance(_PROBES.get(key), frozenset):
+                _remember(key, time.monotonic())
         raise
+    with _PROBES_LOCK:
+        _remember(key, fields)
+    return fields
 
 
 def frame_fields(binary: str) -> frozenset[str]:

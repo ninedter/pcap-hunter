@@ -448,6 +448,16 @@ def _web_builder_image_paths() -> set[str]:
 
 
 def test_native_web_builder_mounts_every_file_the_node_tests_read() -> None:
+    frontend = REPO_ROOT / "web"
+    if not (frontend / "tests").is_dir():
+        # The test image is built without web/tests (.dockerignore), so there is nothing to scan
+        # there; python-fast runs this guard on the checkout. A checkout must never skip it.
+        assert not (REPO_ROOT / ".git").exists(), "web/tests is missing from the checkout"
+        ignored = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        assert "web/tests/" in ignored, "web/tests is missing but the image build does not exclude it"
+        import pytest
+
+        pytest.skip("web/tests is not in the test image (.dockerignore); python-fast runs this guard on the checkout")
     args = _web_builder_docker_args()
     mounts = {}
     for flag, value in zip(args, args[1:], strict=False):
@@ -461,7 +471,6 @@ def test_native_web_builder_mounts_every_file_the_node_tests_read() -> None:
     provided = {"/web/e2e": mounts["/tmp/workbench-e2e"]}
     provided.update({target: source for target, source in mounts.items() if not target.startswith("/tmp/")})
     image = _web_builder_image_paths()
-    frontend = REPO_ROOT / "web"
     referenced = set()
     for source in sorted((frontend / "tests").rglob("*.mjs")):
         referenced |= _node_test_path_references(source)

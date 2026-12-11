@@ -632,13 +632,20 @@ def test_conn_matching_needs_a_valid_flow_interval(tmp_path):
     assert flow["evidence"][0]["frames"] == [7]
 
 
-def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
-    """files.log ids live in conn_uids. A scalar uid filter misses that row."""
+def _uid_copy_commands():
     analysis = Analysis(pcap_path="capture.pcap", pcap_hash="ab" * 32)
     files = build_lineage_filters(analysis, LineageQuery(uid="Cfile1", log="files.log"))
     conn = build_lineage_filters(analysis, LineageQuery(uid="Ckeep", log="conn.log"))
     assert "conn_uids" in files.jq
     assert "conn_uids" in files.zeek_cut
+    return files, conn
+
+
+def test_zeek_cut_commands_select_one_uid_in_tsv(tmp_path):
+    """files.log ids live in conn_uids. A scalar uid filter misses that row."""
+    files, conn = _uid_copy_commands()
+    if shutil.which("zeek-cut") is None:
+        pytest.skip("zeek-cut is not installed; the TSV copy commands were not executed")
 
     tsv = tmp_path / "tsv"
     tsv.mkdir()
@@ -684,6 +691,10 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
     assert "Fscalar" in _run_copy_command(files.zeek_cut, tsv)
     assert "Fother" not in _run_copy_command(files.zeek_cut, tsv)
 
+
+def test_jq_commands_select_one_uid_in_json(tmp_path):
+    """The JSON form of the same copy commands matches conn_uids and the scalar uid."""
+    files, conn = _uid_copy_commands()
     if shutil.which("jq") is None:
         pytest.skip("jq is not installed; the JSON copy commands were not executed")
 
@@ -712,10 +723,14 @@ def test_zeek_commands_select_one_uid_in_tsv_and_json(tmp_path):
 
 
 def _run_copy_command(command: str, cwd: Path) -> str:
-    completed = subprocess.run(
-        f"set -o pipefail; {command}", shell=True, cwd=cwd, capture_output=True, text=True, check=False
-    )
+    """Run a copy-ready command the way a user pastes it into a POSIX shell.
+
+    /bin/sh is dash on Debian and Ubuntu, which has no pipefail. Any stage that fails
+    (a missing tool, a bad option) writes to stderr, so empty stderr stands in for it.
+    """
+    completed = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, check=False)
     assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == "", completed.stderr
     return completed.stdout
 
 
@@ -1823,8 +1838,35 @@ def test_container_export_obeys_configured_depth_before_any_serving_parser(surfa
     assert response.status_code == 503
 
 
-def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_client, monkeypatch):
+def _parse_in_process(monkeypatch) -> None:
+    """Select host parsing on a host without a Docker socket.
+
+    Linux CI runners ship /var/run/docker.sock, and in-process parsing refuses to run
+    beside one (see the test below), so pin the socket check like the jobs tests do.
+    """
     monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: False)
+
+
+@pytest.mark.parametrize("surface", ["ui", "v1"])
+def test_in_process_export_refuses_a_docker_socket_on_linux(surface, request, monkeypatch):
+    client, _repo, _pcap = request.getfixturevalue("web_client" if surface == "ui" else "api_client")
+    calls, _ = _install_export_fake(monkeypatch)
+    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    monkeypatch.setattr("app.security.capture_guard.sys.platform", "linux")
+    monkeypatch.setattr("app.security.capture_guard.docker_socket_present", lambda: True)
+    response = client.post(
+        f"/api/{surface}/analyses/analysis1/supporting.zip",
+        json={"frames": [1]},
+        headers={"Authorization": "Bearer MAIN"} if surface == "v1" else {},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "capture_execution_unavailable"
+    assert calls == []
+
+
+def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_client, monkeypatch):
+    _parse_in_process(monkeypatch)
     client, repo, _pcap = web_client
     calls, _procs = _install_export_fake(monkeypatch)
     monkeypatch.setenv("PCAP_HUNTER_API_KEY", "supersecret")
@@ -1849,7 +1891,7 @@ def test_workbench_export_returns_the_zip_and_refuses_a_stored_non_capture(web_c
 
 
 def test_integrations_api_requires_full_scope_and_rejects_filter_injection(api_client, monkeypatch):
-    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    _parse_in_process(monkeypatch)
     client, repo, _pcap = api_client
     calls, _procs = _install_export_fake(monkeypatch)
     route = "/api/v1/analyses/analysis1/lineage-filters"
@@ -1923,7 +1965,7 @@ def test_export_reports_storage_exhaustion_during_filtering(web_client, monkeypa
     import errno
 
     client, _, _ = web_client
-    monkeypatch.setenv("PCAP_HUNTER_CAPTURE_EXECUTION", "in-process")
+    _parse_in_process(monkeypatch)
 
     def storage_full(*args, **kwargs):
         raise OSError(errno.ENOSPC, "no space")

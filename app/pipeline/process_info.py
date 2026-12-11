@@ -24,20 +24,33 @@ _MAX_XML_BYTES = 64 * 1024 * 1024
 ENCAP = "frame.encap_type"  # Empty on records that carry no packet, such as a numbered Custom Block.
 _PROBED = (NATIVE, DARWIN, ENCAP)
 
+# Both queries load every dissector before printing, so start-up dominates and the prefix query costs
+# nearly as much as the full listing (TShark 5.0 here: 0.10 s against 0.14 s). Giving it less time than
+# the full listing would only reject hosts the full listing accepts; 15 s leaves a loaded host or an
+# emulated container about a hundred times the native cost.
+_PROBE_SECONDS = 15
+# A probe that failed is not asked again for this long, so one parse (which probes twice) and the parses
+# right after it do not each wait out both timeouts; a host that recovers is asked again later.
+_FAILED_PROBE_SECONDS = 300
+_FAILED_PROBE_LIMIT = 8
+_FAILED_PROBES: dict[tuple[str, int], float] = {}
+_FAILED_PROBES_LOCK = threading.Lock()
+
 
 @functools.lru_cache(maxsize=8)
 def _frame_fields(binary: str, modified: int) -> frozenset[str]:
     """The probed ``frame.*`` fields this TShark registers.
 
-    TShark 4.2 rejects the ``fields,frame.`` prefix form, so the whole registry is listed instead.
+    TShark 4.2 rejects the ``fields,frame.`` prefix form, so the whole registry is listed instead. A slow
+    prefix query also falls through to the full listing.
     """
-    for query, timeout in (("fields,frame.", 5), ("fields", 15)):
+    for query in ("fields,frame.", "fields"):
         argv, env = parser_command([binary, "-G", query])
         try:
             result = subprocess.run(
-                argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True
+                argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=_PROBE_SECONDS, check=True
             )
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             continue
         found: set[str] = set()
         for line in result.stdout.decode("utf-8", "replace").splitlines():
@@ -46,10 +59,31 @@ def _frame_fields(binary: str, modified: int) -> frozenset[str]:
     raise subprocess.SubprocessError("TShark did not list its fields")
 
 
+def _known_fields(binary: str) -> frozenset[str]:
+    """``_frame_fields`` for the installed ``binary``, remembering a failure for a short while."""
+    key = (binary, os.stat(binary).st_mtime_ns)
+    with _FAILED_PROBES_LOCK:
+        failed = _FAILED_PROBES.get(key)
+        if failed is not None and time.monotonic() - failed < _FAILED_PROBE_SECONDS:
+            raise subprocess.SubprocessError("TShark did not list its fields recently")
+    try:
+        return _frame_fields(*key)
+    except subprocess.SubprocessError:
+        with _FAILED_PROBES_LOCK:
+            now = time.monotonic()
+            for stale in [k for k, at in _FAILED_PROBES.items() if now - at >= _FAILED_PROBE_SECONDS]:
+                del _FAILED_PROBES[stale]
+            _FAILED_PROBES.pop(key, None)
+            while len(_FAILED_PROBES) >= _FAILED_PROBE_LIMIT:
+                del _FAILED_PROBES[next(iter(_FAILED_PROBES))]
+            _FAILED_PROBES[key] = now
+        raise
+
+
 def frame_fields(binary: str) -> frozenset[str]:
     """The probed ``frame.*`` fields ``binary`` registers, or none when it cannot be asked."""
     try:
-        return _frame_fields(binary, os.stat(binary).st_mtime_ns)
+        return _known_fields(binary)
     except (OSError, subprocess.SubprocessError):
         return frozenset()
 
@@ -67,7 +101,7 @@ def process_markers(binary: str, capture: str) -> tuple[tuple[str, ...], str]:
                 return (), "unannotated_format"
             if magic != b"\x0a\x0d\x0d\x0a":
                 return (), "unsupported"
-        known = _frame_fields(binary, os.stat(binary).st_mtime_ns)
+        known = _known_fields(binary)
     except (OSError, subprocess.SubprocessError):
         return (), "unsupported"
     fields = tuple(name for name in (NATIVE, DARWIN) if name in known)

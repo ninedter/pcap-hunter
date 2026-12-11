@@ -463,7 +463,8 @@ def test_parser_bytes_require_confirmed_capture_scan(monkeypatch, tmp_path, exit
     result = runner.run_pipeline(
         str(pcap),
         "capture-byte-coverage",
-        runner.PipelineOptions(pre_count=False, do_carve=False, pyshark_packet_limit=1),
+        # The one record is under the limit, so TShark's exit shows it read to the end.
+        runner.PipelineOptions(pre_count=False, do_carve=False, pyshark_packet_limit=2),
         CallbackProgress(lambda _event: None),
     )
 
@@ -476,6 +477,34 @@ def test_parser_bytes_require_confirmed_capture_scan(monkeypatch, tmp_path, exit
     assert stages["tls_certs"]["bytes_read"] == expected
     if exit_code == 0:
         assert stages["pyshark_pass"]["partial"] is False
+
+
+@pytest.mark.parametrize("pre_count", [False, True])
+def test_a_parse_that_used_its_packet_limit_reads_part_of_the_capture(monkeypatch, tmp_path, pre_count):
+    # TShark's -c 1 printed one record and exited 0; the capture holds 2 packets.
+    from app.pipeline import pyshark_pass, runner, tls_certs
+    from app.pipeline.progress import CallbackProgress
+    from tests.test_pyshark_robustness import FakePopen, _line
+
+    pcap = tmp_path / "input.pcap"
+    pcap.write_bytes(bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000"))
+    monkeypatch.setattr(tls_certs, "find_bin", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "count_packets_fast", lambda _path, **_kwargs: 2)
+    monkeypatch.setattr(pyshark_pass, "find_bin", lambda *_a, **_kw: "tshark")
+    monkeypatch.setattr(pyshark_pass, "parser_command", lambda argv: (argv, {}))
+    monkeypatch.setattr(pyshark_pass, "frame_fields", lambda _binary: frozenset())
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kw: FakePopen([_line(1)] if "frame.len" in argv else []))
+    result = runner.run_pipeline(
+        str(pcap),
+        "limited-parse",
+        runner.PipelineOptions(pre_count=pre_count, do_zeek=False, do_carve=False, pyshark_packet_limit=1),
+        CallbackProgress(lambda _event: None),
+    )
+
+    stats = result.features["parse_stats"]
+    assert (stats["limit_reached"], stats["scan_complete"]) == (True, False)
+    stage = result.capture_metrics["perf"]["stages"]["pyshark_pass"]
+    assert (stage["partial"], stage["bytes_read"]) == (True, None)
 
 
 def test_zeek_timeout_marks_stage_partial(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -581,7 +610,7 @@ def test_packet_count_timing_reflects_only_incomplete_timeouts(monkeypatch, tmp_
             raise subprocess.CalledProcessError(1, argv, stderr="bad capture")
         if argv[0] == "capinfos" or fallback == "timeout":
             raise subprocess.TimeoutExpired(argv, 1)
-        return subprocess.CompletedProcess(argv, 0, stdout="1\n2\n")
+        return subprocess.CompletedProcess(argv, 0, stdout="1\t1\n2\t1\n")  # frame.number, frame.encap_type
 
     monkeypatch.setattr(pcap_count, "find_bin", lambda name, **_kwargs: name)
     monkeypatch.setattr(pcap_count, "parser_command", lambda argv: (argv, {}))

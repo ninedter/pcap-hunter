@@ -129,7 +129,7 @@ def test_both_packet_count_commands_are_isolated(monkeypatch):
         expected = "/usr/bin/capinfos" if not seen else "/usr/bin/tshark"
         _assert_isolated(cmd, kwargs, expected)
         seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "not a count" if len(seen) == 1 else "1\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "not a count" if len(seen) == 1 else "1\t1\n", "")
 
     monkeypatch.setattr(pcap_count.subprocess, "run", fake_run)
     assert pcap_count.count_packets_fast("fixture.pcap") == 1

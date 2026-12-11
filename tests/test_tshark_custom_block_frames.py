@@ -2,10 +2,11 @@
 
 Each ``tests/fixtures/tshark-<version>/*.fields.txt`` file is the verbatim stdout of the packet
 pass command for one capture. TShark 4.2.2 is Ubuntu 24.04's apt package, and 5.0.0 is a Homebrew
-build. ``*.encap.fields.txt`` files come from the current command, which ends with
-``frame.encap_type`` and has no process fields. The other ``*.fields.txt`` files come from the
-command used before that field was added: they replay analyses saved without a recorded
-numbering.
+build, and 4.6.9 is the pcap-hunter:3.1.0 image's. ``*.encap.fields.txt`` files come from the
+current command, which ends with ``frame.encap_type`` and has no process fields. The other
+``*.fields.txt`` files come from the command the pass runs when TShark's field list offers no
+``frame.encap_type``: it ends with ``frame.interface_id`` instead and saves no numbering, so they
+also replay analyses saved without a recorded numbering.
 
 TShark 4.2.2 numbers every pcapng Custom Block as a frame. TShark 5.0.0 consumes Wireshark's
 process-information blocks (PEN 32622) and numbers any other Custom Block. The
@@ -82,7 +83,13 @@ def _output(version: str, name: str) -> str:
 
 
 def _replay(
-    text: str, capture_path: Path, *, encap: bool = True, limit: int | None = None, reader: str = "unsupported"
+    text: str,
+    capture_path: Path,
+    *,
+    encap: bool = True,
+    limit: int | None = None,
+    reader: str = "unsupported",
+    total: int | None = None,
 ) -> dict:
     commands = []
 
@@ -96,11 +103,13 @@ def _replay(
         patch.object(pyshark_pass, "frame_fields", return_value=frozenset({ENCAP} if encap else ())),
         patch.object(pyshark_pass.subprocess, "Popen", side_effect=popen),
     ):
-        features = parse_pcap_pyshark(str(capture_path), limit, None, None)
+        features = parse_pcap_pyshark(str(capture_path), limit, None, total)
     # The replayed output belongs to exactly this command.
     (argv,) = commands
     fields = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-e"]
-    assert fields == [*C.TSHARK_FIELDS, "frame.len", "frame.number", *([ENCAP] if encap else [])]
+    # Without frame.encap_type, a pcapng (or unknown) capture adds frame.interface_id; a pcap file neither.
+    last = [ENCAP] if encap else [] if reader == "unannotated_format" else ["frame.interface_id"]
+    assert fields == [*C.TSHARK_FIELDS, "frame.len", "frame.number", *last]
     assert (argv[argv.index("-c") + 1] if "-c" in argv else None) == (str(limit) if limit else None)
     return features
 

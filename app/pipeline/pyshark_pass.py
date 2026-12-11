@@ -17,6 +17,10 @@ from app.utils.logger import log_runtime_error
 
 _ARTIFACT_KEYS = ("ips", "domains", "urls", "hashes", "ja3", "macs")
 
+# TShark gives every pcapng packet an interface ID and leaves it empty on numbered records that hold
+# no packet (Custom Blocks, systemd journal entries). Packets of a pcap file have none.
+_INTERFACE = "frame.interface_id"
+
 # How much of tshark's stderr is kept for the failure log line.
 _STDERR_TAIL_CHARS = 2000
 
@@ -24,12 +28,12 @@ _STDERR_TAIL_CHARS = 2000
 def _new_parse_stats(limit: int | None) -> dict[str, Any]:
     """Fresh per-run parse diagnostics (returned under ``features["parse_stats"]``)."""
     return {
-        "lines_read": 0,  # tshark output lines consumed
+        "lines_read": 0,  # tshark output lines consumed, one per numbered record
         "skipped_lines": 0,  # malformed lines dropped (bad number / too few fields)
         "packet_limit": limit,  # effective cap; None = unlimited
-        "limit_reached": False,  # parsing stopped because the cap was hit
+        "limit_reached": False,  # the cap stopped the parse and packets may be unread
         "timed_out": False,  # PYSHARK_TIMEOUT_SECONDS watchdog fired
-        "scan_complete": False,  # tshark reached EOF and exited successfully
+        "scan_complete": False,  # every packet was read: tshark exited successfully at EOF
         "error": None,  # short reason when tshark could not run / exited non-zero
     }
 
@@ -135,10 +139,15 @@ def parse_pcap_pyshark(
     # Last, and only when this TShark knows it: empty on numbered records that hold no packet.
     numbering = FrameNumbering() if reader != "unannotated_format" and ENCAP in frame_fields(tshark_path) else None
     encap_at = 14 + len(markers)
+    # Without it, the interface ID in the same column tells a packet from a record that holds none.
+    interface = numbering is None and reader != "unannotated_format"
     if numbering is not None:
         cmd.extend(["-e", ENCAP])
+    elif interface:
+        cmd.extend(["-e", _INTERFACE])
 
-    # Tell tshark to stop after N packets (avoids reading entire PCAP when limited)
+    # Tell tshark to stop after N records (avoids reading entire PCAP when limited). TShark counts
+    # numbered records that hold no packet too, and exits 0 at the count as it does at EOF.
     if limit_packets:
         cmd.extend(["-c", str(limit_packets)])
 
@@ -147,7 +156,9 @@ def parse_pcap_pyshark(
     stats = _new_parse_stats(limit_packets)
     flow_index: dict[tuple[str, str, str, str, str], int] = {}
     min_fields = len(C.TSHARK_FIELDS)
-    n = 0
+    n = 0  # lines, one per numbered record
+    packets = 0  # lines known to hold a packet
+    unclassified = 0  # lines that may be a numbered record with no packet
     skipped = 0
     stopped_early = False  # we stopped reading on purpose (limit / user skip)
 
@@ -218,13 +229,20 @@ def parse_pcap_pyshark(
             if not stripped.strip():
                 continue
             parts = stripped.split("\t")
-            if numbering is not None:
-                if len(parts) != encap_at + 1:
+            if numbering is not None and len(parts) == encap_at + 1:
+                numbering.add(_frame_number(parts), bool(parts[encap_at]))
+                if not parts[encap_at]:
+                    continue  # A numbered record with no packet: neither a flow nor a malformed line.
+                packets += 1
+            else:
+                if numbering is not None:
                     numbering.lose()
+                # A pcap file holds only packets. Elsewhere, without the encapsulation, only a packet
+                # has an interface ID; a row without one, or a row that lost its columns, is unclassified.
+                if reader == "unannotated_format" or (interface and len(parts) == encap_at + 1 and parts[encap_at]):
+                    packets += 1
                 else:
-                    numbering.add(_frame_number(parts), bool(parts[encap_at]))
-                    if not parts[encap_at]:
-                        continue  # A numbered record with no packet: neither a flow nor a malformed line.
+                    unclassified += 1
             if len(parts) < min_fields:
                 skipped += 1
                 continue
@@ -381,7 +399,6 @@ def parse_pcap_pyshark(
 
     stats["lines_read"] = n
     stats["skipped_lines"] = skipped
-    stats["limit_reached"] = bool(limit_packets and n >= limit_packets)
 
     if timed_out.is_set():
         stats["timed_out"] = True
@@ -398,14 +415,18 @@ def parse_pcap_pyshark(
         )
         log_runtime_error(f"Tshark failed (rc={proc.returncode}): {stderr_text or 'no stderr output'}")
 
-    stats["scan_complete"] = not stopped_early and not stats["timed_out"] and proc.returncode == 0
-
-    process_summary["examined"] = n
-    process_summary["partial"] |= (
-        not stats["scan_complete"]
-        or bool(skipped)
-        or bool(stats["limit_reached"] and (total_packets is None or total_packets > n))
+    # TShark exits 0 both at EOF and at its -c count. Once the count is used up, only the packet
+    # total proves nothing was left, and only when every line is known to be a packet or not.
+    cap_used = bool(limit_packets and n >= limit_packets)
+    packets_known = reader == "unannotated_format" or (numbering is not None and numbering.known)
+    every_packet = packets_known and not skipped and total_packets is not None and packets == total_packets
+    stats["scan_complete"] = (
+        not stopped_early and not stats["timed_out"] and proc.returncode == 0 and (not cap_used or every_packet)
     )
+    stats["limit_reached"] = cap_used and not stats["scan_complete"]
+
+    process_summary["examined"] = packets
+    process_summary["partial"] |= not stats["scan_complete"] or bool(skipped) or bool(unclassified)
     if targets:
         read_processes(
             tshark_path,

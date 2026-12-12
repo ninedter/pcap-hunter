@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- **Dependency updates.** The web bundle now builds on Node 24 LTS (was 22), with a newer `wolfi-base` digest. openai 3.68.0 (was 2.54.0): its default HTTP client is now HTTPX2, but PCAP Hunter still passes its own egress-checked `httpx` client, which 3.x accepts. Web: React 19.3.1, vitest 5.1.2, Playwright 1.65.2 and other minor updates. Build and test tools: uv 0.13.13, mypy 2.4.1. Held back: recharts stays on 3.10 (3.11 stops the Top talkers chart shortening a long IPv6 label at phone width), python-dateutil stays below 3 (4.0 breaks pandas 2.3 time-zone handling) and TypeScript stays on 5.9 (`openapi-typescript` does not support 7). Dependabot now skips those versions and Node major updates.
+- **Dependency updates.** The web bundle now builds on Node 24 LTS (was 22), with a newer `wolfi-base` digest. openai 3.68.0 (was 2.54.0): the SDK's default HTTP client is now HTTPX2, and report generation still passes its own egress-checked `httpx` client, which 3.x accepts. Web: React 19.3.1, vitest 5.1.2, Playwright 1.65.2 and other minor updates. Build and test tools: uv 0.13.13, mypy 2.4.1. Held back: recharts stays on 3.10 (3.11.3 failed the Top talkers test that shortens a long IPv6 label at phone width), python-dateutil stays below 3 (4.0 broke pandas 2.3.3 time-zone conversions in testing) and TypeScript stays on 5.9 (`openapi-typescript` 7 requires TypeScript 5). Dependabot now skips those versions and Node major updates.
 
 ### Removed
 

@@ -2,16 +2,17 @@
 # ecosystem; majors stay individual so they get a real review.
 #
 # Notes for maintainers:
-# - docker: bumps the digest-pinned base images in the Dockerfile. Any such PR
-#   invalidates the native Zeek/TShark build cache, so expect a cold local
-#   build (`make docker-verify`). Node majors are ignored: pick the next
-#   web-builder Node by hand from an LTS line (vitest skips odd releases).
+# - docker: bumps the digest-pinned base images in the Dockerfile. A wolfi-base
+#   change invalidates the native Zeek/TShark build cache, so expect a cold
+#   local build (`make docker-verify`). Node majors are ignored: pick the next
+#   web-builder Node by hand from an LTS line (vitest 5.1 excludes Node 25).
 # - pip: Dependabot edits the requirements-*.txt input ranges only. It does not
 #   regenerate the uv-compiled, hash-pinned requirements*.lock files — run
 #   `make lock` on the PR branch (and `make lock-check` to confirm) before merging.
-# - Held back (see the ignore lists): python-dateutil 3+ breaks pandas 2.3
-#   time-zone handling; TypeScript 6+ is unsupported by openapi-typescript 7;
-#   recharts 3.11 stops the Top talkers chart shortening long labels.
+# - Held back (see the ignore lists): python-dateutil 4.0 broke pandas 2.3.3
+#   time-zone conversions in a local test, so 3+ is held; openapi-typescript 7
+#   requires TypeScript ^5; recharts 3.11.3 failed the Top talkers
+#   label-shortening unit test at 320 px.
 version: 2
 updates:
   - package-ecosystem: docker

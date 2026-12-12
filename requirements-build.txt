@@ -2,4 +2,4 @@
 setuptools>=80.9,<100
 wheel>=0.45,<1
 # Lock compilation in CI uses this exact, hash-checked uv version.
-uv==0.10.10
+uv==0.13.13

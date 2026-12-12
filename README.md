@@ -227,7 +227,7 @@ selections do not filter these pages.
 
 *Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. Both machines open at the process level by default.*
 
-![Visualizations, Process connections: the workstation's browser process expanded through 192.0.2.10 and TCP 52000 to PID 4388, with that port selected so the Map selection line shows one socket pair, api-server to browser, and its TCP connection evidence names api-server PID 812 and browser PID 4388](docs/images/workbench-v3/19-visualizations-process-connections-drill-down.png)
+![Visualizations, Process connections: the workstation's browser process expanded through 192.0.2.10 and TCP 52000 to PID 4388, with that port selected so the Map selection line shows 1 socket pair, the list shows api-server to browser, and its TCP connection evidence names api-server PID 812 and browser PID 4388](docs/images/workbench-v3/19-visualizations-process-connections-drill-down.png)
 
 *Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. The map is panned to the workstation side, so the server's processes are off the left edge.*
 
@@ -299,7 +299,7 @@ supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
 
 ![Investigate, Raw data: flows scoped to browser PID 4388, the selected flow's supporting frames grouped as Only selected process and Shared candidates, and the flow drill-down listing two browser instances under Processes on capture host](docs/images/workbench-v3/21-investigate-raw-data-processes.png)
 
-*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. Supporting frames appear when Raw data is opened for one process, here from **Findings → By process → View destinations on map**.*
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. Supporting frames appear when Raw data is opened for one process. This image was opened from **Findings → By process** for browser PID 4388, then **View destinations on map**, then **Open 4 matching flows** on endpoint `192.0.2.20`.*
 
 ![Packet lineage for frame 2, a shared frame: two recorded browser candidates, PID 4388 selected and PID 4391, above the tshark display filter, Copy tshark and Download supporting PCAP](docs/images/workbench-v3/22-investigate-packet-lineage-processes.png)
 
@@ -1153,19 +1153,27 @@ written by
 [`tests/fixtures/_make_docs_process_pair.py`](tests/fixtures/_make_docs_process_pair.py).
 Its addresses are RFC 5737 documentation addresses and its process names are
 invented. `tests/test_docs_process_fixture.py` checks that the generator
-reproduces the committed files. Start a separate private docs stack the same way,
-with a new data directory and its own Compose project, holding only this pair.
-Upload both files in one batch under **Offline** with **Generate AI threat
-report** unchecked. That makes one case whose workstation analysis is active.
-Then capture, in a 1440 × 1000 viewport without `?privacy=1`:
+reproduces the committed files. After taking the first docs stack down, start a
+second one with the commands above, on port 8501 with
+`COMPOSE_PROJECT_NAME=pcap-hunter-docs`, and copy only this pair into a new
+`DOCS_DATA` directory. Tear it down the same way, with
+`DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v`. Upload both
+files in one batch under **Offline** with **Generate AI threat report**
+unchecked. That makes one case with two analyses. The workbench opens the
+analysis that finished last, so before images 20, 21 and 23 choose
+`docs-workstation.pcapng` under **Investigate → Saved analysis** if it is not
+already selected. The choice is kept in the page address as `?analysis_id=…`;
+keep that parameter when you open a fresh tab. Then capture, in a 1440 × 1000
+viewport without `?privacy=1`:
 
 - 18 and 19: **Visualizations → Process connections**, at the default view and
   with one workstation process expanded to a PID and a port selected.
 - 20: **Findings**, with a **By process** instance selected.
-- 21: **Investigate → Raw data**, reached from that **By process** card through
-  **View destinations on map** and an endpoint's **Open matching flows**, with a
-  flow selected. Supporting frames appear only on a Raw data view opened for one
-  process.
+- 21: **Investigate → Raw data** for `browser · PID 4388`. On **Findings**,
+  select that **By process** instance and click **View destinations on map**.
+  Under **Other flow endpoints**, choose `192.0.2.20`, click **Open 4 matching
+  flows**, and select the flow `192.0.2.10 → 192.0.2.20`. Supporting frames
+  appear only on a Raw data view opened for one process.
 - 22: the **Packet lineage** dialog of a supporting frame on that page.
 - 23: **Reports → Full report**.
 

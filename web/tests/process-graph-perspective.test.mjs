@@ -187,3 +187,42 @@ test("a storage that refuses for another reason keeps every other view", () => {
   assert.notEqual(storage.getItem(pair(0)), null);
   assert.doesNotThrow(() => touchView({ getItem: () => { throw new Error("x"); } }, pair(0)));
 });
+
+test("pruning never removes a key that is not a saved view, even when the index names it", () => {
+  const foreign = "pcap-hunter:last-subpages";
+  const listed = Array.from({ length: MAX_SAVED_VIEWS }, (_, i) => pair(i));
+  const seed = (storage) => {
+    for (const key of listed) storage.setItem(key, JSON.stringify(defaultPerspective()));
+    storage.setItem(foreign, '{"investigate":"traffic"}');
+    // A damaged or hostile index that lists 20 views plus a foreign key, the foreign key last (the oldest).
+    storage.setItem(INDEX, JSON.stringify([...listed, foreign]));
+  };
+
+  // touchView with one more view than the cap evicts the oldest view, not the foreign key.
+  const touched = listingStorage();
+  seed(touched);
+  touched.setItem(pair(99), JSON.stringify(defaultPerspective()));
+  touchView(touched, pair(99));
+  assert.equal(touched.getItem(foreign), '{"investigate":"traffic"}');
+  assert.equal(views(touched).length, MAX_SAVED_VIEWS);
+  assert.equal(touched.getItem(pair(MAX_SAVED_VIEWS - 1)), null);
+  assert.equal(JSON.parse(touched.getItem(INDEX)).includes(foreign), false);
+
+  // A quota eviction removes views only, oldest first, and leaves the foreign key in place.
+  const view = JSON.stringify(defaultPerspective());
+  const full = listingStorage(Infinity);
+  seed(full);
+  const used = [...full.map].reduce((sum, [, value]) => sum + value.length, 0);
+  // Room for everything already there plus one more view only once two views have gone.
+  full.setItem = ((set, limit) => (k, v) => {
+    const size = [...full.map].reduce((sum, [key, value]) => sum + (key === k ? 0 : value.length), 0) + String(v).length;
+    if (size > limit) throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+    set(k, v);
+  })((k, v) => full.map.set(k, String(v)), used + view.length - 2 * view.length);
+  savePerspective(full, pair(99), defaultPerspective());
+  assert.equal(full.getItem(foreign), '{"investigate":"traffic"}');
+  assert.notEqual(full.getItem(pair(99)), null);
+  assert.equal(full.getItem(pair(MAX_SAVED_VIEWS - 1)), null);
+  assert.equal(full.getItem(pair(MAX_SAVED_VIEWS - 2)), null);
+  assert.notEqual(full.getItem(pair(0)), null);
+});

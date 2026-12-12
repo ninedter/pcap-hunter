@@ -131,9 +131,19 @@ function storedViews(storage) {
   return keys;
 }
 
+/** True for a saved view's key; pruning never touches any other key in the storage. @param {unknown} key */
+function isViewKey(key) {
+  return typeof key === "string" && key.startsWith(KEY_PREFIX);
+}
+
+/** Remove a saved view, and only a saved view. @param {ViewStorage} storage @param {string} key */
+function removeView(storage, key) {
+  if (isViewKey(key)) storage.removeItem(key);
+}
+
 /**
  * Saved views, most recently used first. Views the index does not list (saved before it existed) count as the
- * least recently used; listed views that are gone are dropped.
+ * least recently used; listed views that are gone, and listed keys that are not views, are dropped.
  * @param {ViewStorage} storage
  */
 function viewsByUse(storage) {
@@ -148,7 +158,7 @@ function viewsByUse(storage) {
   const order = [];
   if (Array.isArray(listed))
     for (const key of listed)
-      if (typeof key === "string" && !order.includes(key) && storage.getItem(key) !== null) order.push(key);
+      if (isViewKey(key) && !order.includes(key) && storage.getItem(key) !== null) order.push(key);
   for (const key of storedViews(storage)) if (!order.includes(key)) order.push(key);
   return order;
 }
@@ -163,8 +173,8 @@ function viewsByUse(storage) {
 export function touchView(storage, key, cap = MAX_SAVED_VIEWS) {
   try {
     const order = viewsByUse(storage).filter((item) => item !== key);
-    if (storage.getItem(key) !== null) order.unshift(key);
-    for (const old of order.splice(Math.max(1, cap))) storage.removeItem(old);
+    if (isViewKey(key) && storage.getItem(key) !== null) order.unshift(key);
+    for (const old of order.splice(Math.max(1, cap))) removeView(storage, old);
     storage.setItem(INDEX_KEY, JSON.stringify(order));
   } catch {
     // Storage may be unavailable or full; views are then simply not pruned.
@@ -187,8 +197,8 @@ function evictOldest(storage, keep) {
     const victim = viewsByUse(storage)
       .filter((item) => item !== keep)
       .pop();
-    if (!victim) return false;
-    storage.removeItem(victim);
+    if (!isViewKey(victim)) return false;
+    removeView(storage, victim);
     return true;
   } catch {
     return false;

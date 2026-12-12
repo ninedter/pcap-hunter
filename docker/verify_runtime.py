@@ -1,5 +1,6 @@
 """Fail the release build if a remediated native component regresses."""
 
+import argparse
 import importlib.util
 import json
 import os
@@ -32,6 +33,12 @@ MINIMUMS = {
 }
 REQUIRED = {"libxml2", "libpcap", "c-ares"}
 FORBIDDEN = ("libxml2-2.13", "libsndfile", "xdg-utils", "perl", "chromium", "google-chrome", "chrome")
+PROVENANCE_DIR = Path("/usr/share/pcap-hunter")
+RESOLVED_LIST = PROVENANCE_DIR / "wolfi-resolved-packages.txt"
+TOOLCHAIN_ID_FILE = PROVENANCE_DIR / "wolfi-toolchain-id"
+BUILD_PIN_FILE = PROVENANCE_DIR / "wolfi-build-pin"
+UNPINNED = "unpinned"
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 BROWSER_BINARIES = (
     "chrome",
     "chrome-headless-shell",
@@ -73,7 +80,53 @@ def version_output(executable: str) -> str:
     return result.stdout
 
 
-def verify():
+def _provenance_value(path: Path) -> str:
+    require(path.is_file(), f"Missing Wolfi snapshot provenance: {path}")
+    return path.read_text().strip()
+
+
+def wolfi_snapshot(expected_pin: str | None = None) -> tuple[dict[str, str], dict[str, str]]:
+    """Read the Wolfi snapshot the image was built from and check it is consistent.
+
+    Every image built from this Dockerfile carries the resolved list, the
+    captured APKINDEX id and the build pin marker, pinned or not, so a missing
+    file is a failure rather than a reason to skip the check. The marker holds
+    the WOLFI_TOOLCHAIN_ID build argument: a sha256 must equal the captured
+    index id, and "unpinned" marks a local build. ``expected_pin`` is the pin
+    the caller requires; CI and release pass their resolved sha256, so an
+    unpinned or differently pinned image fails the publish gate.
+    """
+    captured = _provenance_value(TOOLCHAIN_ID_FILE)
+    build_pin = _provenance_value(BUILD_PIN_FILE)
+    require(SHA256_HEX.fullmatch(captured) is not None, f"Invalid captured Wolfi APKINDEX id: {captured!r}")
+    require(
+        build_pin == UNPINNED or SHA256_HEX.fullmatch(build_pin) is not None,
+        f"Invalid Wolfi build pin marker: {build_pin!r}",
+    )
+    if build_pin != UNPINNED:
+        require(build_pin == captured, f"Wolfi build pin {build_pin} does not match captured APKINDEX {captured}")
+    if expected_pin is not None:
+        require(
+            expected_pin == UNPINNED or SHA256_HEX.fullmatch(expected_pin) is not None,
+            f"Invalid expected Wolfi pin: {expected_pin!r}",
+        )
+        require(build_pin == expected_pin, f"Runtime was built with Wolfi pin {build_pin}, expected {expected_pin}")
+    lines = _provenance_value(RESOLVED_LIST).splitlines()
+    require(
+        bool(lines) and lines[0] == f"# packages resolved from APKINDEX {captured}",
+        "Resolved Wolfi package list does not name the captured APKINDEX",
+    )
+    pinned = {}
+    for line in lines[1:]:
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split(" ", 1)
+        pinned[name] = version
+    require(bool(pinned), "Resolved Wolfi package list is empty")
+    return pinned, {"toolchain_id": captured, "build_pin": build_pin}
+
+
+def verify(expected_pin: str | None = None):
     require(importlib.util.find_spec("streamlit") is None, "Legacy Streamlit must not be installed in runtime")
     require("ID=wolfi" in Path("/etc/os-release").read_text().splitlines(), "Unexpected runtime distribution")
     packages = {}
@@ -82,16 +135,9 @@ def verify():
         if "P" in fields:
             packages[fields["P"]] = fields["V"]
     require(packages.keys() >= REQUIRED, "A required runtime library is missing")
-    resolved_list = Path("/usr/share/pcap-hunter/wolfi-resolved-packages.txt")
-    if resolved_list.is_file():
-        pinned = {}
-        for line in resolved_list.read_text().splitlines():
-            if not line or line.startswith("#"):
-                continue
-            name, version = line.split(" ", 1)
-            pinned[name] = version
-        for name, version in packages.items():
-            require(pinned.get(name) == version, f"{name} {version} is outside the pinned Wolfi snapshot")
+    pinned, snapshot = wolfi_snapshot(expected_pin)
+    for name, version in packages.items():
+        require(pinned.get(name) == version, f"{name} {version} is outside the pinned Wolfi snapshot")
     for name, minimum in MINIMUMS.items():
         if name in packages:
             comparison = subprocess.check_output(["apk", "version", "-t", packages[name], minimum], text=True).strip()
@@ -148,8 +194,19 @@ def verify():
         "packages": {name: packages[name] for name in MINIMUMS if name in packages},
         "removed_component_families": list(FORBIDDEN),
         "tshark_xml_abi": "libxml2.so.16",
+        "wolfi_snapshot": snapshot,
     }
 
 
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--wolfi-pin",
+        help='WOLFI_TOOLCHAIN_ID the image must have been built with: a sha256, or "unpinned" for a local build',
+    )
+    args = parser.parse_args(argv)
+    print(json.dumps(verify(args.wolfi_pin), indent=2))
+
+
 if __name__ == "__main__":
-    print(json.dumps(verify(), indent=2))
+    main()

@@ -1,5 +1,6 @@
 """Regression tests for Wolfi native loader diagnostics."""
 
+import re
 import subprocess
 
 import pytest
@@ -55,15 +56,32 @@ def test_linkage_rejects_loader_failure(monkeypatch):
 _OS_RELEASE = "/etc/os-release"
 _APK_DB = "/lib/apk/db/installed"
 _PINNED_LIST = "/usr/share/pcap-hunter/wolfi-resolved-packages.txt"
+_TOOLCHAIN_ID = "/usr/share/pcap-hunter/wolfi-toolchain-id"
+_BUILD_PIN = "/usr/share/pcap-hunter/wolfi-build-pin"
+_CAPTURED = "a" * 64
+_OTHER = "b" * 64
 _INSTALLED = "P:libxml2\nV:2.15.4\n\nP:libpcap\nV:1.10.7\n\nP:c-ares\nV:1.34.9\n"
-_PINNED = "# packages resolved from APKINDEX abc123\nc-ares 1.34.9\nlibpcap 1.10.7\nlibxml2 2.15.4\n"
+_PINNED = f"# packages resolved from APKINDEX {_CAPTURED}\nc-ares 1.34.9\nlibpcap 1.10.7\nlibxml2 2.15.4\n"
+
+
+def _image_files(build_pin=_CAPTURED, **overrides):
+    """The files a runtime image built from this Dockerfile carries."""
+    files = {
+        _OS_RELEASE: "ID=wolfi\n",
+        _APK_DB: _INSTALLED,
+        _PINNED_LIST: _PINNED,
+        _TOOLCHAIN_ID: f"{_CAPTURED}\n",
+        _BUILD_PIN: f"{build_pin}\n",
+    }
+    files.update(overrides)
+    return {path: text for path, text in files.items() if text is not None}
 
 
 def _fake_runtime_files(monkeypatch, files):
     """Serve verify()'s runtime files from ``files`` only, whatever exists on this machine.
 
-    The release image ships the pinned Wolfi list and a developer host does
-    not, so reading the real filesystem would test a different branch on each.
+    The runtime image ships the Wolfi snapshot record and a developer host
+    does not, so reading the real filesystem would test a different case on each.
     """
 
     def read_text(path, *args, **kwargs):
@@ -95,13 +113,10 @@ def _stub_parsers(monkeypatch, missing_parser=None):
     monkeypatch.setattr(subprocess, "run", run)
 
 
-@pytest.mark.parametrize("pinned_list", [True, False], ids=["image-pinned-list", "no-pinned-list"])
+@pytest.mark.parametrize("build_pin", [_CAPTURED, "unpinned"], ids=["pinned-image", "unpinned-local-image"])
 @pytest.mark.parametrize("missing_parser", ["tshark", "zeek"])
-def test_verify_checks_linkage_before_running_each_parser(monkeypatch, missing_parser, pinned_list):
-    files = {_OS_RELEASE: "ID=wolfi\n", _APK_DB: _INSTALLED}
-    if pinned_list:
-        files[_PINNED_LIST] = _PINNED
-    _fake_runtime_files(monkeypatch, files)
+def test_verify_checks_linkage_before_running_each_parser(monkeypatch, missing_parser, build_pin):
+    _fake_runtime_files(monkeypatch, _image_files(build_pin))
     _stub_parsers(monkeypatch, missing_parser)
     with pytest.raises(RuntimeError, match=rf"{missing_parser}.*libzstd\.so\.1"):
         verify_runtime.verify()
@@ -109,13 +124,87 @@ def test_verify_checks_linkage_before_running_each_parser(monkeypatch, missing_p
 
 def test_verify_rejects_package_outside_pinned_snapshot(monkeypatch):
     _fake_runtime_files(
-        monkeypatch,
-        {
-            _OS_RELEASE: "ID=wolfi\n",
-            _APK_DB: _INSTALLED,
-            _PINNED_LIST: _PINNED.replace("libpcap 1.10.7", "libpcap 1.10.6"),
-        },
+        monkeypatch, _image_files(**{_PINNED_LIST: _PINNED.replace("libpcap 1.10.7", "libpcap 1.10.6")})
     )
     _stub_parsers(monkeypatch)
     with pytest.raises(RuntimeError, match=r"libpcap 1\.10\.7 is outside the pinned Wolfi snapshot"):
         verify_runtime.verify()
+
+
+@pytest.mark.parametrize("missing", [_PINNED_LIST, _TOOLCHAIN_ID, _BUILD_PIN])
+@pytest.mark.parametrize("expected_pin", [None, "unpinned", _CAPTURED])
+def test_verify_requires_every_snapshot_provenance_file(monkeypatch, missing, expected_pin):
+    """L-2: an image without the snapshot record fails; it is never a reason to skip the check."""
+    build_pin = "unpinned" if expected_pin == "unpinned" else _CAPTURED
+    _fake_runtime_files(monkeypatch, _image_files(build_pin, **{missing: None}))
+    _stub_parsers(monkeypatch)
+    with pytest.raises(RuntimeError, match=rf"Missing Wolfi snapshot provenance: {missing}"):
+        verify_runtime.verify(expected_pin)
+
+
+@pytest.mark.parametrize(
+    ("build_pin", "expected_pin"),
+    [(_CAPTURED, None), (_CAPTURED, _CAPTURED), ("unpinned", None), ("unpinned", "unpinned")],
+    ids=["pinned-no-expectation", "pinned-gate", "unpinned-no-expectation", "unpinned-local-build"],
+)
+def test_verify_accepts_a_consistent_snapshot(monkeypatch, build_pin, expected_pin):
+    _fake_runtime_files(monkeypatch, _image_files(build_pin))
+    pinned, snapshot = verify_runtime.wolfi_snapshot(expected_pin)
+    assert pinned == {"c-ares": "1.34.9", "libpcap": "1.10.7", "libxml2": "2.15.4"}
+    assert snapshot == {"toolchain_id": _CAPTURED, "build_pin": build_pin}
+
+
+@pytest.mark.parametrize(
+    ("build_pin", "expected_pin", "message"),
+    [
+        ("unpinned", _CAPTURED, "built with Wolfi pin unpinned, expected"),
+        (_CAPTURED, _OTHER, f"built with Wolfi pin {_CAPTURED}, expected {_OTHER}"),
+        (_CAPTURED, "unpinned", f"built with Wolfi pin {_CAPTURED}, expected unpinned"),
+        (_OTHER, None, f"build pin {_OTHER} does not match captured APKINDEX {_CAPTURED}"),
+        (_OTHER, _OTHER, f"build pin {_OTHER} does not match captured APKINDEX {_CAPTURED}"),
+        ("", None, "Invalid Wolfi build pin marker"),
+        ("latest", None, "Invalid Wolfi build pin marker"),
+        (_CAPTURED, "x" * 64, "Invalid expected Wolfi pin"),
+    ],
+    ids=[
+        "unpinned-image-at-publish-gate",
+        "other-pin-at-publish-gate",
+        "pinned-image-claimed-unpinned",
+        "marker-disagrees-with-index",
+        "marker-and-gate-agree-but-index-differs",
+        "empty-marker",
+        "non-sha-marker",
+        "malformed-gate-pin",
+    ],
+)
+def test_verify_rejects_an_inconsistent_snapshot(monkeypatch, build_pin, expected_pin, message):
+    _fake_runtime_files(monkeypatch, _image_files(build_pin))
+    _stub_parsers(monkeypatch)
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        verify_runtime.verify(expected_pin)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({_TOOLCHAIN_ID: "not-a-digest\n"}, "Invalid captured Wolfi APKINDEX id"),
+        ({_PINNED_LIST: _PINNED.replace(_CAPTURED, _OTHER)}, "does not name the captured APKINDEX"),
+        ({_PINNED_LIST: ""}, "does not name the captured APKINDEX"),
+        ({_PINNED_LIST: f"# packages resolved from APKINDEX {_CAPTURED}\n"}, "Resolved Wolfi package list is empty"),
+    ],
+    ids=["bad-captured-id", "list-from-another-index", "empty-list-file", "header-only-list"],
+)
+def test_verify_rejects_a_damaged_snapshot_record(monkeypatch, overrides, message):
+    _fake_runtime_files(monkeypatch, _image_files(**overrides))
+    _stub_parsers(monkeypatch)
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        verify_runtime.verify()
+
+
+def test_main_passes_the_wolfi_pin_flag(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(verify_runtime, "verify", lambda expected_pin=None: seen.append(expected_pin) or {"ok": 1})
+    verify_runtime.main(["--wolfi-pin", _CAPTURED])
+    verify_runtime.main([])
+    assert seen == [_CAPTURED, None]
+    assert '"ok": 1' in capsys.readouterr().out

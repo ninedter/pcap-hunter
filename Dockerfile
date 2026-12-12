@@ -21,6 +21,8 @@ ARG WOLFI_APK_ARCH=${TARGETARCH}
 # carries them. Each package list is resolved into a variable first: a command
 # substitution used as an argument hides its exit status, and `apk add` with no
 # arguments succeeds. The assignment's status stops the RUN on a missing list.
+# wolfi-build-pin records the build argument beside the captured index id so
+# verify_runtime.py can tell a pinned image from an unpinned local build.
 COPY docker/verify_wolfi_toolchain.sh /wolfi-build/verify_wolfi_toolchain.sh
 COPY docker/fetch_wolfi_snapshot.sh /wolfi-build/fetch_wolfi_snapshot.sh
 COPY docker/wolfi-packages/ /wolfi-build/wolfi-packages/
@@ -36,7 +38,8 @@ RUN chmod 755 /wolfi-build/verify_wolfi_toolchain.sh /wolfi-build/fetch_wolfi_sn
  && cp /tmp/wolfi-keys/wolfi-signing.rsa.pub /rootfs/etc/apk/keys/ \
  && cp /tmp/runtime-repos /rootfs/etc/apk/repositories \
  && cp /wolfi-snapshot/resolved-packages.txt /rootfs/usr/share/pcap-hunter/wolfi-resolved-packages.txt \
- && cp /wolfi-snapshot/toolchain-id /rootfs/usr/share/pcap-hunter/wolfi-toolchain-id
+ && cp /wolfi-snapshot/toolchain-id /rootfs/usr/share/pcap-hunter/wolfi-toolchain-id \
+ && printf '%s\n' "$WOLFI_TOOLCHAIN_ID" > /rootfs/usr/share/pcap-hunter/wolfi-build-pin
 
 FROM scratch AS os-base
 COPY --from=os-bootstrap /rootfs/ /
@@ -162,7 +165,9 @@ RUN ln -sf /opt/wireshark/bin/tshark /usr/bin/tshark \
  && chown -R runner:runner /app /data /agent-inbox /agent-results /job-input-staging /home/runner/.pcap-hunter-keys \
  && chmod 0700 /app/upload-tmp /job-input-staging /home/runner/.pcap-hunter-keys \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} +
-RUN python /usr/share/pcap-hunter/verify_runtime.py
+# The build argument is the pin this image must carry: "unpinned" only for a
+# local build. CI and release run the verifier again with their resolved pin.
+RUN python /usr/share/pcap-hunter/verify_runtime.py --wolfi-pin "$WOLFI_TOOLCHAIN_ID"
 USER runner
 EXPOSE 8000 8501
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD ["python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('PCAP_HUNTER_HEALTH_PORT','8501')+'/healthz', timeout=3)"]

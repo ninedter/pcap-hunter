@@ -466,11 +466,18 @@ cmd_worker_isolation() {
 
 cmd_verify_runtime() {
     require_env PLATFORM
+    require_env WOLFI_TOOLCHAIN_ID
+    # A published image must come from the pinned snapshot this job resolved.
+    # "unpinned" is for local builds only and fails here.
+    printf '%s' "$WOLFI_TOOLCHAIN_ID" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }' || {
+        printf 'ci_native_acceptance.sh: verify-runtime needs WOLFI_TOOLCHAIN_ID as a 64-character sha256\n' >&2
+        exit 1
+    }
     mkdir -p "$EVIDENCE_DIR"
     test "$(docker image inspect "$CANDIDATE_IMAGE" --format '{{.Os}}/{{.Architecture}}')" = "$PLATFORM"
     docker image inspect "$CANDIDATE_IMAGE" --format '{{.Id}}' > "$EVIDENCE_DIR/runtime-image.txt"
     docker run --rm --network none "$CANDIDATE_IMAGE" python /usr/share/pcap-hunter/verify_runtime.py \
-        > "$EVIDENCE_DIR/native-runtime.json"
+        --wolfi-pin "$WOLFI_TOOLCHAIN_ID" > "$EVIDENCE_DIR/native-runtime.json"
     cat "$EVIDENCE_DIR/native-runtime.json"
 }
 

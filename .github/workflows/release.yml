@@ -155,6 +155,7 @@ jobs:
       - name: Verify patched native and bundled components
         env:
           PLATFORM: ${{ matrix.platform }}
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
         run: sh scripts/ci_native_acceptance.sh verify-runtime
       - name: Actual offline parser, chart and PDF controls
         run: sh scripts/ci_native_acceptance.sh native-controls

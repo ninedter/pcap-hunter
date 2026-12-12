@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 ### Security
 
 - Docker build hardening for the Wolfi snapshot (follow-up to the 3.2.0 review). A missing or empty package list now stops its build stage; before, `apk add` ran with no packages and succeeded. The snapshot helper scripts and package lists no longer ship in the runtime image. Later stages mount them read-only from the bootstrap stage.
+- `verify_runtime.py` no longer skips the Wolfi snapshot check when the resolved package list is missing. Every image must carry the list, the captured index id and a new build-pin marker (`/usr/share/pcap-hunter/wolfi-build-pin`). The CI and release `verify-runtime` gate passes the job's pin (`--wolfi-pin`), so an unpinned or differently pinned image cannot pass it. Unpinned local builds still verify.
 
 ## [3.2.0] - 2026-12-11
 

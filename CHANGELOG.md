@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Documentation
+
+- **Process features in the README.** The visual tour adds six images, 18–23 (Process connections at the default view and drilled down to a PID, Findings → By process, Raw data supporting frames, the Packet lineage process candidates and Reports → Full report), taken in normal view from a new synthetic endpoint pair (`tests/fixtures/docs-workstation.pcapng` and `docs-server.pcapng`, written by `_make_docs_process_pair.py`). **Capture-host processes** now covers how to record such a capture, the TShark 5.0 requirement for native process records, sole, shared and uncertain candidates and the comparison limits, and the screenshot procedure covers the new pair. The 3.2.0 entry now records that the image ships TShark 5.0.0.
+
 ## [3.2.0] - 2026-12-11
 
 ### Upgrade Notes
@@ -72,7 +76,7 @@ All notable changes to this project will be documented in this file.
 - **Instrumented and reduced capture reads.** Persist versioned stage timings, CPU, RSS, byte counts and partial flags under `capture_metrics.perf`. The benchmark uses these measurements and checks detection-digest parity. TLS uses Zeek certificate evidence first. Deep TLS extraction and HTTP carving share a TShark read when both need it.
 - **Traffic heatmap labels from the sampled window.** Heatmap times are measured over the window the sampled packets cover: each row is labelled with its time span, and hovering over a cell shows that cell's span. A note under the chart says when the sampled window is shorter than the capture. Analyses saved before the span was recorded keep their chart: the span is rebuilt from their saved samples when it can be, and only otherwise do they show neutral bucket labels.
 - **Attack timeline time axis.** The Attack timeline plots observations on an axis that starts at the capture start and covers the capture window, or the events when they run later or no window is known. Its unit follows the span: seconds under 2 minutes, minutes under 2 hours, hours under 48 hours, then days. Tooltips on the hours and days axes show at most two decimals.
-- **Capture-host processes.** Packet lineage shows recorded capture-host process candidates for retained PCAPNG frames, marking each as sole, shared or uncertain, and frames without a retained annotation show none. Map destination details summarize those observations. Findings can be filtered by process instance, and Visualizations → Process connections compares two endpoint captures in one case on a draggable machine → process → IP → port → PID map. Source sockets are read through VLAN tags, PPPoE and Linux cooked captures.
+- **Capture-host processes.** Packet lineage shows recorded capture-host process candidates for retained PCAPNG frames, marking each as sole, shared or uncertain, and frames without a retained annotation show none. Map destination details summarize those observations. Findings can be filtered by process instance, and Visualizations → Process connections compares two endpoint captures in one case on a draggable machine → process → IP → port → PID map. Source sockets are read through VLAN tags, PPPoE and Linux cooked captures. The image now ships TShark 5.0.0 (3.1.0 shipped 4.6.9), which reads native PCAPNG process records; a host install needs TShark 5.0 or later for them.
 - **Reorganized workbench & in-app report.** Sidebar sections open linkable sub-pages. The Dashboard leads with the map and a traffic summary, Investigate pairs the evidence inventory with an indicator drill-down, and Reports → Full report renders the PDF's sections as sandboxed HTML. Reports can be written in Traditional Chinese.
 
 ### Documentation, Packaging & CI
@@ -93,7 +97,7 @@ All notable changes to this project will be documented in this file.
 - **Non-finite beacon metrics in strict JSON.** Replaced Pandas `NaN` values for unmeasured `jitter_pct` / `dominant_interval` with `null` so agent submissions no longer fail with `offline_worker_failed`.
 - **TLS certificate extraction & stage wiring.** Parsed `tshark` quoted/comma-joined fields, evaluated certificate expiry at capture time, fixed server endpoint direction, wired TLS alerts / YARA matches / DNS tunneling into correlation, timeline, and ATT&CK mapping, and attached `src_ip`/`dst_ip` to carved files.
 - **Timeline accuracy & periodicity scoring.** Used observed capture timestamps without inventing times, prevented cross-day bucket collisions, and fixed perfectly regular flows scoring as least periodic.
-- **Parser & runtime resilience.** Isolated malformed packet/Zeek lines with skip counts, removed Streamlit import requirements from the pipeline, prevented rDNS from mutating the global socket timeout, honored the OSINT cache setting in headless API/worker runs, and fetched Wireshark 4.6.9 from wireshark.org's archive URL.
+- **Parser & runtime resilience.** Isolated malformed packet/Zeek lines with skip counts, removed Streamlit import requirements from the pipeline, prevented rDNS from mutating the global socket timeout, honored the OSINT cache setting in headless API/worker runs, and fetched the Wireshark source from wireshark.org's all-versions archive URL (the image ships TShark 5.0.0).
 - **Workbench, API, and agent reliability.** Fixed offset-aware key expiry handling, chronological `since` comparison and cursor validation on IOC feeds, cached PDF invalidation after report rewrites, transactional settings validation + `400 invalid_json`, agent launcher Docker-outage retries and cancellation cleanup, and privacy-mode label consistency and race-free refreshes.
 
 ### Removed

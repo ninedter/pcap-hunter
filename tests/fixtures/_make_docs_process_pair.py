@@ -43,8 +43,9 @@ Traffic and what it is for:
 * Two ``browser`` instances and ``updater`` talk HTTPS-shaped TCP to the server's
   ``api-server`` on 443, and ``updater`` sends one UDP datagram to the server's
   ``metrics`` on 8125. ``mail-client`` talks to the extra peer on 993.
-* Shared candidates: the first ``browser`` SYN names both browser PIDs, and one
-  server frame names ``api-server`` and ``db-proxy``.
+* Shared candidates: the first ``browser`` SYN names both browser PIDs, and the
+  server's eight frames of the second ``browser`` connection (frames 13 to 20 of
+  ``docs-server.pcapng``) name both ``api-server`` and ``db-proxy``.
 * Unannotated frames: the final ACK of every TCP connection carries no process,
   because the socket has already closed.
 

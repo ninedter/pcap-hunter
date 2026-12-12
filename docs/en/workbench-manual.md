@@ -76,15 +76,23 @@ Drag `.pcap` or `.pcapng` files onto **Analyze**, or use its file picker.
 
 ### Capture-host process names
 
-On a Windows, Linux or macOS endpoint with Wireshark 5, list interfaces with `dumpcap -D`, then capture with `dumpcap -i 1 --process-info=basic -w endpoint.pcapng` (substitute the chosen interface number). Upload the file with packet parsing enabled. Open **Investigate → Raw data**, select a saved flow, and use **Processes on capture host → View frames**. From **Investigate → Evidence**, select an IP and follow the protocol link in Related flows.
+On a Windows, Linux or macOS endpoint with Wireshark 5, list interfaces with `dumpcap -D`, then capture with `dumpcap -i 1 --process-info=basic -w endpoint.pcapng` (substitute the chosen interface number). Upload the file with packet parsing enabled. Open **Investigate → Raw data**, select a saved flow, and use **Processes on capture host → View frames**. From **Investigate → Evidence**, select an IP and follow the protocol link in Related flows. Reading native process records needs TShark 5.0 or later on the analysis host. The Docker image ships TShark 5.0.0; a host install with an older TShark shows no native process records.
 
 One frame can list several local processes. The counts describe frames on which each identity was observed. Permissions and short-lived sockets can leave gaps. PCAP Hunter also reads legacy macOS Darwin process annotations. Ordinary PCAPs and captures taken on another host generally lack this endpoint evidence. The workbench stores names, PIDs and available start times. Full capture command lines, paths and user names are excluded from the process records. Shared supporting packet downloads strip PCAPNG process metadata. The original upload retains the metadata recorded at collection.
 
 In **Findings → Detector findings → By process**, select a capture-host process instance to filter the finding cards. The count follows the selected status. Each card lists the cited frames for that instance and opens them in **Packet lineage**. **Shared only** means the process was one of several candidates on every matching frame for that finding. Select the instance again to clear the process filter.
 
+![Findings, By process: four capture-host process instances with their finding counts, sync-agent · PID 4120 selected so two finding cards show, and Related by process expanded under Periodic network traffic to link it with Outbound traffic asymmetry](../images/workbench-v3/20-findings-by-process.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities.*
+
 Select an instance in **By process** and choose **View destinations on map**. The Dashboard shows both directions of its saved flows. Select a destination or an entry under **Other flow endpoints**, then choose **Open matching flows** to inspect that instance and endpoint in **Investigate → Raw data**. A shared candidate can appear on a flow alongside other processes.
 
 Under each matching flow, select a number in **Supporting frames** to see the candidates recorded on that packet and open its single-frame filter in **Packet lineage**. **Only selected process** requires an explicit single-process annotation. **Shared candidates** lists the other recorded candidates. **Exclusivity unknown** means the saved evidence cannot establish whether another process was present.
+
+![Packet lineage for frame #2: two shared process candidates, browser · PID 4388 (selected) and browser · PID 4391, above the tshark single-frame filter with Copy tshark and Download supporting PCAP](../images/workbench-v3/22-investigate-packet-lineage-processes.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities.*
 
 On a shared frame, select another name under **Recorded process candidates**. Its related findings show whether any frame names it alone. Select a finding to open its card, select an endpoint to inspect matching flows, or choose **View destinations on map**. Back returns to the candidate on the original frame.
 
@@ -96,7 +104,15 @@ On **Dashboard**, select a destination on the world map or in the region list. U
 
 Upload the two endpoint PCAPNGs in the same Analyze batch with packet parsing enabled. Open **Visualizations → Process connections** and choose the two recordings. The map starts with each capture as a machine node with its processes beneath it, and a link joins the processes that exchanged matching packets. Link width counts distinct socket pairs. Use **Expand** and **Collapse** on a node to drill down, by default through machine → process → IP → port → PID. The drill-down order controls above the map move a level earlier or later, drag its chip, or show and hide it, so you can start from IP addresses instead of processes.
 
+![Visualizations, Process connections: the two capture pickers, the socket-pair and matching-packet counts, the drill-down order chips, and the full map with the docs-server.pcapng and docs-workstation.pcapng machine nodes expanded to their processes and linked where they exchanged matching packets](../images/workbench-v3/18-visualizations-process-connections.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities.*
+
 Drag nodes to arrange them and drag the background to pan. A plain scroll wheel scrolls the page; ⌘/Ctrl + scroll or a trackpad pinch zooms the map. **Reset layout** restores the default order, visibility and positions. The order, expansion and layout are saved in this browser for this pair of captures. Select a node or a link to filter the socket-pair list below to the sockets behind it, and select the item again or **Clear** to remove the filter. Select a socket pair to inspect the individual PIDs, and a frame number to open Packet lineage for that file.
+
+![Visualizations, Process connections: the workstation browser process expanded through 192.0.2.10 and TCP 52000 to PID 4388, with that port selected so Map selection filters the socket-pair list to the api-server ↔ browser pair and its TCP connection evidence](../images/workbench-v3/19-visualizations-process-connections-drill-down.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities.*
 
 Each process card shows the **Local socket**, the address and port that process owns on its own host. PCAPNG process records carry no address, so the local socket comes from packet direction flags when the capture records them. Otherwise it takes each capture's local address to be the one that appears in more of its saved flows. This applies when the two captures favor different addresses, or when one capture is even and the other favors one. When neither identifies a side it reads "not attributed".
 
@@ -209,6 +225,10 @@ In Docker Compose, `PCAP_HUNTER_PRESERVE_SAVED_DATA=1` protects **saved cases in
 ## Reports and exports
 
 **Reports → Full report** (the first Reports page) shows the same report as the PDF as a page in the workbench, with **Download PDF** beside it. **Open in new tab** opens it on its own page, which you can also print, and **Re-render** rebuilds it from the latest saved data. Like the PDF, it uses the analysis selected in the workbench: the latest by default, or the one you chose in **Investigate → Saved analysis** or opened from **Cases**. The page runs no scripts, makes no network requests, and is hidden in privacy view because it shows capture IPs and case details.
+
+![Reports, Full report: the report for the synthetic two-capture batch shown as a page in the workbench, with Re-render, Open in new tab and Download PDF above it](../images/workbench-v3/23-reports-full-report.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides the Full report.*
 
 **Reports → AI threat report** displays the saved narrative, if generated, with evidence coverage and egress labels. When the model returns a validated cited report, use the citations to check it against the saved evidence. External links in rendered reports are defanged and embedded images are replaced with `[image omitted]` so report content cannot trigger outbound browser requests. **Refresh** reloads saved state; it does not start a new LLM job. Without a narrative, deterministic evidence and exports remain available. Privacy view hides the narrative and the claim statements, because written prose can describe locations or people in ways the label replacement cannot catch; the claim outcome, evidence coverage and egress details stay.
 

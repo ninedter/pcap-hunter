@@ -16,7 +16,7 @@ make docker-up
 Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會啟動工作台及工作服務。若也要在本機 8000 連接埠使用整合 API，請另行啟動 `pcap-hunter-api`。[API 啟動方式](../API.md#quick-start)
 
 - **資料目錄：** 主機的 `./data` 會掛載到容器的 `/app/data`；若要使用其他資料目錄，請在啟動前設定 `PCAP_HUNTER_DATA_BIND`。在 Linux 主機上，請確認實際綁定掛載目錄對容器內的 `uid 1000` 具備寫入權限（若您的主機 UID 不是 1000，請以提權方式變更擁有者，例如 `mkdir -p ./data && sudo chown -R 1000:1000 ./data`，或授予 `uid 1000` 等效寫入權限）。
-- **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的程序，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
+- **已保存設定與加密金鑰 volume：** 保存的設定存放於 `pcap-hunter-home`，其隨機 Fernet 加密金鑰則存放於獨立的 `pcap-hunter-config-keys` volume（`PCAP_HUNTER_CONFIG_KEY_FILE=/home/runner/.pcap-hunter-keys/config.key`）。從舊版升級後首次啟動時，程式會自動複製原本位於 home volume 的金鑰、驗證可解密既有憑證，然後移除舊副本。備份或還原前，請先暫停提交。請讓 API 中介服務（`pcap-hunter-api`）與代理程式啟動器（`pcap-hunter-agent-worker`）繼續執行，直到所有佇列中及執行中的代理工作都進入 `done`、`failed` 或 `cancelled` 狀態，以便 API 中介服務儲存成功的結果。接著停止 UI、API、代理程式啟動器及其他會寫入資料的行程，並讓 `pcap-hunter-jobs` 完成執行中的工作後停止。請一併保存兩個 volume，以及資料掛載目錄（預設為 `./data`）中的資料庫和擷取檔。重新啟動服務前請先還原完整備份，讓已儲存的憑證能以對應的金鑰解密。
 - **資料庫結構升級：** 案件資料庫會自動升級至結構版本 9，在先前遷移（包括結構版本 8 新增的暫存隔離匯出結果資料表）之上，新增記錄每次嘗試各階段結果的 `jobs.stage_outcomes` 欄位。較舊版本的程式（包含結構版本 8）無法開啟 v9 資料庫（`UnsupportedSchemaVersion`），因此僅退回舊映像檔時需要還原升級前的備份。資料庫與預寫日誌（WAL）可能寫入最多四個暫存的佐證封包 ZIP，每個上限為 33 MiB。即使下載已到期，備份仍可能保留這些封包內容，請比照擷取檔保護備份。
 - **Docker 存取權限：** Compose 需要 `DOCKER_GID`（Docker socket 的群組 ID）。`make docker-up` 會自動設定；直接執行 `docker compose` 前請自行設定。工作服務使用 socket 建立暫用的解析容器，並為每個執行中的擷取分析暫存一份快照。[工作服務設定](README.md#執行工作服務)
 - **停止服務：** `make docker-down`。
@@ -74,35 +74,51 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 - **格式驗證與失敗回滾：** 系統會檢查每個檔案的 `.pcap`／`.pcapng` magic bytes；若串流寫入、大小或數量驗證、magic bytes 檢查或排入佇列失敗，該批次已建立的檔案會一併刪除，暫時建立的案件也會移除。加入多個檔案時，系統會建立一個批次案件，並為每個檔案建立工作；如果部分工作失敗，只有已完成的工作會提供結果。
 - **容器內路徑：** 也可以輸入**容器內路徑**並選取 **Add path**。在標準 Docker 設定中，請把擷取檔放在主機掛載的 `./data` 目錄下，然後使用其 `/app/data/...` 路徑；伺服器只接受允許的擷取目錄內、可讀取的 PCAP/PCAPNG 檔案。上傳檔案與容器路徑必須分批提交。未掛載到容器的主機路徑無法直接使用。
 
-### 查看擷取主機的程序名稱
+### 查看擷取主機的行程名稱
 
-在 Windows、Linux 或 macOS 端點上執行 Wireshark 5 的 `dumpcap -D` 列出介面，將 `dumpcap -i 1 --process-info=basic -w endpoint.pcapng` 中的 1 換成所選的介面編號後開始擷取。上傳檔案並啟用封包解析，開啟 **Investigate → Raw data**，選取流量紀錄後，即可在 **Processes on capture host** 查看程序名稱與 PID。按下 **View frames** 可查看該程序對應的封包。
+在 Windows、Linux 或 macOS 端點上執行 Wireshark 5 的 `dumpcap -D` 列出介面，將 `dumpcap -i 1 --process-info=basic -w endpoint.pcapng` 中的 1 換成所選的介面編號後開始擷取。上傳檔案並啟用封包解析，開啟 **Investigate → Raw data**，選取流量紀錄後，即可在 **Processes on capture host** 查看行程名稱與 PID。按下 **View frames** 可查看該行程對應的封包。分析主機需要 TShark 5.0 以上版本，才能讀取原生行程記錄。Docker 映像檔內建 TShark 5.0.0；若主機安裝的 TShark 版本較舊，將不會顯示原生行程記錄。
 
-同一個封包可能對應多個程序。權限不足或連線時間過短，都可能使部分封包缺少程序資訊。舊版 macOS 的 Darwin 程序註記也受支援。一般 PCAP 無法還原未記錄的程序名稱。下載佐證封包時，系統會移除 PCAPNG 的程序中繼資料，保留原始上傳檔。
+同一個封包可能對應多個行程。權限不足或連線時間過短，都可能使部分封包缺少行程資訊。舊版 macOS 的 Darwin 行程註記也受支援。一般 PCAP 無法還原未記錄的行程名稱。下載佐證封包時，系統會移除 PCAPNG 的行程中繼資料，保留原始上傳檔。
 
-在 **Findings → Detector findings → By process** 選取擷取主機上的程序執行個體，即可篩選偵測結果。每個執行個體的筆數會依目前選取的狀態更新。點選結果中列出的封包編號，可在 **Packet lineage** 查看該執行個體的佐證。**Shared only** 表示該筆結果的所有相符封包都記錄了多個候選程序，所選程序只是其中之一。再次選取同一個執行個體即可清除程序篩選條件。
+在 **Findings → Detector findings → By process** 選取擷取主機上的行程執行個體，即可篩選偵測結果。每個執行個體的筆數會依目前選取的狀態更新。點選結果中列出的封包編號，可在 **Packet lineage** 查看該執行個體的佐證。**Shared only** 表示該筆結果的所有相符封包都記錄了多個候選行程，所選行程只是其中之一。再次選取同一個執行個體即可清除行程篩選條件。
 
-在 **By process** 選取程序執行個體，再點選 **View destinations on map**。Dashboard 會顯示該執行個體在已儲存流量中出現的雙向端點。選取地圖上的目的地或 **Other flow endpoints** 中的位址，再點選 **Open matching flows**，即可在 **Investigate → Raw data** 查看該執行個體與端點的相符流量。同一筆流量可能記錄多個候選程序。
+![Findings 頁面的 By process 區塊：列出四個擷取主機行程執行個體及各自的偵測結果數量，已選取 sync-agent · PID 4120 並顯示兩張偵測結果卡片，Periodic network traffic 下方的 Related by process 已展開，連結到 Outbound traffic asymmetry](../images/workbench-v3/20-findings-by-process.png)
 
-在各筆相符流量的 **Supporting frames** 下點選封包編號，即可在 **Packet lineage** 查看該封包記錄的候選程序及單一封包篩選條件。**Only selected process** 表示擷取資料明確標記該封包只有所選程序。**Shared candidates** 會列出同一封包的其他已知候選程序。**Exclusivity unknown** 表示現有紀錄不足以判定是否有其他程序。
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。*
 
-在共用封包的 **Recorded process candidates** 中點選其他候選程序，即可查看相關偵測結果，以及是否有封包僅記錄該程序。點選結果可開啟對應卡片，點選端點可檢視相符流量，或選取 **View destinations on map** 開啟地圖。使用瀏覽器的上一頁可返回原封包與候選程序。
+在 **By process** 選取行程執行個體，再點選 **View destinations on map**。Dashboard 會顯示該執行個體在已儲存流量中出現的雙向端點。選取地圖上的目的地或 **Other flow endpoints** 中的位址，再點選 **Open matching flows**，即可在 **Investigate → Raw data** 查看該執行個體與端點的相符流量。同一筆流量可能記錄多個候選行程。
 
-在 **Findings → Detector findings** 展開 **Related by process**，即可查看同一個擷取主機程序涉及的另一筆偵測結果。兩筆結果必須來自不同類別的偵測器，各自引用不同的封包，且引用的連線識別碼不可重疊。兩邊都至少要有一個只記錄單一程序的封包，且 PID、啟動時間、擷取區段與介面一致。點選任一邊的封包編號可開啟 **Packet lineage**；點選關聯結果的標題可查看其判定。同時記錄多個候選程序的封包會另外列出。關聯依據為已保留的證據，隱私檢視會隱藏這些連結。若舊版分析出現重新分析的提示，請重新分析原始擷取檔，以確認哪些封包只記錄了一個候選程序。
+在各筆相符流量的 **Supporting frames** 下點選封包編號，即可在 **Packet lineage** 查看該封包記錄的候選行程及單一封包篩選條件。**Only selected process** 表示擷取資料明確標記該封包只有所選行程。**Shared candidates** 會列出同一封包的其他已知候選行程。**Exclusivity unknown** 表示現有紀錄不足以判定是否有其他行程。
 
-在 **Dashboard** 的世界地圖或地區清單選取目的地，在 **Processes on capture host** 展開程序名稱。點選符合條件的流量即可在 **Investigate → Raw data** 查看紀錄；點選偵測結果標題即可在 **Findings** 開啟該筆結果。地圖會依目前選取的通訊協定顯示雙向流量。**Shared candidate** 表示該筆結果引用的封包同時記錄了多個候選程序。**Linked by process** 表示另一筆偵測結果有獨立證據指向同一個程序執行個體。使用瀏覽器的上一頁可返回原先選取的目的地。
+![封包 #2 的 Packet lineage 對話框：列出兩個共用候選行程 browser · PID 4388（已選取）與 browser · PID 4391，下方是 tshark 單一封包篩選指令、Copy tshark 與 Download supporting PCAP](../images/workbench-v3/22-investigate-packet-lineage-processes.png)
 
-### 比對兩台端點的程序
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。*
 
-在 **Analyze** 同批上傳兩台端點的 PCAPNG，並啟用封包解析。開啟 **Visualizations → Process connections**，選取兩份擷取檔。地圖一開始會將每份擷取檔顯示為一個主機節點，其下是各自的程序，並以連線串起有相符封包往來的程序，連線寬度表示通訊端組合數。使用節點上的 **Expand**（展開）與 **Collapse**（收合）逐層深入，預設順序為主機 → 程序 → IP → 連接埠 → PID。地圖上方的深入檢視順序控制項可將某一層級往前或往後移動、拖曳其標籤，或顯示與隱藏該層級，例如改從 IP 位址開始檢視。
+在共用封包的 **Recorded process candidates** 中點選其他候選行程，即可查看相關偵測結果，以及是否有封包僅記錄該行程。點選結果可開啟對應卡片，點選端點可檢視相符流量，或選取 **View destinations on map** 開啟地圖。使用瀏覽器的上一頁可返回原封包與候選行程。
 
-可拖曳節點調整位置，拖曳背景平移畫面。單純捲動滑鼠滾輪會捲動頁面；按住 ⌘/Ctrl 並捲動滾輪，或在觸控板上雙指縮放，才會縮放地圖。**Reset layout**（重設版面配置）會還原預設順序、顯示狀態與節點位置。順序、展開狀態與版面配置會依這組擷取檔儲存在此瀏覽器中。點選節點或連線，即可將下方的通訊端組合清單篩選為該項目對應的通訊端；再點選一次，或按 **Clear**（清除），即可取消篩選。選取通訊端組合後，可查看各程序的 PID，並點選封包編號開啟該檔案的 **Packet lineage**。
+在 **Findings → Detector findings** 展開 **Related by process**，即可查看同一個擷取主機行程涉及的另一筆偵測結果。兩筆結果必須來自不同類別的偵測器，各自引用不同的封包，且引用的連線識別碼不可重疊。兩邊都至少要有一個只記錄單一行程的封包，且 PID、啟動時間、擷取區段與介面一致。點選任一邊的封包編號可開啟 **Packet lineage**；點選關聯結果的標題可查看其判定。同時記錄多個候選行程的封包會另外列出。關聯依據為已保留的證據，隱私檢視會隱藏這些連結。若舊版分析出現重新分析的提示，請重新分析原始擷取檔，以確認哪些封包只記錄了一個候選行程。
 
-每張程序卡片會顯示 **Local socket**（本機通訊端），也就是該程序在自己主機上使用的位址與連接埠。PCAPNG 的程序記錄不含位址，因此本機通訊端會優先依擷取檔記錄的封包方向旗標判定；否則改以各擷取檔已儲存流量中較常出現的位址作為其本機位址，適用於兩份擷取檔偏向不同位址，或其中一份持平而另一份有所偏向的情況；兩者都無法判定時會顯示「not attributed」（未歸屬）。
+在 **Dashboard** 的世界地圖或地區清單選取目的地，在 **Processes on capture host** 展開行程名稱。點選符合條件的流量即可在 **Investigate → Raw data** 查看紀錄；點選偵測結果標題即可在 **Findings** 開啟該筆結果。地圖會依目前選取的通訊協定顯示雙向流量。**Shared candidate** 表示該筆結果引用的封包同時記錄了多個候選行程。**Linked by process** 表示另一筆偵測結果有獨立證據指向同一個行程執行個體。使用瀏覽器的上一頁可返回原先選取的目的地。
 
-系統先核對擷取檔的 SHA-256，再比對 TCP 或 UDP 封包。兩檔的傳送方向、位址與連接埠、鏈路類型、原始長度及擷取位元組必須一致，且該封包在各檔案中僅出現一次，時間差在兩秒內。NAT、鏈路標頭改寫、擷取長度差異、時鐘偏差或封包樣本不完整都可能影響配對。只有同一對封包在兩側各記錄一個明確的原生程序，才計入雙端 PID。每份 PCAPNG 上限為 64 MiB、100,000 個封包。
+### 比對兩台端點的行程
 
-**Attach capture-time socket logs** 可在目前畫面補充程序名稱或 PID。每台主機各選一份含 `clients[].socket` 的 JSON，至少要有一筆通訊端、PID 和名稱與該端點的擷取記錄相符。畫面會標示哪些資訊來自通訊端紀錄。點選封包編號仍會開啟原始封包的證據。
+在 **Analyze** 同批上傳兩台端點的 PCAPNG，並啟用封包解析。開啟 **Visualizations → Process connections**，選取兩份擷取檔。地圖一開始會將每份擷取檔顯示為一個主機節點，其下是各自的行程，並以連線串起有相符封包往來的行程，連線寬度表示通訊端組合數。使用節點上的 **Expand**（展開）與 **Collapse**（收合）逐層深入，預設順序為主機 → 行程 → IP → 連接埠 → PID。地圖上方的深入檢視順序控制項可將某一層級往前或往後移動、拖曳其標籤，或顯示與隱藏該層級，例如改從 IP 位址開始檢視。
+
+![Visualizations 的 Process connections 子頁面：兩個擷取檔選單、通訊端組合與相符封包數量、深入檢視順序標籤，以及完整地圖；docs-server.pcapng 與 docs-workstation.pcapng 兩個主機節點都展開到行程層級，交換相符封包的行程之間以連線相連](../images/workbench-v3/18-visualizations-process-connections.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。*
+
+可拖曳節點調整位置，拖曳背景平移畫面。單純捲動滑鼠滾輪會捲動頁面；按住 ⌘/Ctrl 並捲動滾輪，或在觸控板上雙指縮放，才會縮放地圖。**Reset layout**（重設版面配置）會還原預設順序、顯示狀態與節點位置。順序、展開狀態與版面配置會依這組擷取檔儲存在此瀏覽器中。點選節點或連線，即可將下方的通訊端組合清單篩選為該項目對應的通訊端；再點選一次，或按 **Clear**（清除），即可取消篩選。選取通訊端組合後，可查看各行程的 PID，並點選封包編號開啟該檔案的 **Packet lineage**。
+
+![Visualizations 的 Process connections 子頁面：工作站的 browser 行程依序展開到 192.0.2.10、TCP 52000 與 PID 4388，並選取該連接埠，Map selection 將通訊端組合清單篩選為 api-server ↔ browser 這組配對，並顯示其 TCP 連線證據](../images/workbench-v3/19-visualizations-process-connections-drill-down.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。*
+
+每張行程卡片會顯示 **Local socket**（本機通訊端），也就是該行程在自己主機上使用的位址與連接埠。PCAPNG 的行程記錄不含位址，因此本機通訊端會優先依擷取檔記錄的封包方向旗標判定；否則改以各擷取檔已儲存流量中較常出現的位址作為其本機位址，適用於兩份擷取檔偏向不同位址，或其中一份持平而另一份有所偏向的情況；兩者都無法判定時會顯示「not attributed」（未歸屬）。
+
+系統先核對擷取檔的 SHA-256，再比對 TCP 或 UDP 封包。兩檔的傳送方向、位址與連接埠、鏈路類型、原始長度及擷取位元組必須一致，且該封包在各檔案中僅出現一次，時間差在兩秒內。NAT、鏈路標頭改寫、擷取長度差異、時鐘偏差或封包樣本不完整都可能影響配對。只有同一對封包在兩側各記錄一個明確的原生行程，才計入雙端 PID。每份 PCAPNG 上限為 64 MiB、100,000 個封包。
+
+**Attach capture-time socket logs** 可在目前畫面補充行程名稱或 PID。每台主機各選一份含 `clients[].socket` 的 JSON，至少要有一筆通訊端、PID 和名稱與該端點的擷取記錄相符。畫面會標示哪些資訊來自通訊端紀錄。點選封包編號仍會開啟原始封包的證據。
 
 
 ## 設定並執行分析
@@ -111,7 +127,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ### 對外連線政策（Egress policy）
 
-新分析預設採用 **Offline** 政策，避免在分析未受信任的擷取檔時，意外將封包中的 IP、網域或內容外洩至外部 DNS、OSINT 或雲端 AI 服務。您可以在 **Settings** 儲存政策（`cfg_egress_policy`），並在 **Analyze → Upload & configure** 選擇這次提交的政策。工作執行時，工作程序會套用提交時選擇的政策與當時已儲存的政策中較嚴格的一項。若未儲存政策，工作程序會查閱環境變數 `PCAP_HUNTER_EGRESS_POLICY`。例如，已儲存的政策若為 **Offline**，即使提交時選擇 **Full**，仍會以 **Offline** 執行。
+新分析預設採用 **Offline** 政策，避免在分析未受信任的擷取檔時，意外將封包中的 IP、網域或內容外洩至外部 DNS、OSINT 或雲端 AI 服務。您可以在 **Settings** 儲存政策（`cfg_egress_policy`），並在 **Analyze → Upload & configure** 選擇這次提交的政策。工作執行時，工作行程會套用提交時選擇的政策與當時已儲存的政策中較嚴格的一項。若未儲存政策，工作行程會查閱環境變數 `PCAP_HUNTER_EGRESS_POLICY`。例如，已儲存的政策若為 **Offline**，即使提交時選擇 **Full**，仍會以 **Offline** 執行。
 
 | 政策 | 反向 DNS（PTR） | OSINT 情資豐富化 | 雲端 AI／訂閱模式 CLI | 本機 LLM（loopback／`host.docker.internal`／RFC1918／ULA） |
 | --- | --- | --- | --- | --- |
@@ -127,7 +143,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 ### 擷取解析隔離
 
-預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析子程序的環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。代理程式擷取分析使用獨立的離線啟動器。
+預設每個工作台或 API 擷取分析都使用獨立的暫用 Docker 容器。容器停用網路，以唯讀根檔案系統執行，並以唯讀方式掛載擷取快照。TShark 加上 `-n`，Zeek 帶入 `ZEEK_DNS_FAKE=1`，解析器的子行程，其環境變數與資源均受限制。政策允許的情資查詢及報告生成由工作服務在解析後執行。無法啟動解析容器時，工作會失敗。代理程式擷取分析使用獨立的離線啟動器。
 
 在主機上開發時，可明確設定 `PCAP_HUNTER_CAPTURE_EXECUTION=in-process`，啟用無容器隔離的行程內解析。只有在 macOS 或 Windows 原生執行的 Python 行程，才能在有 Docker socket 的情況下啟用此模式。在 Linux（包括容器）上，若已設定或可偵測到 Docker socket，工作服務會在啟動時及每次執行解析指令前封鎖行程內解析。Linux 開發者可使用預設的容器模式，或在無法存取 Docker socket 的環境中使用行程內模式。工作服務會在啟動時及執行每筆行程內擷取分析時記錄警告。分析會將 `capture_metrics.egress.isolation` 記為 `none`，並顯示在 **Reports → AI threat report** 的 **Network egress** 區塊。
 
@@ -162,7 +178,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 **Findings** 顯示目前的風險摘要、已記錄階段數量、因對外連線政策略過的階段提示、偵測發現（附可篩選清單的嚴重程度與偵測器分布圖），以及前往涵蓋範圍、情資、流量和已保存報告的連結。**Dashboard** 最上方是彙總的世界流向地圖，其後依序為擷取指標、風險與偵測狀態、**Traffic at a glance**（各通訊協定占已解析位元組的比例、目的地國家，以及流量最大主機的傳送／接收比例），以及 Top 10 IP／網域。選取通訊協定或國家可篩選地圖；選取主機或 Top 10 項目會在 Investigate 開啟其深入檢視。跨指標關聯結果（包含 IPv6、JA3、fast flux、TLS、YARA 與 DNS 訊號）與攻擊時間軸會隨每筆分析持久化保存，使 Dashboard、Visualizations、Findings 與 PDF 報告內容一致。
 
-**Visualizations** 讓每張深入分析圖表各有一個全寬頁面：**Sankey flow**、**Network graph**、**Process connections**、**Packet sizes**、**Inter-arrival times**、**Traffic heatmap** 與 **Attack timeline**。每個頁面都有 **Export current chart**，唯獨 Process connections 使用自己的控制項（請見[比對兩台端點的程序](#比對兩台端點的程序)）。攻擊時間軸是空的，不代表沒有發生任何事；請到 Findings 與 Investigate 查看偵測結果。Dashboard 的地圖、通訊協定與國家選取項目不會篩選這些頁面。
+**Visualizations** 讓每張深入分析圖表各有一個全寬頁面：**Sankey flow**、**Network graph**、**Process connections**、**Packet sizes**、**Inter-arrival times**、**Traffic heatmap** 與 **Attack timeline**。每個頁面都有 **Export current chart**，唯獨 Process connections 使用自己的控制項（請見[比對兩台端點的行程](#比對兩台端點的行程)）。攻擊時間軸是空的，不代表沒有發生任何事；請到 Findings 與 Investigate 查看偵測結果。Dashboard 的地圖、通訊協定與國家選取項目不會篩選這些頁面。
 
 地圖、通訊協定與國家的選取項目會篩選地圖；清除篩選後可回到完整的視覺摘要。擷取檔大小、已解析流的位元組數及重播樣本長度是不同的數值，畫面會分別標示。儀表板與視覺化頁面的圖表及摘要下載的是 JSON 資料，不是封包檔。
 
@@ -180,7 +196,7 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 在支援的偵測項目或證據列開啟 **Packet lineage**，可複製篩選條件或下載支持證據的 PCAP ZIP。ZIP 內含 `supporting.pcapng` 與清單，記錄擷取檔雜湊、顯示篩選器、封包數及截斷或搜尋不完整的標記。原始擷取檔必須仍可存取，而且雜湊須與已儲存紀錄相符。[支持證據 PCAP 匯出](../API.md#supporting-pcap-export)
 
-在 Docker 環境中，共用的工作服務會在獨立且停用網路的容器內執行每次匯出。工作服務為匯出保留一個專用執行程序。每把 API 金鑰或本機工作台最多可保留兩個匯出請求，每個資料庫合計最多四個。匯出佇列已滿，或等待匯出執行程序達 10 秒時，服務會傳回 HTTP 503，可稍後重試。
+在 Docker 環境中，共用的工作服務會在獨立且停用網路的容器內執行每次匯出。工作服務為匯出保留一個專用工作行程。每把 API 金鑰或本機工作台最多可保留兩個匯出請求，每個資料庫合計最多四個。匯出佇列已滿，或等待匯出工作行程達 10 秒時，服務會傳回 HTTP 503，可稍後重試。
 
 可在主 **Findings** 畫面對偵測項目選取 **Mark benign**，並記錄理由與套用範圍。工作台會顯示抑制狀態並保留原始偵測紀錄。ATT&CK 技術處置與案件註記是個別功能。
 
@@ -211,6 +227,10 @@ Docker Compose 將工作台繫結在本機 8501 連接埠。`make docker-up` 會
 
 **Reports → Full report**（Reports 的第一個頁面）會在工作台中以網頁呈現與 PDF 相同的報告，旁邊提供 **Download PDF**。**Open in new tab** 會在獨立頁面開啟報告，也可以從該頁列印；**Re-render** 會依最新的已保存資料重新產生。此頁與 PDF 相同，使用工作台中選取的分析：預設為最新一筆，也可以是在 **Investigate → Saved analysis** 選取或從 **Cases** 開啟的分析。頁面不執行任何指令碼、不發出網路請求；因含有擷取檔 IP 與案件資訊，隱私檢視模式下會隱藏。
 
+![Reports 的 Full report 子頁面：以工作台頁面呈現合成雙擷取檔批次的報告，上方有 Re-render、Open in new tab 與 Download PDF](../images/workbench-v3/23-reports-full-report.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏 Full report。*
+
 **Reports → AI threat report** 顯示已保存的文字報告（若已產生）、證據涵蓋範圍及對外連線資訊。若模型回傳通過驗證的引用式報告，可依引用項目查對已儲存的證據。呈現報告時，外部連結會進行無害化處理（defang），內嵌圖片則改顯示為 `[image omitted]`，避免報告文字誘發瀏覽器對外連線。**Refresh** 只會重新載入已保存的狀態，不會啟動新的 LLM 工作。即使沒有文字報告，仍可查看與匯出確定性的分析證據。由於文字可能以標籤替換無法辨識的方式描述地點或人物，隱私檢視會隱藏文字報告與各項主張的內容，僅保留主張的驗證結果、證據涵蓋範圍及對外連線資訊。
 
 - **Download PDF：** 會以**工作台中選取的分析**（即 Full report 顯示的分析）產生或取得快取的 PDF。整合 API 的 `GET /api/v1/cases/{case_id}/report.pdf` 預設使用該案件最新的一筆分析，請求帶有 `analysis_id` 時則使用指定的分析。產生 PDF 需要 Docker 已內建的繪製函式庫，並包含已保存的關聯分析、攻擊時間軸與儀表板圖表。PDF 產生器會直接嵌入 SVG 圖表。若有圖表轉換成 SVG 時失敗，**視覺化總覽（Visual Overview）** 會顯示省略的圖表數量，報告的其他內容仍可產生。
@@ -233,7 +253,7 @@ Anthropic 的 **Subscription** 模式使用您已登入的 `claude` CLI，須設
 
 **Settings → API access** 僅提供資訊；React 工作台不能建立或顯示整合金鑰。獨立的 8000 連接埠服務可使用啟動用的 `PCAP_HUNTER_API_KEY`／`PCAP_HUNTER_FEED_KEY`，或透過經驗證的管理 API 維護資料庫中的 `phk_` 金鑰。舊版 Streamlit 介面有 **API Keys** 分頁；v3 工作台沒有這個分頁。詳見[驗證及金鑰管理](../API.md#api-key-management)。8501 連接埠的 `/api/ui/*` 路由供本機瀏覽器使用，不是對外整合介面。
 
-**Settings → Agent access** 可為指定案件及權限建立另一種會到期的 `pha_` 憑證。憑證只顯示一次，請立即複製；完成後可在同一畫面撤銷。代理程式提交的擷取檔會交由隔離的離線工作程序分析，不執行 OSINT 或 LLM 呼叫。限案件範圍的 REST API 位於 8000 連接埠；MCP 僅提供 API 容器內的**本機 stdio 轉接器**，沒有遠端 MCP 端點。請參閱[代理程式設定、限制及範例](AGENT_USAGE.md)。
+**Settings → Agent access** 可為指定案件及權限建立另一種會到期的 `pha_` 憑證。憑證只顯示一次，請立即複製；完成後可在同一畫面撤銷。代理程式提交的擷取檔會交由隔離的離線工作行程分析，不執行 OSINT 或 LLM 呼叫。限案件範圍的 REST API 位於 8000 連接埠；MCP 僅提供 API 容器內的**本機 stdio 轉接器**，沒有遠端 MCP 端點。請參閱[代理程式設定、限制及範例](AGENT_USAGE.md)。
 
 ## 疑難排解
 

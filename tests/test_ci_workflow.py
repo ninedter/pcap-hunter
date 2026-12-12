@@ -498,7 +498,7 @@ def test_native_web_builder_mounts_every_file_the_node_tests_read() -> None:
 def test_native_cache_keys_reject_json_form_copy_before_publishing() -> None:
     original = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     source = "docker/verify_wolfi_toolchain.sh"
-    destination = "/tmp/verify_wolfi_toolchain.sh"
+    destination = "/wolfi-build/verify_wolfi_toolchain.sh"
     with tempfile.TemporaryDirectory() as tmp:
         dockerfile = Path(tmp) / "Dockerfile"
         output = Path(tmp) / "github-output"
@@ -639,7 +639,9 @@ def test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle()
             content = '{"bomFormat": "CycloneDX"}\n' if name == "sbom.json" else "ok\n"
             (evidence / name).write_text(content, encoding="utf-8")
 
-        env = {**os.environ, "EVIDENCE_DIR": str(evidence)}
+        # The placeholder native-runtime.json is not the verifier's JSON, so leave out the job pin.
+        env = {key: value for key, value in os.environ.items() if key != "WOLFI_TOOLCHAIN_ID"}
+        env["EVIDENCE_DIR"] = str(evidence)
         ok = subprocess.run(
             ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
             capture_output=True,
@@ -890,6 +892,12 @@ def test_native_builds_import_only_toolchain_scoped_caches() -> None:
             assert "WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}" in build_args, label
             assert "WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}" in build_args, label
             assert "unpinned" not in build_args
+            if step.get("name") == "Push tested image by digest":
+                # Same race as tests/test_release_workflow.py: this step must solve
+                # from the builder's local records, not a newer main-CI cache import.
+                assert "cache-from" not in step["with"], label
+                assert "cache-to" not in step["with"], label
+                continue
             scopes = []
             for key in ("cache-from", "cache-to"):
                 if key in step["with"]:
@@ -1066,7 +1074,7 @@ def test_require_evidence_fails_explicitly_when_the_size_utility_fails() -> None
             capture_output=True,
             text=True,
             env={
-                **os.environ,
+                **{key: value for key, value in os.environ.items() if key != "WOLFI_TOOLCHAIN_ID"},
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "EVIDENCE_DIR": str(evidence),
             },

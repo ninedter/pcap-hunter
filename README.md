@@ -28,7 +28,9 @@ release images built from earlier tags do not include them.
 > Screenshots in this repository are taken in the workbench's privacy view. It
 > replaces addresses, hostnames, case details, capture filenames, secrets, email
 > addresses, local paths and precise locations with labels such as `[IP 01]`,
-> `[HOST 01]` and `[CAPTURE 01]` before the screenshot is taken.
+> `[HOST 01]` and `[CAPTURE 01]` before the screenshot is taken. The exception is
+> images 18–23, which are taken in normal view from a synthetic capture pair,
+> because privacy view hides process identities.
 
 📖 **[Workbench manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Prebuilt image guide](docs/install-prebuilt-image.md)** | **[Changelog](CHANGELOG.md)**
 
@@ -204,9 +206,16 @@ selections do not filter these pages.
 - **Sankey flow** traces traffic from client to service to server.
 - **Network graph** plots each host as a node sized by its connection count, with local hosts in red.
 - **Process connections** compares two endpoint PCAPNG captures from the same
-  batch. It links the processes on each machine that exchanged the same packets.
-  Nodes can be dragged and expanded through machine, process, IP, port and PID,
-  and the drill-down order is adjustable. Each capture is limited to 64 MiB and
+  batch, chosen as **First capture** and **Second capture**. It links the
+  processes on each machine that exchanged the same packets and counts the
+  matching socket pairs and packets. Nodes can be dragged and expanded through
+  machine, process, IP, port and PID. **Drill-down order** moves any level
+  below Machine or hides it, and the map shows at most 600 nodes at a time.
+  **Expand all**, **Collapse all**, **Fit view** and **Reset layout** sit above
+  the map. Selecting a node or a link filters the socket-pair list under the map
+  to the pairs behind it, and the selected pair shows a matching frame and the
+  PID recorded on each machine. Layouts last for the browser tab session, with a
+  separate layout for each capture order. Each capture is limited to 64 MiB and
   100,000 packets. Privacy view hides this page's process identities.
 - **Packet sizes** and **Inter-arrival times** are distributions of bytes per packet and seconds between packets.
 - **Traffic heatmap** shows sampled packet activity. Times are measured over the window the sampled packets cover: each row is labelled with its time span, and hovering over a cell shows that cell's span. A note under the chart states when the sampled window is shorter than the capture. An older analysis without a saved span has it rebuilt from its saved samples when they allow, and shows neutral bucket labels only when they do not.
@@ -215,6 +224,14 @@ selections do not filter these pages.
 ![Visualizations, Sankey flow: masked client nodes flowing through DNS and TCP services to masked destinations](docs/images/workbench-v3/04-visualizations-sankey-flow.png)
 
 ![Visualizations, Network graph: twelve masked hosts plotted as nodes sized by their connection count, with local hosts in red](docs/images/workbench-v3/05-visualizations-network-graph.png)
+
+![Visualizations, Process connections: First capture docs-server.pcapng and Second capture docs-workstation.pcapng with 5 socket pairs and 65 unique matching packets, the Drill-down order chips, Expand all, Collapse all, Fit view and Reset layout, and both machines expanded to their processes and joined by five process links](docs/images/workbench-v3/18-visualizations-process-connections.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. Both machines open at the process level by default.*
+
+![Visualizations, Process connections: the workstation's browser process expanded through 192.0.2.10 and TCP 52000 to PID 4388, with that port selected so the Map selection line shows 1 socket pair, the list shows api-server to browser, and its TCP connection evidence names api-server PID 812 and browser PID 4388](docs/images/workbench-v3/19-visualizations-process-connections-drill-down.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. The map is panned to the workstation side, so the server's processes are off the left edge.*
 
 ![Visualizations, Traffic heatmap: a grid of sampled packet activity with each row labelled by its time span within the window the sampled packets cover](docs/images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
@@ -235,6 +252,10 @@ Each finding can open **Packet lineage**: copy-ready display filters and a
 supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
 
 ![Findings: a medium-risk verdict, stages skipped by network policy, severity and detector breakdowns, and a DNS tunneling finding card](docs/images/workbench-v3/08-findings.png)
+
+![Findings, By process: four workstation process instances with their start times and finding counts, sync-agent PID 4120 selected so its two findings show, and the beacon finding's Related by process link expanded to the outbound traffic asymmetry finding on the same process](docs/images/workbench-v3/20-findings-by-process.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities.*
 
 ### Investigate
 
@@ -278,6 +299,14 @@ supporting PCAP download (see [Security model](#isolated-parsers-and-exports)).
 
 *In privacy view, the details panel for a selected flow shows only a notice.*
 
+![Investigate, Raw data: flows scoped to browser PID 4388, the selected flow's supporting frames grouped as Only selected process and Shared candidates, and the flow drill-down listing two browser instances under Processes on capture host](docs/images/workbench-v3/21-investigate-raw-data-processes.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. Supporting frames appear when Raw data is opened for one process. This image was opened from **Findings → By process** for browser PID 4388, then **View destinations on map**, then **Open 4 matching flows** on endpoint `192.0.2.20`.*
+
+![Packet lineage for frame 2, a shared frame: two recorded browser candidates, PID 4388 selected and PID 4391, above the tshark display filter, Copy tshark and Download supporting PCAP](docs/images/workbench-v3/22-investigate-packet-lineage-processes.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides process identities. Selecting a supporting frame number opens this dialog.*
+
 ### Reports
 
 - **Full report** shows the PDF's content as a page in the workbench, with
@@ -296,6 +325,10 @@ workbench: the latest by default, or the one you chose in
 **Investigate → Saved analysis** or opened from **Cases**. The Integrations
 API's `GET /api/v1/cases/{case_id}/report.pdf` uses the case's latest analysis
 unless the request names one with `analysis_id`.
+
+![Reports, Full report: the report for the synthetic workstation capture shown as a page in the workbench, with Re-render, Open in new tab and Download PDF above its title block and the start of its table of contents](docs/images/workbench-v3/23-reports-full-report.png)
+
+*Taken in normal view from the synthetic `docs-workstation.pcapng` and `docs-server.pcapng` pair, because privacy view hides the Full report.*
 
 <!-- ![Reports, AI threat report](docs/images/workbench-v3/14-reports-ai-report.png) -->
 <!-- SCREENSHOT: capture 14-reports-ai-report.png following the "Regenerating doc screenshots" procedure below (requires a run with an AI threat report) -->
@@ -392,14 +425,32 @@ packets), **Balanced** (200,000) and **Deep inspection** (no packet limit).
 
 ### Capture-host processes
 
-Captures taken with Wireshark 5's `dumpcap --process-info=basic` record which
-local process sent or received each packet. PCAP Hunter also reads legacy macOS
-Darwin process annotations. It stores the process name, PID and available start
-time, and leaves out command lines, paths and user names. Processes appear in
+Captures taken with Wireshark 5's `dumpcap` record which local process sent or
+received each packet. On the endpoint, list interfaces with `dumpcap -D`, then
+record with `dumpcap -i <n> --process-info=basic -w endpoint.pcapng`. PCAP
+Hunter also reads legacy macOS Darwin process annotations. It stores the process
+name, PID and available start time, and leaves out command lines, paths and user
+names. Ordinary PCAPs and captures taken on another host generally lack this
+evidence.
+
+Reading native process records needs TShark 5.0 or later on the analysis host.
+The Docker image ships TShark 5.0.0; a host install with an older TShark shows
+no native process records.
+
+Each retained frame lists the process candidates recorded on it:
+
+- **Only selected process** (sole): the capture names the selected process as the only candidate.
+- **Shared candidates**: the capture names other processes on the same frame too.
+- **Exclusivity unknown** (uncertain): the saved evidence cannot show whether another process was present.
+
+Frames without a retained annotation show no candidates. Processes appear in
 map destination details, Raw data flows, **Findings → By process** and
-**Visualizations → Process connections**. Shared supporting-packet downloads
-strip PCAPNG process metadata. Ordinary PCAPs and captures taken on another
-host generally lack this evidence.
+**Visualizations → Process connections**, which compares captures of up to
+64 MiB and 100,000 packets each. Shared supporting-packet downloads strip PCAPNG
+process metadata. The tour shows them under [Visualizations](#visualizations),
+[Findings](#findings) and [Investigate](#investigate). The manual covers
+[capture-host process names](docs/en/workbench-manual.md#capture-host-process-names)
+and [comparing endpoint captures](docs/en/workbench-manual.md#compare-processes-across-endpoint-captures).
 
 ### OSINT enrichment
 
@@ -1069,7 +1120,7 @@ and fails on any difference. Verify lock changes with `make docker-verify`.
 
 ### Regenerating doc screenshots
 
-The tour images come from the Docker-hosted workbench in privacy view using
+Tour images 01–17 come from the Docker-hosted workbench in privacy view using
 [`tests/fixtures/docs_tour.pcap`](tests/fixtures/docs_tour.pcap) (generated by
 [`tests/fixtures/_make_docs_tour.py`](tests/fixtures/_make_docs_tour.py)).
 Because `docs_tour.pcap` uses real public resolver addresses so the world map
@@ -1096,11 +1147,44 @@ after `COMPOSE_PROJECT_NAME` too. Check with `docker volume ls` before you
 capture. Never run `down -v` without `-p pcap-hunter-docs`: in a shell without
 `COMPOSE_PROJECT_NAME` it would delete the normal deployment's volumes.
 
-Privacy view hides the Full report and process identities, so those pages are
-not in the tour. It withholds report narratives and claim statements, but masks
-other values by pattern, so single-label host names and other free text can
-still slip through. No automated check covers these images: read every visible
-string in each image in `docs/images/workbench-v3/` before committing it.
+Privacy view hides the Full report and process identities, so images 18–23
+are taken in normal view from a second, fully synthetic pair:
+[`tests/fixtures/docs-workstation.pcapng`](tests/fixtures/docs-workstation.pcapng)
+and [`tests/fixtures/docs-server.pcapng`](tests/fixtures/docs-server.pcapng),
+written by
+[`tests/fixtures/_make_docs_process_pair.py`](tests/fixtures/_make_docs_process_pair.py).
+Its addresses are RFC 5737 documentation addresses and its process names are
+invented. `tests/test_docs_process_fixture.py` checks that the generator
+reproduces the committed files. After taking the first docs stack down, start a
+second one with the commands above, on port 8501 with
+`COMPOSE_PROJECT_NAME=pcap-hunter-docs`, and copy only this pair into a new
+`DOCS_DATA` directory. Tear it down the same way, with
+`DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v`. Upload both
+files in one batch under **Offline** with **Generate AI threat report**
+unchecked. That makes one case with two analyses. The workbench opens the
+analysis that finished last, so before images 20, 21 and 23 choose
+`docs-workstation.pcapng` under **Investigate → Saved analysis** if it is not
+already selected. The choice is kept in the page address as `?analysis_id=…`;
+keep that parameter when you open a fresh tab. Then capture, in a 1440 × 1000
+viewport without `?privacy=1`:
+
+- 18 and 19: **Visualizations → Process connections**, at the default view and
+  with one workstation process expanded to a PID and a port selected.
+- 20: **Findings**, with a **By process** instance selected.
+- 21: **Investigate → Raw data** for `browser · PID 4388`. On **Findings**,
+  select that **By process** instance and click **View destinations on map**.
+  Under **Other flow endpoints**, choose `192.0.2.20`, click **Open 4 matching
+  flows**, and select the flow `192.0.2.10 → 192.0.2.20`. Supporting frames
+  appear only on a Raw data view opened for one process.
+- 22: the **Packet lineage** dialog of a supporting frame on that page.
+- 23: **Reports → Full report**.
+
+The process map keeps its layout in browser session storage, so start each image
+in a fresh tab. Privacy view withholds report narratives and claim statements,
+but masks other values by pattern, so single-label host names and other free
+text can still slip through, and images 18–23 have no masking at all. No
+automated check covers these images: read every visible string in each image in
+`docs/images/workbench-v3/` before committing it.
 `scripts/capture_screenshots.py` is for the legacy Streamlit manual only.
 
 ---

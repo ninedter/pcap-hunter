@@ -186,6 +186,82 @@
   box-sizing: content-box;
   min-height: 160px;
 }
+/*
+ * Phone width: nodes and links are clipped out of a 36 px band at the top and bottom (COMPACT_BAND in viewport.js).
+ * The attribution sits in the top band and the zoom controls in the bottom one, so neither ever covers a node.
+ */
+.process-graph-canvas.is-compact .react-flow__renderer {
+  clip-path: inset(36px 0);
+}
+.process-graph-canvas.is-compact::before,
+.process-graph-canvas.is-compact::after {
+  content: "";
+  position: absolute;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: #e3e9f0;
+  pointer-events: none;
+}
+.process-graph-canvas.is-compact::before {
+  top: 36px;
+}
+.process-graph-canvas.is-compact::after {
+  bottom: 36px;
+}
+.process-graph-canvas.is-compact .react-flow__controls {
+  margin: 4px 8px;
+}
+.process-graph-canvas.is-compact .react-flow__attribution {
+  margin: 4px 8px;
+}
+
+/* Phone width: one button per machine brings that machine into view. */
+.process-graph-machines {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.process-graph-machines-label {
+  color: #47586a;
+  font-size: 13px;
+  font-weight: 650;
+}
+.process-graph-machine {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 6px 11px;
+  border: 1px solid #aab9c7;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #253e53;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.process-graph-machine:hover {
+  border-color: #176696;
+  background: #f5f9fc;
+  color: #176696;
+}
+.process-graph-machine-swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.process-graph-machine-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .process-graph-canvas .react-flow {
   --xy-controls-button-border-color: #d8e1eb;
   --xy-controls-button-color: #253e53;
@@ -349,6 +425,11 @@
 }
 .map-node.is-linked {
   box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #9cc3dc;
+}
+/* The selection sits inside this node's collapsed branch: a dashed ring in the selection colour. */
+.map-node.holds-selection {
+  outline: 2px dashed #176696;
+  outline-offset: 3px;
 }
 .process-graph-canvas .map-node-handle {
   width: 1px;

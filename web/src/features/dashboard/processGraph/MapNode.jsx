@@ -5,6 +5,7 @@ import { Minus, Plus } from "@phosphor-icons/react";
 import * as Flow from "@xyflow/react";
 import { NODE_HEIGHT, NODE_WIDTH } from "./layout.js";
 import { LEVEL_LABELS } from "./model.js";
+import { COMPACT_BAND } from "./viewport.js";
 
 export const LABEL_LIMIT = 28;
 
@@ -27,6 +28,7 @@ export function socketPairs(count) {
  *     color: string,
  *     selected: boolean,
  *     linked: boolean,
+ *     holds?: boolean,
  *     center: import("@xyflow/react").Position,
  *     outer: import("@xyflow/react").Position,
  *     onSelect: (id: string) => void,
@@ -37,7 +39,7 @@ export function socketPairs(count) {
  * }} props
  */
 function MapNodeView({ id, data, positionAbsoluteX, positionAbsoluteY }) {
-  const { node, color, selected, linked, center, outer, onSelect, onToggle } = data;
+  const { node, color, selected, linked, holds, center, outer, onSelect, onToggle } = data;
   const machine = node.level === "machine";
   const updateNodeInternals = Flow.useUpdateNodeInternals();
   const flow = Flow.useReactFlow();
@@ -61,13 +63,15 @@ function MapNodeView({ id, data, positionAbsoluteX, positionAbsoluteY }) {
     if (!keyboard) return;
     const frame = target.closest(".react-flow");
     if (!frame?.clientWidth || !frame.clientHeight) return;
+    // At phone width nodes are clipped out of the canvas's top and bottom bands (processGraph.css).
+    const band = frame.closest(".is-compact") ? COMPACT_BAND : 0;
     // Native focus can temporarily scroll the frame. The flow transform still describes the settled viewport.
     const { x, y, zoom } = flow.getViewport();
     const left = positionAbsoluteX * zoom + x;
     const top = positionAbsoluteY * zoom + y;
     const right = left + NODE_WIDTH * zoom;
     const bottom = top + NODE_HEIGHT * zoom;
-    if (left >= 0 && top >= 0 && right <= frame.clientWidth && bottom <= frame.clientHeight) return;
+    if (left >= 0 && top >= band && right <= frame.clientWidth && bottom <= frame.clientHeight - band) return;
     flow.setCenter(positionAbsoluteX + NODE_WIDTH / 2, positionAbsoluteY + NODE_HEIGHT / 2, {
       zoom,
       duration: 200,
@@ -78,6 +82,8 @@ function MapNodeView({ id, data, positionAbsoluteX, positionAbsoluteY }) {
   if (machine) classes.push("map-node--machine");
   if (selected) classes.push("is-selected");
   else if (linked) classes.push("is-linked");
+  // The selection sits inside this node's collapsed branch.
+  if (holds) classes.push("holds-selection");
   return (
     <div className={classes.join(" ")} style={machine ? { background: color, borderColor: color } : { borderLeftColor: color }}>
       <Flow.Handle type="target" id="outer" position={outer} isConnectable={false} className="map-node-handle" />
@@ -87,7 +93,7 @@ function MapNodeView({ id, data, positionAbsoluteX, positionAbsoluteY }) {
         type="button"
         className="map-node-body"
         aria-pressed={selected}
-        title={node.label}
+        title={holds ? `${node.label} · contains the map selection` : node.label}
         onClick={() => onSelect(node.id)}
         onFocus={reveal}
       >

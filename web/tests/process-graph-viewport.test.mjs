@@ -10,6 +10,7 @@ import {
 } from "../src/features/dashboard/processGraph/model.js";
 import { NODE_HEIGHT, NODE_WIDTH, layoutGraph, mergePositions } from "../src/features/dashboard/processGraph/layout.js";
 import {
+  COMPACT_BAND,
   COMPACT_MAX_HEIGHT,
   COMPACT_MIN_HEIGHT,
   COMPACT_PADDING,
@@ -17,6 +18,7 @@ import {
   compactHeight,
   compactViewport,
   follow,
+  machineViewport,
   nodeBounds,
   reveal,
 } from "../src/features/dashboard/processGraph/viewport.js";
@@ -133,13 +135,13 @@ test("a phone shows the default two-capture map from its first machine, with no 
   assert.equal(viewport.zoom, COMPACT_ZOOM);
   // The map is wider than the phone, so it starts at the first machine and pans from there.
   assert.equal(onScreen(viewport, layout.get(first)).left, COMPACT_PADDING);
-  // The canvas is as tall as the graph plus padding, and the graph sits in the middle.
+  // The canvas is as tall as the graph plus the control bands and padding, and the graph sits in the middle.
   const graphHeight = bounds.height * viewport.zoom;
-  assert.equal(height, Math.ceil(graphHeight + 2 * COMPACT_PADDING));
+  assert.equal(height, Math.ceil(graphHeight + 2 * (COMPACT_BAND + COMPACT_PADDING)));
   const top = viewport.y + bounds.y * viewport.zoom;
   const bottom = height - (top + graphHeight);
   assert.ok(Math.abs(top - bottom) < 1e-9, `bands ${top} and ${bottom}`);
-  assert.ok(top <= COMPACT_PADDING + 1);
+  assert.ok(top >= COMPACT_BAND + COMPACT_PADDING - 1e-9 && top <= COMPACT_BAND + COMPACT_PADDING + 1);
 });
 
 test("a graph that fits the phone width is centred", () => {
@@ -222,16 +224,48 @@ test("a toggled machine that the relayout moves stays where it was on screen", (
 test("reveal moves a viewport only as far as it takes to show a node", () => {
   const viewport = { x: 0, y: 0, zoom: 1 };
   // Already inside the padding: unchanged.
-  assert.deepEqual(reveal(viewport, { x: 40, y: 40 }, PHONE_CANVAS, 200), viewport);
+  assert.deepEqual(reveal(viewport, { x: 40, y: 60 }, PHONE_CANVAS, 200), viewport);
   // Off to the right and below: its far edges move to the padding.
   const right = reveal(viewport, { x: 900, y: 600 }, PHONE_CANVAS, 200);
   assert.equal(onScreen(right, { x: 900, y: 600 }).right, PHONE_CANVAS - COMPACT_PADDING);
-  assert.equal(onScreen(right, { x: 900, y: 600 }).bottom, 200 - COMPACT_PADDING);
+  // Down, the padding starts past the bottom band that holds the zoom controls.
+  assert.equal(onScreen(right, { x: 900, y: 600 }).bottom, 200 - COMPACT_BAND - COMPACT_PADDING);
   // Off to the left and above: its near edges move to the padding.
   const left = reveal(viewport, { x: -900, y: -600 }, PHONE_CANVAS, 200);
   assert.equal(onScreen(left, { x: -900, y: -600 }).left, COMPACT_PADDING);
-  assert.equal(onScreen(left, { x: -900, y: -600 }).top, COMPACT_PADDING);
+  assert.equal(onScreen(left, { x: -900, y: -600 }).top, COMPACT_BAND + COMPACT_PADDING);
   // A canvas too narrow for the node and its padding centres it.
   const narrow = reveal(viewport, { x: 0, y: 0 }, NODE_WIDTH + 10, 200);
   assert.equal(onScreen(narrow, { x: 0, y: 0 }).left, 5);
+});
+
+test("the phone bands keep every node off the zoom controls and the attribution", () => {
+  // processGraph.css clips nodes out of the same bands the viewport leaves clear.
+  assert.match(css, new RegExp(`\\.is-compact \\.react-flow__renderer \\{\\s*clip-path: inset\\(${COMPACT_BAND}px 0\\);`));
+  assert.match(css, new RegExp(`\\.is-compact::before \\{\\s*top: ${COMPACT_BAND}px;`));
+  assert.match(css, new RegExp(`\\.is-compact::after \\{\\s*bottom: ${COMPACT_BAND}px;`));
+  // A bottom-right panel with a 4 px margin and a 28 px horizontal control row fits inside the band.
+  assert.match(css, /\.is-compact \.react-flow__controls \{\s*margin: 4px 8px;/);
+  assert.ok(4 + 28 <= COMPACT_BAND);
+  // The smallest canvas still shows one node between the bands.
+  assert.ok(COMPACT_MIN_HEIGHT - 2 * COMPACT_BAND >= NODE_HEIGHT * COMPACT_ZOOM);
+});
+
+test("jumping to a machine shows its root whole, with room for its tree, at the phone zoom", () => {
+  const { layout, first, second } = twoCaptures(6);
+  const height = compactHeight(nodeBounds(layout.values()));
+  // The first tree grows right: its root starts at the left padding.
+  const toFirst = machineViewport(layout.get(first), "right", PHONE_CANVAS, height);
+  assert.equal(toFirst.zoom, COMPACT_ZOOM);
+  assert.equal(onScreen(toFirst, layout.get(first)).left, COMPACT_PADDING);
+  // The second tree grows left: its root ends at the right padding.
+  const toSecond = machineViewport(layout.get(second), "left", PHONE_CANVAS, height);
+  const root = onScreen(toSecond, layout.get(second));
+  assert.ok(Math.abs(root.right - (PHONE_CANVAS - COMPACT_PADDING)) < 1e-9);
+  // Down, the root sits in the middle, clear of both bands.
+  assert.ok(Math.abs((root.top + root.bottom) / 2 - height / 2) < 1e-9);
+  assert.ok(root.top >= COMPACT_BAND && root.bottom <= height - COMPACT_BAND);
+  // A radial layout's root is centred across.
+  const centred = onScreen(machineViewport({ x: 0, y: 0 }, "center", PHONE_CANVAS, height), { x: 0, y: 0 });
+  assert.ok(Math.abs(centred.left - (PHONE_CANVAS - centred.right)) < 1e-9);
 });

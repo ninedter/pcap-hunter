@@ -14,6 +14,13 @@ import { LEVELS } from "./model.js";
  */
 
 const KEY_PREFIX = "pcap-hunter.process-map.v1.";
+// Saved views, most recently used first. Its name does not start with KEY_PREFIX, so it is never read as a view.
+const INDEX_KEY = "pcap-hunter.process-map-index.v1";
+/**
+ * Capture-pair views kept per tab. Opening or changing a view makes it the most recent; saving one more evicts
+ * the least recently used. A view holds at most MAX_ORDER_KEYS orders of MAX_POSITIONS_PER_KEY positions.
+ */
+export const MAX_SAVED_VIEWS = 20;
 const MAX_POSITIONS_PER_KEY = 2000;
 const MAX_ORDER_KEYS = 8;
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -102,6 +109,102 @@ export function sanitizePerspective(raw) {
   return result;
 }
 
+/**
+ * @typedef {{
+ *   getItem: (key: string) => string | null,
+ *   setItem: (key: string, value: string) => void,
+ *   removeItem: (key: string) => void,
+ *   key?: (index: number) => string | null,
+ *   length?: number,
+ * }} ViewStorage
+ */
+
+/** Every saved view's key in the storage, in storage order. @param {ViewStorage} storage */
+function storedViews(storage) {
+  /** @type {string[]} */
+  const keys = [];
+  if (typeof storage.key !== "function" || typeof storage.length !== "number") return keys;
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (key?.startsWith(KEY_PREFIX)) keys.push(key);
+  }
+  return keys;
+}
+
+/** True for a saved view's key; pruning never touches any other key in the storage. @param {unknown} key */
+function isViewKey(key) {
+  return typeof key === "string" && key.startsWith(KEY_PREFIX);
+}
+
+/** Remove a saved view, and only a saved view. @param {ViewStorage} storage @param {string} key */
+function removeView(storage, key) {
+  if (isViewKey(key)) storage.removeItem(key);
+}
+
+/**
+ * Saved views, most recently used first. Views the index does not list (saved before it existed) count as the
+ * least recently used; listed views that are gone, and listed keys that are not views, are dropped.
+ * @param {ViewStorage} storage
+ */
+function viewsByUse(storage) {
+  /** @type {unknown} */
+  let listed = [];
+  try {
+    listed = JSON.parse(storage.getItem(INDEX_KEY) ?? "[]");
+  } catch {
+    listed = [];
+  }
+  /** @type {string[]} */
+  const order = [];
+  if (Array.isArray(listed))
+    for (const key of listed)
+      if (isViewKey(key) && !order.includes(key) && storage.getItem(key) !== null) order.push(key);
+  for (const key of storedViews(storage)) if (!order.includes(key)) order.push(key);
+  return order;
+}
+
+/**
+ * Make a saved view the most recently used and evict the least recently used views past the cap.
+ * A view that is not saved is not added.
+ * @param {ViewStorage} storage
+ * @param {string} key
+ * @param {number} [cap]
+ */
+export function touchView(storage, key, cap = MAX_SAVED_VIEWS) {
+  try {
+    const order = viewsByUse(storage).filter((item) => item !== key);
+    if (isViewKey(key) && storage.getItem(key) !== null) order.unshift(key);
+    for (const old of order.splice(Math.max(1, cap))) removeView(storage, old);
+    storage.setItem(INDEX_KEY, JSON.stringify(order));
+  } catch {
+    // Storage may be unavailable or full; views are then simply not pruned.
+  }
+}
+
+/** @param {unknown} error */
+function isQuotaError(error) {
+  const { name, code } = /** @type {{ name?: string, code?: number }} */ (error ?? {});
+  return name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || code === 22 || code === 1014;
+}
+
+/**
+ * Remove the least recently used saved view other than `keep`. True when one was removed.
+ * @param {ViewStorage} storage
+ * @param {string} keep
+ */
+function evictOldest(storage, keep) {
+  try {
+    const victim = viewsByUse(storage)
+      .filter((item) => item !== keep)
+      .pop();
+    if (!isViewKey(victim)) return false;
+    removeView(storage, victim);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {{getItem: Function}} storage @param {string} key @returns {Perspective} */
 export function loadPerspective(storage, key) {
   try {
@@ -113,20 +216,36 @@ export function loadPerspective(storage, key) {
   }
 }
 
-/** @param {{setItem: Function}} storage @param {string} key @param {Perspective} perspective */
+/**
+ * Save a view and make it the most recently used. When the storage is full, the least recently used other
+ * views make room, one at a time.
+ * @param {ViewStorage} storage @param {string} key @param {Perspective} perspective
+ */
 export function savePerspective(storage, key, perspective) {
+  let text;
   try {
-    storage.setItem(key, JSON.stringify(sanitizePerspective(perspective)));
+    text = JSON.stringify(sanitizePerspective(perspective));
   } catch {
-    // Storage may be unavailable or full; the view simply is not remembered.
+    return;
   }
+  for (;;) {
+    try {
+      storage.setItem(key, text);
+      break;
+    } catch (error) {
+      // Storage may be unavailable or full; the view is then simply not remembered. Only a full storage evicts.
+      if (!isQuotaError(error) || !evictOldest(storage, key)) return;
+    }
+  }
+  touchView(storage, key);
 }
 
-/** @param {{removeItem: Function}} storage @param {string} key */
+/** @param {ViewStorage} storage @param {string} key */
 export function clearPerspective(storage, key) {
   try {
     storage.removeItem(key);
   } catch {
     // ignore
   }
+  touchView(storage, key);
 }

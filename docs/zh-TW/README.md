@@ -25,7 +25,8 @@
 
 > 本儲存庫的截圖都在工作台的隱私檢視中擷取。截圖前，位址、主機名稱、案件內容、
 > 擷取檔名、機密、電子郵件、本機路徑與精確位置都會替換成 `[IP 01]`、
-> `[HOST 01]`、`[CAPTURE 01]` 等標籤。
+> `[HOST 01]`、`[CAPTURE 01]` 等標籤。唯一的例外是圖 18 至 23：這些畫面以一般
+> 檢視模式擷取自合成的擷取檔組，因為隱私檢視會隱藏行程身分。
 
 📖 **[工作台使用手冊（繁體中文）](workbench-manual.md)** | **[Workbench manual (English)](../en/workbench-manual.md)** | **[預先建置映像檔安裝指南](install-prebuilt-image.md)** | **[變更記錄（英文）](../../CHANGELOG.md)**
 
@@ -183,10 +184,15 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
 
 - **Sankey flow** 追蹤從用戶端、服務到伺服器的流量。
 - **Network graph** 以節點呈現每台主機，節點大小代表連線數，本機主機以紅色標示。
-- **Process connections** 比較同一批次中兩台端點的 PCAPNG 擷取檔，把兩台機器上
-  交換了相同封包的行程連起來。節點可拖曳，也可依機器、行程、IP、連接埠與 PID
-  逐層展開，展開順序可調整。每個擷取檔上限為 64 MiB 與 100,000 個封包。隱私檢視會
-  隱藏此頁面的行程身分。
+- **Process connections** 比較同一批次中兩台端點的 PCAPNG 擷取檔，分別以
+  **First capture**（第一份擷取檔）與 **Second capture**（第二份擷取檔）選取。它會把
+  兩台機器上交換了相同封包的行程連起來，並計算相符的通訊端組合與封包數。節點可拖曳，
+  也可依機器、行程、IP、連接埠與 PID 逐層展開。**Drill-down order**（展開順序）可移動
+  Machine 以下的任一層級或將其隱藏，地圖一次最多顯示 600 個節點。地圖上方有
+  **Expand all**、**Collapse all**、**Fit view** 與 **Reset layout**。選取節點或連線後，
+  地圖下方的通訊端組合清單只會列出其背後的配對；選取的配對會顯示一個相符封包，以及每台
+  機器記錄的 PID。版面配置會在瀏覽器分頁的工作階段內保留，每種擷取檔順序各有獨立的
+  版面配置。每個擷取檔上限為 64 MiB 與 100,000 個封包。隱私檢視會隱藏此頁面的行程身分。
 - **Packet sizes** 與 **Inter-arrival times** 是每個封包位元組數與封包間隔秒數的分布。
 - **Traffic heatmap** 顯示取樣封包的活動分布，時間以取樣封包涵蓋的範圍計算：每列標示該列的時間範圍；滑鼠移到各格上會顯示該格的時間範圍。若取樣封包涵蓋的範圍短於整份擷取檔，圖表下方會加上說明。未保存時間範圍的舊版分析，若保存的取樣足以重建時間範圍就會重建，無法重建時才顯示中性的區間標籤。
 - **Attack timeline** 依嚴重程度將分析觀察結果繪製在配合擷取時長縮放的時間軸上，單位為秒、分鐘、小時或天。時間軸為空，不代表什麼事都沒發生。
@@ -194,6 +200,14 @@ Dashboard 一開始是世界流量地圖。目的地依洲、國家與城市分�
 ![Visualizations 的 Sankey flow 子頁面：已遮蔽的用戶端節點經由 DNS 與 TCP 服務流向已遮蔽的目的地](../images/workbench-v3/04-visualizations-sankey-flow.png)
 
 ![Visualizations 的 Network graph 子頁面：12 台已遮蔽的主機以節點呈現，節點大小代表連線數，本機主機為紅色](../images/workbench-v3/05-visualizations-network-graph.png)
+
+![Visualizations 的 Process connections 子頁面：First capture 為 docs-server.pcapng、Second capture 為 docs-workstation.pcapng，共 5 個通訊端組合與 65 個不重複的相符封包；另有 Drill-down order 標籤，以及 Expand all、Collapse all、Fit view 與 Reset layout，兩台機器都展開到各自的行程，並以五條行程連線相連](../images/workbench-v3/18-visualizations-process-connections.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。兩台機器預設都會展開到行程層級。*
+
+![Visualizations 的 Process connections 子頁面：工作站的 browser 行程依序展開到 192.0.2.10、TCP 52000 與 PID 4388，並選取該連接埠，因此 Map selection 列顯示 1 個通訊端組合，清單顯示 api-server ↔ browser，其 TCP 連線證據列出 api-server PID 812 與 browser PID 4388](../images/workbench-v3/19-visualizations-process-connections-drill-down.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。地圖已平移到工作站這一側，因此伺服器的行程位於左側邊緣之外。*
 
 ![Visualizations 的 Traffic heatmap 子頁面：取樣封包活動方格圖，每列標示該列在取樣封包涵蓋範圍內的時間範圍](../images/workbench-v3/06-visualizations-traffic-heatmap.png)
 
@@ -212,6 +226,10 @@ Findings 會說明目前的結論，並持續顯示管線涵蓋範圍與因政�
 （請見[安全模型](#隔離的解析器與匯出)）。
 
 ![Findings 頁面：中度風險結論、因網路政策而略過的階段、嚴重程度與偵測器分類，以及一張 DNS tunneling 發現卡片](../images/workbench-v3/08-findings.png)
+
+![Findings 頁面的 By process 區塊：四個工作站行程執行個體及其啟動時間與發現數量，已選取 sync-agent PID 4120 並顯示其兩筆發現，beacon 發現的 Related by process 連結已展開，連到同一個行程的另一筆發現 Outbound traffic asymmetry](../images/workbench-v3/20-findings-by-process.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。*
 
 ### Investigate — 證據、流量與情資
 
@@ -251,6 +269,14 @@ Findings 會說明目前的結論，並持續顯示管線涵蓋範圍與因政�
 
 *在隱私檢視中，選取流量後的細節面板只會顯示提示訊息。*
 
+![Investigate 的 Raw data 子頁面：範圍限定為 browser PID 4388 的流量，選取流量的佐證封包分為 Only selected process 與 Shared candidates 兩組，流量細節面板在 Processes on capture host 下列出兩個 browser 執行個體](../images/workbench-v3/21-investigate-raw-data-processes.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。只有為單一行程開啟的 Raw data 才會顯示佐證封包。此畫面的開啟方式為：在 **Findings → By process** 選取 browser PID 4388，點選 **View destinations on map**，再於端點 `192.0.2.20` 點選 **Open 4 matching flows**。*
+
+![封包 2（共用封包）的 Packet lineage 對話框：記錄到的兩個 browser 候選行程，已選取 PID 4388，另一個為 PID 4391，下方是 tshark 顯示篩選器、Copy tshark 與 Download supporting PCAP](../images/workbench-v3/22-investigate-packet-lineage-processes.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。點選佐證封包的編號即可開啟這個對話框。*
+
 ### Reports — 報告與匯出
 
 - **Full report** 在工作台內以網頁呈現與 PDF 相同的內容，旁邊即有 **Download PDF**。
@@ -266,6 +292,10 @@ Full report 與 **Download PDF** 使用工作台中選取的分析：預設為�
 **Investigate → Saved analysis** 選取或從 **Cases** 開啟的分析。整合 API 的
 `GET /api/v1/cases/{case_id}/report.pdf` 預設使用該案件最新的一筆分析，請求以
 `analysis_id` 指定時則使用該分析。
+
+![Reports 的 Full report 子頁面：以工作台頁面呈現合成工作站擷取檔的報告，標題區塊上方有 Re-render、Open in new tab 與 Download PDF，下方是目錄的開頭](../images/workbench-v3/23-reports-full-report.png)
+
+*此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏 Full report。*
 
 <!-- ![Reports 的 AI threat report 子頁面](../images/workbench-v3/14-reports-ai-report.png) -->
 <!-- SCREENSHOT: 依下方「重新產生文件截圖」步驟擷取 14-reports-ai-report.png（需有含 AI 威脅報告的分析） -->
@@ -352,12 +382,28 @@ Settings 位於選單底部，旁邊是系統健康狀態摘要。每個子頁�
 
 ### 擷取主機的行程資訊
 
-使用 Wireshark 5 的 `dumpcap --process-info=basic` 擷取時，會記錄每個封包由本機哪個
-行程傳送或接收。PCAP Hunter 也能讀取舊版 macOS Darwin 的行程註記。它會保存行程名稱、
-PID 與可取得的啟動時間，不保存命令列、路徑與使用者名稱。行程資訊會出現在地圖目的地
-細節、Raw data 流量、**Findings → By process** 與
-**Visualizations → Process connections**。分享用的佐證封包下載會移除 PCAPNG 行程中繼
-資料。一般 PCAP 檔或在其他主機擷取的檔案通常沒有這類證據。
+使用 Wireshark 5 的 `dumpcap` 擷取時，會記錄每個封包由本機哪個行程傳送或接收。請在
+端點上以 `dumpcap -D` 列出介面，再以
+`dumpcap -i <n> --process-info=basic -w endpoint.pcapng` 擷取。PCAP Hunter 也能讀取
+舊版 macOS Darwin 的行程註記。它會保存行程名稱、PID 與可取得的啟動時間，不保存命令列、
+路徑與使用者名稱。一般 PCAP 檔或在其他主機擷取的檔案通常沒有這類證據。
+
+分析主機需要 TShark 5.0 以上版本，才能讀取原生行程記錄。Docker 映像檔內建
+TShark 5.0.0；若主機安裝的 TShark 版本較舊，將不會顯示原生行程記錄。
+
+每個保留的封包都會列出其上記錄的候選行程：
+
+- **Only selected process**（唯一）：擷取檔將所選行程記錄為唯一的候選行程。
+- **Shared candidates**（共用）：擷取檔在同一個封包上也記錄了其他行程。
+- **Exclusivity unknown**（不確定）：已儲存的證據無法顯示是否有其他行程存在。
+
+沒有保留註記的封包不會顯示候選行程。行程資訊會出現在地圖目的地細節、Raw data 流量、
+**Findings → By process** 與 **Visualizations → Process connections**；後者比較的
+擷取檔每份上限為 64 MiB 與 100,000 個封包。分享用的佐證封包下載會移除 PCAPNG 行程中繼
+資料。導覽的 [Visualizations](#visualizations--視覺化)、
+[Findings](#findings--結論與後續行動) 與 [Investigate](#investigate--證據流量與情資)
+有相關畫面。使用手冊說明了如何[查看擷取主機的行程名稱](workbench-manual.md#查看擷取主機的行程名稱)
+與[比對兩台端點的行程](workbench-manual.md#比對兩台端點的行程)。
 
 ### OSINT 情資豐富化
 
@@ -947,7 +993,7 @@ SBOM 與元件清單。Wolfi 是滾動更新的發行版，每次發佈前都要
 
 ### 重新產生文件截圖
 
-導覽圖片取自 Docker 中執行的工作台（使用隱私檢視），分析的是合成擷取檔
+導覽圖片 01–17 取自 Docker 中執行的工作台（使用隱私檢視），分析的是合成擷取檔
 [`tests/fixtures/docs_tour.pcap`](../../tests/fixtures/docs_tour.pcap)
 （由 [`tests/fixtures/_make_docs_tour.py`](../../tests/fixtures/_make_docs_tour.py)
 產生）。由於 `docs_tour.pcap` 使用真實的公開 DNS 解析器位址，讓世界地圖有目的地可繪製，
@@ -962,8 +1008,8 @@ cp tests/fixtures/docs_tour.pcap "$DOCS_DATA/docs_tour.pcap"
 #   sudo chown -R 1000:1000 "$DOCS_DATA"
 export COMPOSE_PROJECT_NAME=pcap-hunter-docs   # 全新的設定與金鑰 volume
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
-# 請在預設的 Offline 對外連線政策下分析 docs_tour.pcap，再以 1440 × 1000 的瀏覽器視窗
-# 開啟每個導覽頁面並加上 ?privacy=1 後截圖。
+# 請在預設的 Offline 對外連線政策下分析 docs_tour.pcap，再將瀏覽器的網頁顯示區域設為
+# 1440 × 1000 像素，開啟每個導覽頁面並加上 ?privacy=1 後截圖。
 DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v   # 只移除文件專案的 volume
 ```
 
@@ -972,10 +1018,36 @@ volume，工作服務的暫存 volume 也會依 `COMPOSE_PROJECT_NAME` 命名。
 `docker volume ls` 確認。執行 `down -v` 時務必加上 `-p pcap-hunter-docs`：若在未設定
 `COMPOSE_PROJECT_NAME` 的 shell 中省略它，會刪除平常部署所用的 volume。
 
-隱私檢視會隱藏 Full report 與行程身分，因此導覽不包含這些頁面。隱私檢視會整段隱藏
-文字報告與主張內容，其他數值則依樣式比對遮蔽，單一標籤的主機名稱與其他自由文字仍可能
-漏網。這些圖片沒有自動檢查，提交前請逐一讀過 `docs/images/workbench-v3/` 中每張圖片上
-所有可見的文字。
+隱私檢視會隱藏 Full report 與行程身分，因此圖片 18–23 改以一般檢視模式，取自第二組
+完全合成的擷取檔：
+[`tests/fixtures/docs-workstation.pcapng`](../../tests/fixtures/docs-workstation.pcapng)
+與 [`tests/fixtures/docs-server.pcapng`](../../tests/fixtures/docs-server.pcapng)，由
+[`tests/fixtures/_make_docs_process_pair.py`](../../tests/fixtures/_make_docs_process_pair.py)
+產生。其位址都是 RFC 5737 文件用位址，行程名稱則是虛構的。
+`tests/test_docs_process_fixture.py` 會檢查產生器能重現已提交的檔案。關閉第一個文件用
+服務後，以上述指令啟動第二個，同樣使用 8501 連接埠與
+`COMPOSE_PROJECT_NAME=pcap-hunter-docs`，並只將這組擷取檔複製到新的 `DOCS_DATA` 目錄。
+關閉方式也相同：`DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v`。在
+**Offline** 政策下、不勾選 **Generate AI threat report**，以同一批次上傳兩個檔案。這樣
+會建立一個含有兩筆分析的案件。工作台會開啟最後完成的分析，因此擷取圖片 20、21 與 23
+之前，若 **Investigate → Saved analysis** 尚未選取 `docs-workstation.pcapng`，請先選取
+它。這個選擇會以 `?analysis_id=…` 保留在頁面網址中；開啟新分頁時請保留此參數。接著將
+瀏覽器的網頁顯示區域設為 1440 × 1000 像素，網址不加 `?privacy=1`，再擷取下列畫面：
+
+- 18 與 19：**Visualizations → Process connections**，分別為預設檢視，以及將一個
+  工作站行程展開到 PID 並選取一個連接埠。
+- 20：**Findings**，並選取一個 **By process** 執行個體。
+- 21：`browser · PID 4388` 的 **Investigate → Raw data**。在 **Findings** 選取該
+  **By process** 執行個體並點選 **View destinations on map**。在
+  **Other flow endpoints** 下選擇 `192.0.2.20`，點選 **Open 4 matching flows**，再選取
+  `192.0.2.10 → 192.0.2.20` 這筆流量。只有為單一行程開啟的 Raw data 才會顯示佐證封包。
+- 22：該頁面上某個佐證封包的 **Packet lineage** 對話框。
+- 23：**Reports → Full report**。
+
+行程地圖會把版面配置保存在瀏覽器的工作階段儲存空間中，因此每張圖片都請從新分頁開始。
+隱私檢視會整段隱藏文字報告與主張內容，其他值則依樣式比對結果遮蔽，單一標籤的主機名稱與
+其他自由文字仍可能漏網，而圖片 18–23 完全沒有遮蔽。這些圖片沒有自動檢查，提交前請逐一
+讀過 `docs/images/workbench-v3/` 中每張圖片上所有可見的文字。
 `scripts/capture_screenshots.py` 只用於舊版 Streamlit 使用手冊。
 
 ---

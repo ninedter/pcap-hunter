@@ -39,8 +39,9 @@ digest_file() {
     if [ "$status" -ne 0 ]; then
         exit "$status"
     fi
-    printf '%s' "$DIGEST_HEX" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
-    status=$?
+    # A failing pipeline must reach the message below, not stop the script under set -e.
+    status=0
+    printf '%s' "$DIGEST_HEX" | awk 'BEGIN { ok = 0 } { if (NR == 1 && length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' || status=$?
     if [ "$status" -ne 0 ]; then
         printf 'ci_native_acceptance.sh: hash utility returned an invalid digest\n' >&2
         exit 1
@@ -293,8 +294,9 @@ cmd_native_cache_keys() {
     require_env ARCH
     require_env ZEEK_BUILD_JOBS
     require_env WOLFI_TOOLCHAIN_ID
-    printf '%s' "$WOLFI_TOOLCHAIN_ID" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
-    status=$?
+    # A failing pipeline must reach the message below, not stop the script under set -e.
+    status=0
+    printf '%s' "$WOLFI_TOOLCHAIN_ID" | awk 'BEGIN { ok = 0 } { if (NR == 1 && length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' || status=$?
     if [ "$status" -ne 0 ]; then
         printf 'ci_native_acceptance.sh: WOLFI_TOOLCHAIN_ID must be a 64-character sha256\n' >&2
         exit 2
@@ -466,11 +468,18 @@ cmd_worker_isolation() {
 
 cmd_verify_runtime() {
     require_env PLATFORM
+    require_env WOLFI_TOOLCHAIN_ID
+    # A published image must come from the pinned snapshot this job resolved.
+    # "unpinned" is for local builds only and fails here.
+    printf '%s' "$WOLFI_TOOLCHAIN_ID" | awk 'BEGIN { ok = 0 } { if (NR == 1 && length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' || {
+        printf 'ci_native_acceptance.sh: verify-runtime needs WOLFI_TOOLCHAIN_ID as a 64-character sha256\n' >&2
+        exit 1
+    }
     mkdir -p "$EVIDENCE_DIR"
     test "$(docker image inspect "$CANDIDATE_IMAGE" --format '{{.Os}}/{{.Architecture}}')" = "$PLATFORM"
     docker image inspect "$CANDIDATE_IMAGE" --format '{{.Id}}' > "$EVIDENCE_DIR/runtime-image.txt"
     docker run --rm --network none "$CANDIDATE_IMAGE" python /usr/share/pcap-hunter/verify_runtime.py \
-        > "$EVIDENCE_DIR/native-runtime.json"
+        --wolfi-pin "$WOLFI_TOOLCHAIN_ID" > "$EVIDENCE_DIR/native-runtime.json"
     cat "$EVIDENCE_DIR/native-runtime.json"
 }
 
@@ -518,6 +527,29 @@ cmd_require_evidence() {
     do
         test -s "$EVIDENCE_DIR/$file"
     done
+    # native-runtime.json is written by the verifier copy inside the candidate.
+    # Check on the host, with this checkout's code, that it names the pin this
+    # job resolved. An image whose verifier ignores --wolfi-pin (an older or
+    # replaced copy) then fails here. CI and release set WOLFI_TOOLCHAIN_ID;
+    # a local run without it skips only this comparison.
+    if [ -n "${WOLFI_TOOLCHAIN_ID:-}" ]; then
+        python3 - "$EVIDENCE_DIR/native-runtime.json" "$WOLFI_TOOLCHAIN_ID" <<'PY'
+import json
+import re
+import sys
+
+path, pin = sys.argv[1], sys.argv[2]
+if not re.fullmatch(r"[0-9a-f]{64}", pin):
+    sys.exit("ci_native_acceptance.sh: WOLFI_TOOLCHAIN_ID must be a 64-character sha256")
+with open(path, encoding="utf-8") as handle:
+    snapshot = json.load(handle).get("wolfi_snapshot")
+if not isinstance(snapshot, dict):
+    sys.exit("ci_native_acceptance.sh: native-runtime.json has no wolfi_snapshot record")
+for key in ("build_pin", "toolchain_id"):
+    if snapshot.get(key) != pin:
+        sys.exit(f"ci_native_acceptance.sh: native-runtime.json wolfi_snapshot.{key} is {snapshot.get(key)!r}, expected {pin}")
+PY
+    fi
     python3 -c 'import json, sys; assert json.load(open(sys.argv[1], encoding="utf-8"))["bomFormat"] == "CycloneDX"' \
         "$EVIDENCE_DIR/sbom.json"
     # actions/attest accepts a JSON SBOM up to 16 MiB. Measure with a checked

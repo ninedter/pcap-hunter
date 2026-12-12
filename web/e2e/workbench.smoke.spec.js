@@ -379,6 +379,74 @@ test.describe("workbench smokes", () => {
       expect(Math.max(phone.topBand, phone.bottomBand)).toBeLessThanOrEqual(60);
     });
 
+    // Controls and nodes as drawn: nodes are clipped out of the canvas's top and bottom bands, so only the part of a
+    // node between them counts. Every control and the attribution must stay clear of that part.
+    const overlaps = () => map.evaluate((canvas) => {
+      const box = canvas.getBoundingClientRect();
+      const top = box.top + canvas.clientTop;
+      const left = box.left + canvas.clientLeft;
+      const band = parseFloat(/inset\(([\d.]+)px/.exec(getComputedStyle(canvas.querySelector(".react-flow__renderer")).clipPath)?.[1] ?? "0");
+      const frame = { top: top + band, bottom: top + canvas.clientHeight - band, left, right: left + canvas.clientWidth };
+      const nodes = [...canvas.querySelectorAll(".react-flow__node")].map((node) => node.getBoundingClientRect());
+      const betweenBands = nodes.every((rect) => rect.top >= frame.top - 0.5 && rect.bottom <= frame.bottom + 0.5);
+      const shown = [...canvas.querySelectorAll(".react-flow__node")].map((node) => {
+        const rect = node.getBoundingClientRect();
+        return {
+          name: node.getAttribute("aria-label"),
+          top: Math.max(rect.top, frame.top),
+          bottom: Math.min(rect.bottom, frame.bottom),
+          left: Math.max(rect.left, frame.left),
+          right: Math.min(rect.right, frame.right),
+        };
+      }).filter((rect) => rect.bottom > rect.top && rect.right > rect.left);
+      const controls = [...canvas.querySelectorAll(".react-flow__controls-button, .react-flow__attribution")]
+        .map((control) => ({ name: control.getAttribute("aria-label") || control.textContent, rect: control.getBoundingClientRect() }));
+      const hits = [];
+      for (const { name, rect } of controls)
+        for (const node of shown)
+          if (rect.left < node.right - 0.5 && rect.right > node.left + 0.5 && rect.top < node.bottom - 0.5 && rect.bottom > node.top + 0.5)
+            hits.push(`${name} covers ${node.name}`);
+      return { band, controls: controls.length, shown: shown.length, betweenBands, hits };
+    });
+    const expectClear = async () => {
+      const result = await overlaps();
+      expect(result.band).toBeGreaterThan(0);
+      expect(result.controls).toBeGreaterThanOrEqual(4);
+      expect(result.shown).toBeGreaterThan(0);
+      expect(result.hits).toEqual([]);
+    };
+    const machineClear = (name) => map.evaluate((canvas, label) => {
+      const box = canvas.getBoundingClientRect();
+      const top = box.top + canvas.clientTop;
+      const left = box.left + canvas.clientLeft;
+      const band = parseFloat(/inset\(([\d.]+)px/.exec(getComputedStyle(canvas.querySelector(".react-flow__renderer")).clipPath)?.[1] ?? "0");
+      const rect = canvas.querySelector(`.react-flow__node[aria-label="Machine ${label}"]`).getBoundingClientRect();
+      return rect.left >= left - 0.5 && rect.right <= left + canvas.clientWidth + 0.5
+        && rect.top >= top + band - 0.5 && rect.bottom <= top + canvas.clientHeight - band + 0.5;
+    }, name);
+
+    await test.step("No control covers a node, and a jump button brings each machine into view", async () => {
+      await expectClear();
+      // The default view's graph is no taller than the room between the bands, so no node is cut by one.
+      expect((await overlaps()).betweenBands).toBe(true);
+      const jump = page.getByRole("group", { name: "Jump to machine" });
+      await expect(jump.getByRole("button")).toHaveText([client, server]);
+      for (const button of await jump.getByRole("button").all()) {
+        const box = await button.boundingBox();
+        expect(box?.height, "jump button touch target height").toBeGreaterThanOrEqual(44);
+      }
+      expect(await machineClear(server)).toBe(false);
+      await jump.getByRole("button", { name: server, exact: true }).click();
+      await expect.poll(() => machineClear(server)).toBe(true);
+      await expectClear();
+      expect((await measure()).pageOverflow).toBeLessThanOrEqual(0);
+      await jump.getByRole("button", { name: client, exact: true }).click();
+      await expect.poll(() => machineClear(client)).toBe(true);
+      await expectClear();
+      await toolbarFit.click();
+      await expect.poll(async () => (await measure()).firstInside).toBe(true);
+    });
+
     await test.step("Both Fit view buttons return to that view after zooming in", async () => {
       const start = await transform();
       for (const fit of [toolbarFit, controlsFit]) {
@@ -396,6 +464,10 @@ test.describe("workbench smokes", () => {
       await expect(summary).not.toHaveText(before);
       await expectReadable();
       expect((await measure()).firstInside).toBe(true);
+    });
+
+    await test.step("Expanded, the map still keeps every control off the nodes", async () => {
+      await expectClear();
     });
 
     await test.step("A machine collapsed with its own button stays in view while the map relays out", async () => {

@@ -29,8 +29,10 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
+# BuildKit's TARGETARCH names (amd64, arm64) map to the apk arch names.
 case $apk_arch in
-    x86_64|aarch64) ;;
+    x86_64|amd64) apk_arch=x86_64 ;;
+    aarch64|arm64) apk_arch=aarch64 ;;
     *)
         printf 'verify_wolfi_toolchain: unsupported apk arch %s\n' "$apk_arch" >&2
         exit 1

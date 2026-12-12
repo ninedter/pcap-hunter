@@ -9,8 +9,13 @@ FROM cgr.dev/chainguard/wolfi-base@sha256:dbcc3a4a3b1b9e68420a4742940aa6267c97e6
 # live index cannot change the solve. The id is still part of the layer key:
 # a cache hit cannot reuse packages resolved from another index. "unpinned"
 # keeps local builds working and still freezes the index seen at the start.
+# WOLFI_APK_ARCH defaults to BuildKit's TARGETARCH, so a plain local build
+# works on amd64 and arm64 hosts. The helper scripts map amd64 to x86_64 and
+# arm64 to aarch64, reject anything else, and still require the result to
+# match the container's own apk arch. CI and release pass the apk name.
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 COPY docker/verify_wolfi_toolchain.sh /tmp/verify_wolfi_toolchain.sh
 COPY docker/fetch_wolfi_snapshot.sh /tmp/fetch_wolfi_snapshot.sh
 COPY docker/wolfi-packages/ /tmp/wolfi-packages/
@@ -35,7 +40,8 @@ COPY --from=os-bootstrap /rootfs/ /
 
 FROM os-base AS native-base
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
     sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && apk update --no-network && apk upgrade --no-network && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages native-base) \
@@ -69,7 +75,8 @@ RUN curl -fsSL https://www.wireshark.org/download/src/all-versions/wireshark-5.0
 
 FROM native-base AS python-builder
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
     sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \
  && apk add --no-cache --no-network $(sh /usr/local/bin/fetch_wolfi_snapshot.sh words /usr/local/lib/wolfi-packages python-builder) \
@@ -92,7 +99,8 @@ RUN npm run build:web
 
 FROM os-base AS runtime-base
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
  PYTHONPATH=/app \
  PATH="/opt/venv/bin:/opt/zeek/bin:/opt/wireshark/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
@@ -103,7 +111,8 @@ RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,ta
  && sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"
 FROM runtime-base AS native-runtime
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 COPY --from=python-builder /opt/venv /opt/venv
 COPY --from=zeek-builder /opt/zeek /opt/zeek
 COPY --from=wireshark-builder /opt/wireshark /opt/wireshark
@@ -117,7 +126,8 @@ COPY --from=wireshark-builder /tmp/wireshark-5.0.0/COPYING /usr/share/licenses/p
 COPY --from=zeek-builder /tmp/zeek-9.0.1/COPYING /usr/share/licenses/pcap-hunter/zeek-COPYING
 FROM native-runtime AS runtime
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 USER root
 # Replacing the application also supports a previously verified native image context.
 RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
@@ -147,7 +157,8 @@ CMD ["uvicorn", "app.web.app:create_app", "--factory", "--host", "0.0.0.0", "--p
 
 FROM runtime AS test
 ARG WOLFI_TOOLCHAIN_ID=unpinned
-ARG WOLFI_APK_ARCH=x86_64
+ARG TARGETARCH
+ARG WOLFI_APK_ARCH=${TARGETARCH}
 USER root
 RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
     sh /usr/local/bin/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \

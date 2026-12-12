@@ -19,6 +19,7 @@
 # Usage:
 #   fetch_wolfi_snapshot.sh words <package-dir> <group>
 #   fetch_wolfi_snapshot.sh fetch <toolchain-id> <apk-arch> <dest-dir> <package-dir>
+#   <apk-arch> is x86_64 or aarch64; the Docker names amd64 and arm64 map to them.
 set -eu
 
 WOLFI_KEY_SHA256=f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc
@@ -108,8 +109,11 @@ cmd_fetch() {
     dest=$3
     package_dir=$4
 
+    # A local build passes BuildKit's TARGETARCH (amd64, arm64); CI passes the
+    # apk name. Either way the result must match the container's own arch.
     case $apk_arch in
-        x86_64|aarch64) ;;
+        x86_64|amd64) apk_arch=x86_64 ;;
+        aarch64|arm64) apk_arch=aarch64 ;;
         *)
             printf 'fetch_wolfi_snapshot: unsupported apk arch %s\n' "$apk_arch" >&2
             exit 1

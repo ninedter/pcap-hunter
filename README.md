@@ -28,7 +28,9 @@ release images built from earlier tags do not include them.
 > Screenshots in this repository are taken in the workbench's privacy view. It
 > replaces addresses, hostnames, case details, capture filenames, secrets, email
 > addresses, local paths and precise locations with labels such as `[IP 01]`,
-> `[HOST 01]` and `[CAPTURE 01]` before the screenshot is taken.
+> `[HOST 01]` and `[CAPTURE 01]` before the screenshot is taken. The exception is
+> images 18–23, which are taken in normal view from a synthetic capture pair,
+> because privacy view hides process identities.
 
 📖 **[Workbench manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Prebuilt image guide](docs/install-prebuilt-image.md)** | **[Changelog](CHANGELOG.md)**
 

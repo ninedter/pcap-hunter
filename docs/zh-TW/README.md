@@ -25,7 +25,8 @@
 
 > 本儲存庫的截圖都在工作台的隱私檢視中擷取。截圖前，位址、主機名稱、案件內容、
 > 擷取檔名、機密、電子郵件、本機路徑與精確位置都會替換成 `[IP 01]`、
-> `[HOST 01]`、`[CAPTURE 01]` 等標籤。
+> `[HOST 01]`、`[CAPTURE 01]` 等標籤。唯一的例外是圖 18 至 23：這些畫面以一般
+> 檢視模式擷取自合成的擷取檔組，因為隱私檢視會隱藏行程身分。
 
 📖 **[工作台使用手冊（繁體中文）](workbench-manual.md)** | **[Workbench manual (English)](../en/workbench-manual.md)** | **[預先建置映像檔安裝指南](install-prebuilt-image.md)** | **[變更記錄（英文）](../../CHANGELOG.md)**
 

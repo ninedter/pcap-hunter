@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM cgr.dev/chainguard/wolfi-base@sha256:dbcc3a4a3b1b9e68420a4742940aa6267c97e61811736a5fef0918a06ade1827 AS os-bootstrap
+FROM cgr.dev/chainguard/wolfi-base@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b AS os-bootstrap
 # Bootstrap a consistent, signature-verified public Wolfi root filesystem.
 # The bootstrap image and its vendor package repository do not enter runtime.
 # WOLFI_TOOLCHAIN_ID is the sha256 of one Wolfi APKINDEX. CI resolves it before
@@ -99,7 +99,7 @@ RUN python3.13 -m venv --without-pip /opt/venv \
  && python3.13 -m pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r requirements.lock \
  && python3.13 -m pip --python /opt/venv/bin/python uninstall -y setuptools wheel uv
 
-FROM node:22-trixie-slim@sha256:2117f713a417f3aff682ac8f5bc2ebbdf1beed51f36e67ab1e0fd3866b6d2d8f AS web-builder
+FROM node:25-trixie-slim@sha256:aabbe39553d15ede8a97cc60c9e1a97034ff772afcf696ea42b94e7f5f2ec71b AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci

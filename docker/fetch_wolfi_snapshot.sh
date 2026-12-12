@@ -70,7 +70,9 @@ print_specs() {
     # trimmed; blank lines and comments are skipped. A spec may hold only the
     # characters apk names, provides and constraints use, so it cannot split
     # into several words, collapse into nothing or glob when a stage expands it
-    # unquoted.
+    # unquoted. It must start with a letter or digit, as every package and
+    # provide name does, so a line such as --no-network or --virtual is never
+    # read as an apk option. Every apk call also ends its options with --.
     file=$1
     if [ ! -f "$file" ]; then
         printf 'fetch_wolfi_snapshot: package group is missing: %s\n' "$file" >&2
@@ -83,7 +85,7 @@ print_specs() {
             sub(/[ \t]+$/, "")
         }
         $0 == "" || $0 ~ /^#/ { next }
-        $0 ~ /[^A-Za-z0-9._+:<>=~-]/ {
+        $0 ~ /[^A-Za-z0-9._+:<>=~-]/ || $0 !~ /^[A-Za-z0-9]/ {
             printf "fetch_wolfi_snapshot: invalid package spec in %s: %s\n", file, $0 > "/dev/stderr"
             bad = 1
             exit
@@ -260,7 +262,7 @@ cmd_fetch() {
     # refuses to continue if the bytes change anyway.
     if ! apk --root "$proof/root" --keys-dir /tmp/wolfi-keys --repositories-file "$repos" \
         --cache-dir "$cache" --cache-max-age 10080 \
-        add --simulate "$@" > "$sim_out" 2> "$sim_err"; then
+        add --simulate -- "$@" > "$sim_out" 2> "$sim_err"; then
         cat "$sim_err" >&2
         cat "$sim_out" >&2
         exit 1
@@ -300,7 +302,7 @@ cmd_fetch() {
     done < "$name_file"
     apk fetch --keys-dir /tmp/wolfi-keys --repositories-file "$repos" \
         --cache-dir "$cache" --cache-max-age 10080 \
-        -R -o "$out" "$@"
+        -R -o "$out" -- "$@"
     digest_file "$index"
     if [ "$DIGEST_HEX" != "$(cat "$dest/toolchain-id")" ]; then
         printf 'fetch_wolfi_snapshot: package fetch refreshed the Wolfi index\n' >&2
@@ -332,7 +334,8 @@ cmd_fetch() {
     rm -rf "$proof/root"
     mkdir -p "$proof/root"
     # cmd_words returns one or more specs made only of apk name characters,
-    # so splitting them here cannot produce an empty or globbed argument list.
+    # each starting with a letter or digit, so splitting them here cannot
+    # produce an empty, globbed or option-only argument list.
     # shellcheck disable=SC2086
     set -- $bootstrap_specs
     if [ "$#" -eq 0 ]; then
@@ -341,7 +344,7 @@ cmd_fetch() {
     fi
     apk --root "$proof/root" --initdb --no-cache --no-network \
         --keys-dir /tmp/wolfi-keys --repositories-file "$local_repos" \
-        add "$@"
+        add -- "$@"
     rm -f "$local_repos"
 
     {

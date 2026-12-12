@@ -6,6 +6,8 @@ L-3: the snapshot helpers and package lists must not ship in the runtime image.
 Round 1 closes the security pair's follow-ups: whitespace-only lists, the fetcher's
 proof install, a host-side pin check on the evidence, the whole-directory COPY guard
 and multi-line pin values.
+Round 2 (R1-1): a spec shaped like an apk option is rejected, and every apk call puts
+`--` before its package operands, so a list cannot turn into an option-only add.
 """
 
 from __future__ import annotations
@@ -67,7 +69,8 @@ def test_every_package_list_is_resolved_and_checked_before_apk_add() -> None:
         _, _, add_args = run.rpartition(" add ")
         # A command substitution used as an argument hides its exit status.
         assert "$(" not in add_args, run
-        assert add_args.split(" && ", 1)[0].rstrip().endswith("$pkgs"), run
+        # `--` ends apk's options, so no package word can be parsed as one (R1-1).
+        assert add_args.split(" && ", 1)[0].split()[-2:] == ["--", "$pkgs"], run
         match = WORDS_ASSIGNMENT.search(run)
         assert match, f"package list is not assigned and chained with &&: {run}"
         assert run.index(match.group(0)) < run.rindex(" add "), run
@@ -87,7 +90,7 @@ def _run_stage_chain(group: str, package_dir: Path, tmp_path: Path) -> tuple[sub
     apk.chmod(0o755)
     chain = (
         f'pkgs=$(sh "{FETCH_SCRIPT}" words "{package_dir}" {group}) '
-        "&& apk add --no-cache --no-network $pkgs && echo installed"
+        "&& apk add --no-cache --no-network -- $pkgs && echo installed"
     )
     completed = subprocess.run(
         ["sh", "-c", chain],
@@ -269,6 +272,7 @@ def test_words_trims_each_spec_and_passes_names_separately(tmp_path: Path) -> No
         "add",
         "--no-cache",
         "--no-network",
+        "--",
         "zlib",
         "python-3.13>=3.13.18-r0",
     ]
@@ -502,3 +506,77 @@ def test_words_prints_nothing_when_any_spec_is_invalid(tmp_path: Path) -> None:
     # busybox sh ignores set -e in a function run inside $(...); every caller checks the status itself.
     assert 'specs=$(print_specs "$package_dir/$group.txt") || exit 1' in script
     assert 'bootstrap_specs=$(cmd_words "$package_dir" bootstrap) || exit 1' in script
+
+
+# Round 2 (R1-1: option-shaped specs) ----------------------------------------
+
+# Each list is a complete package group that, without the fix, `words` accepted and apk
+# parsed as options only, so `apk add` succeeded without installing anything.
+OPTION_SHAPED_LISTS = {
+    "no-network": "--no-network\n",
+    "no-scripts": "--no-scripts\n",
+    "virtual-one-line": "--virtual empty-group\n",
+    "virtual-two-lines": "--virtual\nempty-group\n",
+    "short-option": "-v\n",
+    "after-a-package": "zlib\n--no-scripts\n",
+}
+
+
+def test_stage_chain_rejects_option_shaped_specs_before_apk(tmp_path: Path) -> None:
+    for name, text in OPTION_SHAPED_LISTS.items():
+        packages = _write_list(tmp_path / name / "packages", "runtime", text)
+        completed, calls = _run_stage_chain("runtime", packages, tmp_path / name)
+        assert completed.returncode != 0, name
+        assert "invalid package spec" in completed.stderr, (name, completed.stderr)
+        assert "installed" not in completed.stdout, name
+        assert not calls.exists(), name
+        words = subprocess.run(
+            ["sh", str(FETCH_SCRIPT), "words", str(packages), "runtime"], capture_output=True, text=True
+        )
+        assert words.returncode == 1, name
+        assert words.stdout == "", name
+
+
+def test_words_requires_each_spec_to_start_with_a_letter_or_digit(tmp_path: Path) -> None:
+    for name, spec in (("dot", ".hidden"), ("underscore", "_x"), ("plus", "+x"), ("constraint", ">=1.0")):
+        packages = _write_list(tmp_path / name, "runtime", f"zlib\n{spec}\n")
+        completed = subprocess.run(
+            ["sh", str(FETCH_SCRIPT), "words", str(packages), "runtime"], capture_output=True, text=True
+        )
+        assert completed.returncode == 1, name
+        assert "invalid package spec" in completed.stderr, name
+    ok = _write_list(tmp_path / "ok", "runtime", "3proxy\nso:libzstd.so.1\npython-3.13>=3.13.18_git20261030-r0\n")
+    completed = subprocess.run(["sh", str(FETCH_SCRIPT), "words", str(ok), "runtime"], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.split() == ["3proxy", "so:libzstd.so.1", "python-3.13>=3.13.18_git20261030-r0"]
+
+
+def test_fetch_proof_install_refuses_option_shaped_bootstrap_specs(tmp_path: Path) -> None:
+    """The offline proof cannot become an option-only `apk add` that installs nothing."""
+    for name, text in OPTION_SHAPED_LISTS.items():
+        packages = tmp_path / name / "packages"
+        packages.mkdir(parents=True)
+        (packages / "runtime.txt").write_text("zlib\n", encoding="utf-8")
+        (packages / "bootstrap.txt").write_text(f"busybox\n{text}", encoding="utf-8")
+        completed, calls = _run_fetch_with_stub_apk(tmp_path / name, packages)
+        assert completed.returncode == 1, name
+        assert "invalid package spec" in completed.stderr, (name, completed.stderr)
+        # Only the arch probe ran: no index download, no solve, no proof install.
+        assert calls == ["--print-arch"], (name, calls)
+
+
+def test_fetcher_ends_apk_options_before_every_package_list() -> None:
+    script = FETCH_SCRIPT.read_text(encoding="utf-8")
+    body = script[script.index("cmd_fetch() {") :]
+    logical = _logical_lines(body)
+    simulate = [line for line in logical if "add --simulate" in line]
+    fetch = [line for line in logical if line.startswith("apk fetch ")]
+    proof = [line for line in logical if "--initdb --no-cache --no-network" in line]
+    assert len(simulate) == 1, simulate
+    assert simulate[0].endswith('add --simulate -- "$@" > "$sim_out" 2> "$sim_err"; then'), simulate
+    assert len(fetch) == 1, fetch
+    assert fetch[0].endswith('-R -o "$out" -- "$@"'), fetch
+    assert len(proof) == 1, proof
+    assert proof[0].endswith('add -- "$@"'), proof
+    # The only apk calls that pass "$@" are the three above.
+    assert sum('"$@"' in line and "apk" in line for line in logical if "set --" not in line) == 3

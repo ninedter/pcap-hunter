@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Release digest push.** The "Push tested image by digest" step no longer imports the GitHub Actions cache, so it publishes the release job's tested image instead of a newer image main CI wrote to the same cache scope.
+
 ### Documentation
 
 - **Process features in the README.** The visual tour adds six images, 18–23 (Process connections at the default view and drilled down to a PID, Findings → By process, Raw data supporting frames, the Packet lineage process candidates and Reports → Full report), taken in normal view from a new synthetic endpoint pair (`tests/fixtures/docs-workstation.pcapng` and `docs-server.pcapng`, written by `_make_docs_process_pair.py`). **Capture-host processes** now covers how to record such a capture, the TShark 5.0 requirement for native process records, sole, shared and uncertain candidates and the comparison limits, and the screenshot procedure covers the new pair. The 3.2.0 entry now records that the image ships TShark 5.0.0.

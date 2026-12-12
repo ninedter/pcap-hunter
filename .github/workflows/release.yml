@@ -179,10 +179,6 @@ jobs:
             ZEEK_BUILD_JOBS=${{ steps.build-jobs.outputs.zeek }}
             WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}
             WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}
-          cache-from: |
-            type=gha,scope=pcap-hunter-zeek-${{ matrix.arch }}-${{ steps.cache-keys.outputs.zeek }}
-            type=gha,scope=pcap-hunter-tshark-${{ matrix.arch }}-${{ steps.cache-keys.outputs.tshark }}
-            type=gha,scope=pcap-hunter-${{ matrix.arch }}-${{ steps.wolfi.outputs.toolchain }}
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
       - name: Confirm published bytes match tested candidate

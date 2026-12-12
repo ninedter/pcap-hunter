@@ -1,5 +1,7 @@
 # Roadmap implementation status (2026-11-30)
 
+> This document records the project at the revision reviewed. For current installation, clone the repository and run `make docker-up` as shown in the [quick start](../../README.md#quick-start).
+
 Phases 0–5 from the [multi-model review](2026-11-30-multi-model-review.md) are
 integrated on `claude/review-roadmap`. The [Phase 2 design](2026-11-30-phase2-design.md)
 and [earlier research](2026-10-03-improvement-research.md) give the original scope.

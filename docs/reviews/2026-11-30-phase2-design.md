@@ -1,5 +1,7 @@
 # Phase 2 architecture foundation — implementation design
 
+> This document records the project at the revision reviewed. For current installation, clone the repository and run `make docker-up` as shown in the [quick start](../../README.md#quick-start).
+
 Date: 2026-11-30 (Asia/Taipei). Source checkout: `wt/p2-design` at `a0e4e4a` before this document. This is a design, not an implementation. The current state below was checked against symbols in this checkout; no line reference from the earlier reviews is assumed to be current. Phase 0 work is underway in separate worktrees and Phase 1 follows it, so merge against those results before editing shared code. **INFERRED** marks a proposed compatibility policy or an outcome that the current code cannot establish.
 
 Source plans: [multi-model review](2026-11-30-multi-model-review.md), Phase 2 items 1–6, and [earlier improvement research](2026-10-03-improvement-research.md). Keep the loopback workbench and key-authenticated Integrations API as separate FastAPI apps.

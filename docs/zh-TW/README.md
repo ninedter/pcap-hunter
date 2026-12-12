@@ -1,6 +1,5 @@
 # PCAP Hunter
 
-[![CI](https://github.com/ninedter/pcap-hunter/actions/workflows/ci.yml/badge.svg)](https://github.com/ninedter/pcap-hunter/actions/workflows/ci.yml)
 [![Version: v3.2.0](https://img.shields.io/badge/version-v3.2.0-2563eb.svg)](../../CHANGELOG.md#320---2026-12-11)
 [![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](../../LICENSE)
@@ -18,8 +17,7 @@
 單一受信任的操作者使用。
 
 本文件依據目前的原始碼撰寫。尚未納入正式版本標記的變更列在變更記錄的
-[Unreleased](../../CHANGELOG.md#unreleased) 一節；以較早版本標記建置的發佈映像檔
-不包含這些變更。
+[Unreleased](../../CHANGELOG.md#unreleased) 一節。
 
 ![PCAP Hunter Dashboard 的隱私檢視畫面](../images/workbench-v3/03-dashboard.png)
 
@@ -28,7 +26,7 @@
 > `[HOST 01]`、`[CAPTURE 01]` 等標籤。唯一的例外是圖 18 至 23：這些畫面以一般
 > 檢視模式擷取自合成的擷取檔組，因為隱私檢視會隱藏行程身分。
 
-📖 **[工作台使用手冊（繁體中文）](workbench-manual.md)** | **[Workbench manual (English)](../en/workbench-manual.md)** | **[預先建置映像檔安裝指南](install-prebuilt-image.md)** | **[變更記錄（英文）](../../CHANGELOG.md)**
+📖 **[工作台使用手冊（繁體中文）](workbench-manual.md)** | **[Workbench manual (English)](../en/workbench-manual.md)** | **[本機 Docker 安裝方式](#快速開始)** | **[變更記錄（英文）](../../CHANGELOG.md)**
 
 ---
 
@@ -66,8 +64,7 @@ make docker-up        # 建置映像檔，再啟動工作台與其工作服務
 容器以 uid 1000 執行，需要可寫入的 `./data`（請見[方案 A — Docker](#方案-a--docker建議)）。
 
 開啟 <http://localhost:8501>。第一次建置會從原始碼編譯 Zeek 與 TShark，可能需要
-數十分鐘。若要略過編譯，可改為拉取已簽署的多架構發佈映像檔，請見
-**[預先建置映像檔安裝指南](install-prebuilt-image.md)**。
+數十分鐘。
 
 `make docker-up` 會啟動 `pcap-hunter-ui` 及其相依的 `pcap-hunter-jobs` 服務。若也要
 執行整合 API（8000 連接埠）與代理程式啟動器，請啟動整個 Compose 專案。Compose
@@ -576,9 +573,7 @@ ATT&CK 處置狀態若不是 `unreviewed`、`confirmed` 或 `dismissed`，會變
 
 ### 方案 A — Docker（建議）
 
-Docker 是標準的建置與驗證方式。請使用[快速開始](#快速開始)的指令，或依
-[預先建置映像檔安裝指南](install-prebuilt-image.md)，從 GHCR 拉取附有 SLSA 來源證明與
-CycloneDX SBOM 認證、已簽署的 `linux/amd64` + `linux/arm64` 發佈映像檔。
+請依照[快速開始](#快速開始)的步驟複製儲存庫，再執行 `make docker-up`。
 
 ```bash
 make docker-up        # 建置並啟動工作台 → http://localhost:8501
@@ -644,7 +639,7 @@ docker compose -f docker-compose.yml -f compose.uploads.yml up -d
 
 ### 方案 B — 主機安裝（開發與舊版介面）
 
-> 這不是執行工作台的支援方式，請使用 Docker 或預先建置的映像檔。主機開發時，
+> 請使用 `make docker-up` 啟動工作台。若要在主機上開發，
 > `make run-web` 會提供相同的 React 工作台，除本節安裝外還需要 Node.js/npm。
 
 `scripts/install.py` 會偵測作業系統與套件管理器、安裝系統工具與 Python 套件，最後
@@ -665,8 +660,7 @@ make run-web          # React 工作台於 127.0.0.1:8501，在行程內解析
 
 安裝程式會以 pip 安裝 `requirements.txt`（包含執行階段、開發與舊版介面的套件）。
 若系統工具已安裝、只需要執行階段套件，請使用
-`python3 -m pip install -r requirements-runtime.txt`。支援的 Python 版本是 3.13，映像檔、
-CI 與含雜湊的鎖定檔都以它為目標。`weasyprint`、`yara-python` 與 `streamlit` 為選用
+`python3 -m pip install -r requirements-runtime.txt`。支援的 Python 版本是 3.13，映像檔與含雜湊的鎖定檔都以它為目標。`weasyprint`、`yara-python` 與 `streamlit` 為選用
 套件，缺少時應用程式會降級運作。
 
 | 平台 | 指令 |
@@ -939,20 +933,13 @@ npm run test:e2e      # 對 FastAPI 提供的建置版本執行 Playwright + axe
 簡化的 dict。範例請見 `tests/test_pdf_integration.py`。新增 PDF 章節或圖表時，請一併擴充
 對應的整合測試與圖表測試。
 
-### CI
-
-必要的 `test` 檢查整合 `quick`（鎖定檔、工作流程、Ruff、mypy、文件連結、產生的 API 文件，
-以及前端建置、單元測試與合約型別）與 `python-fast`（OpenAPI 與合約差異，以及快速 Python
-測試）。原生 amd64 與 arm64 工作會建置映像檔、執行完整測試與隔離驗收，並以 Trivy 掃描；
-HIGH 與 CRITICAL 結果會讓工作失敗。語料庫、效能測試與 Playwright/axe 工作則個別回報結果。
-
 ### 容器安全維護
 
 執行階段使用公開 Wolfi 套件庫的已簽署套件；Debian 只用於隔離的 Node 建置階段。TShark
 5.0.0 與 Zeek 9.0.1 LTS 從以校驗碼固定的原始碼編譯，清單記錄在
 [`docker/native-components.json`](../../docker/native-components.json)。每次建置時，
-`docker/verify_runtime.py` 都會檢查原生元件版本與 XML 函式庫的連結。CI 會保留掃描結果、
-SBOM 與元件清單。Wolfi 是滾動更新的發行版，每次發佈前都要重新建置並重新掃描。掃描通過只
+`docker/verify_runtime.py` 都會檢查原生元件版本與 XML 函式庫的連結。
+Wolfi 是滾動更新的發行版，每次發佈前都要重新建置並重新掃描。掃描通過只
 代表涵蓋已知的公告。
 
 ### Make 目標
@@ -984,7 +971,7 @@ SBOM 與元件清單。Wolfi 是滾動更新的發行版，每次發佈前都要
 | 鎖定檔 | 編譯來源 | 使用者 |
 | --- | --- | --- |
 | `requirements.lock` | `requirements-runtime.txt` | 執行階段映像檔 |
-| `requirements-test.lock` | 執行階段 + `requirements-dev.txt` + `requirements-legacy.txt` | 測試映像檔、CI |
+| `requirements-test.lock` | 執行階段 + `requirements-dev.txt` + `requirements-legacy.txt` | 測試映像檔 |
 | `requirements-build.lock` | `requirements-build.txt` | 建置工具、固定雜湊的 uv |
 
 修改輸入的版本範圍後，`make lock` 會重新編譯，並在允許的情況下保留既有版本。若要更新單一
@@ -1055,7 +1042,6 @@ volume，工作服務的暫存 volume 也會依 `COMPOSE_PROJECT_NAME` 命名。
 ## 說明文件
 
 - **[工作台使用手冊（繁體中文）](workbench-manual.md)** · **[Workbench manual (English)](../en/workbench-manual.md)**
-- **[預先建置映像檔安裝指南](install-prebuilt-image.md)** · **[Install the prebuilt image (English)](../install-prebuilt-image.md)**
 - **[整合 API 參考文件（英文）](../API.md)** — 路由、結構、驗證與設定
 - **[整合 API 說明（繁體中文）](api/README.md)** — SIEM 與 SOAR 範例
 - **[代理程式操作說明](AGENT_USAGE.md)** · **[Agent usage and MCP setup (English)](../AGENT_USAGE.md)**

@@ -9,18 +9,6 @@
 #   `make lock` on the PR branch (and `make lock-check` to confirm) before merging.
 version: 2
 updates:
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 3
-    commit-message:
-      prefix: "ci"
-    groups:
-      actions:
-        patterns: ["*"]
-
   - package-ecosystem: docker
     directory: /
     schedule:

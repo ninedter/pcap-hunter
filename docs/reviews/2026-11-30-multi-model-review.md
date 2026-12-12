@@ -1,5 +1,7 @@
 # PCAP Hunter — multi-model architecture & improvement review
 
+> This document records the project at the revision reviewed. For current installation, clone the repository and run `make docker-up` as shown in the [quick start](../../README.md#quick-start).
+
 Date: 2026-11-30 (Asia/Taipei). Tree reviewed: `ninedter/pcap-hunter` branch `claude/post-3.1-improvements` @ `b0cb2c9` (= v3.1.0 + open PR #24, CI green, mergeable). Research only — no application code was changed by this review.
 
 Companion document: [`2026-10-03-improvement-research.md`](2026-10-03-improvement-research.md) (earlier research pass at `f0035e9`, which this review builds on and re-checks).

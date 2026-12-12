@@ -148,8 +148,7 @@ def install_linux(dry_run: bool, assume_yes: bool) -> None:
             "zeek",
             "yara",
             "libpcap0.8",
-            # WeasyPrint (PDF export) runtime deps — keep in sync with the
-            # Dockerfile runtime stage and .github/workflows/ci.yml apt set.
+            # WeasyPrint (PDF export) runtime libraries.
             "libpango-1.0-0",
             "libpangocairo-1.0-0",
             "libpangoft2-1.0-0",

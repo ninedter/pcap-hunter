@@ -6,9 +6,11 @@
 
 ## 啟動工作台
 
-請在儲存庫根目錄使用 Docker，這是受支援的安裝方式。映像檔內含經測試的 Zeek、TShark、Python 與 PDF 相依套件。若要直接下載已發布的多架構預建映像檔而不在本機編譯，請參閱[安裝預先建置的映像檔](install-prebuilt-image.md)。
+請先複製儲存庫，再使用 Docker 啟動工作台。映像檔包含 Zeek、TShark、Python 與 PDF 相依套件。
 
 ```bash
+git clone https://github.com/ninedter/pcap-hunter.git
+cd pcap-hunter
 make docker-up
 # 開啟 http://localhost:8501
 ```

@@ -22,15 +22,21 @@ if [ "$toolchain_id" = "unpinned" ]; then
     exit 0
 fi
 
-printf '%s' "$toolchain_id" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
-status=$?
+# A failing pipeline must reach the message below, not stop the script under set -e.
+status=0
+printf '%s' "$toolchain_id" | awk 'BEGIN { ok = 0 } { if (NR == 1 && length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' || status=$?
 if [ "$status" -ne 0 ]; then
     printf 'verify_wolfi_toolchain: expected a 64-character sha256 or "unpinned"\n' >&2
     exit 1
 fi
 
+# BuildKit's TARGETARCH names (amd64, arm64) map to the apk arch names.
+# This script only needs the arch to find a pinned snapshot, and it returns
+# early for "unpinned" above. The arch gate in every mode is
+# fetch_wolfi_snapshot.sh, which checks the value against apk --print-arch.
 case $apk_arch in
-    x86_64|aarch64) ;;
+    x86_64|amd64) apk_arch=x86_64 ;;
+    aarch64|arm64) apk_arch=aarch64 ;;
     *)
         printf 'verify_wolfi_toolchain: unsupported apk arch %s\n' "$apk_arch" >&2
         exit 1

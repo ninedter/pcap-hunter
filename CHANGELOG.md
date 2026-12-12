@@ -8,6 +8,12 @@ All notable changes to this project will be documented in this file.
 
 - **Release digest push.** The "Push tested image by digest" step no longer imports the GitHub Actions cache, so it publishes the release job's tested image instead of a newer image main CI wrote to the same cache scope.
 - Process map: a selection inside a collapsed branch is marked on its nearest shown node; clicking one half of a split link selection narrows it to that link; reopening a node whose remembered sub-branches would pass the 600-node cap opens one level and says so; cap notices are worked out again when new data or a socket log changes the map; each tab keeps at most 20 capture-pair views, evicting the least recently used; and at phone width the zoom controls and attribution sit in bands clear of the nodes, with a "Jump to machine" button for each machine.
+- Local `make docker-up`, `make docker-verify` and `docker compose build` failed on arm64 hosts (Apple Silicon) in 3.2.0 with `container arch aarch64 does not match x86_64`. `WOLFI_APK_ARCH` now defaults to BuildKit's `TARGETARCH` (`amd64` → `x86_64`, `arm64` → `aarch64`, anything else fails). An explicit value, as CI and release pass, still has to match the container's arch.
+
+### Security
+
+- Docker build hardening for the Wolfi snapshot (follow-up to the 3.2.0 review). A missing package list, or one with no packages once comments and whitespace are removed, now stops its build stage; before, `apk add` ran with no packages and succeeded. A list line with spaces or shell characters, or one that does not start with a letter or digit (such as `--no-network`, which apk would read as an option), is rejected, and every `apk add` and `apk fetch` ends its options with `--` before the package list. The snapshot helper scripts and package lists no longer ship in the runtime image. Later stages mount them read-only from the bootstrap stage, and `verify_runtime.py` fails if the image holds them.
+- `verify_runtime.py` no longer skips the Wolfi snapshot check when the resolved package list is missing. Every image must carry the list, the captured index id and a new build-pin marker (`/usr/share/pcap-hunter/wolfi-build-pin`). The CI and release `verify-runtime` gate passes the job's pin (`--wolfi-pin`), so an unpinned or differently pinned image cannot pass it. `require-evidence` also checks on the host that the verifier's output names that pin. Unpinned local builds still verify.
 
 ### Documentation
 

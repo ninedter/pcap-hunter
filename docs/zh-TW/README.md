@@ -226,7 +226,7 @@ Findings 會說明目前的結論，並持續顯示管線涵蓋範圍與因政�
 
 ![Findings 頁面：中度風險結論、因網路政策而略過的階段、嚴重程度與偵測器分類，以及一張 DNS tunneling 發現卡片](../images/workbench-v3/08-findings.png)
 
-![Findings 頁面的 By process 區塊：四個工作站行程執行個體及其啟動時間與發現數量，已選取 sync-agent PID 4120 並顯示其兩筆發現，beacon 發現的 Related by process 連結已展開，連到同一個行程上的 outbound traffic asymmetry 發現](../images/workbench-v3/20-findings-by-process.png)
+![Findings 頁面的 By process 區塊：四個工作站行程執行個體及其啟動時間與發現數量，已選取 sync-agent PID 4120 並顯示其兩筆發現，beacon 發現的 Related by process 連結已展開，連到同一個行程的另一筆發現 Outbound traffic asymmetry](../images/workbench-v3/20-findings-by-process.png)
 
 *此畫面以一般檢視模式擷取自合成的 `docs-workstation.pcapng` 與 `docs-server.pcapng` 擷取檔組，因為隱私檢視會隱藏行程身分。*
 
@@ -1007,8 +1007,8 @@ cp tests/fixtures/docs_tour.pcap "$DOCS_DATA/docs_tour.pcap"
 #   sudo chown -R 1000:1000 "$DOCS_DATA"
 export COMPOSE_PROJECT_NAME=pcap-hunter-docs   # 全新的設定與金鑰 volume
 PCAP_HUNTER_DATA_BIND="$DOCS_DATA" make docker-up
-# 請在預設的 Offline 對外連線政策下分析 docs_tour.pcap，再以 1440 × 1000 的瀏覽器視窗
-# 開啟每個導覽頁面並加上 ?privacy=1 後截圖。
+# 請在預設的 Offline 對外連線政策下分析 docs_tour.pcap，再將瀏覽器的網頁顯示區域設為
+# 1440 × 1000 像素，開啟每個導覽頁面並加上 ?privacy=1 後截圖。
 DOCKER_GID=unused docker compose -p pcap-hunter-docs down -v   # 只移除文件專案的 volume
 ```
 
@@ -1030,8 +1030,8 @@ volume，工作服務的暫存 volume 也會依 `COMPOSE_PROJECT_NAME` 命名。
 **Offline** 政策下、不勾選 **Generate AI threat report**，以同一批次上傳兩個檔案。這樣
 會建立一個含有兩筆分析的案件。工作台會開啟最後完成的分析，因此擷取圖片 20、21 與 23
 之前，若 **Investigate → Saved analysis** 尚未選取 `docs-workstation.pcapng`，請先選取
-它。這個選擇會以 `?analysis_id=…` 保留在頁面網址中；開啟新分頁時請保留此參數。接著以
-1440 × 1000 的瀏覽器視窗、不加 `?privacy=1`，擷取下列畫面：
+它。這個選擇會以 `?analysis_id=…` 保留在頁面網址中；開啟新分頁時請保留此參數。接著將
+瀏覽器的網頁顯示區域設為 1440 × 1000 像素，網址不加 `?privacy=1`，再擷取下列畫面：
 
 - 18 與 19：**Visualizations → Process connections**，分別為預設檢視，以及將一個
   工作站行程展開到 PID 並選取一個連接埠。
@@ -1044,7 +1044,7 @@ volume，工作服務的暫存 volume 也會依 `COMPOSE_PROJECT_NAME` 命名。
 - 23：**Reports → Full report**。
 
 行程地圖會把版面配置保存在瀏覽器的工作階段儲存空間中，因此每張圖片都請從新分頁開始。
-隱私檢視會整段隱藏文字報告與主張內容，其他數值則依樣式比對遮蔽，單一標籤的主機名稱與
+隱私檢視會整段隱藏文字報告與主張內容，其他值則依樣式比對結果遮蔽，單一標籤的主機名稱與
 其他自由文字仍可能漏網，而圖片 18–23 完全沒有遮蔽。這些圖片沒有自動檢查，提交前請逐一
 讀過 `docs/images/workbench-v3/` 中每張圖片上所有可見的文字。
 `scripts/capture_screenshots.py` 只用於舊版 Streamlit 使用手冊。

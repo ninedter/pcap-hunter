@@ -6,9 +6,11 @@ The v3 workbench is the React interface served on port 8501. Its left menu lists
 
 ## Start the workbench
 
-From the repository root, use Docker for the supported installation. It includes the tested Zeek, TShark, Python, and PDF dependencies. To pull a published multi-arch image without building locally, follow [Install the prebuilt image](../install-prebuilt-image.md).
+Clone the repository and start the workbench with Docker. The image includes Zeek, TShark, Python, and PDF dependencies.
 
 ```bash
+git clone https://github.com/ninedter/pcap-hunter.git
+cd pcap-hunter
 make docker-up
 # Open http://localhost:8501
 ```

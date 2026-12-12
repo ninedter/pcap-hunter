@@ -1,6 +1,5 @@
 # PCAP Hunter
 
-[![CI](https://github.com/ninedter/pcap-hunter/actions/workflows/ci.yml/badge.svg)](https://github.com/ninedter/pcap-hunter/actions/workflows/ci.yml)
 [![Version: v3.2.0](https://img.shields.io/badge/version-v3.2.0-2563eb.svg)](CHANGELOG.md#320---2026-12-11)
 [![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -20,8 +19,7 @@ STIX bundle or ATT&CK layer. It runs on your own machine. The supported
 deployment binds the workbench and API to loopback for a single trusted operator.
 
 This README follows the current source. Changes that are not in a tagged release
-yet are listed under [Unreleased](CHANGELOG.md#unreleased) in the changelog;
-release images built from earlier tags do not include them.
+yet are listed under [Unreleased](CHANGELOG.md#unreleased) in the changelog.
 
 ![PCAP Hunter Dashboard in privacy view](docs/images/workbench-v3/03-dashboard.png)
 
@@ -32,7 +30,7 @@ release images built from earlier tags do not include them.
 > images 18–23, which are taken in normal view from a synthetic capture pair,
 > because privacy view hides process identities.
 
-📖 **[Workbench manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Prebuilt image guide](docs/install-prebuilt-image.md)** | **[Changelog](CHANGELOG.md)**
+📖 **[Workbench manual (English)](docs/en/workbench-manual.md)** | **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)** | **[Local Docker setup](#quick-start)** | **[Changelog](CHANGELOG.md)**
 
 ---
 
@@ -71,8 +69,7 @@ On Linux, run `mkdir -p ./data && sudo chown -R 1000:1000 ./data` before
 (see [Option A — Docker](#option-a--docker-recommended)).
 
 Open <http://localhost:8501>. The first build compiles Zeek and TShark from
-source and can take tens of minutes. To skip that, pull a signed multi-arch
-release image instead: see **[Install the prebuilt image](docs/install-prebuilt-image.md)**.
+source and can take tens of minutes.
 
 `make docker-up` starts `pcap-hunter-ui` and the `pcap-hunter-jobs` service it
 depends on. To also run the Integrations API (port 8000) and the agent launcher,
@@ -666,10 +663,7 @@ Read [CHANGELOG.md](CHANGELOG.md) for the full list. Before any upgrade:
 
 ### Option A — Docker (recommended)
 
-Docker is the canonical build-and-verify path. Use the [Quick start](#quick-start)
-commands, or the [prebuilt image guide](docs/install-prebuilt-image.md) to pull a
-signed `linux/amd64` + `linux/arm64` release from GHCR with SLSA provenance and
-CycloneDX SBOM attestations.
+Follow the [Quick start](#quick-start) to clone the repository and run `make docker-up`.
 
 ```bash
 make docker-up        # build + start the workbench → http://localhost:8501
@@ -738,8 +732,8 @@ include it in backups.
 
 ### Option B — Host install (development and the legacy UI)
 
-> This is not the supported way to run the workbench. Use Docker or a prebuilt
-> image. For host development, `make run-web` serves the same React workbench
+> Use `make docker-up` for the supported workbench. For host development,
+> `make run-web` serves the same React workbench
 > and needs Node.js/npm on top of this install.
 
 `scripts/install.py` detects your OS and package manager, installs the system
@@ -761,7 +755,7 @@ make run-web          # React workbench on 127.0.0.1:8501, in-process parsing
 The installer pip-installs `requirements.txt` (runtime, development and legacy
 inputs). For a runtime-only install with the system tools already present, use
 `python3 -m pip install -r requirements-runtime.txt`. Python 3.13 is the
-supported version; the image, CI and hash-pinned locks target it.
+supported version; the image and hash-pinned locks target it.
 `weasyprint`, `yara-python` and `streamlit` are optional, and the app degrades
 without them.
 
@@ -1061,15 +1055,6 @@ output rather than simplified dictionaries. `tests/test_pdf_integration.py` show
 the pattern. A new PDF section or chart needs matching integration and chart
 tests.
 
-### CI
-
-The required `test` check combines `quick` (locks, workflows, Ruff, mypy, doc
-links, rendered API docs and frontend build, unit tests and contract types) and
-`python-fast` (OpenAPI and contract drift plus the fast Python suite). Native
-amd64 and arm64 jobs build the image, run the full suite and isolation
-acceptance, and scan it with Trivy; HIGH and CRITICAL findings fail them.
-Corpus, benchmark and Playwright/axe jobs report separately.
-
 ### Container security maintenance
 
 The runtime uses signed packages from the public Wolfi repository; Debian is
@@ -1077,7 +1062,7 @@ used only in the isolated Node build stage. TShark 5.0.0 and Zeek 9.0.1 LTS are
 compiled from checksum-pinned sources listed in
 [`docker/native-components.json`](docker/native-components.json).
 `docker/verify_runtime.py` checks native versions and XML library linkage during
-every build. CI keeps the scan, SBOM and component manifest. Wolfi is a rolling
+every build. Wolfi is a rolling
 distribution, so rebuild and rescan before each release. A clean scan covers
 known advisories only.
 
@@ -1110,7 +1095,7 @@ Container builds install only from three hash-pinned locks compiled by
 | Lock | Compiled from | Used by |
 | --- | --- | --- |
 | `requirements.lock` | `requirements-runtime.txt` | runtime image |
-| `requirements-test.lock` | runtime + `requirements-dev.txt` + `requirements-legacy.txt` | test image, CI |
+| `requirements-test.lock` | runtime + `requirements-dev.txt` + `requirements-legacy.txt` | test image |
 | `requirements-build.lock` | `requirements-build.txt` | build tools, hash-pinned uv |
 
 `make lock` recompiles them after you change an input range and keeps existing
@@ -1192,7 +1177,6 @@ automated check covers these images: read every visible string in each image in
 ## Documentation
 
 - **[Workbench manual (English)](docs/en/workbench-manual.md)** · **[工作台使用手冊 (繁體中文)](docs/zh-TW/workbench-manual.md)**
-- **[Install the prebuilt image](docs/install-prebuilt-image.md)** · **[預先建置映像檔安裝指南](docs/zh-TW/install-prebuilt-image.md)**
 - **[Integrations API reference](docs/API.md)** — routes, schemas, authentication, configuration
 - **[API integration guides](docs/api/README.md)** — SIEM and SOAR recipes
 - **[Agent usage and MCP setup](docs/AGENT_USAGE.md)** · **[代理程式操作說明](docs/zh-TW/AGENT_USAGE.md)**

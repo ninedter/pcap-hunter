@@ -1,7 +1,7 @@
 """Guardrails for the Wolfi snapshot hardening that followed the v3.2.0 security review.
 
 L-1: a missing or empty package list must stop the stage instead of installing nothing.
-L-2: the publish gate must check the snapshot provenance against the job's pin.
+L-2: the runtime verification must check snapshot provenance against the supplied pin.
 L-3: the snapshot helpers and package lists must not ship in the runtime image.
 Round 1 closes the security pair's follow-ups: whitespace-only lists, the fetcher's
 proof install, a host-side pin check on the evidence, the whole-directory COPY guard
@@ -12,19 +12,18 @@ Round 2 (R1-1): a spec shaped like an apk option is rejected, and every apk call
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
-
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 FETCH_SCRIPT = REPO_ROOT / "docker" / "fetch_wolfi_snapshot.sh"
 PACKAGE_DIR = REPO_ROOT / "docker" / "wolfi-packages"
 ACCEPTANCE_SCRIPT = REPO_ROOT / "scripts" / "ci_native_acceptance.sh"
-WORKFLOWS = (REPO_ROOT / ".github/workflows/ci.yml", REPO_ROOT / ".github/workflows/release.yml")
 PACKAGE_STAGES = ("native-base", "python-builder", "runtime-base", "native-runtime", "runtime", "test")
 BUILD_HELPERS = ("fetch_wolfi_snapshot.sh", "verify_wolfi_toolchain.sh", "wolfi-packages")
 WORDS_ASSIGNMENT = re.compile(
@@ -170,25 +169,13 @@ def test_package_stages_mount_the_helpers_read_only() -> None:
 # L-2 ------------------------------------------------------------------------
 
 
-def test_runtime_build_and_publish_gate_pass_the_pin_to_the_verifier() -> None:
+def test_runtime_build_passes_the_pin_to_the_verifier() -> None:
     runtime = _stage("runtime")
     assert 'RUN python /usr/share/pcap-hunter/verify_runtime.py --wolfi-pin "$WOLFI_TOOLCHAIN_ID"' in runtime
     assert "ARG WOLFI_TOOLCHAIN_ID=unpinned" in runtime
     assert "printf '%s\\n' \"$WOLFI_TOOLCHAIN_ID\" > /rootfs/usr/share/pcap-hunter/wolfi-build-pin" in _stage(
         "os-bootstrap"
     )
-
-    for path in WORKFLOWS:
-        workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        steps = [
-            step
-            for job in workflow["jobs"].values()
-            for step in job.get("steps", [])
-            if "ci_native_acceptance.sh verify-runtime" in step.get("run", "")
-        ]
-        assert steps, path
-        for step in steps:
-            assert step["env"]["WOLFI_TOOLCHAIN_ID"] == "${{ steps.wolfi.outputs.toolchain }}", path
 
 
 def _fake_docker(tmp_path: Path) -> tuple[Path, Path]:
@@ -228,7 +215,7 @@ def _verify_runtime_gate(tmp_path: Path, pin: str | None) -> tuple[subprocess.Co
     return completed, calls
 
 
-def test_publish_gate_runs_the_verifier_with_the_job_pin(tmp_path: Path) -> None:
+def test_runtime_verification_uses_the_supplied_pin(tmp_path: Path) -> None:
     completed, calls = _verify_runtime_gate(tmp_path, PIN)
     assert completed.returncode == 0, completed.stderr
     run = next(line for line in calls.read_text(encoding="utf-8").splitlines() if line.startswith("run "))
@@ -236,7 +223,7 @@ def test_publish_gate_runs_the_verifier_with_the_job_pin(tmp_path: Path) -> None
     assert "--network none" in run
 
 
-def test_publish_gate_rejects_an_unpinned_or_missing_pin(tmp_path: Path) -> None:
+def test_runtime_verification_rejects_an_unpinned_or_missing_pin(tmp_path: Path) -> None:
     for pin in ("unpinned", "", None, PIN[:-1]):
         case = tmp_path / f"case-{pin!s}"
         case.mkdir()
@@ -408,20 +395,6 @@ def test_require_evidence_without_a_pin_keeps_working_locally(tmp_path: Path) ->
     assert completed.returncode == 0, completed.stderr
 
 
-def test_ci_and_release_pass_the_pin_to_require_evidence() -> None:
-    for path in WORKFLOWS:
-        workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        steps = [
-            step
-            for job in workflow["jobs"].values()
-            for step in job.get("steps", [])
-            if "ci_native_acceptance.sh require-evidence" in step.get("run", "")
-        ]
-        assert steps, path
-        for step in steps:
-            assert step["env"]["WOLFI_TOOLCHAIN_ID"] == "${{ steps.wolfi.outputs.toolchain }}", path
-
-
 def _stage_parents(name: str) -> list[str]:
     """The stage and every stage it is built FROM, nearest first."""
     text = DOCKERFILE.read_text(encoding="utf-8")
@@ -472,15 +445,6 @@ def test_pin_validators_reject_a_multi_line_value(tmp_path: Path) -> None:
     assert gate.returncode != 0
     assert "64-character sha256" in gate.stderr
     assert not docker_calls.exists()
-
-    keys = subprocess.run(
-        ["sh", str(ACCEPTANCE_SCRIPT), "native-cache-keys"],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "ARCH": "amd64", "ZEEK_BUILD_JOBS": "2", "WOLFI_TOOLCHAIN_ID": _multi_line_pin()},
-    )
-    assert keys.returncode == 2
-    assert "WOLFI_TOOLCHAIN_ID must be a 64-character sha256" in keys.stderr
 
     for valid in (PIN, "0123456789abcdef" * 4):
         ok = subprocess.run(
@@ -580,3 +544,187 @@ def test_fetcher_ends_apk_options_before_every_package_list() -> None:
     assert proof[0].endswith('add -- "$@"'), proof
     # The only apk calls that pass "$@" are the three above.
     assert sum('"$@"' in line and "apk" in line for line in logical if "set --" not in line) == 3
+
+
+def test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        evidence = Path(tmp) / "evidence"
+        evidence.mkdir()
+        for name in _REQUIRED_EVIDENCE:
+            content = '{"bomFormat": "CycloneDX"}\n' if name == "sbom.json" else "ok\n"
+            (evidence / name).write_text(content, encoding="utf-8")
+
+        # The placeholder native-runtime.json is not the verifier's JSON, so leave out the job pin.
+        env = {key: value for key, value in os.environ.items() if key != "WOLFI_TOOLCHAIN_ID"}
+        env["EVIDENCE_DIR"] = str(evidence)
+        ok = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert ok.returncode == 0, ok.stderr
+
+        # Missing any single evidence file must fail.
+        (evidence / "native-controls.json").unlink()
+        missing = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert missing.returncode != 0
+        (evidence / "native-controls.json").write_text("ok\n", encoding="utf-8")
+
+        # Non-CycloneDX SBOM must fail.
+        (evidence / "sbom.json").write_text('{"bomFormat": "SPDX"}\n', encoding="utf-8")
+        bad_sbom = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert bad_sbom.returncode != 0
+
+        # Unknown subcommand must fail closed.
+        unknown = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "unknown-subcommand"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert unknown.returncode != 0
+
+
+def test_dockerfile_native_package_installs_are_bound_to_the_toolchain_snapshot() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "id=pcap-zeek-9.0.1-${TARGETARCH}-${WOLFI_TOOLCHAIN_ID}" in dockerfile
+    apk_runs = [line for line in _logical_lines(dockerfile) if line.startswith("RUN ") and re.search(r"\bapk\b", line)]
+    assert apk_runs, "Dockerfile should install Wolfi packages"
+    for run in apk_runs:
+        before, _, after = run.rpartition(" add ")
+        assert 'verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"' in before
+        assert 'verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH"' in after
+        assert "--no-network" in run
+
+    bootstrap = dockerfile.split(" AS os-bootstrap\n", 1)[1].split("\nFROM ", 1)[0]
+    assert "fetch_wolfi_snapshot.sh fetch" in bootstrap
+    assert "--network=none" not in bootstrap
+    # Later package installs mount the captured snapshot and cannot reach the live index.
+    for target in ("native-base", "python-builder", "runtime-base", "native-runtime", "runtime", "test"):
+        stage = dockerfile.split(f" AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
+        assert "--network=none" in stage, target
+        assert "source=/wolfi-snapshot" in stage, target
+
+    # The native compiler image and the shipped runtime each print their actual package versions.
+    for target in ("native-base", "runtime"):
+        stage = dockerfile.split(f" AS {target}\n", 1)[1].split("\nFROM ", 1)[0]
+        run = next(line for line in _logical_lines(stage) if "apk add --no-cache" in line)
+        assert run.rindex("apk list --installed") > run.rindex("verify_wolfi_toolchain.sh")
+
+
+def test_resolve_wolfi_toolchain_hashes_the_snapshot_as_a_standalone_digest() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "APKINDEX.tar.gz"
+        index.write_bytes(b"wolfi-index-v1")
+        digest = hashlib.sha256(b"wolfi-index-v1").hexdigest()
+        amd64 = _run_resolve(index, arch="amd64")
+        assert amd64["toolchain"] == digest
+        assert amd64["apk_arch"] == "x86_64"
+        arm64 = _run_resolve(index, arch="arm64")
+        assert arm64["apk_arch"] == "aarch64"
+        assert arm64["toolchain"] == digest
+
+        index.write_bytes(b"wolfi-index-v2")
+        changed = _run_resolve(index, arch="amd64")
+        assert changed["toolchain"] == hashlib.sha256(b"wolfi-index-v2").hexdigest()
+        assert changed["toolchain"] != digest
+
+
+def test_require_evidence_fails_explicitly_when_the_size_utility_fails() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        evidence = root / "evidence"
+        evidence.mkdir()
+        for name in _REQUIRED_EVIDENCE:
+            content = '{"bomFormat": "CycloneDX"}\n' if name == "sbom.json" else "ok\n"
+            (evidence / name).write_text(content, encoding="utf-8")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        wc = bin_dir / "wc"
+        wc.write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
+        wc.chmod(0o755)
+        completed = subprocess.run(
+            ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={
+                **{key: value for key, value in os.environ.items() if key != "WOLFI_TOOLCHAIN_ID"},
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "EVIDENCE_DIR": str(evidence),
+            },
+        )
+        assert completed.returncode == 42, completed.stderr
+        assert "failed to measure SBOM size" in completed.stderr
+
+
+def test_wolfi_index_race_rejects_a_moved_live_index_and_keeps_the_snapshot() -> None:
+    completed = subprocess.run(
+        ["sh", str(REPO_ROOT / "scripts" / "repro_wolfi_index_race.sh")],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "legacy-second: fail" in completed.stdout
+    assert "pinned-snapshot: pass" in completed.stdout
+    assert "does not match snapshot" in completed.stderr
+    assert "refusing to download the live index" in completed.stderr
+
+
+def test_verify_wolfi_toolchain_accepts_only_the_snapshot_digest() -> None:
+    script = REPO_ROOT / "docker" / "verify_wolfi_toolchain.sh"
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "APKINDEX.tar.gz"
+        payload = b"wolfi-index-bytes"
+        index.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        env = {**os.environ, "WOLFI_APKINDEX_FILE": str(index)}
+        matched = subprocess.run(
+            ["sh", str(script), digest, "x86_64"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert matched.returncode == 0, matched.stderr
+        mismatched = subprocess.run(
+            ["sh", str(script), "b" * 64, "aarch64"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert mismatched.returncode != 0
+        assert "does not match snapshot" in mismatched.stderr
+        unpinned = subprocess.run(
+            ["sh", str(script), "unpinned", "x86_64"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert unpinned.returncode == 0, unpinned.stderr
+
+
+def _run_resolve(apkindex: Path, *, arch: str = "amd64") -> dict[str, str]:
+    env = {**os.environ, "ARCH": arch, "WOLFI_APKINDEX_FILE": str(apkindex)}
+    env.pop("GITHUB_OUTPUT", None)
+    result = subprocess.run(
+        ["sh", str(ACCEPTANCE_SCRIPT), "resolve-wolfi-toolchain"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())

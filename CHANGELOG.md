@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Release digest push.** The "Push tested image by digest" step no longer imports the GitHub Actions cache, so it publishes the release job's tested image instead of a newer image main CI wrote to the same cache scope.
+
 ## [3.2.0] - 2026-12-11
 
 ### Upgrade Notes

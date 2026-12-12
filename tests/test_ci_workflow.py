@@ -890,6 +890,12 @@ def test_native_builds_import_only_toolchain_scoped_caches() -> None:
             assert "WOLFI_TOOLCHAIN_ID=${{ steps.wolfi.outputs.toolchain }}" in build_args, label
             assert "WOLFI_APK_ARCH=${{ steps.wolfi.outputs.apk_arch }}" in build_args, label
             assert "unpinned" not in build_args
+            if step.get("name") == "Push tested image by digest":
+                # Same race as tests/test_release_workflow.py: this step must solve
+                # from the builder's local records, not a newer main-CI cache import.
+                assert "cache-from" not in step["with"], label
+                assert "cache-to" not in step["with"], label
+                continue
             scopes = []
             for key in ("cache-from", "cache-to"):
                 if key in step["with"]:

@@ -66,6 +66,12 @@ def test_release_workflow_triggers_and_gates_publication() -> None:
         in step.get("with", {}).get("cache-from", "")
         for step in steps
     )
+    # The digest push must not import the Actions cache. Main CI writes the same
+    # scopes, and BuildKit keeps the newest record, so a remote import can publish
+    # layers this release job did not test. The candidate is already in the local builder.
+    push = next(step for step in steps if step.get("name") == "Push tested image by digest")
+    assert "cache-from" not in push.get("with", {})
+    assert "cache-to" not in push.get("with", {})
 
 
 def test_release_workflow_uses_pinned_actions_and_scoped_permissions() -> None:

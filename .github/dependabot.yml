@@ -3,10 +3,15 @@
 #
 # Notes for maintainers:
 # - docker: bumps the digest-pinned base images in the Dockerfile. Any such PR
-#   invalidates the native Zeek/TShark build cache, so expect a cold CI run.
+#   invalidates the native Zeek/TShark build cache, so expect a cold local
+#   build (`make docker-verify`). Node majors are ignored: pick the next
+#   web-builder Node by hand from an LTS line (vitest skips odd releases).
 # - pip: Dependabot edits the requirements-*.txt input ranges only. It does not
 #   regenerate the uv-compiled, hash-pinned requirements*.lock files — run
 #   `make lock` on the PR branch (and `make lock-check` to confirm) before merging.
+# - Held back (see the ignore lists): python-dateutil 3+ breaks pandas 2.3
+#   time-zone handling; TypeScript 6+ is unsupported by openapi-typescript 7;
+#   recharts 3.11 stops the Top talkers chart shortening long labels.
 version: 2
 updates:
   - package-ecosystem: docker
@@ -20,6 +25,9 @@ updates:
     groups:
       base-images:
         patterns: ["*"]
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: pip
     directory: /
@@ -32,6 +40,9 @@ updates:
     groups:
       python-minor-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "python-dateutil"
+        versions: [">=3"]
 
   - package-ecosystem: npm
     directory: /web
@@ -44,3 +55,8 @@ updates:
     groups:
       frontend-minor-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "typescript"
+        versions: [">=6"]
+      - dependency-name: "recharts"
+        versions: ["3.11.x"]

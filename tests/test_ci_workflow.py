@@ -498,7 +498,7 @@ def test_native_web_builder_mounts_every_file_the_node_tests_read() -> None:
 def test_native_cache_keys_reject_json_form_copy_before_publishing() -> None:
     original = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     source = "docker/verify_wolfi_toolchain.sh"
-    destination = "/tmp/verify_wolfi_toolchain.sh"
+    destination = "/wolfi-build/verify_wolfi_toolchain.sh"
     with tempfile.TemporaryDirectory() as tmp:
         dockerfile = Path(tmp) / "Dockerfile"
         output = Path(tmp) / "github-output"

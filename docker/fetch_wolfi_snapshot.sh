@@ -17,7 +17,7 @@
 # local build still finishes if Wolfi publishes mid-build.
 #
 # Usage:
-#   fetch_wolfi_snapshot.sh words <package-dir> <group>
+#   fetch_wolfi_snapshot.sh words <package-dir> <group>   (exits 1 if the group is missing or empty)
 #   fetch_wolfi_snapshot.sh fetch <toolchain-id> <apk-arch> <dest-dir> <package-dir>
 #   <apk-arch> is x86_64 or aarch64; the Docker names amd64 and arm64 map to them.
 set -eu
@@ -100,7 +100,15 @@ cmd_words() {
             exit 2
             ;;
     esac
-    print_specs "$package_dir/$group.txt"
+    # A Dockerfile stage installs exactly these words. Print nothing and exit
+    # non-zero when the group is missing or has no packages, so the stage
+    # cannot run `apk add` with no arguments and still succeed.
+    specs=$(print_specs "$package_dir/$group.txt")
+    if [ -z "$specs" ]; then
+        printf 'fetch_wolfi_snapshot: package group is empty: %s\n' "$package_dir/$group.txt" >&2
+        exit 1
+    fi
+    printf '%s\n' "$specs"
 }
 
 cmd_fetch() {

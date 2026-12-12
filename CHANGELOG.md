@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Local `make docker-up`, `make docker-verify` and `docker compose build` failed on arm64 hosts (Apple Silicon) in 3.2.0 with `container arch aarch64 does not match x86_64`. `WOLFI_APK_ARCH` now defaults to BuildKit's `TARGETARCH` (`amd64` → `x86_64`, `arm64` → `aarch64`, anything else fails). An explicit value, as CI and release pass, still has to match the container's arch.
 
+### Security
+
+- Docker build hardening for the Wolfi snapshot (follow-up to the 3.2.0 review). A missing or empty package list now stops its build stage; before, `apk add` ran with no packages and succeeded. The snapshot helper scripts and package lists no longer ship in the runtime image. Later stages mount them read-only from the bootstrap stage.
+
 ## [3.2.0] - 2026-12-11
 
 ### Upgrade Notes

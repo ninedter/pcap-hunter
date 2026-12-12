@@ -217,6 +217,52 @@ export function visibleCount(hierarchy, expanded) {
 }
 
 /**
+ * Open a node. The sub-branches that were open before it collapsed open again when the whole restore fits under
+ * the cap. When it does not but the node's own level fits, only that level opens and the remembered sub-branches
+ * are forgotten. Otherwise the expansion is refused; total is then the count for opening the one level.
+ * full is the count for the whole restore, and dropped the number of remembered sub-branches it forgot.
+ * @param {Hierarchy} hierarchy
+ * @param {Set<string>} expanded
+ * @param {string} id
+ * @param {number} [cap]
+ * @returns {{ expanded: Set<string>, total: number, full: number, dropped: number, outcome: "restored" | "one-level" | "refused" }}
+ */
+export function expandNode(hierarchy, expanded, id, cap = MAX_VISIBLE_NODES) {
+  const restored = new Set(expanded);
+  restored.add(id);
+  const total = visibleCount(hierarchy, restored);
+  if (total <= cap) return { expanded: restored, total, full: total, dropped: 0, outcome: "restored" };
+  const single = new Set(restored);
+  let dropped = 0;
+  const stack = [...(hierarchy.nodes.get(id)?.children ?? [])];
+  while (stack.length) {
+    const child = /** @type {string} */ (stack.pop());
+    const children = hierarchy.nodes.get(child)?.children ?? [];
+    if (single.delete(child) && children.length) dropped += 1;
+    for (const next of children) stack.push(next);
+  }
+  if (!dropped) return { expanded, total, full: total, dropped: 0, outcome: "refused" };
+  const oneLevel = visibleCount(hierarchy, single);
+  if (oneLevel <= cap) return { expanded: single, total: oneLevel, full: total, dropped, outcome: "one-level" };
+  return { expanded, total: oneLevel, full: total, dropped: 0, outcome: "refused" };
+}
+
+/**
+ * The nearest shown ancestor of a node that sits inside a collapsed branch, so the map can mark where it is.
+ * Null when the node itself is shown or is not in the hierarchy.
+ * @param {Hierarchy} hierarchy
+ * @param {Set<string>} shown ids of the visible nodes
+ * @param {string} id
+ * @returns {string | null}
+ */
+export function visibleAncestor(hierarchy, shown, id) {
+  if (shown.has(id)) return null;
+  let parent = hierarchy.nodes.get(id)?.parent ?? null;
+  while (parent && !shown.has(parent)) parent = hierarchy.nodes.get(parent)?.parent ?? null;
+  return parent;
+}
+
+/**
  * The first drill-down level when opening every machine would pass the cap.
  * oneFits says whether opening a single machine would stay within it.
  * @param {Hierarchy} hierarchy

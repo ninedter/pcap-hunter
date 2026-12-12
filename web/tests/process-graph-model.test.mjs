@@ -7,10 +7,12 @@ import {
   capturePairLinks,
   defaultExpanded,
   expandAllWithinCap,
+  expandNode,
   fitExpanded,
   overCapLevel,
   rowKeysForSelection,
   selectedLinks,
+  visibleAncestor,
   visibleCount,
   visibleGraph,
 } from "../src/features/dashboard/processGraph/model.js";
@@ -477,4 +479,82 @@ test("three machines get distinct trees and pairwise machine links", () => {
   const curl = three.map((m) => JSON.stringify([m.id, ["process", "curl"]]));
   assert.equal(new Set(curl).size, 3);
   assert.ok(curl.every((id) => deep.nodes.has(id)));
+});
+
+// One process per row on each machine; with every level open, each row adds a process, IP, port and PID node.
+const processRows = (count) =>
+  Array.from({ length: count }, (_, i) => ({
+    transport: "TCP",
+    endpoints: [
+      { ip: "100.118.168.99", port: 20000 + i },
+      { ip: "100.76.22.44", port: 40000 + i },
+    ],
+    left_local: 1,
+    local_basis: "direction",
+    matched: 1,
+    paired: 1,
+    examples: [example(owner(1000 + i, `client-${i}`), owner(5000 + i, `server-${i}`), i + 1)],
+    examples_total: 1,
+  }));
+
+test("expanding a node restores its remembered sub-branches when they fit", () => {
+  const { links, h } = build();
+  const macSsh = h.endPaths.get(links[0].id)[0];
+  const [mac, ssh] = macSsh;
+  // ssh was open when the machine collapsed: reopening the machine opens ssh again.
+  const result = expandNode(h, new Set([ssh]), mac);
+  assert.equal(result.outcome, "restored");
+  assert.deepEqual([...result.expanded].sort(), [mac, ssh].sort());
+  assert.equal(result.total, visibleCount(h, new Set([mac, ssh])));
+  assert.equal(result.dropped, 0);
+});
+
+test("a full restore over the cap opens one level and forgets the remembered sub-branches", () => {
+  // 100 processes on each machine; opening every process under one machine adds 100 IP nodes.
+  const { h } = build(LEVELS, processRows(100));
+  const [mac, mini] = h.roots;
+  const processes = h.nodes.get(mac).children;
+  // The second machine is open; the first one's processes were all open before it collapsed.
+  const before = new Set([mini, ...processes]);
+  assert.equal(visibleCount(h, new Set([...before, mac])), 2 + 100 + 100 + 100);
+  // A cap of 250: the full restore (302) is over it, but the machine's own level (202) fits.
+  const result = expandNode(h, before, mac, 250);
+  assert.equal(result.outcome, "one-level");
+  assert.equal(result.total, 202);
+  assert.equal(result.full, 302);
+  assert.equal(result.dropped, 100);
+  assert.deepEqual([...result.expanded].sort(), [mac, mini].sort());
+  assert.equal(visibleCount(h, result.expanded), result.total);
+  // The input set is not changed.
+  assert.equal(before.size, 101);
+});
+
+test("an expand is refused, with the one-level count, only when the node's own level does not fit", () => {
+  const { h } = build(LEVELS, processRows(100));
+  const [mac, mini] = h.roots;
+  const processes = h.nodes.get(mac).children;
+  const before = new Set([mini, ...processes]);
+  // A cap of 150: even the machine's own level (202) is over it.
+  const result = expandNode(h, before, mac, 150);
+  assert.equal(result.outcome, "refused");
+  assert.equal(result.total, 202);
+  assert.equal(result.expanded, before);
+  // With nothing remembered, the count is the plain expand.
+  const plain = expandNode(h, new Set([mini]), mac, 150);
+  assert.equal(plain.outcome, "refused");
+  assert.equal(plain.total, 202);
+});
+
+test("a selection inside a collapsed branch is marked on its nearest shown ancestor", () => {
+  const { links, h } = build();
+  const [mac, ssh, ip, port, pid] = h.endPaths.get(links[0].id)[0];
+  const shown = (expanded) => new Set(visibleGraph(h, links, expanded).nodes.map((node) => node.id));
+  // Machines only: a PID deep inside is marked on its machine.
+  assert.equal(visibleAncestor(h, shown(new Set()), pid), mac);
+  // With the machine and process open, the IP level shows and holds the PID.
+  assert.equal(visibleAncestor(h, shown(new Set([mac, ssh])), pid), ip);
+  assert.equal(visibleAncestor(h, shown(new Set([mac, ssh, ip])), pid), port);
+  // A shown node needs no marker, and neither does one that no longer exists.
+  assert.equal(visibleAncestor(h, shown(new Set([mac])), ssh), null);
+  assert.equal(visibleAncestor(h, shown(new Set()), JSON.stringify(["mac", ["process", "gone"]])), null);
 });

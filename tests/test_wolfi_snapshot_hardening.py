@@ -3,6 +3,9 @@
 L-1: a missing or empty package list must stop the stage instead of installing nothing.
 L-2: the publish gate must check the snapshot provenance against the job's pin.
 L-3: the snapshot helpers and package lists must not ship in the runtime image.
+Round 1 closes the security pair's follow-ups: whitespace-only lists, the fetcher's
+proof install, a host-side pin check on the evidence, the whole-directory COPY guard
+and multi-line pin values.
 """
 
 from __future__ import annotations
@@ -187,7 +190,7 @@ def test_runtime_build_and_publish_gate_pass_the_pin_to_the_verifier() -> None:
 
 def _fake_docker(tmp_path: Path) -> tuple[Path, Path]:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(parents=True)
     calls = tmp_path / "docker-calls"
     docker = bin_dir / "docker"
     docker.write_text(
@@ -238,3 +241,264 @@ def test_publish_gate_rejects_an_unpinned_or_missing_pin(tmp_path: Path) -> None
         assert completed.returncode != 0, pin
         assert "WOLFI_TOOLCHAIN_ID" in completed.stderr, pin
         assert not calls.exists(), pin
+
+
+# Round 1 (security pair follow-ups) -----------------------------------------
+
+
+def _write_list(directory: Path, group: str, text: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{group}.txt").write_text(text, encoding="utf-8")
+    return directory
+
+
+def test_stage_chain_fails_before_apk_on_a_whitespace_only_list(tmp_path: Path) -> None:
+    """N-1 / I-1: spaces, tabs and CR are not packages."""
+    packages = _write_list(tmp_path / "packages", "runtime", "# comment\n   \n\t\t\n \t \r\n")
+    completed, calls = _run_stage_chain("runtime", packages, tmp_path)
+    assert completed.returncode != 0
+    assert "package group is empty" in completed.stderr
+    assert not calls.exists()
+
+
+def test_words_trims_each_spec_and_passes_names_separately(tmp_path: Path) -> None:
+    packages = _write_list(tmp_path / "packages", "runtime", "  zlib \t\r\n\n# c\n\tpython-3.13>=3.13.18-r0  \n")
+    completed, calls = _run_stage_chain("runtime", packages, tmp_path)
+    assert completed.returncode == 0, completed.stderr
+    assert calls.read_text(encoding="utf-8").split() == [
+        "add",
+        "--no-cache",
+        "--no-network",
+        "zlib",
+        "python-3.13>=3.13.18-r0",
+    ]
+
+
+def test_words_rejects_a_spec_that_could_split_or_glob(tmp_path: Path) -> None:
+    for name, spec in (("inner-space", "zlib extra"), ("glob", "*"), ("subst", "$(id)"), ("quote", "'zlib'")):
+        packages = _write_list(tmp_path / name, "runtime", f"zlib\n{spec}\n")
+        completed, calls = _run_stage_chain("runtime", packages, tmp_path / name)
+        assert completed.returncode != 0, name
+        assert "invalid package spec" in completed.stderr, name
+        assert not calls.exists(), name
+
+
+def test_every_shipped_package_list_passes_the_spec_check() -> None:
+    for path in sorted(PACKAGE_DIR.glob("*.txt")):
+        completed = subprocess.run(
+            ["sh", str(FETCH_SCRIPT), "words", str(PACKAGE_DIR), path.stem], capture_output=True, text=True
+        )
+        assert completed.returncode == 0, (path.name, completed.stderr)
+        assert completed.stdout.split(), path.name
+
+
+def _run_fetch_with_stub_apk(tmp_path: Path, package_dir: Path, toolchain_id: str = "unpinned"):
+    """Run `fetch` with an apk stub that only answers --print-arch and records every call."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    calls = tmp_path / "apk-calls"
+    apk = bin_dir / "apk"
+    apk.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$APK_CALLS"\n'
+        'if [ "$1" = "--print-arch" ]; then echo x86_64; exit 0; fi\nexit 97\n',
+        encoding="utf-8",
+    )
+    apk.chmod(0o755)
+    completed = subprocess.run(
+        ["sh", str(FETCH_SCRIPT), "fetch", toolchain_id, "x86_64", str(tmp_path / "snap"), str(package_dir)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "APK_CALLS": str(calls)},
+    )
+    return completed, calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+
+
+def test_fetch_refuses_a_missing_or_empty_bootstrap_list_before_any_download(tmp_path: Path) -> None:
+    """I-2: the offline proof install cannot become `apk add` with no packages."""
+    cases = {
+        "missing": None,
+        "empty": "# nothing here\n",
+        "whitespace": "  \n\t\n",
+        "invalid": "busybox\nbad spec\n",
+    }
+    for name, text in cases.items():
+        packages = tmp_path / name / "packages"
+        packages.mkdir(parents=True)
+        (packages / "runtime.txt").write_text("zlib\n", encoding="utf-8")
+        if text is not None:
+            (packages / "bootstrap.txt").write_text(text, encoding="utf-8")
+        completed, calls = _run_fetch_with_stub_apk(tmp_path / name, packages)
+        assert completed.returncode == 1, name
+        assert re.search(r"package group is (missing|empty)|invalid package spec", completed.stderr), name
+        # Only the arch probe ran: no index download, no solve, no proof install.
+        assert calls == ["--print-arch"], (name, calls)
+
+
+def test_fetch_proof_install_uses_the_resolved_bootstrap_set() -> None:
+    script = FETCH_SCRIPT.read_text(encoding="utf-8")
+    body = script[script.index("cmd_fetch() {") :]
+    resolved = body.index('bootstrap_specs=$(cmd_words "$package_dir" bootstrap)')
+    assert resolved < body.index("apk update"), "bootstrap list must be resolved before the download"
+    assert "set -- $bootstrap_specs" in body
+    assert "<<EOF" not in body
+    assert '$(print_specs "$package_dir/bootstrap.txt")' not in body
+
+
+_REQUIRED_EVIDENCE = (
+    "runner.txt",
+    "tested-commit.txt",
+    "runtime-image.txt",
+    "native-runtime.json",
+    "native-controls.json",
+    "runtime-scan.json",
+    "sbom.json",
+    "native-components.json",
+)
+
+
+def _require_evidence(tmp_path: Path, native_runtime: str, pin: str | None) -> subprocess.CompletedProcess:
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    for name in _REQUIRED_EVIDENCE:
+        (evidence / name).write_text("ok\n", encoding="utf-8")
+    (evidence / "sbom.json").write_text('{"bomFormat": "CycloneDX"}\n', encoding="utf-8")
+    (evidence / "native-runtime.json").write_text(native_runtime, encoding="utf-8")
+    env = {**os.environ, "EVIDENCE_DIR": str(evidence)}
+    env.pop("WOLFI_TOOLCHAIN_ID", None)
+    if pin is not None:
+        env["WOLFI_TOOLCHAIN_ID"] = pin
+    return subprocess.run(["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"], capture_output=True, text=True, env=env)
+
+
+def _native_runtime(build_pin: str = PIN, toolchain_id: str = PIN) -> str:
+    import json
+
+    return json.dumps({"schema_version": 1, "wolfi_snapshot": {"toolchain_id": toolchain_id, "build_pin": build_pin}})
+
+
+def test_require_evidence_ties_the_runtime_evidence_to_the_job_pin(tmp_path: Path) -> None:
+    """I-3: the host checks what the in-image verifier reported, with this checkout's code."""
+    ok = _require_evidence(tmp_path / "ok", _native_runtime(), PIN)
+    assert ok.returncode == 0, ok.stderr
+
+    other = "d" * 64
+    for name, document, expected in (
+        ("unpinned-image", _native_runtime(build_pin="unpinned"), "wolfi_snapshot.build_pin is 'unpinned'"),
+        ("other-marker", _native_runtime(build_pin=other), f"wolfi_snapshot.build_pin is '{other}'"),
+        ("other-index", _native_runtime(toolchain_id=other), f"wolfi_snapshot.toolchain_id is '{other}'"),
+        ("old-verifier", '{"schema_version": 1, "tools": {}}', "has no wolfi_snapshot record"),
+        ("not-a-record", '{"wolfi_snapshot": "yes"}', "has no wolfi_snapshot record"),
+    ):
+        completed = _require_evidence(tmp_path / name, document, PIN)
+        assert completed.returncode != 0, name
+        assert expected in completed.stderr, (name, completed.stderr)
+
+    for bad_pin in ("unpinned", PIN[:-1], f"{PIN}\nevil"):
+        completed = _require_evidence(tmp_path / f"pin-{len(bad_pin)}-{bad_pin[:3]}", _native_runtime(), bad_pin)
+        assert completed.returncode != 0, bad_pin
+        assert "must be a 64-character sha256" in completed.stderr, bad_pin
+
+
+def test_require_evidence_without_a_pin_keeps_working_locally(tmp_path: Path) -> None:
+    completed = _require_evidence(tmp_path, "ok\n", None)
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_ci_and_release_pass_the_pin_to_require_evidence() -> None:
+    for path in WORKFLOWS:
+        workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        steps = [
+            step
+            for job in workflow["jobs"].values()
+            for step in job.get("steps", [])
+            if "ci_native_acceptance.sh require-evidence" in step.get("run", "")
+        ]
+        assert steps, path
+        for step in steps:
+            assert step["env"]["WOLFI_TOOLCHAIN_ID"] == "${{ steps.wolfi.outputs.toolchain }}", path
+
+
+def _stage_parents(name: str) -> list[str]:
+    """The stage and every stage it is built FROM, nearest first."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    parents = {stage: base for base, stage in re.findall(r"^FROM\s+(\S+)\s+AS\s+(\S+)", text, re.MULTILINE)}
+    chain = [name]
+    while parents.get(chain[-1]) in parents:
+        chain.append(parents[chain[-1]])
+    return chain
+
+
+def test_runtime_and_its_parents_copy_no_whole_docker_directory() -> None:
+    """I-4: a bare `docker/` source would ship the helpers whatever their names."""
+    chain = _stage_parents("runtime")
+    assert chain == ["runtime", "native-runtime", "runtime-base", "os-base"]
+    for stage in chain:
+        for line in _logical_lines(_stage(stage)):
+            if not line.startswith(("COPY ", "ADD ")) or "--from=" in line:
+                continue
+            sources = line.split()[1:-1]
+            sources = [source for source in sources if not source.startswith("--")]
+            for source in sources:
+                normalized = source.rstrip("/")
+                assert normalized not in {"docker", ".", ""}, (stage, line)
+                assert not normalized.startswith("docker/wolfi-packages"), (stage, line)
+                assert normalized.split("/")[-1] not in BUILD_HELPERS, (stage, line)
+    # The unpublished test target keeps its copy so pytest can read the repo (N-3, accepted).
+    assert "COPY --chown=runner:runner docker/ ./docker/" in _stage("test")
+
+
+def _multi_line_pin() -> str:
+    return f"{PIN}\nevil"
+
+
+def test_pin_validators_reject_a_multi_line_value(tmp_path: Path) -> None:
+    """I-6: one valid line must not validate the whole value."""
+    verify_script = REPO_ROOT / "docker" / "verify_wolfi_toolchain.sh"
+    toolchain = subprocess.run(["sh", str(verify_script), _multi_line_pin(), "x86_64"], capture_output=True, text=True)
+    assert toolchain.returncode == 1
+    assert "expected a 64-character sha256" in toolchain.stderr
+
+    packages = _write_list(tmp_path / "packages", "bootstrap", "busybox\n")
+    fetch, calls = _run_fetch_with_stub_apk(tmp_path, packages, toolchain_id=_multi_line_pin())
+    assert fetch.returncode == 1
+    assert "expected a 64-character sha256" in fetch.stderr
+    assert calls == ["--print-arch"]
+
+    gate, docker_calls = _verify_runtime_gate(tmp_path / "gate", _multi_line_pin())
+    assert gate.returncode != 0
+    assert "64-character sha256" in gate.stderr
+    assert not docker_calls.exists()
+
+    keys = subprocess.run(
+        ["sh", str(ACCEPTANCE_SCRIPT), "native-cache-keys"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ARCH": "amd64", "ZEEK_BUILD_JOBS": "2", "WOLFI_TOOLCHAIN_ID": _multi_line_pin()},
+    )
+    assert keys.returncode == 2
+    assert "WOLFI_TOOLCHAIN_ID must be a 64-character sha256" in keys.stderr
+
+    for valid in (PIN, "0123456789abcdef" * 4):
+        ok = subprocess.run(
+            ["sh", str(verify_script), valid, "x86_64"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "WOLFI_APKINDEX_FILE": "/dev/null"},
+        )
+        # A valid pin passes validation and reaches the snapshot check.
+        assert "expected a 64-character sha256" not in ok.stderr, valid
+
+
+def test_words_prints_nothing_when_any_spec_is_invalid(tmp_path: Path) -> None:
+    """A valid first line must not escape when a later line is rejected."""
+    packages = _write_list(tmp_path / "packages", "bootstrap", "busybox\napk-tools\nbad spec\n")
+    completed = subprocess.run(
+        ["sh", str(FETCH_SCRIPT), "words", str(packages), "bootstrap"], capture_output=True, text=True
+    )
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert "invalid package spec" in completed.stderr
+    script = FETCH_SCRIPT.read_text(encoding="utf-8")
+    # busybox sh ignores set -e in a function run inside $(...); every caller checks the status itself.
+    assert 'specs=$(print_specs "$package_dir/$group.txt") || exit 1' in script
+    assert 'bootstrap_specs=$(cmd_words "$package_dir" bootstrap) || exit 1' in script

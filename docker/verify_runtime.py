@@ -39,6 +39,12 @@ TOOLCHAIN_ID_FILE = PROVENANCE_DIR / "wolfi-toolchain-id"
 BUILD_PIN_FILE = PROVENANCE_DIR / "wolfi-build-pin"
 UNPINNED = "unpinned"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+# The Wolfi snapshot helpers and package lists are build-only. Later stages
+# bind-mount them from os-bootstrap, so the published image must not contain
+# them anywhere the application or a COPY could have put them.
+BUILD_HELPER_NAMES = frozenset({"fetch_wolfi_snapshot.sh", "verify_wolfi_toolchain.sh", "wolfi-packages"})
+BUILD_HELPER_SEARCH_ROOTS = (Path("/app"), Path("/usr/local"))
+BUILD_ONLY_PATHS = (Path("/wolfi-build"), Path("/wolfi-snapshot"), Path("/usr/local/wolfi-snapshot"))
 BROWSER_BINARIES = (
     "chrome",
     "chrome-headless-shell",
@@ -126,6 +132,27 @@ def wolfi_snapshot(expected_pin: str | None = None) -> tuple[dict[str, str], dic
     return pinned, {"toolchain_id": captured, "build_pin": build_pin}
 
 
+def build_helpers_in_image(
+    search_roots: tuple[Path, ...] | None = None, build_only: tuple[Path, ...] | None = None
+) -> list[str]:
+    """List every Wolfi build helper, package list or snapshot directory in the image.
+
+    An unreadable directory fails the check rather than hiding what is under it.
+    """
+    found = [str(path) for path in (BUILD_ONLY_PATHS if build_only is None else build_only) if os.path.lexists(path)]
+
+    def unreadable(error: OSError) -> None:
+        raise RuntimeError(f"Cannot inspect {error.filename} for build helpers: {error.strerror}")
+
+    for root in BUILD_HELPER_SEARCH_ROOTS if search_roots is None else search_roots:
+        if not os.path.isdir(root):
+            continue
+        for directory, dirnames, filenames in os.walk(root, onerror=unreadable):
+            found.extend(str(Path(directory, name)) for name in sorted(BUILD_HELPER_NAMES.intersection(dirnames)))
+            found.extend(str(Path(directory, name)) for name in sorted(BUILD_HELPER_NAMES.intersection(filenames)))
+    return sorted(found)
+
+
 def verify(expected_pin: str | None = None):
     require(importlib.util.find_spec("streamlit") is None, "Legacy Streamlit must not be installed in runtime")
     require("ID=wolfi" in Path("/etc/os-release").read_text().splitlines(), "Unexpected runtime distribution")
@@ -136,6 +163,8 @@ def verify(expected_pin: str | None = None):
             packages[fields["P"]] = fields["V"]
     require(packages.keys() >= REQUIRED, "A required runtime library is missing")
     pinned, snapshot = wolfi_snapshot(expected_pin)
+    helpers = build_helpers_in_image()
+    require(not helpers, f"Wolfi build helpers are in the runtime image: {', '.join(helpers)}")
     for name, version in packages.items():
         require(pinned.get(name) == version, f"{name} {version} is outside the pinned Wolfi snapshot")
     for name, minimum in MINIMUMS.items():

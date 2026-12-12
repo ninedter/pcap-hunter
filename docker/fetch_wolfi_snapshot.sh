@@ -56,8 +56,9 @@ digest_file() {
     if [ "$status" -ne 0 ]; then
         exit "$status"
     fi
-    printf '%s' "$DIGEST_HEX" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
-    status=$?
+    # A failing pipeline must reach the message below, not stop the script under set -e.
+    status=0
+    printf '%s' "$DIGEST_HEX" | awk 'BEGIN { ok = 0 } { if (NR == 1 && length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' || status=$?
     if [ "$status" -ne 0 ]; then
         printf 'fetch_wolfi_snapshot: hash utility returned an invalid digest\n' >&2
         exit 1
@@ -65,17 +66,35 @@ digest_file() {
 }
 
 print_specs() {
+    # One package spec per line. Surrounding spaces, tabs and a trailing CR are
+    # trimmed; blank lines and comments are skipped. A spec may hold only the
+    # characters apk names, provides and constraints use, so it cannot split
+    # into several words, collapse into nothing or glob when a stage expands it
+    # unquoted.
     file=$1
     if [ ! -f "$file" ]; then
         printf 'fetch_wolfi_snapshot: package group is missing: %s\n' "$file" >&2
         exit 1
     fi
-    while IFS= read -r line || [ -n "$line" ]; do
-        case $line in
-            ''|'#'*) continue ;;
-        esac
-        printf '%s\n' "$line"
-    done < "$file"
+    awk -v file="$file" '
+        {
+            sub(/\r$/, "")
+            sub(/^[ \t]+/, "")
+            sub(/[ \t]+$/, "")
+        }
+        $0 == "" || $0 ~ /^#/ { next }
+        $0 ~ /[^A-Za-z0-9._+:<>=~-]/ {
+            printf "fetch_wolfi_snapshot: invalid package spec in %s: %s\n", file, $0 > "/dev/stderr"
+            bad = 1
+            exit
+        }
+        { specs[++n] = $0 }
+        END {
+            # Print nothing unless every line is valid.
+            if (bad) exit 1
+            for (i = 1; i <= n; i++) print specs[i]
+        }
+    ' "$file"
 }
 
 spec_name() {
@@ -101,9 +120,12 @@ cmd_words() {
             ;;
     esac
     # A Dockerfile stage installs exactly these words. Print nothing and exit
-    # non-zero when the group is missing or has no packages, so the stage
-    # cannot run `apk add` with no arguments and still succeed.
-    specs=$(print_specs "$package_dir/$group.txt")
+    # non-zero when the group is missing, holds an invalid spec, or has no
+    # packages once comments and whitespace are removed, so the stage cannot
+    # run `apk add` with no arguments and still succeed.
+    # Check the status explicitly: busybox sh does not apply set -e inside a
+    # function that runs in a command substitution, as cmd_fetch calls it.
+    specs=$(print_specs "$package_dir/$group.txt") || exit 1
     if [ -z "$specs" ]; then
         printf 'fetch_wolfi_snapshot: package group is empty: %s\n' "$package_dir/$group.txt" >&2
         exit 1
@@ -133,9 +155,15 @@ cmd_fetch() {
         exit 1
     fi
 
+    # The bootstrap set is proven installable offline below. Resolve it now,
+    # before any download: a missing, empty or invalid list must stop the
+    # build instead of turning the proof into `apk add` with no packages.
+    bootstrap_specs=$(cmd_words "$package_dir" bootstrap) || exit 1
+
     if [ "$toolchain_id" != "unpinned" ]; then
-        printf '%s' "$toolchain_id" | awk 'BEGIN { ok = 0 } { if (length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit ok ? 0 : 1 }'
-        status=$?
+        # A failing pipeline must reach the message below, not stop the script under set -e.
+        status=0
+        printf '%s' "$toolchain_id" | awk 'BEGIN { ok = 0 } { if (NR == 1 && length($0) == 64 && $0 !~ /[^0-9a-f]/) ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' || status=$?
         if [ "$status" -ne 0 ]; then
             printf 'fetch_wolfi_snapshot: expected a 64-character sha256 or "unpinned"\n' >&2
             exit 1
@@ -204,7 +232,7 @@ cmd_fetch() {
             printf 'fetch_wolfi_snapshot: no package groups in %s\n' "$package_dir" >&2
             exit 1
         fi
-        print_specs "$group_file" >> "$spec_file"
+        print_specs "$group_file" >> "$spec_file" || exit 1
     done
     if [ ! -s "$spec_file" ]; then
         printf 'fetch_wolfi_snapshot: package group list is empty\n' >&2
@@ -303,13 +331,14 @@ cmd_fetch() {
     printf '%s\n' "$dest" > "$local_repos"
     rm -rf "$proof/root"
     mkdir -p "$proof/root"
-    set --
-    while IFS= read -r spec || [ -n "$spec" ]; do
-        [ -n "$spec" ] || continue
-        set -- "$@" "$spec"
-    done <<EOF
-$(print_specs "$package_dir/bootstrap.txt")
-EOF
+    # cmd_words returns one or more specs made only of apk name characters,
+    # so splitting them here cannot produce an empty or globbed argument list.
+    # shellcheck disable=SC2086
+    set -- $bootstrap_specs
+    if [ "$#" -eq 0 ]; then
+        printf 'fetch_wolfi_snapshot: bootstrap package group is empty\n' >&2
+        exit 1
+    fi
     apk --root "$proof/root" --initdb --no-cache --no-network \
         --keys-dir /tmp/wolfi-keys --repositories-file "$local_repos" \
         add "$@"

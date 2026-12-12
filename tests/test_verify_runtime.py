@@ -1,5 +1,6 @@
 """Regression tests for Wolfi native loader diagnostics."""
 
+import os
 import re
 import subprocess
 
@@ -92,6 +93,9 @@ def _fake_runtime_files(monkeypatch, files):
 
     monkeypatch.setattr(verify_runtime.Path, "read_text", read_text)
     monkeypatch.setattr(verify_runtime.Path, "is_file", lambda path: str(path) in files)
+    # The build-helper search walks real directories; keep it off this machine's /usr/local.
+    monkeypatch.setattr(verify_runtime, "BUILD_HELPER_SEARCH_ROOTS", ())
+    monkeypatch.setattr(verify_runtime, "BUILD_ONLY_PATHS", ())
 
 
 def _stub_parsers(monkeypatch, missing_parser=None):
@@ -208,3 +212,86 @@ def test_main_passes_the_wolfi_pin_flag(monkeypatch, capsys):
     verify_runtime.main([])
     assert seen == [_CAPTURED, None]
     assert '"ok": 1' in capsys.readouterr().out
+
+
+def _image_tree(tmp_path):
+    app = tmp_path / "app"
+    (app / "app" / "web").mkdir(parents=True)
+    (app / "app" / "web" / "app.py").write_text("", encoding="utf-8")
+    usr_local = tmp_path / "usr-local"
+    (usr_local / "lib").mkdir(parents=True)
+    return app, usr_local
+
+
+def test_build_helper_check_passes_a_clean_image(tmp_path):
+    app, usr_local = _image_tree(tmp_path)
+    missing = tmp_path / "not-there"
+    assert verify_runtime.build_helpers_in_image((app, usr_local, missing), (tmp_path / "wolfi-build",)) == []
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "app/docker/fetch_wolfi_snapshot.sh",
+        "app/docker/verify_wolfi_toolchain.sh",
+        "app/docker/wolfi-packages",
+        "usr-local/bin/fetch_wolfi_snapshot.sh",
+        "usr-local/lib/wolfi-packages",
+    ],
+)
+def test_build_helper_check_finds_a_helper_anywhere_under_the_roots(tmp_path, relative):
+    """I-4: the check reads the real image, not the Dockerfile text."""
+    app, usr_local = _image_tree(tmp_path)
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.name == "wolfi-packages":
+        target.mkdir()
+        (target / "runtime.txt").write_text("zlib\n", encoding="utf-8")
+    else:
+        target.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert verify_runtime.build_helpers_in_image((app, usr_local), ()) == [str(target)]
+
+
+def test_build_helper_check_rejects_build_only_directories(tmp_path):
+    app, usr_local = _image_tree(tmp_path)
+    build_dir = tmp_path / "wolfi-build"
+    build_dir.mkdir()
+    dangling = tmp_path / "wolfi-snapshot"
+    dangling.symlink_to(tmp_path / "gone")
+    found = verify_runtime.build_helpers_in_image((app, usr_local), (build_dir, dangling, tmp_path / "absent"))
+    assert found == sorted([str(build_dir), str(dangling)])
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a mode-000 directory")
+def test_build_helper_check_fails_closed_on_an_unreadable_directory(tmp_path):
+    app, usr_local = _image_tree(tmp_path)
+    locked = app / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match=r"Cannot inspect .*locked for build helpers"):
+            verify_runtime.build_helpers_in_image((app, usr_local), ())
+    finally:
+        locked.chmod(0o755)
+
+
+def test_verify_rejects_an_image_carrying_build_helpers(monkeypatch):
+    _fake_runtime_files(monkeypatch, _image_files())
+    _stub_parsers(monkeypatch)
+    monkeypatch.setattr(verify_runtime, "build_helpers_in_image", lambda: ["/app/docker/fetch_wolfi_snapshot.sh"])
+    with pytest.raises(RuntimeError, match=r"Wolfi build helpers are in the runtime image: /app/docker/fetch_wolfi"):
+        verify_runtime.verify(_CAPTURED)
+
+
+def test_runtime_roots_cover_the_places_a_copy_could_land():
+    assert {str(path) for path in verify_runtime.BUILD_HELPER_SEARCH_ROOTS} == {"/app", "/usr/local"}
+    assert {str(path) for path in verify_runtime.BUILD_ONLY_PATHS} == {
+        "/wolfi-build",
+        "/wolfi-snapshot",
+        "/usr/local/wolfi-snapshot",
+    }
+    assert set(verify_runtime.BUILD_HELPER_NAMES) == {
+        "fetch_wolfi_snapshot.sh",
+        "verify_wolfi_toolchain.sh",
+        "wolfi-packages",
+    }

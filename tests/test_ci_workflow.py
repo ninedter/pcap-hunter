@@ -639,7 +639,9 @@ def test_acceptance_script_require_evidence_enforces_complete_cyclonedx_bundle()
             content = '{"bomFormat": "CycloneDX"}\n' if name == "sbom.json" else "ok\n"
             (evidence / name).write_text(content, encoding="utf-8")
 
-        env = {**os.environ, "EVIDENCE_DIR": str(evidence)}
+        # The placeholder native-runtime.json is not the verifier's JSON, so leave out the job pin.
+        env = {key: value for key, value in os.environ.items() if key != "WOLFI_TOOLCHAIN_ID"}
+        env["EVIDENCE_DIR"] = str(evidence)
         ok = subprocess.run(
             ["sh", str(ACCEPTANCE_SCRIPT), "require-evidence"],
             capture_output=True,
@@ -1066,7 +1068,7 @@ def test_require_evidence_fails_explicitly_when_the_size_utility_fails() -> None
             capture_output=True,
             text=True,
             env={
-                **os.environ,
+                **{key: value for key, value in os.environ.items() if key != "WOLFI_TOOLCHAIN_ID"},
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "EVIDENCE_DIR": str(evidence),
             },

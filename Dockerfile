@@ -143,7 +143,10 @@ ARG WOLFI_TOOLCHAIN_ID=unpinned
 ARG TARGETARCH
 ARG WOLFI_APK_ARCH=${TARGETARCH}
 USER root
-# Replacing the application also supports a previously verified native image context.
+# Removing /app/app lets this stage lay the application over a native image
+# built earlier. That image must still carry the Wolfi snapshot record with a
+# wolfi-build-pin equal to this build's WOLFI_TOOLCHAIN_ID, or verify_runtime.py
+# below fails.
 RUN --network=none --mount=type=bind,from=os-bootstrap,source=/wolfi-snapshot,target=/usr/local/wolfi-snapshot,ro \
     --mount=type=bind,from=os-bootstrap,source=/wolfi-build,target=/wolfi-build,ro \
     sh /wolfi-build/verify_wolfi_toolchain.sh "$WOLFI_TOOLCHAIN_ID" "$WOLFI_APK_ARCH" \

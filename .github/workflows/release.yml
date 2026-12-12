@@ -162,6 +162,8 @@ jobs:
       - name: Scan resolved runtime and generate SBOM
         run: sh scripts/ci_native_acceptance.sh trivy-scan
       - name: Require complete release evidence
+        env:
+          WOLFI_TOOLCHAIN_ID: ${{ steps.wolfi.outputs.toolchain }}
         run: sh scripts/ci_native_acceptance.sh require-evidence
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4

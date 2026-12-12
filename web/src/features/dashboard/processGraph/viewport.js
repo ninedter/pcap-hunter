@@ -16,7 +16,12 @@ export const COMPACT_QUERY = "(max-width: 560px)";
 export const COMPACT_ZOOM = 1.05;
 /** Pixels kept clear around the graph, and around a node brought into view, inside the canvas. */
 export const COMPACT_PADDING = 20;
-/** Room for the zoom controls and attribution; processGraph.css keeps the same floor for a manual resize. */
+/**
+ * Height of the bands at the top and bottom of the phone canvas. The attribution sits in the top band and the zoom
+ * controls in the bottom one; processGraph.css clips nodes and links out of both, so no control covers a node.
+ */
+export const COMPACT_BAND = 36;
+/** The smallest phone canvas; processGraph.css keeps the same floor for a manual resize. */
 export const COMPACT_MIN_HEIGHT = 160;
 /** The desktop canvas height; a taller graph pans. */
 export const COMPACT_MAX_HEIGHT = 560;
@@ -48,26 +53,29 @@ export function nodeBounds(positions) {
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
+/** Room kept above and below the graph: a band plus the padding. */
+const EDGE_Y = COMPACT_BAND + COMPACT_PADDING;
+
 /**
- * The phone canvas height: the graph's height at the phone zoom plus padding, within the limits above.
+ * The phone canvas height: the graph's height at the phone zoom plus the bands and padding, within the limits above.
  * @param {Rect} bounds graph bounds in flow units
  */
 export function compactHeight(bounds) {
-  return clamp(Math.ceil(bounds.height * COMPACT_ZOOM + 2 * COMPACT_PADDING), COMPACT_MIN_HEIGHT, COMPACT_MAX_HEIGHT);
+  return clamp(Math.ceil(bounds.height * COMPACT_ZOOM + 2 * EDGE_Y), COMPACT_MIN_HEIGHT, COMPACT_MAX_HEIGHT);
 }
 
 /**
  * Where a span of `size` pixels starts on an axis `room` pixels long, so that it shows whole: `start` when it
- * already does, else just inside the padding, or centred when it and its padding do not fit.
- * @param {number} start @param {number} size @param {number} room
+ * already does, else just inside the edge room, or centred when it and that room do not fit.
+ * @param {number} start @param {number} size @param {number} room @param {number} edge
  */
-function within(start, size, room) {
-  if (size > room - 2 * COMPACT_PADDING) return (room - size) / 2;
-  return clamp(start, COMPACT_PADDING, room - COMPACT_PADDING - size);
+function within(start, size, room, edge) {
+  if (size > room - 2 * edge) return (room - size) / 2;
+  return clamp(start, edge, room - edge - size);
 }
 
 /**
- * Move a viewport just far enough that a node's whole box shows inside the canvas padding.
+ * Move a viewport just far enough that a node's whole box shows inside the canvas padding, clear of the bands.
  * @param {Viewport} viewport
  * @param {Point} at the node's top-left, in flow units
  * @param {number} width canvas width in pixels
@@ -80,8 +88,8 @@ export function reveal(viewport, at, width, height) {
   const top = viewport.y + at.y * zoom;
   // The shift is exactly 0 when the node already shows, so an unchanged viewport compares equal.
   return {
-    x: viewport.x + (within(left, NODE_WIDTH * zoom, width) - left),
-    y: viewport.y + (within(top, NODE_HEIGHT * zoom, height) - top),
+    x: viewport.x + (within(left, NODE_WIDTH * zoom, width, COMPACT_PADDING) - left),
+    y: viewport.y + (within(top, NODE_HEIGHT * zoom, height, EDGE_Y) - top),
     zoom,
   };
 }
@@ -105,7 +113,7 @@ export function compactViewport(bounds, anchor, width, height) {
       ? (width - graphWidth) / 2 - bounds.x * zoom
       : COMPACT_PADDING - (anchor ?? bounds).x * zoom;
   let y = (height - graphHeight) / 2 - bounds.y * zoom;
-  if (anchor && graphHeight > height - 2 * COMPACT_PADDING) y = height / 2 - (anchor.y + NODE_HEIGHT / 2) * zoom;
+  if (anchor && graphHeight > height - 2 * EDGE_Y) y = height / 2 - (anchor.y + NODE_HEIGHT / 2) * zoom;
   const viewport = { x, y, zoom };
   return anchor ? reveal(viewport, anchor, width, height) : viewport;
 }
@@ -130,4 +138,23 @@ export function follow(viewport, before, after, width, heightBefore, heightAfter
     zoom,
   };
   return reveal(moved, after, width, heightAfter);
+}
+
+/**
+ * The phone viewport that brings one machine root into view with room for the tree that grows from it: a tree
+ * that grows right starts at the left padding, one that grows left ends at the right padding, any other is centred
+ * across. Down, the root sits in the middle of the canvas.
+ * @param {Point} root the machine root's top-left, in flow units
+ * @param {"left" | "right" | "center"} grows the side its tree grows toward
+ * @param {number} width canvas width in pixels
+ * @param {number} height canvas height in pixels
+ * @returns {Viewport}
+ */
+export function machineViewport(root, grows, width, height) {
+  const zoom = COMPACT_ZOOM;
+  let x = (width - NODE_WIDTH * zoom) / 2 - root.x * zoom;
+  if (grows === "right") x = COMPACT_PADDING - root.x * zoom;
+  if (grows === "left") x = width - COMPACT_PADDING - (root.x + NODE_WIDTH) * zoom;
+  const y = height / 2 - (root.y + NODE_HEIGHT / 2) * zoom;
+  return reveal({ x, y, zoom }, root, width, height);
 }

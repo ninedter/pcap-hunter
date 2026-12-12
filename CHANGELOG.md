@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Process map: a selection inside a collapsed branch is marked on its nearest shown node; clicking one half of a split link selection narrows it to that link; reopening a node whose remembered sub-branches would pass the 600-node cap opens one level and says so; cap notices are worked out again when new data or a socket log changes the map; each tab keeps at most 20 capture-pair views, evicting the least recently used; and at phone width the zoom controls and attribution sit in bands clear of the nodes, with a "Jump to machine" button for each machine.
+
 ## [3.2.0] - 2026-12-11
 
 ### Upgrade Notes

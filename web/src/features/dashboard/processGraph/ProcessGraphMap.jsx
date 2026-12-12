@@ -1,5 +1,5 @@
 // @ts-check
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowCounterClockwise, ArrowsInSimple, ArrowsOutSimple, CornersOut } from "@phosphor-icons/react";
 import {
   Background,
@@ -26,10 +26,11 @@ import {
   buildHierarchy,
   defaultExpanded,
   expandAllWithinCap,
+  expandNode,
   fitExpanded,
   overCapLevel,
   selectedLinks,
-  visibleCount,
+  visibleAncestor,
   visibleGraph,
 } from "./model.js";
 import {
@@ -39,8 +40,9 @@ import {
   orderKey,
   perspectiveKey,
   savePerspective,
+  touchView,
 } from "./perspective.js";
-import { COMPACT_QUERY, compactHeight, compactViewport, follow, nodeBounds } from "./viewport.js";
+import { COMPACT_QUERY, compactHeight, compactViewport, follow, machineViewport, nodeBounds } from "./viewport.js";
 import "./processGraph.css";
 
 /** @typedef {import("./model.js").Machine} Machine */
@@ -50,6 +52,11 @@ import "./processGraph.css";
 /** @typedef {import("./perspective.js").Perspective} Perspective */
 /** @typedef {ReturnType<typeof visibleGraph>} VisibleGraph */
 /** @typedef {{ key: string, perspective: Perspective, persist: boolean }} SavedView */
+/**
+ * A notice from an action, with the hierarchy it was written for: a notice about a level count or a refused
+ * expand is worked out again when the hierarchy changes (new data or an attached socket log).
+ * @typedef {{ kind: "cap" | "level" | "refused" | "one-level", id?: string, text: string, hierarchy: Hierarchy }} Notice
+ */
 /**
  * A node expanded or collapsed at phone width: its flow position, the viewport and the canvas height before.
  * @typedef {{ id: string, before: { x: number, y: number }, viewport: import("@xyflow/react").Viewport, height: number }} Toggled
@@ -142,6 +149,40 @@ function levelNotice(over) {
 /** @param {string} label @param {number} total */
 function refusedNotice(label, total) {
   return `Expanding ${label} would show ${count(total)} nodes, over the ${MAX_VISIBLE_NODES}-node limit. Collapse another branch or hide a level first.`;
+}
+
+/**
+ * @param {string} label @param {number} dropped sub-branches left closed @param {number} full the whole restore's count
+ */
+function oneLevelNotice(label, dropped, full) {
+  const branches = dropped === 1 ? "1 sub-branch that was" : `${count(dropped)} sub-branches that were`;
+  const them = dropped === 1 ? "it" : "them";
+  return `Opened ${label} one level only. ${branches} open before it collapsed stayed closed: reopening ${them} too would show ${count(full)} nodes, over the ${MAX_VISIBLE_NODES}-node limit.`;
+}
+
+/**
+ * The notice to show for the current hierarchy. A notice written for another hierarchy is worked out again when it
+ * states a fact about it (a level that is over the cap, an expand that is refused) and cleared when it reported an
+ * action that has since been overtaken.
+ * @param {Notice | null} notice
+ * @param {Hierarchy} hierarchy
+ * @param {Set<string>} expanded
+ * @returns {string | null}
+ */
+function currentNotice(notice, hierarchy, expanded) {
+  if (!notice) return null;
+  if (notice.hierarchy === hierarchy) return notice.text;
+  if (notice.kind === "level") {
+    const over = overCapLevel(hierarchy);
+    return over ? levelNotice(over) : null;
+  }
+  if (notice.kind === "refused" && notice.id) {
+    const node = hierarchy.nodes.get(notice.id);
+    if (!node?.children.length || expanded.has(notice.id)) return null;
+    const result = expandNode(hierarchy, expanded, notice.id);
+    return result.outcome === "refused" ? refusedNotice(node.label, result.total) : null;
+  }
+  return null;
 }
 
 /** @param {Machine[]} a @param {Machine[]} b */
@@ -239,7 +280,7 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
   }
   const { perspective } = current;
   // The latest cap notice from an action; the starting expansion has its own (startNotice below).
-  const [notice, setNotice] = useState(/** @type {string | null} */ (null));
+  const [notice, setNotice] = useState(/** @type {Notice | null} */ (null));
   const [fitRequest, setFitRequest] = useState(0);
   const { fitView, getViewport, getZoom, setViewport } = useReactFlow();
   const compact = useMediaQuery(COMPACT_QUERY);
@@ -273,6 +314,7 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
     const over = overCapLevel(hierarchy);
     return over && !hierarchy.roots.some((id) => expanded.has(id)) ? levelNotice(over) : CAP_NOTICE;
   }, [start, hierarchy, expanded]);
+  const noticeText = useMemo(() => currentNotice(notice, hierarchy, expanded), [notice, hierarchy, expanded]);
   const graph = useMemo(() => visibleGraph(hierarchy, stableLinks, expanded), [hierarchy, stableLinks, expanded]);
   const layout = useMemo(() => layoutGraph(graph, stableMachines.length), [graph, stableMachines.length]);
   const savedPositions = perspective.positions[okey];
@@ -314,6 +356,21 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
     const { width, height } = canvasSize();
     setViewport(compactViewport(box, root, width, height));
   }, [fitView, setViewport, canvasSize]);
+  // At phone width the map shows one machine at a readable zoom; this brings another machine's root into view.
+  const jumpTo = useCallback(
+    (/** @type {string} */ id) => {
+      const { positions: at, hierarchy: tree } = latest.current;
+      const root = at.get(id);
+      if (!root) return;
+      const index = tree.nodes.get(id)?.machineIndex ?? 0;
+      // Two machines mirror toward the middle (layout.js): the first tree grows right, the second left.
+      const grows = tree.roots.length > 2 ? "center" : index === 1 ? "left" : "right";
+      const { width, height } = canvasSize();
+      setViewport(machineViewport(root, grows, width, height));
+    },
+    [setViewport, canvasSize],
+  );
+  const jumpLabel = useId();
   /** @param {Set<string>} next */
   const setExpanded = useCallback(
     (next) => {
@@ -327,27 +384,45 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
     report?.(active?.kind === "node" && active.id === id ? null : { kind: "node", id });
   }, []);
   // A link is selected by the socket links it carries, so the selection follows them through expand and collapse.
+  // An expand can split a selected link into several; clicking one of them narrows the selection to it, and
+  // clicking the only selected link clears the selection.
   const selectEdge = useCallback((/** @type {string} */ id) => {
     const { selection: active, onSelect: report, graph: shown } = latest.current;
     const link = shown.links.find((item) => item.id === id);
     if (!link) return;
-    const again = selectedLinks(shown, active).some((item) => item.id === id);
-    report?.(again ? null : { kind: "edge", linkIds: [...link.linkIds] });
+    const chosen = selectedLinks(shown, active);
+    if (!chosen.some((item) => item.id === id)) {
+      report?.({ kind: "edge", linkIds: [...link.linkIds] });
+      return;
+    }
+    if (chosen.length === 1 || active?.kind !== "edge") {
+      report?.(null);
+      return;
+    }
+    const ids = new Set(active.linkIds);
+    report?.({ kind: "edge", linkIds: link.linkIds.filter((item) => ids.has(item)) });
   }, []);
   const toggleNode = useCallback(
     (/** @type {string} */ id) => {
       const { expanded: current, hierarchy: tree } = latest.current;
-      const next = new Set(current);
+      const label = tree.nodes.get(id)?.label ?? id;
+      let next = new Set(current);
+      /** @type {Notice | null} */
+      let message = null;
       if (next.has(id)) next.delete(id);
       else {
-        next.add(id);
-        const total = visibleCount(tree, next);
-        if (total > MAX_VISIBLE_NODES) {
-          setNotice(refusedNotice(tree.nodes.get(id)?.label ?? id, total));
+        // Reopening restores the sub-branches that were open before; when that is over the cap but the node's own
+        // level fits, only that level opens.
+        const result = expandNode(tree, current, id);
+        if (result.outcome === "refused") {
+          setNotice({ kind: "refused", id, text: refusedNotice(label, result.total), hierarchy: tree });
           return;
         }
+        next = result.expanded;
+        if (result.outcome === "one-level")
+          message = { kind: "one-level", id, text: oneLevelNotice(label, result.dropped, result.full), hierarchy: tree };
       }
-      setNotice(null);
+      setNotice(message);
       const before = latest.current.compact && latest.current.positions.get(id);
       if (before) toggled.current = { id, before, viewport: getViewport(), height: canvasSize().height };
       setExpanded(next);
@@ -358,6 +433,8 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
   useEffect(() => {
     if (view.persist) savePerspective(browserStorage(), view.key, view.perspective);
   }, [view]);
+  // Opening a capture pair's saved view makes it the most recently used, so the oldest views are evicted first.
+  useEffect(() => touchView(browserStorage(), storageKey), [storageKey]);
   useEffect(() => {
     if (fitRequest) fit();
   }, [fitRequest, fit]);
@@ -405,6 +482,11 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
   }, [selection, hierarchy, graph]);
 
   const selectedNode = selection?.kind === "node" ? selection.id : null;
+  // A selected node inside a collapsed branch is marked on its nearest shown ancestor.
+  const holder = useMemo(
+    () => (selectedNode ? visibleAncestor(hierarchy, new Set(graph.nodes.map((node) => node.id)), selectedNode) : null),
+    [hierarchy, graph, selectedNode],
+  );
   const chosenLinks = useMemo(() => selectedLinks(graph, selection), [graph, selection]);
   const selectedEdges = useMemo(() => new Set(chosenLinks.map((link) => link.id)), [chosenLinks]);
   const edgeEnds = useMemo(() => new Set(chosenLinks.flatMap((link) => [link.source, link.target])), [chosenLinks]);
@@ -424,6 +506,11 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
       const position = positions.get(node.id) ?? { x: 0, y: 0 };
       const { center, outer } = handleSides(node.machineIndex, position, stableMachines.length);
       const selected = node.id === selectedNode;
+      const holds = node.id === holder;
+      const name =
+        node.level === "machine"
+          ? `Machine ${node.label}`
+          : `${LEVEL_LABELS[node.level] ?? node.level} ${node.label} on ${names.get(node.machine) ?? node.machine}`;
       return {
         id: flowId(node.id),
         type: "mapNode",
@@ -433,15 +520,13 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
         selected,
         connectable: false,
         ariaRole: /** @type {const} */ ("group"),
-        ariaLabel:
-          node.level === "machine"
-            ? `Machine ${node.label}`
-            : `${LEVEL_LABELS[node.level] ?? node.level} ${node.label} on ${names.get(node.machine) ?? node.machine}`,
+        ariaLabel: holds ? `${name}, contains the map selection` : name,
         data: {
           node,
           color: MACHINE_COLORS[node.machineIndex % MACHINE_COLORS.length],
           selected,
           linked: edgeEnds.has(node.id),
+          holds,
           center,
           outer,
           onSelect: selectNode,
@@ -449,7 +534,7 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
         },
       };
     });
-  }, [graph, positions, stableMachines, selectedNode, edgeEnds, selectNode, toggleNode]);
+  }, [graph, positions, stableMachines, selectedNode, holder, edgeEnds, selectNode, toggleNode]);
 
   // React Flow owns live positions while dragging; a new derived node list replaces them.
   const [nodes, setNodes] = useState(flowNodes);
@@ -565,12 +650,12 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
     // When even the first level is over the cap, keep the current expansion and say which level is too large.
     const over = overCapLevel(hierarchy);
     if (over) {
-      setNotice(levelNotice(over));
+      setNotice({ kind: "level", text: levelNotice(over), hierarchy });
       return;
     }
     const result = expandAllWithinCap(hierarchy, MAX_VISIBLE_NODES);
     setExpanded(result.expanded);
-    setNotice(result.capped ? CAP_NOTICE : null);
+    setNotice(result.capped ? { kind: "cap", text: CAP_NOTICE, hierarchy } : null);
     requestFit();
   }
   function collapseAll() {
@@ -608,8 +693,28 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
       </div>
       {/* Always mounted so screen readers announce the text when it appears; hidden by :empty when blank. */}
       <p role="status" className="process-graph-notice">
-        {notice ?? startNotice}
+        {noticeText ?? startNotice}
       </p>
+      {compact && hierarchy.roots.length > 1 && (
+        <div className="process-graph-machines" role="group" aria-labelledby={jumpLabel}>
+          <span id={jumpLabel} className="process-graph-machines-label">
+            Jump to machine
+          </span>
+          {hierarchy.roots.map((id) => {
+            const root = /** @type {import("./model.js").TreeNode} */ (hierarchy.nodes.get(id));
+            return (
+              <button key={id} type="button" className="process-graph-machine" onClick={() => jumpTo(id)}>
+                <span
+                  className="process-graph-machine-swatch"
+                  style={{ background: MACHINE_COLORS[root.machineIndex % MACHINE_COLORS.length] }}
+                  aria-hidden
+                />
+                <span className="process-graph-machine-name">{root.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
       <section
         ref={canvasRef}
         className={compact ? "process-graph-canvas is-compact" : "process-graph-canvas"}
@@ -648,6 +753,7 @@ function GraphMap({ machines, links, selection, onSelect, onHierarchy }) {
             showInteractive={false}
             showFitView={!compact}
             fitViewOptions={FIT}
+            orientation={compact ? "horizontal" : "vertical"}
             position={compact ? "bottom-right" : "bottom-left"}
           >
             {compact && (

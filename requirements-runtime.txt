@@ -10,7 +10,7 @@ certifi>=2026.10.23
 python-dateutil>=2.9,<3
 # Phase 4 detection profiles and corpus labels.yaml will load YAML at runtime.
 pyyaml>=6,<7
-cryptography>=50.0.2,<51
+cryptography>=51.0.1,<52
 filelock>=4.2.1,<5
 plotly>=6.8,<7
 maxminddb-geolite2==2018.703
